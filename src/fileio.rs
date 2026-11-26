@@ -477,6 +477,19 @@ fn create_temp(temp: &Path, private: bool) -> io::Result<std::fs::File> {
     o.open(temp)
 }
 
+/// 保存先が、承知した状態のままか (置き換えの直前と、再試行の前の確認)
+fn expectation_holds(path: &Path, expect: &Expect) -> bool {
+    match expect {
+        Expect::Is(fp) => fingerprint(path) == *fp,
+        #[cfg(test)]
+        Expect::Any => true,
+    }
+}
+
+/// 置き換えの再試行までの待ち時間 (ミリ秒)。合計で約 1 秒
+#[cfg(windows)]
+const REPLACE_RETRY_MS: [u64; 5] = [30, 60, 120, 250, 500];
+
 /// 置き換えの結果。`Some(path)` は、置き換えで退避した「元の保存先」を、承知した状態とは
 /// 違う内容のまま残した場所 (消さずに、利用者が見つけられる名前で残してある)
 type Preserved = Option<PathBuf>;
@@ -502,15 +515,45 @@ fn replace_file(
         //   どの失敗でも、新旧どちらも元の名前か控えの名前で残る。
         // - フラグは 0: REPLACEFILE_IGNORE_MERGE_ERRORS を付けると、元のファイルの ACL や属性を
         //   引き継げなくても保存が成功してしまう。引き継げないときは失敗させる。
-        let ok = unsafe {
-            ReplaceFileW(
-                t.as_ptr(),
-                s.as_ptr(),
-                b.as_ptr(),
-                0,
-                std::ptr::null(),
-                std::ptr::null(),
-            ) != 0
+        //
+        // ウイルス対策・検索インデックス・同期ツールなどが、書いたばかりの一時ファイルや
+        // 保存先を一瞬だけ (削除を許さない共有モードで) 開くことがあり、その間は
+        // 5 / 32 / 33 / 1175 で失敗する。何も移動していないと確認できたときだけ、
+        // 短い待ちを挟んで数回やり直す。
+        let mut retries = REPLACE_RETRY_MS.iter();
+        let ok = loop {
+            let ok = unsafe {
+                ReplaceFileW(
+                    t.as_ptr(),
+                    s.as_ptr(),
+                    b.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                ) != 0
+            };
+            if ok {
+                break true;
+            }
+            let err = io::Error::last_os_error();
+            let transient = matches!(err.raw_os_error(), Some(5 | 32 | 33 | 1175));
+            // 元のファイルが元の名前に残り、控えは無く、一時ファイルも残っている = 何も動いていない
+            let untouched = transient
+                && exists_at(target)
+                && !exists_at(backup)
+                && exists_at(temp);
+            match (untouched, retries.next()) {
+                (true, Some(&ms)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                    if !expectation_holds(target, expect) {
+                        remove_own_temp(temp);
+                        return Err(WriteError::Conflict);
+                    }
+                }
+                _ => {
+                    return Err(recover_failed_replace(target, temp, backup, &err));
+                }
+            }
         };
         if ok {
             #[cfg(test)]
@@ -525,24 +568,36 @@ fn replace_file(
                 Ok(Some(preserve_backup(target, backup)))
             }
         } else {
-            Err(recover_failed_replace(
-                target,
-                temp,
-                backup,
-                &io::Error::last_os_error(),
-            ))
+            unreachable!("失敗は上のループで返している")
         }
     } else {
         // 新規ファイル: MOVEFILE_REPLACE_EXISTING は付けない。確認してから作るまでの間に
         // 他のプログラムが同じ名前のファイルを作っていたら、上書きせずに衝突として扱う。
         // SAFETY: s / t は NUL 終端の UTF-16 文字列で、呼び出しの間は生きている。
-        let ok = unsafe { MoveFileExW(s.as_ptr(), t.as_ptr(), MOVEFILE_WRITE_THROUGH) != 0 };
-        if ok {
-            #[cfg(test)]
-            test_hooks::run_after_replace(target);
-            return Ok(None);
-        }
-        let err = io::Error::last_os_error();
+        // 5 / 32 / 33 は一時的な共有違反のことがあるので、何も移動していない間だけ、
+        // 置き換えの場合と同じように待ってやり直す。
+        let mut retries = REPLACE_RETRY_MS.iter();
+        let err = loop {
+            let ok = unsafe { MoveFileExW(s.as_ptr(), t.as_ptr(), MOVEFILE_WRITE_THROUGH) != 0 };
+            if ok {
+                #[cfg(test)]
+                test_hooks::run_after_replace(target);
+                return Ok(None);
+            }
+            let err = io::Error::last_os_error();
+            let transient = matches!(err.raw_os_error(), Some(5 | 32 | 33));
+            let untouched = transient && exists_at(temp) && !exists_at(target);
+            match (untouched, retries.next()) {
+                (true, Some(&ms)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                    if !expectation_holds(target, expect) {
+                        remove_own_temp(temp);
+                        return Err(WriteError::Conflict);
+                    }
+                }
+                _ => break err,
+            }
+        };
         remove_own_temp(temp);
         match err.raw_os_error() {
             Some(183) | Some(80) => Err(WriteError::Conflict), // ALREADY_EXISTS / FILE_EXISTS
@@ -786,14 +841,9 @@ fn atomic_write_at(
         return Err(failed(e));
     }
     // 置き換えの直前の確認 (承知した状態から変わっていないか)
-    match expect {
-        Expect::Is(fp) if fingerprint(path) != *fp => {
-            remove_own_temp(temp);
-            return Err(WriteError::Conflict);
-        }
-        Expect::Is(_) => {}
-        #[cfg(test)]
-        Expect::Any => {}
+    if !expectation_holds(path, expect) {
+        remove_own_temp(temp);
+        return Err(WriteError::Conflict);
     }
     #[cfg(test)]
     test_hooks::run_before_replace(path);
@@ -1029,6 +1079,52 @@ mod tests {
         // 存在しないことを承知して新規に作れる。作った後は Is(None) では書けない
         atomic_write(&p, b"fresh", &Expect::Is(None)).unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), b"fresh");
+    }
+
+    /// 保存先を (削除を許さない共有モードで) 開いたまま `hold_ms` 待ってから閉じるスレッド
+    #[cfg(windows)]
+    fn hold_open(p: &Path, hold_ms: u64) -> std::thread::JoinHandle<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ のみ (FILE_SHARE_DELETE なし)
+            .open(p)
+            .unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(hold_ms));
+            drop(f);
+        })
+    }
+
+    /// 他のプログラムが保存先を一瞬だけ開いていても、待ってやり直して保存できる
+    #[cfg(windows)]
+    #[test]
+    fn replace_retries_while_target_is_briefly_locked() {
+        let d = TempDir::new();
+        let p = d.file("a.txt");
+        std::fs::write(&p, b"original").unwrap();
+        let seen = fingerprint_digested(&p);
+        let h = hold_open(&p, 200);
+        let r = atomic_write(&p, b"new content", &Expect::Is(seen)).unwrap();
+        h.join().unwrap();
+        assert!(matches!(r, Written::Verified(_)), "{r:?}");
+        assert_eq!(std::fs::read(&p).unwrap(), b"new content");
+        assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
+    }
+
+    /// 待ちの上限を超えて開かれたままなら、失敗し、元のファイルも残る
+    #[cfg(windows)]
+    #[test]
+    fn replace_gives_up_when_target_stays_locked() {
+        let d = TempDir::new();
+        let p = d.file("a.txt");
+        std::fs::write(&p, b"original").unwrap();
+        let h = hold_open(&p, 3000);
+        let r = atomic_write(&p, b"new content", &Expect::Any);
+        assert!(matches!(r, Err(WriteError::Failed(_))), "{r:?}");
+        h.join().unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"original");
+        assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
     }
 
     /// 新規ファイルの作成は、同じ名前のファイルを上書きしない (Windows: REPLACE_EXISTING なし)
