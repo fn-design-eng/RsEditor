@@ -1185,6 +1185,9 @@ enum Action {
     FindPrev,
     ReplaceOne,
     ReplaceAll,
+    /// タブのドラッグで並べ替える。`to_index` は、移した後にその文書が来る位置。
+    /// 文書の id で指すので、同じフレームの他の操作が先に実行されても取り違えない
+    MoveTab { from_id: u64, to_index: usize },
 }
 
 /// IME の変換確定 (Enter) が改行や「次を検索」として二重に処理されるのを防ぐ。
@@ -2457,6 +2460,32 @@ impl App {
         ctx.request_repaint();
     }
 
+    /// タブを `to_index` (移した後の位置) へ動かし、動かしたタブを選択する。
+    ///
+    /// 文書の位置 (添字) を持つ状態の扱い:
+    /// - 確認の画面 (`Modal`/`Then`)・読み込み (`LoadOrigin`/`PendingLoad`)・`deferred_events`・
+    ///   `tab_shown`・閉じる要求・検索の結果は、いずれも文書の id で持つので並べ替えの影響を受けない。
+    /// - `Action::Select(i)`/`Close(i)` は添字を持つが、タブの列だけが作り、ドラッグの終了と
+    ///   クリックは同じフレームに起きないので、`MoveTab` と同じフレームには並ばない。
+    /// - 念のため、確認の画面が出ている間は並べ替えない (確認の続きは添字を前提に動く保存処理へ
+    ///   つながるため、位置が動かないことを保証して安全側に倒す)。
+    fn move_tab(&mut self, from_id: u64, to_index: usize) {
+        if !self.modals.is_empty() {
+            return;
+        }
+        let Some(from) = self.index_of(from_id) else {
+            return;
+        };
+        let to = to_index.min(self.docs.len() - 1);
+        if from == to {
+            return;
+        }
+        let d = self.docs.remove(from);
+        self.docs.insert(to, d);
+        self.active = to;
+        self.focus_editor = true;
+    }
+
     /// 選択中の文書に対する操作か (宛先の文書を固定して実行するもの)
     fn targets_active(act: &Action) -> bool {
         matches!(
@@ -2528,6 +2557,7 @@ impl App {
                 self.active = (self.active + self.docs.len() - 1) % self.docs.len();
                 self.focus_editor = true;
             }
+            Action::MoveTab { from_id, to_index } => self.move_tab(from_id, to_index),
             Action::Exit => ctx.send_viewport_cmd(ViewportCommand::Close),
             Action::Reload(e) => self.request_reload(e),
             Action::Convert(e) => self.convert_to(e),
@@ -2748,6 +2778,10 @@ impl App {
         let scroll_to_active = self.tab_shown != Some(active_id);
         egui::ScrollArea::horizontal().show(ui, |ui| {
             ui.horizontal(|ui| {
+                // ドラッグ中のタブ (id と位置)・ドラッグが終わったか・各タブの範囲
+                let mut dragging: Option<(u64, usize)> = None;
+                let mut dropped = false;
+                let mut rects: Vec<egui::Rect> = Vec::new();
                 for (i, d) in self.docs.iter().enumerate() {
                     let selected = i == self.active;
                     let title = if d.has_unsaved() {
@@ -2775,11 +2809,26 @@ impl App {
                         });
                     let shown = frame.show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let r = ui.selectable_label(selected, title);
+                            // ドラッグで並べ替えるため、クリックとドラッグの両方を受ける
+                            // (`selectable_label` はクリックだけ)。egui は少し動かしてから
+                            // ドラッグとみなすので、ただのクリックは並べ替えにならない
+                            let r = ui.add(
+                                egui::Button::new(title)
+                                    .selected(selected)
+                                    .frame(false)
+                                    .sense(egui::Sense::click_and_drag()),
+                            );
                             let r = match &d.path {
                                 Some(p) => r.on_hover_text(p.display().to_string()),
                                 None => r,
                             };
+                            if r.dragged() {
+                                dragging = Some((d.id, i));
+                            }
+                            if r.drag_stopped() {
+                                dragging = Some((d.id, i));
+                                dropped = true;
+                            }
                             if r.clicked() {
                                 acts.push(Action::Select(i));
                             }
@@ -2791,8 +2840,37 @@ impl App {
                             }
                         });
                     });
+                    rects.push(shown.response.rect);
                     if selected && scroll_to_active {
                         shown.response.scroll_to_me(None);
+                    }
+                }
+                // ドラッグ中は、ポインタの位置から挿入位置 (タブの間) を決めて縦線を描く。
+                // 離したら、その位置へ動かす操作を出す
+                if let (Some((id, from)), Some(pos)) =
+                    (dragging, ui.input(|i| i.pointer.interact_pos()))
+                {
+                    let gap = rects.iter().filter(|r| r.center().x < pos.x).count();
+                    let x = match rects.get(gap) {
+                        Some(r) => r.left() - 2.0,
+                        None => rects.last().map_or(0.0, |r| r.right() + 2.0),
+                    };
+                    let (top, bottom) = rects
+                        .first()
+                        .map_or((0.0, 0.0), |r| (r.top(), r.bottom()));
+                    ui.painter().line_segment(
+                        [egui::pos2(x, top), egui::pos2(x, bottom)],
+                        egui::Stroke::new(2.0, ui.visuals().selection.bg_fill),
+                    );
+                    if dropped {
+                        // 取り除いた後の位置に直す
+                        let to_index = if gap > from { gap - 1 } else { gap };
+                        if to_index != from {
+                            acts.push(Action::MoveTab {
+                                from_id: id,
+                                to_index,
+                            });
+                        }
                     }
                 }
                 if ui
@@ -5264,6 +5342,95 @@ mod app_tests {
         app.active = 0;
         frame(&ctx, &mut app, &mut t, vec![], false);
         assert_eq!(app.tab_shown, Some(app.docs[0].id));
+    }
+
+    fn tab_ids(app: &App) -> Vec<u64> {
+        app.docs.iter().map(|d| d.id).collect()
+    }
+
+    /// タブを右へ動かすと並びが変わり、動かしたタブが選択される
+    #[test]
+    fn move_tab_right_reorders_and_selects_moved() {
+        let ctx = egui::Context::default();
+        let mut app = App::blank(ctx.clone());
+        app.new_doc();
+        app.new_doc();
+        app.new_doc();
+        let ids = tab_ids(&app);
+        app.active = 3;
+        app.run(&ctx, Action::MoveTab { from_id: ids[0], to_index: 2 });
+        assert_eq!(tab_ids(&app), vec![ids[1], ids[2], ids[0], ids[3]]);
+        assert_eq!(app.docs[app.active].id, ids[0]);
+    }
+
+    /// タブを左へ動かしても、並びが変わり動かしたタブが選択される
+    #[test]
+    fn move_tab_left_reorders_and_selects_moved() {
+        let ctx = egui::Context::default();
+        let mut app = App::blank(ctx.clone());
+        app.new_doc();
+        app.new_doc();
+        let ids = tab_ids(&app);
+        app.active = 0;
+        app.run(&ctx, Action::MoveTab { from_id: ids[2], to_index: 0 });
+        assert_eq!(tab_ids(&app), vec![ids[2], ids[0], ids[1]]);
+        assert_eq!(app.docs[app.active].id, ids[2]);
+    }
+
+    /// 同じ位置への移動・存在しない id・範囲外の位置は、何も変えないか端に丸める
+    #[test]
+    fn move_tab_same_position_is_noop() {
+        let ctx = egui::Context::default();
+        let mut app = App::blank(ctx.clone());
+        app.new_doc();
+        app.new_doc();
+        let ids = tab_ids(&app);
+        app.active = 2;
+        app.run(&ctx, Action::MoveTab { from_id: ids[1], to_index: 1 });
+        assert_eq!(tab_ids(&app), ids);
+        assert_eq!(app.active, 2);
+        app.run(&ctx, Action::MoveTab { from_id: 9999, to_index: 0 });
+        assert_eq!(tab_ids(&app), ids);
+        app.run(&ctx, Action::MoveTab { from_id: ids[0], to_index: 99 });
+        assert_eq!(tab_ids(&app), vec![ids[1], ids[2], ids[0]]);
+    }
+
+    /// 確認の画面が出ている間は並べ替えない
+    #[test]
+    fn move_tab_refused_while_modal_pending() {
+        let ctx = egui::Context::default();
+        let mut app = App::blank(ctx.clone());
+        app.new_doc();
+        let ids = tab_ids(&app);
+        app.active = 1;
+        app.push_modal(Modal::Info("x".into()));
+        app.run(&ctx, Action::MoveTab { from_id: ids[0], to_index: 1 });
+        assert_eq!(tab_ids(&app), ids);
+        assert_eq!(app.active, 1);
+    }
+
+    /// 並べ替えの後も、画面を描ける (フレームの操作として実行される)
+    #[test]
+    fn move_tab_through_frame() {
+        let ctx = egui::Context::default();
+        let mut app = App::blank(ctx.clone());
+        app.new_doc();
+        let ids = tab_ids(&app);
+        let mut t = 0.0;
+        frame(&ctx, &mut app, &mut t, vec![], false);
+        let _ = ctx.run(
+            egui::RawInput {
+                time: Some(1.0),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.update_ui_with(ctx, 0, vec![Action::MoveTab { from_id: ids[1], to_index: 0 }]),
+        );
+        assert_eq!(tab_ids(&app), vec![ids[1], ids[0]]);
+        assert_eq!(app.docs[app.active].id, ids[1]);
     }
 
     /// 検索の強調付き・検索バー (折り返し付き) を開いたままでも描画でき、本文が変わると
