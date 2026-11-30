@@ -549,20 +549,30 @@ fn forget_editor_state(ctx: &egui::Context, id: egui::Id) {
     });
 }
 
-/// 現在行の行頭からキャレット (バイト位置 `pos`) までの空白・タブ (= 引き継ぐインデント)。
-/// バイト列を後ろへたどるだけで、本文を複製しない
-fn line_indent(text: &str, pos: usize) -> &str {
+/// 現在行の行頭からキャレット (バイト位置 `pos`) までの空白・タブ・全角スペース (U+3000)
+/// (= 引き継ぐインデント)。バイト列を後ろへたどるだけで、本文を複製しない。
+/// 全角スペースは `fullwidth` が true のときだけ引き継ぐ (ソースコードでは全角スペースの混入が
+/// コンパイルエラーになるので、設定で切り替える)。UTF-8 の 3 バイト (E3 80 80) として数え、
+/// `pos` をまたぐ途中では止めない
+fn line_indent(text: &str, pos: usize, fullwidth: bool) -> &str {
+    const IDEOGRAPHIC_SPACE: &[u8] = "\u{3000}".as_bytes();
     let b = text.as_bytes();
     let pos = pos.min(b.len());
     let line_start = b[..pos]
         .iter()
         .rposition(|&c| c == b'\n')
         .map_or(0, |p| p + 1);
-    let n = b[line_start..pos]
-        .iter()
-        .take_while(|&&c| c == b' ' || c == b'\t')
-        .count();
-    &text[line_start..line_start + n]
+    let mut end = line_start;
+    while end < pos {
+        if b[end] == b' ' || b[end] == b'\t' {
+            end += 1;
+        } else if fullwidth && b[end..pos].starts_with(IDEOGRAPHIC_SPACE) {
+            end += IDEOGRAPHIC_SPACE.len();
+        } else {
+            break;
+        }
+    }
+    &text[line_start..end]
 }
 
 /// キャレットや選択範囲を動かす入力か (この入力の後ろにある Enter は、動いた後の位置で
@@ -619,7 +629,12 @@ fn mutates_text(e: &egui::Event) -> bool {
 ///
 /// 持ち越しの本命は `App::raw_input_hook` (`auto_indent_split`) で行う。ここでの持ち越しは、
 /// フレームの途中で条件が食い違ったとき (フォーカスを取った直後など) の安全網
-fn apply_auto_indent(ctx: &egui::Context, id: egui::Id, text: &str) -> Vec<egui::Event> {
+fn apply_auto_indent(
+    ctx: &egui::Context,
+    id: egui::Id,
+    text: &str,
+    fullwidth: bool,
+) -> Vec<egui::Event> {
     if !ctx.memory(|m| m.has_focus(id)) {
         return Vec::new();
     }
@@ -631,7 +646,7 @@ fn apply_auto_indent(ctx: &egui::Context, id: egui::Id, text: &str) -> Vec<egui:
         return Vec::new(); // 状態がまだ無いときは egui の通常の改行に任せる
     };
     let caret = search::char_to_byte(text, range.sorted()[0].index);
-    let newline = format!("\n{}", line_indent(text, caret));
+    let newline = format!("\n{}", line_indent(text, caret, fullwidth));
     let has_indent = newline.len() > 1;
     ctx.input_mut(|i| {
         let dragging = i.pointer.any_down();
@@ -1395,6 +1410,8 @@ struct App {
     show_line_numbers: bool,
     /// Enter で現在行のインデントを引き継ぐか
     auto_indent: bool,
+    /// 自動インデントで全角スペース (U+3000) も引き継ぐか (既定は切。ソースコードでの混入を避ける)
+    indent_fullwidth: bool,
     allow_exit: bool,
     ime_guard: ImeGuard,
     focus_editor: bool,
@@ -1442,6 +1459,7 @@ impl App {
             wrap: true,
             show_line_numbers: true,
             auto_indent: true,
+            indent_fullwidth: false,
             allow_exit: false,
             ime_guard: ImeGuard::default(),
             focus_editor: true,
@@ -2645,6 +2663,10 @@ impl App {
                 ui.checkbox(&mut self.wrap, "右端で折り返す");
                 ui.checkbox(&mut self.show_line_numbers, "行番号を表示");
                 ui.checkbox(&mut self.auto_indent, "自動インデント");
+                ui.add_enabled(
+                    self.auto_indent,
+                    egui::Checkbox::new(&mut self.indent_fullwidth, "全角スペースもインデントにする"),
+                );
                 ui.add(egui::Slider::new(&mut self.font_size, 8.0..=40.0).text("文字サイズ"));
                 ui.separator();
                 let mut dark = ui.ctx().style().visuals.dark_mode;
@@ -2857,11 +2879,12 @@ impl App {
         let composing = self.ime_guard.composing;
         let segs = self.ime_guard.segs.clone();
         let auto_indent = self.auto_indent;
+        let indent_fullwidth = self.indent_fullwidth;
         let d = &mut self.docs[self.active];
         let id = editor_id(d.id);
         // 自動インデント付きの改行 (egui の TextEdit が処理する前に Enter を取り除いて挿入する)
         if auto_indent && !composing {
-            let deferred = apply_auto_indent(ui.ctx(), id, &d.text);
+            let deferred = apply_auto_indent(ui.ctx(), id, &d.text, indent_fullwidth);
             if !deferred.is_empty() {
                 // 本文を書き換える入力の後ろの Enter は、次のフレームで (更新後の本文で) 処理する。
                 // (`raw_input_hook` がすでに持ち越していれば、その前に処理する分として前へ足す)
@@ -3656,6 +3679,8 @@ mod undo_tests {
         t: f64,
         /// 自動インデントを有効にするか (アプリの `editor` と同じ呼び出しを再現する)
         auto_indent: bool,
+        /// 全角スペースも引き継ぐか (アプリの `indent_fullwidth` と同じ)
+        indent_fullwidth: bool,
         /// 自動インデントが次のフレームへ持ち越した入力 (アプリの `deferred_events` と同じ)
         deferred: Vec<egui::Event>,
     }
@@ -3684,6 +3709,7 @@ mod undo_tests {
                 field: String::new(),
                 t: 0.0,
                 auto_indent: false,
+                indent_fullwidth: false,
                 deferred: Vec::new(),
             }
         }
@@ -3712,13 +3738,18 @@ mod undo_tests {
                 )),
                 ..Default::default()
             };
-            let (text, fld, ai) = (&mut self.text, &mut self.field, self.auto_indent);
+            let (text, fld, ai, fw) = (
+                &mut self.text,
+                &mut self.field,
+                self.auto_indent,
+                self.indent_fullwidth,
+            );
             let deferred = &mut self.deferred;
             let _ = self.ctx.run(raw, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.add(egui::TextEdit::singleline(fld).id(field()));
                     if ai {
-                        *deferred = apply_auto_indent(ctx, ed(), text);
+                        *deferred = apply_auto_indent(ctx, ed(), text, fw);
                     }
                     ui.add(egui::TextEdit::multiline(text).id(ed()));
                 });
@@ -4300,12 +4331,32 @@ mod undo_tests {
     /// インデントは本文を複製せずに、キャレットから行頭へバイト列をたどって求める
     #[test]
     fn line_indent_scans_bytes_back_from_caret() {
-        assert_eq!(line_indent("  \tabc", 6), "  \t");
-        assert_eq!(line_indent("a\n  b", 5), "  ");
-        assert_eq!(line_indent("a\n  b", 3), " ");
-        assert_eq!(line_indent("abc", 3), "");
-        assert_eq!(line_indent("あ\n  い", search::char_to_byte("あ\n  い", 4)), "  ");
-        assert_eq!(line_indent("  ", 100), "  ", "範囲外は末尾にそろえる");
+        assert_eq!(line_indent("  \tabc", 6, false), "  \t");
+        assert_eq!(line_indent("a\n  b", 5, false), "  ");
+        assert_eq!(line_indent("a\n  b", 3, false), " ");
+        assert_eq!(line_indent("abc", 3, false), "");
+        assert_eq!(line_indent("あ\n  い", search::char_to_byte("あ\n  い", 4), false), "  ");
+        assert_eq!(line_indent("  ", 100, false), "  ", "範囲外は末尾にそろえる");
+        assert_eq!(line_indent("\u{3000}\u{3000}abc", 6, true), "\u{3000}\u{3000}");
+        assert_eq!(line_indent(" \u{3000}\tx", 5, true), " \u{3000}\t");
+        assert_eq!(line_indent("a\n\u{3000}b", 5, true), "\u{3000}");
+        assert_eq!(line_indent("\u{3000}", 2, true), "", "全角スペースの途中では止まる");
+        assert_eq!(line_indent("\u{3000}a", 3, false), "", "切のときは全角スペースを引き継がない");
+        assert_eq!(line_indent(" \u{3000}x", 4, false), " ");
+    }
+
+    /// 全角スペースのインデントも、改行後に引き継ぐ
+    #[test]
+    fn auto_indent_carries_ideographic_space() {
+        for (on, want) in [(false, "\u{3000}a\n"), (true, "\u{3000}a\n\u{3000}")] {
+            let mut h = Harness::with_indent("\u{3000}a");
+            h.indent_fullwidth = on;
+            h.select(2, 2);
+            h.frame(2.0, vec![]);
+            h.frame(0.05, vec![enter()]);
+            h.frame(0.05, vec![]);
+            assert_eq!(h.text, want, "indent_fullwidth = {on}");
+        }
     }
 
     /// Undo 後に改行すると、古い Redo は使えなくなる
