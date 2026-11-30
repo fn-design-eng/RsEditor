@@ -1,0 +1,749 @@
+//! タブをウィンドウの間で動かすドラッグ (Chrome 風) のための、画面の座標の計算と、
+//! Win32 への薄い橋渡し。
+//!
+//! - 座標の計算 (`to_screen` `insertion_index` `topmost_bar_hit` `tear_off_needed` `tear_placement` ...) は
+//!   純粋な関数で、OS に触れない (単体テストできる)。座標はすべて「画面の物理ピクセル」
+//!   (egui の点 × `pixels_per_point`)。モニターごとの DPI が違っても、物理ピクセルなら比べられる。
+//! - OS に触れる部分は `Sys` に閉じ込めてある (カーソル位置・ボタンの状態・ウィンドウの移動・
+//!   移動ループの取り消し)。アプリの本体は `Sys` だけを使うので、テストでは偽物 (`FakeSys`) に
+//!   差し替えられる。本物の `WinSys` は薄く保ち、ロジックを持たせない。
+
+use eframe::egui::{Pos2, Rect, Vec2};
+
+/// タブの列から縦にこれだけ (点) 離れたら、ウィンドウから切り離す
+pub const TEAR_OFF_THRESHOLD: f32 = 30.0;
+
+/// ウィンドウの中の矩形 (点。ウィンドウの左上が原点) を、画面の物理ピクセルへ直す。
+/// `inner_pts` はウィンドウの内側 (クライアント領域) の画面上の位置 (点。egui の
+/// `ViewportInfo::inner_rect`)
+pub fn to_screen(inner_pts: Rect, ppp: f32, local: Rect) -> Rect {
+    Rect::from_min_max(
+        (inner_pts.min + local.min.to_vec2()) * ppp,
+        (inner_pts.min + local.max.to_vec2()) * ppp,
+    )
+}
+
+/// 挿入位置: ドラッグ中のタブを除いたタブ (`others` は各タブの左右の端) のうち、
+/// 中心がカーソルより左にあるものの数。ドラッグ中のタブを入れた後のタブの位置は
+/// 中心がカーソルの同じ側に残るので、カーソルを止めても位置が行き来しない
+pub fn insertion_index(cursor_x: f32, others: &[(f32, f32)]) -> usize {
+    others
+        .iter()
+        .filter(|(x0, x1)| (x0 + x1) / 2.0 < cursor_x)
+        .count()
+}
+
+/// 重なり順 (Z オーダー) を考えた、タブの列の候補 1 つ分
+#[derive(Clone, Debug)]
+pub struct Cand {
+    pub id: u64,
+    /// ウィンドウのハンドル (まだ分からなければ 0)
+    pub hwnd: isize,
+    /// タブの列 (画面の物理ピクセル)
+    pub bar: Rect,
+    /// ウィンドウの外枠全体 (画面の物理ピクセル)。手前のウィンドウに隠れているかの判定に使う
+    pub body: Rect,
+}
+
+/// カーソルの真下に見えているウィンドウのタブの列を選ぶ。`stack` は画面の上にある
+/// (表示中で最小化されていない) トップレベルウィンドウのハンドルを、手前から奥へ並べたもの。
+/// - `stack` に無いハンドルのウィンドウ (隠れている・最小化) は候補から外す
+/// - 手前から順に、カーソルが外枠の中にある最初のウィンドウを選び、その列の上にあれば当たり
+///   (手前のウィンドウに列が隠れていれば当たらない)
+/// - ハンドルが分からないウィンドウは、並びが決められないので最も奥として扱う
+/// - `stack` が空 (取得できなかった) なら、順序も除外も付けず、`cands` の順のまま
+pub fn topmost_bar_hit(cursor: Pos2, cands: &[Cand], stack: &[isize]) -> Option<u64> {
+    let mut v: Vec<(usize, &Cand)> = Vec::new();
+    for c in cands {
+        let rank = if stack.is_empty() {
+            0
+        } else if c.hwnd == 0 {
+            usize::MAX
+        } else if let Some(r) = stack.iter().position(|h| *h == c.hwnd) {
+            r
+        } else {
+            continue;
+        };
+        v.push((rank, c));
+    }
+    v.sort_by_key(|(r, _)| *r); // 安定な並べ替え: 同順位は `cands` の順
+    let top = v
+        .iter()
+        .find(|(_, c)| c.body.contains(cursor) || c.bar.contains(cursor))?
+        .1;
+    top.bar.contains(cursor).then_some(top.id)
+}
+
+/// カーソル `p` が、タブの列 `bar` から縦に `threshold` を超えて離れた、またはウィンドウ
+/// (`window`) の外に出たか (座標の単位はどれも同じ)
+pub fn tear_off_needed(p: Pos2, bar: Rect, window: Rect, threshold: f32) -> bool {
+    !window.contains(p) || p.y > bar.bottom() + threshold || p.y < bar.top() - threshold
+}
+
+/// 1 つのウィンドウの、画面上の位置の情報 (毎フレーム、そのウィンドウが公開する)
+#[derive(Clone, Debug, PartialEq)]
+pub struct WinGeom {
+    /// ウィンドウの内側 (クライアント領域)。画面の物理ピクセル
+    pub inner: Rect,
+    /// 外枠の左上から内側の左上までの距離 (物理ピクセル。タイトルバーと枠の分)
+    pub outer_offset: Vec2,
+    pub ppp: f32,
+    /// タブの列の範囲 (画面の物理ピクセル)
+    pub bar: Rect,
+    /// 各タブの (文書の id, 左端, 右端)。画面の物理ピクセルの x
+    pub tabs: Vec<(u64, f32, f32)>,
+}
+
+impl WinGeom {
+    /// 外枠の左上 (画面の物理ピクセル)
+    pub fn outer_min(&self) -> Pos2 {
+        self.inner.min - self.outer_offset
+    }
+
+    /// ドラッグ中の文書 `doc` を除いたタブの左右の端
+    pub fn other_tabs(&self, doc: u64) -> Vec<(f32, f32)> {
+        self.tabs
+            .iter()
+            .filter(|(id, _, _)| *id != doc)
+            .map(|(_, a, b)| (*a, *b))
+            .collect()
+    }
+}
+
+/// 切り離して作る新しいウィンドウの置き場所。
+/// `outer_min` は外枠の左上 (画面の物理ピクセル)、`grab` は「カーソルが外枠の左上から
+/// どれだけ離れているか」(以降、ウィンドウはこの距離を保ってカーソルに付いてくる)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placement {
+    pub outer_min: Pos2,
+    pub grab: Vec2,
+}
+
+/// タブ `doc` を切り離すときの、新しいウィンドウの置き場所。新しいウィンドウの 1 つ目のタブが、
+/// 元のウィンドウでつかんでいた位置のままカーソルの下に来るようにする
+/// (縦は、タブの列の中央にカーソルが来る)
+pub fn tear_placement(g: &WinGeom, cursor: Pos2, doc: u64) -> Option<Placement> {
+    let (_, x0, x1) = *g.tabs.iter().find(|(id, _, _)| *id == doc)?;
+    let grab_x = (cursor.x - x0).clamp(0.0, (x1 - x0).max(0.0));
+    // 新しいウィンドウでは、1 つ目のタブがタブの列の左端のすぐ内側に来る
+    let first_x = g.bar.left() + 4.0 * g.ppp;
+    let inner_min = Pos2::new(
+        cursor.x - grab_x - (first_x - g.inner.left()),
+        cursor.y - (g.bar.center().y - g.inner.top()),
+    );
+    let outer_min = inner_min - g.outer_offset;
+    Some(Placement {
+        outer_min,
+        grab: cursor - outer_min,
+    })
+}
+
+/// ウィンドウごと動かすとき (タブが 1 つだけのとき) の、つかんだ位置
+pub fn whole_window_grab(g: &WinGeom, cursor: Pos2) -> Vec2 {
+    cursor - g.outer_min()
+}
+
+/// カーソルに付いてくるウィンドウの、外枠の左上の目標 (画面の物理ピクセル)
+pub fn follow_target(cursor: Pos2, grab: Vec2) -> (i32, i32) {
+    let p = cursor - grab;
+    (p.x.round() as i32, p.y.round() as i32)
+}
+
+/// ドラッグの段階
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Phase {
+    /// ウィンドウ `win` がタブを持ったまま、カーソルに付いてくる
+    Carrying { win: u64 },
+    /// 他のウィンドウ `target` のタブの列の中へ入れて動かしている
+    Inserted { target: u64 },
+}
+
+/// アプリ全体で 1 つの、タブのドラッグの状態。ボタンを離すまで続く。
+/// 掴んだウィンドウは OS のマウスの取り込みを失い、離したことを自分では知れないので、
+/// 毎フレームカーソルとボタンを `Sys` で調べて進める
+#[derive(Clone, Debug)]
+pub struct DragSession {
+    /// ドラッグしている文書の id
+    pub doc: u64,
+    pub phase: Phase,
+    /// `Carrying` のときの、カーソルと外枠の左上の距離 (物理ピクセル)
+    pub grab: Vec2,
+    /// OS の移動ループを始めようとした回数と、最後に試した時刻 (秒)
+    pub native_attempts: u32,
+    pub last_attempt: f64,
+    /// OS の移動ループが実際に動いたのを確かめたか
+    pub native_seen: bool,
+}
+
+/// OS に触れる部分。ここにはロジックを置かない
+pub trait Sys: Send {
+    /// 画面上のカーソルの位置 (物理ピクセル)
+    fn cursor_pos(&self) -> Option<Pos2>;
+    /// 主ボタン (左ボタン。左右を入れ替えていれば右) が押されているか
+    fn primary_down(&self) -> bool;
+    /// このスレッドが OS のウィンドウ移動ループの中か
+    fn in_move_size(&self) -> bool;
+    /// ウィンドウ (`hwnd`) の外枠の左上を (x, y) へ動かす (大きさ・重なり・フォーカスはそのまま)
+    fn set_window_pos(&self, hwnd: isize, x: i32, y: i32);
+    /// ウィンドウ `hwnd` の移動ループを終わらせる (`WM_CANCELMODE`。Chromium と同じ方法)
+    fn cancel_move_loop(&self, hwnd: isize);
+    /// いまキーボードフォーカスのあるウィンドウのハンドル (トップレベル)。無ければ 0。
+    /// eframe は ROOT 以外のウィンドウのハンドルを渡さないので、フォーカスのあるウィンドウの
+    /// 描画の中で呼んで、そのウィンドウのハンドルとして使う
+    fn focused_hwnd(&self) -> isize;
+    /// 画面の上にある (表示中で最小化されていない) トップレベルウィンドウのハンドルを、
+    /// 手前から奥の順に返す。取得できなければ空
+    fn window_stack(&self) -> Vec<isize>;
+    /// このスレッドのトップレベルウィンドウのうち、タイトルが `title` に等しいものの
+    /// ハンドル (無ければ 0)。eframe は ROOT 以外のウィンドウのハンドルを渡さず、隠れて
+    /// いるウィンドウはフォーカスも持たない (`focused_hwnd` が使えない) ので、作るときに
+    /// 一意なタイトル (`title_marker`) を付けておき、最初の描画でここから見つける
+    fn find_window_by_title(&self, title: &str) -> isize;
+    /// 隠れているウィンドウ (`hwnd`) を、位置・大きさ・重なりはそのままで表示して前面に出す
+    /// (`SetWindowPos` + `SWP_SHOWWINDOW`)。先に `set_window_pos` で置いておけば、
+    /// 最初に見える位置が正しい
+    fn show_window(&self, hwnd: isize);
+    /// OS のウィンドウ移動ループを始める (`ReleaseCapture` + `WM_NCLBUTTONDOWN(HTCAPTION)` の投函。
+    /// winit の `drag_window` と同じ中身だが、フォーカスを待たず、egui の命令の往復も要らない)。
+    /// 投函するだけなので、ループは外側のメッセージポンプから動く
+    fn start_move_loop(&self, hwnd: isize);
+    /// ウィンドウ (`hwnd`) が実在し、表示されているか (`IsWindowVisible`。最小化中も true)。
+    /// 無効なハンドルは false。ホストの見張り (`Core::watchdog_tick`) が使う
+    fn is_visible(&self, hwnd: isize) -> bool;
+    /// ウィンドウ (`hwnd`) のタイトルバーの文字列を設定する (`SetWindowTextW`)。隠れたウィンドウを
+    /// 表示する直前に、内部の識別用の印から本当のタイトルへ置き換えるのに使う
+    fn set_title(&self, hwnd: isize, title: &str);
+    /// 画面の点 `p` (物理ピクセル) を実際に覆っている、いちばん手前のトップレベルウィンドウの
+    /// ハンドル。`exclude` (運ばれているウィンドウ) は除く。表示中・最小化でない・マウスを
+    /// 通す (`WS_EX_TRANSPARENT`) でないウィンドウだけを、Z オーダーで手前から調べる。
+    /// 該当が無い・取得できなければ 0
+    fn window_at(&self, p: Pos2, exclude: isize) -> isize;
+}
+
+/// タブの列の当たり (`topmost_bar_hit`) が決まった後の最終確認: カーソルの真上を実際に覆っている
+/// ウィンドウ `top` (`Sys::window_at`) が、結合先のウィンドウ `target_hwnd` 以外 (別のアプリの
+/// ウィンドウなど) なら true (結合してはいけない)。どちらかのハンドルが分からなければ確かめ
+/// られないので false
+pub fn covered_by_other(top: isize, target_hwnd: isize) -> bool {
+    top != 0 && target_hwnd != 0 && top != target_hwnd
+}
+
+/// 新しいウィンドウ (番号 `id`) を作るときのタイトル。他のウィンドウと重ならない印で、
+/// 最初の描画で本当のタイトル (文書の名前) に置き換わる。`Sys::find_window_by_title` で
+/// ウィンドウのハンドルを見つけるのに使う
+pub fn title_marker(app: &str, version: &str, id: u64) -> String {
+    format!("{app} v{version} \u{200B}#{id}")
+}
+
+#[cfg(windows)]
+pub struct WinSys;
+
+/// DWM に隠されている (別の仮想デスクトップにある・中断中のアプリなど) ウィンドウか。
+/// そのようなウィンドウは `IsWindowVisible` が真でも、画面には見えていない
+#[cfg(windows)]
+fn is_cloaked(hwnd: isize) -> bool {
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    let mut cloaked: u32 = 0;
+    // SAFETY: 4 バイトの書き込み先を渡すだけ (無効なハンドルなら失敗するだけで、0 のまま)
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as _,
+            &mut cloaked as *mut u32 as *mut core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    hr >= 0 && cloaked != 0
+}
+
+#[cfg(windows)]
+impl Sys for WinSys {
+    fn is_visible(&self, hwnd: isize) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        // SAFETY: ハンドルを読むだけ (無効なハンドルなら 0)
+        hwnd != 0 && unsafe { IsWindowVisible(hwnd) } != 0
+    }
+
+    fn cursor_pos(&self) -> Option<Pos2> {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut p = POINT { x: 0, y: 0 };
+        // SAFETY: 有効な POINT へ書き込ませるだけ
+        if unsafe { GetCursorPos(&mut p) } != 0 {
+            Some(Pos2::new(p.x as f32, p.y as f32))
+        } else {
+            None
+        }
+    }
+
+    fn primary_down(&self) -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+        // GetAsyncKeyState は物理ボタンの状態を返すので、左右の入れ替えを考慮する
+        // SAFETY: 引数を読むだけ
+        unsafe {
+            let vk = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+                VK_RBUTTON
+            } else {
+                VK_LBUTTON
+            };
+            (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0
+        }
+    }
+
+    fn in_move_size(&self) -> bool {
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO};
+        // GUI_INMOVESIZE
+        const IN_MOVE_SIZE: u32 = 0x0000_0002;
+        // SAFETY: cbSize を設定した GUITHREADINFO を渡すだけ
+        unsafe {
+            let mut info: GUITHREADINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+            GetGUIThreadInfo(GetCurrentThreadId(), &mut info) != 0 && info.flags & IN_MOVE_SIZE != 0
+        }
+    }
+
+    fn set_window_pos(&self, hwnd: isize, x: i32, y: i32) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+        };
+        // SAFETY: 大きさ・重なり・フォーカスを変えずに位置だけ動かす。無効なハンドルなら失敗するだけ
+        unsafe {
+            SetWindowPos(hwnd, 0, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+
+    fn cancel_move_loop(&self, hwnd: isize) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CANCELMODE};
+        // SAFETY: メッセージを投函するだけ (無効なハンドルなら失敗するだけ)
+        unsafe {
+            PostMessageW(hwnd, WM_CANCELMODE, 0, 0);
+        }
+    }
+
+    fn focused_hwnd(&self) -> isize {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
+        // SAFETY: 引数なし / ハンドルを読むだけ
+        unsafe {
+            let h = GetFocus();
+            if h == 0 {
+                0
+            } else {
+                GetAncestor(h, GA_ROOT)
+            }
+        }
+    }
+
+    fn window_stack(&self) -> Vec<isize> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetTopWindow, GetWindow, IsIconic, IsWindowVisible, GW_HWNDNEXT,
+        };
+        let mut out = Vec::new();
+        // SAFETY: ハンドルを読むだけ。無効になったハンドルなら 0 が返って終わる
+        unsafe {
+            let mut h = GetTopWindow(0);
+            // 万一の無限ループを避ける上限
+            let mut guard = 0;
+            while h != 0 && guard < 8192 {
+                if IsWindowVisible(h) != 0 && IsIconic(h) == 0 && !is_cloaked(h) {
+                    out.push(h);
+                }
+                h = GetWindow(h, GW_HWNDNEXT);
+                guard += 1;
+            }
+        }
+        out
+    }
+
+    fn set_title(&self, hwnd: isize, title: &str) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SetWindowTextW;
+        let mut w: Vec<u16> = title.encode_utf16().collect();
+        w.push(0);
+        // SAFETY: 終端付きの UTF-16 を渡すだけ (無効なハンドルなら失敗するだけ)
+        unsafe {
+            SetWindowTextW(hwnd, w.as_ptr());
+        }
+    }
+
+    fn window_at(&self, p: Pos2, exclude: isize) -> isize {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetTopWindow, GetWindow, GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible,
+            GWL_EXSTYLE, GW_HWNDNEXT, WS_EX_TRANSPARENT,
+        };
+        let (px, py) = (p.x.round() as i32, p.y.round() as i32);
+        // SAFETY: ハンドルを読むだけ。無効になったハンドルなら 0 が返って終わる
+        unsafe {
+            let mut h = GetTopWindow(0);
+            let mut guard = 0;
+            while h != 0 && guard < 8192 {
+                if h != exclude && IsWindowVisible(h) != 0 && IsIconic(h) == 0 && !is_cloaked(h) {
+                    let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+                    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                    if ex & WS_EX_TRANSPARENT == 0
+                        && GetWindowRect(h, &mut r) != 0
+                        && px >= r.left
+                        && px < r.right
+                        && py >= r.top
+                        && py < r.bottom
+                    {
+                        return h;
+                    }
+                }
+                h = GetWindow(h, GW_HWNDNEXT);
+                guard += 1;
+            }
+        }
+        0
+    }
+
+    fn find_window_by_title(&self, title: &str) -> isize {
+        use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumThreadWindows, GetWindowTextLengthW, GetWindowTextW,
+        };
+        struct Search {
+            want: Vec<u16>,
+            found: isize,
+        }
+        unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
+            // SAFETY: `lp` は下で渡した `Search` へのポインタ (列挙の間だけ有効)
+            let s = &mut *(lp as *mut Search);
+            let len = GetWindowTextLengthW(h);
+            if len < 0 || len as usize != s.want.len() {
+                return 1;
+            }
+            let mut buf = vec![0u16; len as usize + 1];
+            let n = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32);
+            if n as usize == s.want.len() && buf[..n as usize] == s.want[..] {
+                s.found = h;
+                return 0; // 見つかった: 列挙をやめる
+            }
+            1
+        }
+        let mut s = Search {
+            want: title.encode_utf16().collect(),
+            found: 0,
+        };
+        // SAFETY: 列挙の間だけ有効な `s` を渡す。コールバックはこのスレッドの中で同期的に呼ばれる
+        unsafe {
+            EnumThreadWindows(GetCurrentThreadId(), Some(cb), &mut s as *mut Search as LPARAM);
+        }
+        s.found
+    }
+
+    fn show_window(&self, hwnd: isize) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, HWND_TOP, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+        };
+        // SAFETY: 位置・大きさは変えずに表示して前面に出す。無効なハンドルなら失敗するだけ
+        unsafe {
+            SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        }
+    }
+
+    fn start_move_loop(&self, hwnd: isize) {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetCursorPos, PostMessageW, HTCAPTION, WM_NCLBUTTONDOWN,
+        };
+        // SAFETY: 有効な POINT へ書き込ませ、メッセージを投函するだけ (無効なハンドルなら失敗するだけ)
+        unsafe {
+            let mut p = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut p);
+            // 元のウィンドウが持っているマウスの取り込みを外す (winit の drag_window と同じ)
+            ReleaseCapture();
+            // lparam は画面座標の (x, y) を 16 ビットずつ詰めたもの
+            let lparam = ((p.x as i16 as u16 as u32) | ((p.y as i16 as u16 as u32) << 16)) as isize;
+            PostMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, lparam);
+        }
+    }
+}
+
+/// 何もしない `Sys` (Windows 以外)
+#[cfg(not(windows))]
+pub struct WinSys;
+
+#[cfg(not(windows))]
+impl Sys for WinSys {
+    fn cursor_pos(&self) -> Option<Pos2> {
+        None
+    }
+    fn primary_down(&self) -> bool {
+        false
+    }
+    fn in_move_size(&self) -> bool {
+        false
+    }
+    fn set_window_pos(&self, _: isize, _: i32, _: i32) {}
+    fn cancel_move_loop(&self, _: isize) {}
+    fn focused_hwnd(&self) -> isize {
+        0
+    }
+    fn window_stack(&self) -> Vec<isize> {
+        Vec::new()
+    }
+    fn find_window_by_title(&self, _: &str) -> isize {
+        0
+    }
+    fn show_window(&self, _: isize) {}
+    fn start_move_loop(&self, _: isize) {}
+    fn is_visible(&self, _: isize) -> bool {
+        true
+    }
+    fn set_title(&self, _: isize, _: &str) {}
+    fn window_at(&self, _: Pos2, _: isize) -> isize {
+        0
+    }
+}
+
+/// テスト用の偽物。状態は共有されていて、テストの側から書き換えられる
+#[cfg(test)]
+pub mod fake {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    pub struct FakeState {
+        pub cursor: Option<Pos2>,
+        pub down: bool,
+        pub in_move: bool,
+        pub focused: isize,
+        /// `set_window_pos` の呼び出しの記録 (hwnd, x, y)
+        pub moves: Vec<(isize, i32, i32)>,
+        /// `cancel_move_loop` の呼び出しの記録
+        pub cancels: Vec<isize>,
+        /// true なら `cancel_move_loop` を受けても移動ループが終わらない
+        pub ignore_cancel: bool,
+        /// `window_stack` の戻り値 (手前から奥)
+        pub stack: Vec<isize>,
+        /// このスレッドのトップレベルウィンドウ (ハンドル, タイトル)。`find_window_by_title` が探す
+        pub titles: Vec<(isize, String)>,
+        /// `show_window` の呼び出しの記録
+        pub shows: Vec<isize>,
+        /// `start_move_loop` の呼び出しの記録
+        pub starts: Vec<isize>,
+        /// `set_window_pos` / `show_window` / `start_move_loop` を呼んだ順 (順序の確認用)
+        pub ops: Vec<Op>,
+        /// `is_visible` が true を返すハンドル
+        pub visible: Vec<isize>,
+        /// `window_at` が調べるウィンドウの外枠 (手前から奥の順)。空なら常に 0
+        pub rects: Vec<(isize, Rect)>,
+        /// `set_title` の呼び出しの記録
+        pub titles_set: Vec<(isize, String)>,
+        /// DWM に隠されている (別の仮想デスクトップにある) ウィンドウ。`window_stack` と
+        /// `window_at` は、これらを除く
+        pub cloaked: Vec<isize>,
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum Op {
+        Move(isize, i32, i32),
+        Show(isize),
+        Start(isize),
+        Title(isize),
+    }
+
+    #[derive(Clone, Default)]
+    pub struct FakeSys(pub Arc<Mutex<FakeState>>);
+
+    impl Sys for FakeSys {
+        fn cursor_pos(&self) -> Option<Pos2> {
+            self.0.lock().unwrap().cursor
+        }
+        fn primary_down(&self) -> bool {
+            self.0.lock().unwrap().down
+        }
+        fn in_move_size(&self) -> bool {
+            self.0.lock().unwrap().in_move
+        }
+        fn set_window_pos(&self, hwnd: isize, x: i32, y: i32) {
+            let mut s = self.0.lock().unwrap();
+            s.moves.push((hwnd, x, y));
+            s.ops.push(Op::Move(hwnd, x, y));
+        }
+        fn cancel_move_loop(&self, hwnd: isize) {
+            let mut s = self.0.lock().unwrap();
+            s.cancels.push(hwnd);
+            if !s.ignore_cancel {
+                s.in_move = false;
+            }
+        }
+        fn focused_hwnd(&self) -> isize {
+            self.0.lock().unwrap().focused
+        }
+        fn window_stack(&self) -> Vec<isize> {
+            let s = self.0.lock().unwrap();
+            s.stack.iter().copied().filter(|h| !s.cloaked.contains(h)).collect()
+        }
+        fn find_window_by_title(&self, title: &str) -> isize {
+            let s = self.0.lock().unwrap();
+            s.titles.iter().find(|(_, t)| t == title).map_or(0, |(h, _)| *h)
+        }
+        fn show_window(&self, hwnd: isize) {
+            let mut s = self.0.lock().unwrap();
+            s.shows.push(hwnd);
+            s.ops.push(Op::Show(hwnd));
+        }
+        fn start_move_loop(&self, hwnd: isize) {
+            let mut s = self.0.lock().unwrap();
+            s.starts.push(hwnd);
+            s.ops.push(Op::Start(hwnd));
+        }
+        fn is_visible(&self, hwnd: isize) -> bool {
+            self.0.lock().unwrap().visible.contains(&hwnd)
+        }
+        fn set_title(&self, hwnd: isize, title: &str) {
+            let mut s = self.0.lock().unwrap();
+            s.titles_set.push((hwnd, title.to_string()));
+            s.ops.push(Op::Title(hwnd));
+        }
+        fn window_at(&self, p: Pos2, exclude: isize) -> isize {
+            let s = self.0.lock().unwrap();
+            s.rects
+                .iter()
+                .find(|(h, r)| *h != exclude && !s.cloaked.contains(h) && r.contains(p))
+                .map_or(0, |(h, _)| *h)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{pos2, vec2};
+
+    fn r(x0: f32, y0: f32, x1: f32, y1: f32) -> Rect {
+        Rect::from_min_max(pos2(x0, y0), pos2(x1, y1))
+    }
+
+    /// 点 → 物理ピクセル: DPI 150% (ppp = 1.5) のウィンドウ。内側の左上が画面の (100, 50) 点にある
+    #[test]
+    fn to_screen_scales_by_dpi() {
+        let inner = r(100.0, 50.0, 1100.0, 750.0);
+        let bar = to_screen(inner, 1.5, r(0.0, 28.0, 1000.0, 56.0));
+        assert_eq!(bar, r(150.0, 117.0, 1650.0, 159.0));
+        // 100% なら、そのまま足すだけ
+        assert_eq!(
+            to_screen(inner, 1.0, r(10.0, 0.0, 20.0, 5.0)),
+            r(110.0, 50.0, 120.0, 55.0)
+        );
+        // 別のモニター (DPI 100%) のウィンドウと、物理ピクセルのまま比べられる
+        let other = to_screen(r(2560.0, 0.0, 3560.0, 700.0), 1.0, r(0.0, 28.0, 1000.0, 56.0));
+        assert!(other.left() > bar.right());
+    }
+
+    #[test]
+    fn insertion_index_counts_other_tab_centers_left_of_cursor() {
+        let others = [(0.0, 100.0), (100.0, 200.0), (200.0, 300.0)];
+        assert_eq!(insertion_index(-5.0, &others), 0);
+        assert_eq!(insertion_index(49.0, &others), 0);
+        assert_eq!(insertion_index(51.0, &others), 1);
+        assert_eq!(insertion_index(150.0, &others), 1);
+        assert_eq!(insertion_index(151.0, &others), 2);
+        assert_eq!(insertion_index(10_000.0, &others), 3);
+        assert_eq!(insertion_index(10.0, &[]), 0, "他のタブが無ければ先頭");
+    }
+
+    /// ドラッグ中のタブを入れた後も、同じカーソルなら同じ位置になる (行き来しない)
+    #[test]
+    fn insertion_index_is_stable_after_the_tab_is_inserted() {
+        let g = WinGeom {
+            inner: r(0.0, 0.0, 800.0, 600.0),
+            outer_offset: vec2(8.0, 31.0),
+            ppp: 1.0,
+            bar: r(0.0, 28.0, 800.0, 56.0),
+            tabs: vec![(1, 0.0, 100.0), (2, 100.0, 200.0), (3, 200.0, 300.0)],
+        };
+        for x in [10.0, 90.0, 140.0, 160.0, 260.0, 400.0] {
+            let i = insertion_index(x, &g.other_tabs(2));
+            // タブ 2 を i の位置へ入れ直した後の並び (幅 100 で詰める)
+            let mut order: Vec<u64> = g.tabs.iter().map(|t| t.0).filter(|id| *id != 2).collect();
+            order.insert(i, 2);
+            let moved: Vec<(u64, f32, f32)> = order
+                .iter()
+                .enumerate()
+                .map(|(k, id)| (*id, k as f32 * 100.0, k as f32 * 100.0 + 100.0))
+                .collect();
+            let g2 = WinGeom { tabs: moved, ..g.clone() };
+            assert_eq!(insertion_index(x, &g2.other_tabs(2)), i, "x = {x}");
+        }
+    }
+
+    /// 重なった 2 つのタブの列: 手前のウィンドウの列に当たる。手前を入れ替えると結果も変わる。
+    /// 隠れている・最小化されたウィンドウ (`stack` に無い) は選ばれず、手前のウィンドウの
+    /// 本体に隠れた列にも当たらない
+    #[test]
+    fn topmost_bar_hit_respects_z_order() {
+        let a = Cand { id: 1, hwnd: 10, bar: r(0.0, 30.0, 400.0, 60.0), body: r(0.0, 0.0, 400.0, 300.0) };
+        let b = Cand { id: 2, hwnd: 20, bar: r(100.0, 40.0, 500.0, 70.0), body: r(100.0, 10.0, 500.0, 310.0) };
+        let cands = [a.clone(), b.clone()];
+        let p = pos2(200.0, 50.0); // どちらの列にも重なる
+        assert_eq!(topmost_bar_hit(p, &cands, &[20, 10]), Some(2), "b が手前");
+        assert_eq!(topmost_bar_hit(p, &cands, &[10, 20]), Some(1), "a が手前");
+        // 最小化・非表示 (stack に無い) のウィンドウは外す
+        assert_eq!(topmost_bar_hit(p, &cands, &[10]), Some(1));
+        assert_eq!(topmost_bar_hit(p, &cands, &[20]), Some(2));
+        // 手前の b の本体の下に a の列が隠れている所 (a だけの列の領域ではない)
+        let q = pos2(300.0, 35.0); // a の列の中、b の本体の中 (b の列の外)
+        assert_eq!(topmost_bar_hit(q, &cands, &[20, 10]), None, "b の本体に隠れている");
+        assert_eq!(topmost_bar_hit(q, &cands, &[10, 20]), Some(1));
+        // 取得できなければ、並びのまま
+        assert_eq!(topmost_bar_hit(p, &cands, &[]), Some(1));
+        // ハンドル不明は最も奥
+        let c = Cand { hwnd: 0, ..a };
+        assert_eq!(topmost_bar_hit(p, &[c, b], &[20]), Some(2));
+    }
+
+    #[test]
+    fn covered_by_other_only_when_both_handles_known_and_different() {
+        assert!(covered_by_other(99, 20));
+        assert!(!covered_by_other(20, 20));
+        assert!(!covered_by_other(0, 20), "取得できなければ確かめない");
+        assert!(!covered_by_other(99, 0), "結合先のハンドルが不明なら確かめない");
+    }
+
+    #[test]
+    fn tear_off_needed_by_distance_or_leaving_window() {
+        let bar = r(0.0, 28.0, 800.0, 56.0);
+        let win = r(0.0, 0.0, 800.0, 600.0);
+        let t = TEAR_OFF_THRESHOLD;
+        assert!(!tear_off_needed(pos2(400.0, 40.0), bar, win, t));
+        assert!(!tear_off_needed(pos2(400.0, 56.0 + t - 1.0), bar, win, t));
+        assert!(tear_off_needed(pos2(400.0, 56.0 + t + 1.0), bar, win, t));
+        assert!(!tear_off_needed(pos2(400.0, 1.0), bar, win, t));
+        assert!(tear_off_needed(pos2(-3.0, 40.0), bar, win, t), "横に出た");
+        assert!(tear_off_needed(pos2(900.0, 40.0), bar, win, t));
+        assert!(tear_off_needed(pos2(400.0, -4.0), bar, win, t), "上に出た");
+    }
+
+    #[test]
+    fn tear_placement_keeps_grab_offset_inside_the_tab() {
+        let g = WinGeom {
+            inner: r(108.0, 131.0, 908.0, 731.0),
+            outer_offset: vec2(8.0, 31.0),
+            ppp: 1.0,
+            bar: r(108.0, 159.0, 908.0, 187.0),
+            tabs: vec![(1, 112.0, 212.0), (2, 212.0, 312.0)],
+        };
+        // タブ 2 の左端から 30px の所をつかんで、下へ引き出した
+        let cursor = pos2(242.0, 260.0);
+        let p = tear_placement(&g, cursor, 2).unwrap();
+        // 新しいウィンドウの 1 つ目のタブ (bar.left + 4) から 30px の所にカーソルが来る
+        let inner_min = p.outer_min + g.outer_offset;
+        assert_eq!(cursor.x - inner_min.x, (g.bar.left() - g.inner.left()) + 4.0 + 30.0);
+        // 縦は、タブの列の中央にカーソルが来る
+        assert_eq!(cursor.y - inner_min.y, g.bar.center().y - g.inner.top());
+        assert_eq!(p.grab, cursor - p.outer_min);
+        assert_eq!(tear_placement(&g, cursor, 99), None);
+        // ウィンドウごと動かすときは、外枠の左上からの距離
+        assert_eq!(whole_window_grab(&g, cursor), cursor - pos2(100.0, 100.0));
+        assert_eq!(follow_target(pos2(500.4, 300.6), vec2(142.0, 160.0)), (358, 141));
+    }
+}
