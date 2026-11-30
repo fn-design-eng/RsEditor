@@ -3691,15 +3691,23 @@ fn editor_viewport(
 /// ROOT (ホスト) のウィンドウの設定。ホストは見えてはいけないが、隠す (`Visible(false)`)
 /// と描画の要求を受けられなくなり、エディタのウィンドウの宣言・撤去ができなくなる
 /// (実測)。そこで 1x1 の透明・マウス透過・枠なし・タスクバーなしで、画面の外に置く
-fn host_viewport() -> egui::ViewportBuilder {
-    egui::ViewportBuilder::default()
+///
+/// アイコンも、エディタのウィンドウと同じものを付ける。eframe は起動直後に「ROOT のアイコン」を
+/// その時点でアクティブなウィンドウ (= 最初のエディタのウィンドウ) へ `WM_SETICON` で付けるため、
+/// ROOT にアイコンが無いと、最初のウィンドウだけ egui の既定のアイコンに置き換わってしまう
+fn host_viewport(icon: &Option<Arc<egui::IconData>>) -> egui::ViewportBuilder {
+    let viewport = egui::ViewportBuilder::default()
         .with_title(format!("{} host", APP_NAME))
         .with_inner_size([1.0, 1.0])
         .with_position([-32000.0, -32000.0])
         .with_decorations(false)
         .with_taskbar(false)
         .with_transparent(true)
-        .with_mouse_passthrough(true)
+        .with_mouse_passthrough(true);
+    match icon {
+        Some(icon) => viewport.with_icon(icon.clone()),
+        None => viewport,
+    }
 }
 
 /// 見張り: 見えるエディタのウィンドウが無い状態がこの秒数続いたら、アプリを終える
@@ -6404,8 +6412,12 @@ fn setup_fonts(ctx: &egui::Context) {
 fn main() -> eframe::Result<()> {
     // ROOT は、画面に出ないホスト。エディタのウィンドウは、すべてホストが宣言する
     // (deferred viewport)。最初のウィンドウの大きさ・アイコンも、そちらで設定する
+    // ウィンドウ/タスクバーのアイコン。読み込みに失敗してもアイコン無しで起動する
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+        .ok()
+        .map(Arc::new);
     let options = eframe::NativeOptions {
-        viewport: host_viewport(),
+        viewport: host_viewport(&icon),
         ..Default::default()
     };
     eframe::run_native(
@@ -6414,10 +6426,7 @@ fn main() -> eframe::Result<()> {
         Box::new(|cc| {
             setup_fonts(&cc.egui_ctx);
             let mut core = Core::new(cc.egui_ctx.clone());
-            // ウィンドウ/タスクバーのアイコン。読み込みに失敗してもアイコン無しで起動する
-            core.sh.icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
-                .ok()
-                .map(Arc::new);
+            core.sh.icon = icon;
             // 「表示」の設定を復元する (ファイルが無ければ既定のまま)
             core.sh.settings_path = settings::Settings::default_path();
             if let Some(st) = core
