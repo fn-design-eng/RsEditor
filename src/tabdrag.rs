@@ -207,6 +207,11 @@ pub trait Sys: Send {
     /// (`SetWindowPos` + `SWP_SHOWWINDOW`)。先に `set_window_pos` で置いておけば、
     /// 最初に見える位置が正しい
     fn show_window(&self, hwnd: isize);
+    /// ウィンドウ (`hwnd`) を、アクティブにも前面にもせず隠す (`SetWindowPos` + `SWP_HIDEWINDOW` +
+    /// `SWP_NOACTIVATE`)。`ShowWindow(SW_HIDE)` は、隠すウィンドウがアクティブだと、重なり順で次の
+    /// ウィンドウ (切り離し元など) を勝手にアクティブにして前面へ出してしまうので、それを避ける。
+    /// ドラッグ中に空になった運搬用のウィンドウを、壊さずに預かる (`Core::park_carried`) のに使う
+    fn hide_window(&self, hwnd: isize);
     /// OS のウィンドウ移動ループを始める (`ReleaseCapture` + `WM_NCLBUTTONDOWN(HTCAPTION)` の投函。
     /// winit の `drag_window` と同じ中身だが、フォーカスを待たず、egui の命令の往復も要らない)。
     /// 投函するだけなので、ループは外側のメッセージポンプから動く
@@ -483,6 +488,24 @@ impl Sys for WinSys {
         }
     }
 
+    fn hide_window(&self, hwnd: isize) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        };
+        // SAFETY: 位置・大きさ・重なりは変えず、アクティブにもせずに隠すだけ。無効なハンドルなら失敗するだけ
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+            );
+        }
+    }
+
     fn start_move_loop(&self, hwnd: isize) {
         use windows_sys::Win32::Foundation::POINT;
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
@@ -530,6 +553,7 @@ impl Sys for WinSys {
         0
     }
     fn show_window(&self, _: isize) {}
+    fn hide_window(&self, _: isize) {}
     fn start_move_loop(&self, _: isize) {}
     fn is_visible(&self, _: isize) -> bool {
         true
@@ -564,6 +588,8 @@ pub mod fake {
         pub titles: Vec<(isize, String)>,
         /// `show_window` の呼び出しの記録
         pub shows: Vec<isize>,
+        /// `hide_window` の呼び出しの記録
+        pub hides: Vec<isize>,
         /// `start_move_loop` の呼び出しの記録
         pub starts: Vec<isize>,
         /// `set_window_pos` / `show_window` / `start_move_loop` を呼んだ順 (順序の確認用)
@@ -585,6 +611,7 @@ pub mod fake {
         /// `set_window_rect` (hwnd, x, y, 内側の幅, 内側の高さ)
         Rect(isize, i32, i32, i32, i32),
         Show(isize),
+        Hide(isize),
         Start(isize),
         Title(isize),
     }
@@ -633,6 +660,12 @@ pub mod fake {
             let mut s = self.0.lock().unwrap();
             s.shows.push(hwnd);
             s.ops.push(Op::Show(hwnd));
+        }
+        fn hide_window(&self, hwnd: isize) {
+            let mut s = self.0.lock().unwrap();
+            s.hides.push(hwnd);
+            s.visible.retain(|h| *h != hwnd);
+            s.ops.push(Op::Hide(hwnd));
         }
         fn start_move_loop(&self, hwnd: isize) {
             let mut s = self.0.lock().unwrap();
