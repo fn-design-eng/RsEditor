@@ -185,6 +185,10 @@ pub trait Sys: Send {
     fn in_move_size(&self) -> bool;
     /// ウィンドウ (`hwnd`) の外枠の左上を (x, y) へ動かす (大きさ・重なり・フォーカスはそのまま)
     fn set_window_pos(&self, hwnd: isize, x: i32, y: i32);
+    /// ウィンドウ (`hwnd`) の外枠の左上を (x, y) へ動かし、内側 (クライアント領域) の大きさを
+    /// `cw` x `ch` (物理ピクセル) にする (重なり・フォーカスはそのまま)。隠れた予備のウィンドウを、
+    /// 表示する前に元のウィンドウと同じ大きさにするのに使う
+    fn set_window_rect(&self, hwnd: isize, x: i32, y: i32, cw: i32, ch: i32);
     /// ウィンドウ `hwnd` の移動ループを終わらせる (`WM_CANCELMODE`。Chromium と同じ方法)
     fn cancel_move_loop(&self, hwnd: isize);
     /// いまキーボードフォーカスのあるウィンドウのハンドル (トップレベル)。無ければ 0。
@@ -313,6 +317,38 @@ impl Sys for WinSys {
         // SAFETY: 大きさ・重なり・フォーカスを変えずに位置だけ動かす。無効なハンドルなら失敗するだけ
         unsafe {
             SetWindowPos(hwnd, 0, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+
+    fn set_window_rect(&self, hwnd: isize, x: i32, y: i32, cw: i32, ch: i32) {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetClientRect, GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+        };
+        // SAFETY: 有効な RECT へ書き込ませるだけ。無効なハンドルなら失敗するので何もしない
+        unsafe {
+            // 先に、隠れたまま目的の位置へ動かす (大きさはそのまま)。別の DPI のモニターへ移ると、
+            // その場で (同期的に) WM_DPICHANGED が処理され、枠の太さが変わるので、
+            // 外枠の分は移った後で測り直してから、大きさと位置を合わせる
+            SetWindowPos(hwnd, 0, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            // 大きさを変えたことで、ウィンドウの大半が別の DPI のモニターへ移り、そこで初めて
+            // WM_DPICHANGED が起きることもある (モニターの境界付近)。そのため、設定した後に
+            // 読み戻し、内側の大きさがずれていれば、確定した DPI の枠の太さで合わせ直す (最大 3 回)
+            for _ in 0..3 {
+                let mut wr: RECT = std::mem::zeroed();
+                let mut cr: RECT = std::mem::zeroed();
+                if GetWindowRect(hwnd, &mut wr) == 0 || GetClientRect(hwnd, &mut cr) == 0 {
+                    return;
+                }
+                let (cur_w, cur_h) = (cr.right - cr.left, cr.bottom - cr.top);
+                if cur_w == cw && cur_h == ch && wr.left == x && wr.top == y {
+                    return;
+                }
+                // 外枠 (タイトルバー・枠) の分を足して、内側が cw x ch になる外枠の大きさにする
+                let dx = (wr.right - wr.left) - cur_w;
+                let dy = (wr.bottom - wr.top) - cur_h;
+                SetWindowPos(hwnd, 0, x, y, cw + dx, ch + dy, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
         }
     }
 
@@ -482,6 +518,7 @@ impl Sys for WinSys {
         false
     }
     fn set_window_pos(&self, _: isize, _: i32, _: i32) {}
+    fn set_window_rect(&self, _: isize, _: i32, _: i32, _: i32, _: i32) {}
     fn cancel_move_loop(&self, _: isize) {}
     fn focused_hwnd(&self) -> isize {
         0
@@ -545,6 +582,8 @@ pub mod fake {
     #[derive(Clone, Debug, PartialEq)]
     pub enum Op {
         Move(isize, i32, i32),
+        /// `set_window_rect` (hwnd, x, y, 内側の幅, 内側の高さ)
+        Rect(isize, i32, i32, i32, i32),
         Show(isize),
         Start(isize),
         Title(isize),
@@ -567,6 +606,10 @@ pub mod fake {
             let mut s = self.0.lock().unwrap();
             s.moves.push((hwnd, x, y));
             s.ops.push(Op::Move(hwnd, x, y));
+        }
+        fn set_window_rect(&self, hwnd: isize, x: i32, y: i32, cw: i32, ch: i32) {
+            let mut s = self.0.lock().unwrap();
+            s.ops.push(Op::Rect(hwnd, x, y, cw, ch));
         }
         fn cancel_move_loop(&self, hwnd: isize) {
             let mut s = self.0.lock().unwrap();

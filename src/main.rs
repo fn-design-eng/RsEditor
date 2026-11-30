@@ -1175,8 +1175,6 @@ enum Action {
     MoveToWindow { doc: u64, to: WindowId },
     /// タブ (文書の id) をドラッグでウィンドウから切り離す (カーソルの位置は `Sys` から取る)
     TearOff(u64),
-    /// タブのドラッグが始まった (切り離しの前): 予備のウィンドウを先に作っておく
-    PrepareSpare,
     /// 確認に答えたうえで、保存を続ける
     SaveConfirmed {
         id: u64,
@@ -1575,12 +1573,17 @@ struct WinUi {
     shown: bool,
     /// 最初の描画 (作った直後の 1 回) が済んだか。ウィンドウとハンドルが実在する印
     ready: bool,
-    /// 予備のウィンドウ: タブがまだ無い、隠れた先回りのウィンドウ (タブのドラッグの開始時に
-    /// 作っておき、切り離すときに文書を入れて使う)。本物のウィンドウとは数えない
+    /// 予備のウィンドウ: タブがまだ無い、隠れた先回りのウィンドウ (アプリが動いている間は
+    /// いつも 1 つ用意しておき、切り離す・新しいウィンドウを開くときに文書を入れて使う)。
+    /// 本物のウィンドウとは数えない
     spare: bool,
+    /// 予備が使える状態になったことを記録した (`Core::trace_spare_ready` が一度だけ記録する)
+    spare_ready_traced: bool,
     /// 作った時刻 (`Shared::clock` の秒)。ホストの見張り (`Core::watchdog_tick`) が、
     /// 隠して作ったウィンドウの表示までの猶予を測る
     created: f64,
+    /// ホストが最初に宣言した時刻 (秒。計測用: 宣言から最初の描画までの時間を記録する)
+    declared_at: f64,
     /// このウィンドウの、画面上の位置の情報 (毎フレーム公開する。まだ描いていなければ無し)
     geom: Option<tabdrag::WinGeom>,
     /// タブの列と各タブの範囲 (このウィンドウの中の点)。`tab_bar` が描くたびに更新する
@@ -1645,7 +1648,9 @@ impl WinUi {
             shown: true,
             ready: false,
             spare: false,
+            spare_ready_traced: false,
             created: 0.0,
+            declared_at: 0.0,
             geom: None,
             bar_local: None,
             tab_rects_local: Vec::new(),
@@ -1662,6 +1667,13 @@ struct WindowState {
 }
 
 impl WindowState {
+    /// 予備のウィンドウとして今すぐ使える状態か (作られて最初の描画が済み、ROOT が宣言し直し、
+    /// ハンドルが分かっていて、まだ空)。`Core::ready_spare` と、その記録の共通の条件
+    fn spare_is_ready(&self) -> bool {
+        let u = &self.ui;
+        u.spare && u.ready && u.redeclared && u.hwnd != 0 && self.tabs.is_empty() && !u.closing
+    }
+
     fn new(id: WindowId) -> Self {
         WindowState {
             tabs: Vec::new(),
@@ -1714,8 +1726,10 @@ struct Shared {
     /// ROOT へ終了 (`Close`) を一度送った (エディタのウィンドウが無くなった後)。
     /// 送った後の `Close` の通知は取り消さない (取り消すとプロセスが終わらない)
     root_close_sent: bool,
-    /// 先回りして作ってある予備のウィンドウ (隠れていて、タブがまだ無い)。タブのドラッグの
-    /// 開始時に作り、切り離すときに使う。ドラッグが切り離しなしで終われば捨てる
+    /// 先回りして作ってある予備のウィンドウ (隠れていて、タブがまだ無い)。最初の本物の
+    /// ウィンドウが表示された後に 1 つ作り、使われたらすぐ次を作る (`Core::warm_spare`)。
+    /// ドラッグが切り離しなしで終わっても捨てない。「すべて終了」・見張り・本物のウィンドウが
+    /// 無くなったときだけ片付ける
     spare: Option<WindowId>,
     /// 見張り: 一度でも、利用者に見える本物のウィンドウがあったか (起動直後の猶予の判定)
     wd_seen_real: bool,
@@ -1760,8 +1774,6 @@ enum Request {
     MoveToWindow { doc: u64, to: WindowId },
     /// タブをドラッグで切り離す
     TearOff { from: WindowId, doc: u64 },
-    /// タブのドラッグが始まった: 切り離しに備えて、隠れた予備のウィンドウを作っておく
-    PrepareSpare { from: WindowId },
     /// すべてのウィンドウを閉じて終了する (未保存の確認は、ウィンドウごとに 1 つずつ)
     ExitAll,
 }
@@ -1803,7 +1815,7 @@ impl Shared {
                         *doc = new;
                     }
                 }
-                Request::NewWindow { .. } | Request::PrepareSpare { .. } | Request::ExitAll => {}
+                Request::NewWindow { .. } | Request::ExitAll => {}
             }
         }
         for id in self.activate_requests.iter_mut() {
@@ -2075,12 +2087,13 @@ impl Core {
 
     /// 文書 `doc` を、新しいウィンドウ (位置・大きさは `init`) へ切り離す。
     /// そのウィンドウのタブが `doc` 1 つだけなら (切り離しても同じなので) 何もしない
+    #[cfg(test)]
     fn detach_doc(&mut self, doc: u64, init: Option<InitGeom>) -> Option<WindowId> {
         self.detach_doc_via(doc, init, None)
     }
 
     /// `detach_doc` の本体。`spare` (隠れた予備のウィンドウ) があれば、新しいウィンドウは
-    /// 作らず、そこへ文書を入れる (`init` は使わない: 予備は作ったときの大きさのまま)
+    /// 作らず、そこへ文書を入れる (`init` は使わない: 位置・大きさは `show_spare_at` で置く)
     fn detach_doc_via(
         &mut self,
         doc: u64,
@@ -2183,31 +2196,41 @@ impl Core {
         }
     }
 
-    /// 予備のウィンドウを用意する (タブのドラッグの開始時): `from` が 2 つ以上のタブを持ち、
-    /// ボタンが押されている間だけ。隠した状態で、`from` と同じ大きさに作る
-    /// (タブはまだ入れない。画面には出さず、ウィンドウの一覧・終了・当たり判定にも数えない)
-    fn ensure_spare(&mut self, from: WindowId) {
+    /// 予備のウィンドウを用意する (毎回の `pump` で、無ければ作る): 最初の本物のウィンドウが
+    /// 表示され最初の描画が済んだ後から、アプリが動いている間はいつも 1 つ、隠れた状態で持つ。
+    /// タブはまだ入れず、画面には出さず、ウィンドウの一覧・終了・当たり判定にも数えない。
+    /// 大きさは、描画済みの本物のウィンドウと同じにしておく (使うときに改めて合わせる)。
+    /// 「すべて終了」の途中・アプリを終える途中・表示できる本物のウィンドウが無いときは作らない
+    fn warm_spare(&mut self) {
         if let Some(sid) = self.sh.spare {
             // 持っている予備が無効 (もう無い・閉じる途中・使用済み) なら忘れる
             if !self.window(sid).is_some_and(|w| w.ui.spare && !w.ui.closing) {
                 self.sh.spare = None;
             }
         }
-        if self.sh.spare.is_some() || self.sh.exit.is_some() || !self.sh.sys.primary_down() {
+        if self.sh.spare.is_some() || self.sh.exit.is_some() || self.sh.root_close_sent {
             return;
         }
-        let Some(w) = self.window(from) else {
+        let real = |w: &&WindowState| {
+            !w.ui.spare && !w.tabs.is_empty() && !w.ui.closing && w.ui.shown && w.ui.ready
+        };
+        // 位置の情報がある (描画済みの) ウィンドウがあれば、それと同じ大きさで作る
+        let Some(src) = self
+            .windows
+            .iter()
+            .filter(real)
+            .find(|w| w.ui.geom.is_some())
+            .or_else(|| self.windows.iter().find(real))
+            .map(|w| w.ui.id)
+        else {
             return;
         };
-        if w.tabs.len() < 2 || w.ui.closing {
-            return;
-        }
-        // 大きさの元になる、描画済みの位置の情報が要る
-        let Some(init) = self.offset_geom(from) else {
-            return;
-        };
-        let sid = self.add_empty_window(Some(init));
+        let init = self.offset_geom(src);
+        let sid = self.add_empty_window(init);
         if let Some(w) = self.window_mut(sid) {
+            // 位置の指定が無くても、隠して作る
+            w.ui.hidden_start = true;
+            w.ui.shown = false;
             w.ui.spare = true;
         }
         self.sh.spare = Some(sid);
@@ -2218,8 +2241,43 @@ impl Core {
     fn ready_spare(&self) -> Option<WindowId> {
         let sid = self.sh.spare?;
         let w = self.window(sid)?;
-        (w.ui.spare && w.ui.ready && w.ui.redeclared && w.ui.hwnd != 0 && w.tabs.is_empty() && !w.ui.closing)
-            .then_some(sid)
+        w.spare_is_ready().then_some(sid)
+    }
+
+    /// 予備のウィンドウ `id` が使える状態 (最初の描画が済み、ROOT が宣言し直した) になったら記録する
+    /// (計測用。どちらが後でも、そろった瞬間に一度だけ)
+    /// (`ready_spare` と同じ条件が初めてそろったときだけ)
+    fn trace_spare_ready(&mut self, id: WindowId) {
+        let now = self.sh.clock();
+        let Some(w) = self.window_mut(id) else {
+            return;
+        };
+        if w.ui.spare_ready_traced || !w.spare_is_ready() {
+            return;
+        }
+        w.ui.spare_ready_traced = true;
+        let ms = (now - w.ui.created) * 1000.0;
+        self.sh.trace(&format!("spare: ready (window {id}, {ms:.0} ms after created)"));
+    }
+
+    /// 予備がすぐ使えない理由 (計測用の記録)
+    fn spare_unready_reason(&self) -> String {
+        let Some(sid) = self.sh.spare else {
+            return "no spare".into();
+        };
+        let Some(w) = self.window(sid) else {
+            return "spare window gone".into();
+        };
+        let u = &w.ui;
+        format!(
+            "spare {sid}: first frame {}, redeclared {}, hwnd {}, empty {}, closing {}, {:.0} ms since created",
+            u.ready,
+            u.redeclared,
+            u.hwnd != 0,
+            w.tabs.is_empty(),
+            u.closing,
+            (self.sh.clock() - u.created) * 1000.0
+        )
     }
 
     /// 予備のウィンドウを捨てる (ホストが宣言をやめて、eframe がウィンドウを壊す)
@@ -2235,25 +2293,27 @@ impl Core {
         }
     }
 
-    /// 切り離さずにドラッグが終わった (ボタンが離され、ドラッグの状態も無い) なら、予備を捨てる。
-    /// 無効になった予備 (使われた・閉じた) の記録も整理する
+    /// 無効になった予備 (使われた・閉じた) の記録を整理し、予備が無ければ作り直す
+    /// (切り離さずにドラッグが終わっても、予備は捨てない)
     fn tidy_spare(&mut self) {
-        let Some(sid) = self.sh.spare else {
-            return;
-        };
-        if !self.window(sid).is_some_and(|w| w.ui.spare && !w.ui.closing) {
-            self.sh.spare = None;
-        } else if self.sh.drag.is_none() && !self.sh.sys.primary_down() {
-            self.discard_spare();
-        }
+        self.warm_spare();
     }
 
     /// 予備のウィンドウ `sid` に文書を入れた直後に、カーソル (`cursor`) から `grab` だけ離れた
-    /// 位置へ置いて表示する。隠れたまま置いてから見せるので、仮の位置は見えない。
+    /// 位置へ置いて表示する (`show_spare_at`)
+    fn show_spare(&mut self, sid: WindowId, cursor: egui::Pos2, grab: egui::Vec2, size: Option<egui::Vec2>) {
+        let pos = tabdrag::follow_target(cursor, grab);
+        self.show_spare_at(sid, Some(pos), size);
+    }
+
+    /// 予備のウィンドウ `sid` に文書を入れた直後に、外枠の左上 `pos` (物理ピクセル) へ置き、
+    /// 内側の大きさ `size` (物理ピクセル。無ければそのまま) に合わせて表示する。
+    /// 隠れたまま、大きさと位置を合わせ、タイトルを付けてから見せるので、途中の状態は見えない。
     /// 隠れたウィンドウは再描画されない (作った直後の 1 回だけ描く) ので、表示した直後の
-    /// 描画で、移したタブの中身が出る
-    fn show_spare(&mut self, sid: WindowId, cursor: egui::Pos2, grab: egui::Vec2) {
-        let (x, y) = tabdrag::follow_target(cursor, grab);
+    /// 描画で、移したタブの中身が出る。使った予備は、次の `pump` で作り直す
+    /// 位置 `pos` が分からなければ (元のウィンドウの場所が不明。最小化中など) 動かさず、
+    /// 予備を作ったときの場所のまま表示する
+    fn show_spare_at(&mut self, sid: WindowId, pos: Option<(i32, i32)>, size: Option<egui::Vec2>) {
         // 移した文書の本当のタイトル (通常の更新と同じ文字列)。表示する前に付けて、
         // 内部の識別用の印が一瞬でも見えないようにする
         let title = self
@@ -2272,7 +2332,15 @@ impl Core {
             w.ui.last_title = t.clone();
         }
         let (hwnd, vp) = (w.ui.hwnd, w.ui.viewport);
-        self.sh.sys.set_window_pos(hwnd, x, y);
+        match (pos, size) {
+            (Some((x, y)), Some(sz)) => {
+                let (cw, ch) = (sz.x.round() as i32, sz.y.round() as i32);
+                self.sh.sys.set_window_rect(hwnd, x, y, cw, ch);
+                self.sh.trace(&format!("spare: resized to {cw}x{ch} at ({x}, {y}) (window {sid})"));
+            }
+            (Some((x, y)), None) => self.sh.sys.set_window_pos(hwnd, x, y),
+            (None, _) => {}
+        }
         if let Some(t) = &title {
             self.sh.sys.set_title(hwnd, t);
             // egui (winit) の持つタイトルも同じにする (後で印へ戻されないように)
@@ -2284,8 +2352,10 @@ impl Core {
         // (すでに置いて表示した後なので、仮の位置は見えない)
         self.sh.ctx.send_viewport_cmd_to(vp, ViewportCommand::Visible(true));
         self.sh.spare = None;
-        self.sh.trace(&format!("tear-off: spare shown at ({x}, {y}) (window {sid})"));
+        self.sh.trace(&format!("spare: shown at {pos:?} (window {sid})"));
         self.sh.ctx.request_repaint_of(vp);
+        // 次の予備を作らせる (ホストを起こす)
+        self.sh.ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 
     /// ウィンドウの描画の最初に呼ぶ: ハンドルが分からなければ、作るときに付けたタイトルの印
@@ -2303,15 +2373,19 @@ impl Core {
             if found != 0 {
                 w.ui.hwnd = found;
             }
-            if focus_hwnd != 0 {
+            // 印で分かったハンドルは上書きしない (`GetFocus` は、別のウィンドウを返しうる)
+            if focus_hwnd != 0 && w.ui.hwnd == 0 {
                 w.ui.hwnd = focus_hwnd;
             }
             w.ui.ready = true;
         }
         if first {
-            self.sh
-                .trace(&format!("window {id}: first frame (hwnd {found:#x} by title, focus {focus_hwnd:#x})"));
+            let since = self.window(id).map_or(0.0, |w| (self.sh.clock() - w.ui.declared_at) * 1000.0);
+            self.sh.trace(&format!(
+                "window {id}: first frame {since:.0} ms after declare (hwnd {found:#x} by title, focus {focus_hwnd:#x})"
+            ));
         }
+        self.trace_spare_ready(id);
     }
 
     fn serve_requests(&mut self, ctx: &egui::Context) {
@@ -2319,9 +2393,16 @@ impl Core {
             match r {
                 Request::NewWindow { from } => {
                     let init = self.offset_geom(from);
-                    let id = self.add_window();
-                    if let Some(w) = self.window_mut(id) {
-                        w.ui.set_init(init);
+                    if let Some(sid) = self.ready_spare() {
+                        // 予備がすぐ使える: 空のタブ 1 つを入れて、置いてから表示する
+                        self.with_window(sid, |c| c.new_doc());
+                        self.show_spare_at(sid, spare_place(init), init.map(spare_size));
+                    } else {
+                        self.sh.trace(&format!("new window: spare not ready ({})", self.spare_unready_reason()));
+                        let id = self.add_window();
+                        if let Some(w) = self.window_mut(id) {
+                            w.ui.set_init(init);
+                        }
                     }
                 }
                 Request::MoveToNewWindow { from, doc } => {
@@ -2336,7 +2417,16 @@ impl Core {
                         continue;
                     }
                     let init = self.offset_geom(from);
-                    self.detach_doc(doc, init);
+                    let spare = self.ready_spare();
+                    if spare.is_none() {
+                        self.sh
+                            .trace(&format!("move to new window: spare not ready ({})", self.spare_unready_reason()));
+                    }
+                    if let Some(nid) = self.detach_doc_via(doc, init, spare) {
+                        if spare == Some(nid) {
+                            self.show_spare_at(nid, spare_place(init), init.map(spare_size));
+                        }
+                    }
                 }
                 Request::MoveToWindow { doc, to } => {
                     if self.move_must_wait(doc, to) {
@@ -2364,7 +2454,6 @@ impl Core {
                         }
                     }
                 }
-                Request::PrepareSpare { from } => self.ensure_spare(from),
                 Request::ExitAll => self.start_exit_all(ctx),
             }
         }
@@ -2405,13 +2494,15 @@ impl Core {
             // 予備のウィンドウがすぐ使えれば、それへ入れる (作る待ち時間が無い)。
             // まだなら (速いドラッグ)、これまでどおり作る: 隠して作り、最初の描画で置いて表示する
             let spare = self.ready_spare();
+            let reason = self.spare_unready_reason();
             let Some(nid) = self.detach_doc_via(doc, Some(init), spare) else {
                 return false;
             };
             if spare == Some(nid) {
-                self.show_spare(nid, cursor, pl.grab);
+                // 元のウィンドウと同じ大きさに合わせて、置いてから表示する
+                self.show_spare(nid, cursor, pl.grab, Some(geom.inner.size()));
             } else {
-                self.sh.trace(&format!("tear-off: spare not ready, creating window {nid}"));
+                self.sh.trace(&format!("tear-off: spare not ready ({reason}), creating window {nid}"));
             }
             (nid, pl.grab)
         };
@@ -3014,13 +3105,15 @@ fn core_raw_input_hook(core: &Mutex<Core>, ctx: &egui::Context, raw_input: &mut 
 /// エディタのウィンドウ 1 つ分の描画 (deferred viewport の処理)
 fn editor_window_frame(core: &Mutex<Core>, id: WindowId, ctx: &egui::Context) {
     let mut core = lock_core(core);
-    core.pump(ctx);
-    core.refresh_peers();
     // このウィンドウにフォーカスがあるとき、`GetFocus` がこのウィンドウのハンドルを返す。
     // eframe はハンドルを渡してくれないので、フォーカスを得たときに控える (ウィンドウの移動・
-    // 移動ループの取り消しに使う)。IME の入力先もフォーカスのあるウィンドウだけ
+    // 移動ループの取り消しに使う)。IME の入力先もフォーカスのあるウィンドウだけ。
+    // `pump` は別のウィンドウを表示して前面に出すことがある (切り離し直し) ので、
+    // フレームの最初の事実として、`pump` の前に読む
     let focused = ctx.input(|i| i.viewport().focused) == Some(true);
     let focus_hwnd = if focused { core.sh.sys.focused_hwnd() } else { 0 };
+    core.pump(ctx);
+    core.refresh_peers();
     // ハンドルは、作った直後の最初の描画で、タイトルの印から分かる (隠れていてフォーカスが
     // 無くても)。フォーカスを得たときの `GetFocus` は、その控えとして使う
     core.note_frame(id, focus_hwnd);
@@ -3044,6 +3137,10 @@ fn editor_window_frame(core: &Mutex<Core>, id: WindowId, ctx: &egui::Context) {
         // 再描画されない)。eframe の消去色 (濃い灰色) でなく、ふだんの背景で塗っておく。
         // 使うときに表示した直後の、中身が入る前の 1 フレームが、同じ背景で見える
         egui::CentralPanel::default().show(ctx, |_| {});
+        // 予備は ROOT の宣言し直しを待つ: 待たせない (ホストを起こす)
+        if core.window(id).is_some_and(|w| w.ui.spare && !w.ui.redeclared) {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
     }
     // このフレームの入力は反映された: ここから先 (次の `pump`) はタブを動かしてよい
     if let Some(w) = core.window_mut(id) {
@@ -3054,6 +3151,16 @@ fn editor_window_frame(core: &Mutex<Core>, id: WindowId, ctx: &egui::Context) {
     if core.sh.exit.is_some() || core.sh.drag.is_some() {
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
+}
+
+/// 予備を使う新しいウィンドウの置き場所 (`InitGeom` の外枠の左上。元の場所が不明なら None = 動かさない)
+fn spare_place(init: Option<InitGeom>) -> Option<(i32, i32)> {
+    init.map(|g| (g.outer_min.x.round() as i32, g.outer_min.y.round() as i32))
+}
+
+/// 予備を使う新しいウィンドウの内側の大きさ (物理ピクセル)
+fn spare_size(g: InitGeom) -> egui::Vec2 {
+    g.inner_size * g.ppp
 }
 
 /// ウィンドウのタイトルバーの文字列 (選択中の文書の名前。未保存なら先頭に `*`)
@@ -3184,7 +3291,10 @@ fn host_frame(core: &mut Core, ctx: &egui::Context) -> bool {
 /// この宣言と同じ ROOT のフレームで行う
 fn declare_editor_windows(core: &mut Core, shared: &Arc<Mutex<Core>>, ctx: &egui::Context) {
     let icon = core.sh.icon.clone();
+    let now = core.sh.clock();
     let mut reveal = Vec::new();
+    let mut fresh = Vec::new();
+    let mut spare_ready = Vec::new();
     for w in core.windows.iter_mut().filter(|w| !w.ui.closing) {
         let shared = shared.clone();
         let id = w.ui.id;
@@ -3192,6 +3302,18 @@ fn declare_editor_windows(core: &mut Core, shared: &Arc<Mutex<Core>>, ctx: &egui
         let first = !w.ui.declared;
         let hidden = w.ui.hidden_start && first;
         w.ui.declared = true;
+        if first {
+            w.ui.declared_at = now;
+            fresh.push(format!(
+                "window {id}{}{} ({:.0} ms after requested)",
+                if hidden { " hidden" } else { "" },
+                if w.ui.spare { " spare" } else { "" },
+                (now - w.ui.created) * 1000.0
+            ));
+        }
+        if !first && !w.ui.redeclared {
+            spare_ready.push(id);
+        }
         if !first {
             w.ui.redeclared = true;
         }
@@ -3206,6 +3328,15 @@ fn declare_editor_windows(core: &mut Core, shared: &Arc<Mutex<Core>>, ctx: &egui
     }
     for id in reveal {
         core.with_window(id, |c| c.reveal_if_hidden(ctx));
+    }
+    if !fresh.is_empty() {
+        core.sh.trace(&format!("host: pass declares {}", fresh.join(", ")));
+        // 隠して作ったウィンドウは、ROOT が指定なしで宣言し直すまで表示できない:
+        // 次のホストの更新をすぐ起こす (250ms の間隔を待たせない)
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+    for id in spare_ready {
+        core.trace_spare_ready(id);
     }
 }
 
@@ -4357,16 +4488,6 @@ impl Ctl<'_> {
                 doc,
             }),
             Action::MoveToWindow { doc, to } => self.request(Request::MoveToWindow { doc, to }),
-            Action::PrepareSpare => {
-                if !self
-                    .sh
-                    .requests
-                    .iter()
-                    .any(|r| matches!(r, Request::PrepareSpare { .. }))
-                {
-                    self.request(Request::PrepareSpare { from: self.w.id });
-                }
-            }
             Action::TearOff(doc) => {
                 if self.sh.drag.is_none() {
                     self.request(Request::TearOff {
@@ -4739,11 +4860,6 @@ impl Ctl<'_> {
         // ウィンドウから切り離す。カーソルは画面の座標で OS から取る (ウィンドウの外では
         // egui のポインタの位置は当てにならない)
         if let Some((id, _)) = tear_candidate {
-            // ドラッグが始まった (まだ切り離す距離ではない): 切り離しに備えて、隠れた予備の
-            // ウィンドウを先に作っておく (切り離すときの、ウィンドウを作る待ち時間を無くす)
-            if self.sh.drag.is_none() && self.sh.spare.is_none() && self.docs.len() >= 2 {
-                acts.push(Action::PrepareSpare);
-            }
             if self.sh.drag.is_none() {
                 if let (Some(cur), Some(inner)) = (
                     self.sh.sys.cursor_pos(),
@@ -10117,7 +10233,7 @@ x");
                 c.window_mut(w).unwrap().ui.modals.push_back(Modal::ConfirmExit);
             }),
             ("request", |c, w| {
-                c.sh.requests.push(Request::PrepareSpare { from: w });
+                c.sh.requests.push(Request::TearOff { from: w, doc: 0 });
             }),
             ("load", |c, w| {
                 let (_tx, rx) = mpsc::channel();
@@ -10524,17 +10640,27 @@ x");
         core.window_mut(wid).unwrap().ui.redeclared = true;
     }
 
+    /// 最初の本物のウィンドウが表示され、最初の描画が済んだ状態にして、予備を作らせる
+    fn warm(core: &mut Core, ctx: &egui::Context, wid: WindowId) {
+        core.window_mut(wid).unwrap().ui.ready = true;
+        core.pump(ctx);
+    }
+
     fn spare_of(core: &Core) -> Option<WindowId> {
         core.windows.iter().find(|w| w.ui.spare).map(|w| w.ui.id)
     }
 
-    /// 予備のウィンドウ: タブのドラッグが始まると (2 つ以上のタブがあるとき) 隠れて作られる。
-    /// 切り離さずにボタンを離せば捨てられる。本物のウィンドウとしては数えられない
+    /// 予備のウィンドウ: 最初の本物のウィンドウが表示され描画された後は、いつも 1 つ、隠れて作られる。
+    /// ドラッグが切り離しなしで終わっても捨てない。本物のウィンドウとしては数えられない
     #[test]
-    fn spare_is_created_on_drag_start_and_discarded_without_tear_off() {
-        let (mut core, sys, ctx, w1, _) = drag_ready(3);
-        core.with_window(w1, |c| c.run(&ctx, Action::PrepareSpare));
+    fn spare_is_created_after_first_window_and_kept_after_drag_ends() {
+        let (mut core, sys, ctx, w1, _) = drag_ready(1);
+        // 本物のウィンドウがまだ描かれていない間は作らない
         core.pump(&ctx);
+        assert_eq!(core.windows.len(), 1);
+        assert!(spare_of(&core).is_none());
+        // 描かれた (タブが 1 つだけでもよい): 予備ができる
+        warm(&mut core, &ctx, w1);
         let sp = spare_of(&core).expect("予備ができる");
         assert_eq!(core.sh.spare, Some(sp));
         {
@@ -10543,8 +10669,8 @@ x");
             // 元と同じ大きさ
             assert_eq!(w.ui.init_geom.unwrap().inner_size, egui::vec2(800.0, 600.0));
         }
-        // 何度要求しても 1 つだけ
-        core.with_window(w1, |c| c.run(&ctx, Action::PrepareSpare));
+        // 何度 pump しても 1 つだけ
+        core.pump(&ctx);
         core.pump(&ctx);
         assert_eq!(core.windows.len(), 2);
         // 本物のウィンドウとして数えない: ウィンドウの数・別のウィンドウへの移動先
@@ -10552,32 +10678,55 @@ x");
         assert!(core.sh.peers.iter().all(|(id, _)| *id != sp));
         core.with_window(w1, |_| ());
         assert_eq!(core.sh.live_windows, 1, "予備は数えない");
-        // 切り離さずにボタンを離した: 捨てる
+        // ドラッグして切り離さずにボタンを離した: 予備は残る
+        sys.0.lock().unwrap().down = true;
+        core.pump(&ctx);
         sys.0.lock().unwrap().down = false;
         core.pump(&ctx);
-        assert!(win(&core, sp).ui.closing);
-        assert_eq!(core.sh.spare, None);
+        core.pump(&ctx);
+        assert!(!win(&core, sp).ui.closing);
+        assert_eq!(core.sh.spare, Some(sp));
         core.reap_closed(&ctx);
-        assert_eq!(core.windows.len(), 1);
+        assert_eq!(core.windows.len(), 2);
     }
 
-    /// タブが 1 つだけのウィンドウ・ボタンが離された後・まだ描かれていないウィンドウでは作らない
+    /// 予備を作らない場合: 本物のウィンドウが描かれていない・隠れている・閉じる途中、
+    /// 「すべて終了」の途中、アプリを終える途中
     #[test]
     fn spare_is_not_created_when_pointless() {
-        let (mut core, _, ctx, w1, _) = drag_ready(1);
-        core.with_window(w1, |c| c.run(&ctx, Action::PrepareSpare));
-        core.pump(&ctx);
-        assert_eq!(core.windows.len(), 1, "タブが 1 つだけ: ウィンドウごと動くので要らない");
-        let (mut core, sys, ctx, w1, _) = drag_ready(2);
-        sys.0.lock().unwrap().down = false;
-        core.with_window(w1, |c| c.run(&ctx, Action::PrepareSpare));
-        core.pump(&ctx);
-        assert_eq!(core.windows.len(), 1, "ボタンが離された後は作らない");
         let (mut core, _, ctx, w1, _) = drag_ready(2);
-        core.window_mut(w1).unwrap().ui.geom = None;
-        core.with_window(w1, |c| c.run(&ctx, Action::PrepareSpare));
         core.pump(&ctx);
-        assert_eq!(core.windows.len(), 1, "大きさの元が無い");
+        assert_eq!(core.windows.len(), 1, "最初の描画の前は作らない");
+        core.window_mut(w1).unwrap().ui.ready = true;
+        core.window_mut(w1).unwrap().ui.shown = false;
+        core.pump(&ctx);
+        assert_eq!(core.windows.len(), 1, "まだ表示されていない");
+        core.window_mut(w1).unwrap().ui.shown = true;
+        core.window_mut(w1).unwrap().ui.closing = true;
+        core.pump(&ctx);
+        assert_eq!(core.windows.len(), 1, "閉じる途中");
+        core.window_mut(w1).unwrap().ui.closing = false;
+        core.sh.exit = Some(ExitAll {
+            queue: VecDeque::new(),
+            asking: None,
+            approved: HashMap::new(),
+        });
+        core.warm_spare();
+        assert!(spare_of(&core).is_none(), "「すべて終了」の途中");
+        core.sh.exit = None;
+        core.sh.root_close_sent = true;
+        core.warm_spare();
+        assert!(spare_of(&core).is_none(), "アプリを終える途中");
+        core.sh.root_close_sent = false;
+        core.warm_spare();
+        assert!(spare_of(&core).is_some(), "条件がそろえば作る");
+        // 大きさの元 (位置の情報) が無くても作る (既定の大きさで)
+        let (mut core, _, ctx, w1, _) = drag_ready(1);
+        core.window_mut(w1).unwrap().ui.geom = None;
+        warm(&mut core, &ctx, w1);
+        let sp = spare_of(&core).expect("位置の情報が無くても作る");
+        assert!(win(&core, sp).ui.hidden_start && !win(&core, sp).ui.shown);
+        assert!(win(&core, sp).ui.init_geom.is_none());
     }
 
     /// 予備だけが残ったら、実質ウィンドウは無い: 予備も片付けて終了する。
@@ -10585,23 +10734,32 @@ x");
     #[test]
     fn spare_does_not_keep_app_alive_and_closes_on_exit() {
         let (mut core, _, ctx, w1, _) = drag_ready(2);
-        core.with_window(w1, |c| c.run(&ctx, Action::PrepareSpare));
-        core.pump(&ctx);
+        warm(&mut core, &ctx, w1);
         assert!(spare_of(&core).is_some());
         // 実際のウィンドウが閉じた
         core.window_mut(w1).unwrap().ui.closing = true;
-        let (_, alive) = host_run(&ctx, &mut core, false);
+        let (out, alive) = host_run(&ctx, &mut core, false);
         assert!(!alive && core.windows.is_empty(), "予備だけでは終わらない");
         assert_eq!(core.sh.spare, None);
+        assert_eq!(root_close_count(&out), 1, "ROOT へ終了を一度送る");
+        // 終わる途中で予備を作り直さない
+        core.pump(&ctx);
+        assert!(core.windows.is_empty());
         // 「すべて終了」
         let (mut core, _, ctx, w1, _) = drag_ready(2);
-        core.with_window(w1, |c| c.run(&ctx, Action::PrepareSpare));
-        core.pump(&ctx);
+        warm(&mut core, &ctx, w1);
         let sp2 = spare_of(&core).unwrap();
         core.sh.requests.push(Request::ExitAll);
         core.pump(&ctx);
         assert!(win(&core, sp2).ui.closing);
         assert_eq!(core.sh.spare, None);
+        // 閉じる途中の間 (ウィンドウが片付くまで) に、次の予備は作らない
+        core.pump(&ctx);
+        assert!(core.windows.iter().all(|w| !w.ui.spare || w.ui.closing));
+        // 全員が閉じると、ホストが片付けて終わる
+        let (out, alive) = host_run(&ctx, &mut core, false);
+        assert!(!alive, "予備も閉じて、プロセスが終わる");
+        assert_eq!(root_close_count(&out), 1);
     }
 
     /// ハンドルの発見: 作った直後の最初の描画 (隠れていてフォーカスも無い) で、タイトルの印から分かる。
@@ -10609,8 +10767,7 @@ x");
     #[test]
     fn hwnd_is_discovered_by_title_marker_without_focus() {
         let (mut core, sys, ctx, w1, _) = drag_ready(2);
-        core.with_window(w1, |c| c.run(&ctx, Action::PrepareSpare));
-        core.pump(&ctx);
+        warm(&mut core, &ctx, w1);
         let sp = spare_of(&core).unwrap();
         sys.0.lock().unwrap().titles = vec![
             (11, "RsEditor".into()),
@@ -10637,13 +10794,61 @@ x");
         assert_eq!(win(&shared.into_inner().unwrap(), w2).ui.hwnd, 66);
     }
 
+    /// 印で分かったハンドルは、後の `GetFocus` (別のウィンドウを返しうる) で上書きしない
+    #[test]
+    fn hwnd_found_by_title_is_not_overwritten_by_focus() {
+        let (mut core, sys, ctx, w1, _) = drag_ready(2);
+        warm(&mut core, &ctx, w1);
+        let sp = spare_of(&core).unwrap();
+        sys.0.lock().unwrap().titles = vec![(88, window_title_marker(sp))];
+        core.note_frame(sp, 0);
+        assert_eq!(win(&core, sp).ui.hwnd, 88);
+        core.note_frame(sp, 66);
+        assert_eq!(win(&core, sp).ui.hwnd, 88);
+    }
+
+    /// 予備の「使える」記録は、`ready_spare` と同じ条件 (ハンドルを含む) で、一度だけ
+    #[test]
+    fn spare_ready_trace_uses_same_predicate_and_fires_once() {
+        let (mut core, sys, ctx, w1, _) = drag_ready(2);
+        warm(&mut core, &ctx, w1);
+        let sp = spare_of(&core).unwrap();
+        core.window_mut(sp).unwrap().ui.ready = true;
+        core.window_mut(sp).unwrap().ui.redeclared = true;
+        core.trace_spare_ready(sp);
+        assert!(!win(&core, sp).ui.spare_ready_traced, "ハンドルが無いうちは記録しない");
+        assert!(core.ready_spare().is_none());
+        sys.0.lock().unwrap().titles = vec![(88, window_title_marker(sp))];
+        core.note_frame(sp, 0);
+        assert!(win(&core, sp).ui.spare_ready_traced);
+        assert_eq!(core.ready_spare(), Some(sp));
+    }
+
+    /// 元のウィンドウの場所が分からない (最小化中など) とき、予備は動かさずに表示する
+    #[test]
+    fn new_window_with_unknown_source_geometry_does_not_move_spare() {
+        let (mut core, sys, ctx, w1, _) = drag_ready(2);
+        warm(&mut core, &ctx, w1);
+        let sp = spare_of(&core).unwrap();
+        sys.0.lock().unwrap().titles = vec![(88, window_title_marker(sp))];
+        redeclare(&mut core, sp);
+        let shared = Mutex::new(core);
+        frame_of(&ctx, &shared, sp, false);
+        let mut core = shared.into_inner().unwrap();
+        core.window_mut(w1).unwrap().ui.geom = None;
+        core.sh.requests.push(Request::NewWindow { from: w1 });
+        core.serve_requests(&ctx);
+        let ops = sys.0.lock().unwrap().ops.clone();
+        assert!(ops.iter().all(|o| !matches!(o, Op::Move(..) | Op::Rect(..))), "{ops:?}");
+        assert!(ops.contains(&Op::Show(88)), "{ops:?}");
+    }
+
     /// 予備が使えるとき: 文書を入れ (新しいウィンドウは作らない)、置いてから表示し、
     /// すぐに移動ループを始める。順序: 位置 → 表示 → 移動ループ
     #[test]
     fn tear_off_uses_ready_spare_places_before_showing_and_starts_drag_at_once() {
         let (mut core, sys, ctx, w1, ids) = drag_ready(3);
-        core.with_window(w1, |c| c.run(&ctx, Action::PrepareSpare));
-        core.pump(&ctx);
+        warm(&mut core, &ctx, w1);
         let sp = spare_of(&core).unwrap();
         sys.0.lock().unwrap().titles = vec![(88, window_title_marker(sp))];
         redeclare(&mut core, sp);
@@ -10655,7 +10860,8 @@ x");
         sys.0.lock().unwrap().cursor = Some(egui::pos2(150.0, 120.0));
         core.with_window(w1, |c| c.run(&ctx, Action::TearOff(ids[1])));
         core.pump(&ctx);
-        assert_eq!(core.windows.len(), 2, "新しいウィンドウは作らず、予備を使う");
+        // 新しいウィンドウを作らず予備を使い、使った分の次の予備をすぐ作る
+        assert_eq!(core.windows.len(), 3);
         assert_eq!(tabs_of(&core, sp), vec![ids[1]]);
         assert_eq!(tabs_of(&core, w1), vec![ids[0], ids[2]]);
         {
@@ -10663,19 +10869,23 @@ x");
             assert!(!w.ui.spare && w.ui.shown);
             assert_eq!(w.ui.init_geom, before, "作ったときの指定は変えない (egui が位置を送り直さない)");
         }
-        assert_eq!(core.sh.spare, None);
+        let next = spare_of(&core).expect("使った分の次の予備");
+        assert_ne!(next, sp);
+        assert_eq!(core.sh.spare, Some(next));
+        assert!(tabs_of(&core, next).is_empty() && !win(&core, next).ui.shown);
         let drag = core.sh.drag.clone().unwrap();
         assert_eq!(drag.phase, tabdrag::Phase::Carrying { win: sp });
         let want = (
             (150.0 - drag.grab.x).round() as i32,
             (120.0 - drag.grab.y).round() as i32,
         );
-        // 位置 → 表示 → (同じ進行の中で) 置き直し・移動ループの開始。表示の前に仮の位置は無い
+        // 大きさと位置 (元のウィンドウの内側の大きさ 800x600) → タイトル → 表示 →
+        // (同じ進行の中で) 置き直し・移動ループの開始。表示の前に仮の位置・大きさは無い
         let ops = sys.0.lock().unwrap().ops.clone();
         assert_eq!(
             ops,
             vec![
-                Op::Move(88, want.0, want.1),
+                Op::Rect(88, want.0, want.1, 800, 600),
                 Op::Title(88),
                 Op::Show(88),
                 Op::Move(88, want.0, want.1),
@@ -10689,8 +10899,7 @@ x");
     #[test]
     fn carried_window_follows_every_tick_until_native_loop_runs() {
         let (mut core, sys, ctx, w1, ids) = drag_ready(2);
-        core.with_window(w1, |c| c.run(&ctx, Action::PrepareSpare));
-        core.pump(&ctx);
+        warm(&mut core, &ctx, w1);
         let sp = spare_of(&core).unwrap();
         sys.0.lock().unwrap().titles = vec![(88, window_title_marker(sp))];
         redeclare(&mut core, sp);
@@ -10729,12 +10938,11 @@ x");
 
     /// 予備がまだ使えない (速いドラッグ) ときは、これまでどおり新しいウィンドウを作る。
     /// 隠して作り、最初の描画で (そのときのカーソルの位置へ) 置いてから表示する。
-    /// 使われなかった予備は、ボタンを離すと捨てる
+    /// 使われなかった予備は、ボタンを離しても捨てない
     #[test]
     fn tear_off_falls_back_to_new_hidden_window_when_spare_not_ready() {
         let (mut core, sys, ctx, w1, ids) = drag_ready(3);
-        core.with_window(w1, |c| c.run(&ctx, Action::PrepareSpare));
-        core.pump(&ctx);
+        warm(&mut core, &ctx, w1);
         let sp = spare_of(&core).unwrap();
         sys.0.lock().unwrap().cursor = Some(egui::pos2(150.0, 120.0));
         core.with_window(w1, |c| c.run(&ctx, Action::TearOff(ids[1])));
@@ -10759,7 +10967,7 @@ x");
             "いまのカーソルの位置へ置いてから表示する"
         );
         assert!(win(&core, nw).ui.shown);
-        // 使われなかった予備は、ボタンを離すと捨てる
+        // 使われなかった予備は、ボタンを離しても捨てない (次の切り離しで使う)
         {
             let mut s = sys.0.lock().unwrap();
             s.down = false;
@@ -10767,8 +10975,53 @@ x");
         }
         core.pump(&ctx);
         assert!(core.sh.drag.is_none());
-        assert!(win(&core, sp).ui.closing);
+        assert!(!win(&core, sp).ui.closing && win(&core, sp).ui.spare);
+        assert_eq!(core.sh.spare, Some(sp));
         assert!(!win(&core, nw).ui.closing);
+    }
+
+    /// 予備が使えるとき、右クリックの「新しいウィンドウで開く」と Ctrl+Shift+N は、新しいウィンドウを
+    /// 作らず予備を使う: 大きさと位置 → タイトル → 表示 の順。使った分の次の予備をすぐ作る
+    #[test]
+    fn context_menu_and_new_window_use_ready_spare() {
+        let (mut core, sys, ctx, w1, ids) = drag_ready(3);
+        warm(&mut core, &ctx, w1);
+        let sp = spare_of(&core).unwrap();
+        sys.0.lock().unwrap().titles = vec![(88, window_title_marker(sp))];
+        redeclare(&mut core, sp);
+        let shared = Mutex::new(core);
+        frame_of(&ctx, &shared, sp, false);
+        let mut core = shared.into_inner().unwrap();
+        // 元の位置 (0, 0) から (30, 30) ずらした所・内側 800x600
+        core.with_window(w1, |c| c.run(&ctx, Action::MoveToNewWindow(ids[1])));
+        core.pump(&ctx);
+        assert_eq!(tabs_of(&core, sp), vec![ids[1]]);
+        assert!(win(&core, sp).ui.shown && !win(&core, sp).ui.spare);
+        let next = spare_of(&core).expect("次の予備");
+        assert_ne!(next, sp);
+        assert_eq!(core.windows.len(), 3);
+        {
+            let s = sys.0.lock().unwrap();
+            assert_eq!(s.ops.len(), 3, "{:?}", s.ops);
+            assert!(matches!(s.ops[0], Op::Rect(88, _, _, 800, 600)), "{:?}", s.ops);
+            assert_eq!(s.ops[1], Op::Title(88));
+            assert_eq!(s.ops[2], Op::Show(88));
+        }
+        // Ctrl+Shift+N (新しいウィンドウ): 次の予備が使えるようになってから
+        sys.0.lock().unwrap().ops.clear();
+        sys.0.lock().unwrap().titles = vec![(89, window_title_marker(next))];
+        redeclare(&mut core, next);
+        let shared = Mutex::new(core);
+        frame_of(&ctx, &shared, next, false);
+        let mut core = shared.into_inner().unwrap();
+        core.with_window(w1, |c| c.run(&ctx, Action::NewWindow));
+        core.pump(&ctx);
+        assert_eq!(tabs_of(&core, next).len(), 1, "空のタブ 1 つ");
+        assert!(win(&core, next).ui.shown && !win(&core, next).ui.spare);
+        assert_eq!(core.windows.len(), 4, "新しいウィンドウは作らず、次の予備ができる");
+        let s = sys.0.lock().unwrap();
+        assert!(matches!(s.ops[0], Op::Rect(89, _, _, 800, 600)), "{:?}", s.ops);
+        assert_eq!(s.ops[1..], [Op::Title(89), Op::Show(89)]);
     }
 
     /// 右クリックの「新しいウィンドウで開く」も、隠して作り、置いてから表示する
@@ -10937,8 +11190,7 @@ x");
     #[test]
     fn show_spare_sets_title_and_syncs_visibility() {
         let (mut core, sys, ctx, w1, ids) = drag_ready(3);
-        core.with_window(w1, |c| c.run(&ctx, Action::PrepareSpare));
-        core.pump(&ctx);
+        warm(&mut core, &ctx, w1);
         let sp = spare_of(&core).unwrap();
         sys.0.lock().unwrap().titles = vec![(88, window_title_marker(sp))];
         redeclare(&mut core, sp);
