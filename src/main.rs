@@ -5,6 +5,7 @@ mod encoding;
 mod fileio;
 mod ime;
 mod search;
+mod settings;
 
 use eframe::egui;
 use egui::text::{CCursor, CCursorRange};
@@ -1433,12 +1434,22 @@ struct App {
     /// 宛先が無い (`None`) のは、タブやフォーカスを変えるショートカットの後ろの入力。
     /// 宛先は、そのショートカットを処理した後で決まるので、確かめずに戻す
     deferred_events: Option<(Option<u64>, Vec<egui::Event>)>,
+    /// 「表示」の設定ファイルの場所。`None` なら保存しない (`APPDATA` が無いとき・テスト)
+    settings_path: Option<PathBuf>,
+    /// 最後に保存した (または読み込んだ) 設定。これと違えば保存する
+    saved_settings: settings::Settings,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_fonts(&cc.egui_ctx);
         let mut app = App::blank(cc.egui_ctx.clone());
+        // 「表示」の設定を復元する (ファイルが無ければ既定のまま)
+        app.settings_path = settings::Settings::default_path();
+        if let Some(st) = app.settings_path.as_deref().and_then(settings::Settings::load_from) {
+            app.apply_settings(&st);
+            app.saved_settings = st;
+        }
         // コマンドライン引数 (「プログラムから開く」やexeへのドラッグ&ドロップ) のファイルを開く
         for arg in std::env::args_os().skip(1) {
             app.open_path(PathBuf::from(arg));
@@ -1471,9 +1482,58 @@ impl App {
             loads: Vec::new(),
             tab_shown: None,
             deferred_events: None,
+            settings_path: None,
+            saved_settings: settings::Settings::default(),
         };
         app.new_doc();
+        app.saved_settings = app.current_settings();
         app
+    }
+
+    /// 今の「表示」の設定
+    fn current_settings(&self) -> settings::Settings {
+        settings::Settings {
+            wrap: self.wrap,
+            show_line_numbers: self.show_line_numbers,
+            auto_indent: self.auto_indent,
+            indent_fullwidth: self.indent_fullwidth,
+            font_size: self.font_size,
+            dark: self.ctx.style().visuals.dark_mode,
+        }
+    }
+
+    /// 読み込んだ設定を反映する (文字サイズは毎フレーム `font_size` から使われる)
+    fn apply_settings(&mut self, st: &settings::Settings) {
+        self.wrap = st.wrap;
+        self.show_line_numbers = st.show_line_numbers;
+        self.auto_indent = st.auto_indent;
+        self.indent_fullwidth = st.indent_fullwidth;
+        self.font_size = st.font_size;
+        if self.ctx.style().visuals.dark_mode != st.dark {
+            self.ctx.set_visuals(if st.dark {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            });
+        }
+    }
+
+    /// 設定が最後の保存から変わっていれば保存する (毎フレーム呼ぶ。変化が無ければ比較だけ)。
+    /// 失敗しても黙って無視し、次に変わったときにやり直す
+    fn save_settings_if_changed(&mut self) {
+        let Some(path) = self.settings_path.clone() else {
+            return;
+        };
+        let cur = self.current_settings();
+        if cur == self.saved_settings {
+            return;
+        }
+        // スライダーのドラッグ中は書かず、離したときにまとめて書く
+        if self.ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        let _ = cur.save_to(&path);
+        self.saved_settings = cur;
     }
 
     /// 表示中 (先頭) の確認・お知らせ
@@ -3198,6 +3258,7 @@ impl eframe::App for App {
             _ => 0,
         };
         self.update_ui(ctx, hwnd);
+        self.save_settings_if_changed();
     }
 }
 
