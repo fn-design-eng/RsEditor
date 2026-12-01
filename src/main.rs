@@ -1507,6 +1507,71 @@ impl std::ops::IndexMut<usize> for Tabs<'_> {
     }
 }
 
+/// タブ 1 枚の理想の幅 (論理ポイント)。これより広くはしない
+const TAB_MAX_WIDTH: f32 = 240.0;
+/// タブの幅の下限。これより狭くはせず、収まらないときは横スクロールにする
+const TAB_MIN_WIDTH: f32 = 80.0;
+/// タブの幅がこれより狭いとき、「×」は選択中のタブとポインタの下のタブだけに出す
+const TAB_CLOSE_ALWAYS_WIDTH: f32 = 110.0;
+
+/// 全タブ共通の幅を決める (Chrome と同じ)。`reserved` は、タブ以外が列の中で取る幅
+/// (「+」ボタンと、各項目の間の隙間)。`n` 枚が `max` で収まるなら `max`、収まらなければ
+/// 残りの幅を等分して縮め、`min` を下回るときは `min` で止める (はみ出しは横スクロール)
+fn tab_width(n: usize, available: f32, reserved: f32, max: f32, min: f32) -> f32 {
+    if n == 0 {
+        return max;
+    }
+    let each = (available - reserved) / n as f32;
+    if !each.is_finite() {
+        return max;
+    }
+    each.min(max).max(min)
+}
+
+/// マウスで閉じた直後に、タブの幅を据え置く状態 (Chrome と同じ: ポインタがタブの列から
+/// 出るまで、残りのタブを広げない。続けて閉じるとき、ボタンが動かずに済む)
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TabFreeze {
+    /// 据え置く幅
+    width: f32,
+    /// 閉じた後のタブの枚数。これと違う枚数になったら (新規・ショートカットで閉じる・
+    /// 出し入れ) 据え置きをやめる
+    n_tabs: usize,
+}
+
+/// 今のフレームで使うタブの幅と、次のフレームへ持ち越す据え置きの状態を決める。
+/// 据え置くのは、枚数が据え置いたときのままで、ポインタがタブの列の上にあり、据え置いた幅が
+/// 通常の幅より広くない (広いと、本来収まるのにはみ出してしまう) ときだけ
+fn tab_freeze_step(
+    freeze: Option<TabFreeze>,
+    n_tabs: usize,
+    hovering: bool,
+    computed: f32,
+) -> (f32, Option<TabFreeze>) {
+    match freeze {
+        Some(f) if f.n_tabs == n_tabs && hovering && f.width <= computed + 0.5 => {
+            (f.width, Some(f))
+        }
+        _ => (computed, None),
+    }
+}
+
+/// マウスで閉じようとした文書 (`pending`) の後始末を 1 フレーム分進める。
+/// 文書がこのウィンドウから無くなったら、残りの枚数で据え置きを始める。まだ残っていて、
+/// 確認の画面も出ていなければ (取り消された)、据え置きの予約を捨てる
+fn pending_close_step(
+    pending: Option<(u64, f32)>,
+    doc_present: bool,
+    modal_open: bool,
+    n_tabs: usize,
+) -> (Option<TabFreeze>, Option<(u64, f32)>) {
+    match pending {
+        Some((_, width)) if !doc_present => (Some(TabFreeze { width, n_tabs }), None),
+        Some(p) if modal_open => (None, Some(p)),
+        _ => (None, None),
+    }
+}
+
 /// 1 つのウィンドウの状態のうち、タブの並び以外
 struct WinUi {
     id: WindowId,
@@ -1534,6 +1599,14 @@ struct WinUi {
     scroll_req: Option<(u64, usize)>,
     /// タブの列をスクロールして見せ終わった、選択中の文書 (選択が変わったときだけスクロールする)
     tab_shown: Option<u64>,
+    /// マウスで閉じた直後のタブの幅の据え置き (`tab_freeze_step`)
+    tab_freeze: Option<TabFreeze>,
+    /// マウスで閉じようとした文書の id と、そのときのタブの幅。確認の画面を経て実際に
+    /// 取り除かれたときに、据え置きを始める (`pending_close_step`)
+    tab_freeze_pending: Option<(u64, f32)>,
+    /// 前のフレームのタブの列の表示幅。変わったときに、選択中のタブが画面外なら見える所まで
+    /// スクロールする (手動のスクロールとは争わない)
+    tab_strip_w: f32,
     /// 自動インデントが次のフレームへ持ち越した入力 (`apply_auto_indent`) と、その入力の宛先の
     /// 文書の id。次のフレームの入力の先頭へ戻す。宛先がある (`Some`) ときは、そのとき宛先の
     /// 文書が選択中・フォーカス中でなければ、別のタブへ入力が流れ込まないよう捨てる。
@@ -1679,6 +1752,9 @@ impl WinUi {
             find_pos: FindPos::default(),
             scroll_req: None,
             tab_shown: None,
+            tab_freeze: None,
+            tab_freeze_pending: None,
+            tab_strip_w: 0.0,
             deferred_events: None,
             editor_focused: false,
             pointer_down: false,
@@ -5541,6 +5617,51 @@ impl Ctl<'_> {
             .collect();
         let can_split = self.docs.len() > 1;
         let bar_top_left = ui.available_rect_before_wrap();
+        // タブの幅: 全タブ同じ。「+」ボタンと隙間を除いた残りを等分する (最大・最小あり)。
+        // 横スクロールの中は幅が無限なので、外側の `ui` の幅から決める
+        let n_tabs = self.docs.len();
+        let spacing_x = ui.spacing().item_spacing.x;
+        let button_pad_x = ui.spacing().button_padding.x;
+        let text_w = |ui: &egui::Ui, t: &str| -> f32 {
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            ui.fonts(|f| f.layout_no_wrap(t.to_owned(), font, egui::Color32::WHITE).size().x)
+        };
+        let plus_w = text_w(ui, " + ") + 2.0 * button_pad_x;
+        let close_w = text_w(ui, "×") + 2.0 * button_pad_x;
+        let reserved = plus_w + spacing_x * n_tabs as f32 + 2.0;
+        let computed = tab_width(n_tabs, ui.available_width(), reserved, TAB_MAX_WIDTH, TAB_MIN_WIDTH);
+        // ポインタ (ウィンドウの外では無し)。前のフレームのタブの列・各タブの範囲と突き合わせる
+        let pointer = ui.ctx().input(|i| i.pointer.hover_pos());
+        let hovering_bar = match (pointer, self.w.bar_local) {
+            (Some(p), Some(b)) => b.contains(p),
+            _ => false,
+        };
+        let hovered_tab = pointer.and_then(|p| {
+            self.w
+                .tab_rects_local
+                .iter()
+                .find(|(_, r)| r.contains(p))
+                .map(|(id, _)| *id)
+        });
+        // マウスで閉じようとした文書が実際に取り除かれていたら、ここから据え置きを始める
+        if self.w.tab_freeze_pending.is_some() {
+            let pending = self.w.tab_freeze_pending;
+            let present = pending.is_some_and(|(id, _)| self.docs.iter().any(|d| d.id == id));
+            let (start, rest) =
+                pending_close_step(pending, present, !self.w.modals.is_empty(), n_tabs);
+            self.w.tab_freeze_pending = rest;
+            if start.is_some() {
+                self.w.tab_freeze = start;
+            }
+        }
+        let (tab_w, freeze) = tab_freeze_step(self.w.tab_freeze, n_tabs, hovering_bar, computed);
+        self.w.tab_freeze = freeze;
+        // タブの列の表示幅が変わったか (ウィンドウの幅の変更など)
+        let strip_w = ui.available_width();
+        let strip_changed = (strip_w - self.w.tab_strip_w).abs() > 0.5;
+        self.w.tab_strip_w = strip_w;
+        // マウスで閉じようとした文書の id (× ボタン・中クリック)。あれば幅を据え置く準備をする
+        let mut mouse_closed: Option<u64> = None;
         let mut tab_rects_out: Vec<(u64, egui::Rect)> = Vec::new();
         let mut tear_candidate: Option<(u64, usize)> = None;
         egui::ScrollArea::horizontal().show(ui, |ui| {
@@ -5557,8 +5678,16 @@ impl Ctl<'_> {
                     } else {
                         d.title()
                     };
+                    let stroke = if inserted_doc == Some(d.id) {
+                        egui::Stroke::new(2.0, ui.visuals().selection.bg_fill)
+                    } else if selected {
+                        ui.visuals().widgets.active.bg_stroke
+                    } else {
+                        egui::Stroke::NONE
+                    };
+                    let margin_x = 6.0;
                     let frame = egui::Frame::none()
-                        .inner_margin(egui::Margin::symmetric(6.0, 3.0))
+                        .inner_margin(egui::Margin::symmetric(margin_x, 3.0))
                         .rounding(egui::Rounding {
                             nw: 6.0,
                             ne: 6.0,
@@ -5570,31 +5699,49 @@ impl Ctl<'_> {
                         } else {
                             ui.visuals().faint_bg_color
                         })
-                        .stroke(if inserted_doc == Some(d.id) {
-                            egui::Stroke::new(2.0, ui.visuals().selection.bg_fill)
-                        } else if selected {
-                            ui.visuals().widgets.active.bg_stroke
-                        } else {
-                            egui::Stroke::NONE
-                        });
+                        .stroke(stroke);
+                    // egui の `Frame` は枠の線の太さを外側の幅に入れないので、余白だけを引く
+                    let inner_w = (tab_w - 2.0 * margin_x).max(1.0);
+                    // 幅が狭いときは、「×」を選択中のタブとポインタの下のタブだけに出す
+                    let show_close =
+                        tab_w >= TAB_CLOSE_ALWAYS_WIDTH || selected || hovered_tab == Some(d.id);
+                    let title_w = if show_close {
+                        (inner_w - close_w - spacing_x).max(1.0)
+                    } else {
+                        inner_w
+                    };
                     // 各タブの部品の egui の id は、描く順ではなく文書の id で決める。
                     // 描く順で決まると、タブを取り除いたとき (切り離し・移動) に後ろのタブが
                     // 前のタブの id を引き継ぎ、前のタブの「ボタンを離した」がそのタブに当たって
                     // 並べ替え・選択が起きてしまう
                     let shown = ui.push_id(("tab", d.id), |ui| frame.show(ui, |ui| {
+                        ui.set_width(inner_w);
                         ui.horizontal(|ui| {
+                            // タブのどこをクリックしても選べるよう、題名のボタンを「×」を除いた
+                            // 幅いっぱいにする。入りきらない題名は「…」で切る (折り返さない)。
                             // ドラッグで並べ替えるため、クリックとドラッグの両方を受ける
                             // (`selectable_label` はクリックだけ)。egui は少し動かしてから
                             // ドラッグとみなすので、ただのクリックは並べ替えにならない
-                            let r = ui.add(
-                                egui::Button::new(title)
-                                    .selected(selected)
-                                    .frame(false)
-                                    .sense(egui::Sense::click_and_drag()),
-                            );
+                            let r = ui
+                                .allocate_ui_with_layout(
+                                    egui::vec2(title_w, ui.spacing().interact_size.y),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Button::new(title)
+                                                .selected(selected)
+                                                .frame(false)
+                                                .truncate()
+                                                .min_size(egui::vec2(title_w, 0.0))
+                                                .sense(egui::Sense::click_and_drag()),
+                                        )
+                                    },
+                                )
+                                .inner;
+                            // 切れた題名も分かるよう、ホバーには全文 (無題は題名) を出す
                             let r = match &d.path {
                                 Some(p) => r.on_hover_text(p.display().to_string()),
-                                None => r,
+                                None => r.on_hover_text(d.title()),
                             };
                             // 右クリックメニュー: ウィンドウの間でタブを動かす
                             r.context_menu(|ui| {
@@ -5631,16 +5778,27 @@ impl Ctl<'_> {
                             }
                             if r.middle_clicked() {
                                 acts.push(Action::Close(i));
+                                mouse_closed = Some(d.id);
                             }
-                            if ui.small_button("×").on_hover_text("閉じる").clicked() {
+                            if show_close
+                                && ui.small_button("×").on_hover_text("閉じる").clicked()
+                            {
                                 acts.push(Action::Close(i));
+                                mouse_closed = Some(d.id);
                             }
                         });
                     })).inner;
                     rects.push(shown.response.rect);
                     tab_rects.push((d.id, shown.response.rect));
-                    if selected && scroll_to_active {
-                        shown.response.scroll_to_me(None);
+                    if selected {
+                        // 選択が変わったとき、または列の幅が変わって選択中のタブが見える範囲の
+                        // 外に出たときだけスクロールする
+                        let vis = ui.clip_rect();
+                        let r = shown.response.rect;
+                        let outside = r.left() < vis.left() - 0.5 || r.right() > vis.right() + 0.5;
+                        if scroll_to_active || (strip_changed && outside) {
+                            shown.response.scroll_to_me(None);
+                        }
                     }
                 }
                 // ドラッグ中は、ポインタの位置から挿入位置 (タブの間) を決めて縦線を描く。
@@ -5685,6 +5843,11 @@ impl Ctl<'_> {
             });
         });
         self.w.tab_shown = Some(active_id);
+        // マウスで閉じたら、ポインタが列から出るまで今の幅を保つ (閉じた後の枚数で比べる)
+        // (未保存の確認の画面を経ることがあるので、実際に取り除かれてから始める)
+        if let Some(id) = mouse_closed {
+            self.w.tab_freeze_pending = Some((id, tab_w));
+        }
         // 他のウィンドウとのドラッグ用に、タブの列と各タブの範囲 (点) を控える
         let bar = egui::Rect::from_min_max(
             bar_top_left.min,
@@ -8987,6 +9150,149 @@ mod app_tests {
         app.active = 0;
         frame(&ctx, &mut app, &mut t, vec![], false);
         assert_eq!(app.tab_shown, Some(app[0].id));
+    }
+
+    /// タブの幅: 収まるなら最大、収まらなければ等分に縮め、最小で止まる
+    #[test]
+    fn tab_width_fits_shrinks_and_clamps() {
+        // 3 枚 (最大 240) と「+」などの 60 が 1000 に収まる
+        assert_eq!(tab_width(3, 1000.0, 60.0, 240.0, 80.0), 240.0);
+        // 10 枚は収まらない: (1000 - 60) / 10 = 94 に全タブそろって縮む
+        assert_eq!(tab_width(10, 1000.0, 60.0, 240.0, 80.0), 94.0);
+        // とても多いと最小で止まる (はみ出しは横スクロール)
+        assert_eq!(tab_width(50, 1000.0, 60.0, 240.0, 80.0), 80.0);
+        // 幅が足りない・0 枚でも壊れない
+        assert_eq!(tab_width(2, 10.0, 60.0, 240.0, 80.0), 80.0);
+        assert_eq!(tab_width(0, 1000.0, 60.0, 240.0, 80.0), 240.0);
+    }
+
+    /// マウスで閉じた後の据え置き: 列の上にいる間は保ち、出たら外し、枚数が変われば外す
+    #[test]
+    fn tab_freeze_kept_while_hovering_then_released() {
+        let f = TabFreeze { width: 100.0, n_tabs: 5 };
+        // 閉じた直後 (枚数が一致・ポインタは列の上): 広がる通常の幅 (120) でも 100 を保つ
+        assert_eq!(tab_freeze_step(Some(f), 5, true, 120.0), (100.0, Some(f)));
+        // ポインタが列から出たら、通常の幅に戻して据え置きを外す
+        assert_eq!(tab_freeze_step(Some(f), 5, false, 120.0), (120.0, None));
+        // 新しいタブ (枚数が増えた)・ショートカットで閉じた (減った) ときも外す
+        assert_eq!(tab_freeze_step(Some(f), 6, true, 90.0), (90.0, None));
+        assert_eq!(tab_freeze_step(Some(f), 4, true, 120.0), (120.0, None));
+        // 据え置いた幅が通常の幅より広い (ウィンドウを狭めた) ときは、はみ出さないよう外す
+        assert_eq!(tab_freeze_step(Some(f), 5, true, 80.0), (80.0, None));
+        // 据え置きが無ければ通常の幅
+        assert_eq!(tab_freeze_step(None, 5, true, 120.0), (120.0, None));
+    }
+
+    /// マウスで閉じようとした文書の据え置き: 実際に取り除かれてから始め、取り消されたら捨てる
+    #[test]
+    fn pending_close_starts_freeze_only_when_doc_removed() {
+        let p = Some((7u64, 100.0f32));
+        // 確認中 (文書はまだある・確認の画面が出ている): 予約を保つ
+        assert_eq!(pending_close_step(p, true, true, 5), (None, p));
+        // 取り除かれた: 残りの枚数で据え置きを始める
+        assert_eq!(
+            pending_close_step(p, false, false, 4),
+            (Some(TabFreeze { width: 100.0, n_tabs: 4 }), None)
+        );
+        // 取り消された (文書が残り、確認の画面も無い): 予約を捨てる
+        assert_eq!(pending_close_step(p, true, false, 5), (None, None));
+        assert_eq!(pending_close_step(None, true, false, 5), (None, None));
+    }
+
+    /// 未保存のタブをマウスで閉じる確認を経ても据え置きが始まり、取り消すと始まらない
+    #[test]
+    fn mouse_close_of_unsaved_tab_freezes_after_confirm() {
+        let ctx = egui::Context::default();
+        let mut app = TestApp::blank(ctx.clone());
+        for _ in 0..3 {
+            app.new_doc();
+        }
+        app.active = 1;
+        edit(&mut app, 1, |s| *s = "x".into());
+        let id = app[1].id;
+        let mut t = 0.0;
+        frame(&ctx, &mut app, &mut t, vec![], false);
+        // クリックの代わりに、閉じる操作と据え置きの予約を直接入れる
+        app.run(&ctx, Action::Close(1));
+        app.tab_freeze_pending = Some((id, 150.0));
+        assert!(matches!(app.modal(), Some(Modal::ConfirmClose(i)) if *i == id));
+        frame(&ctx, &mut app, &mut t, vec![], false);
+        assert!(app.tab_freeze_pending.is_some(), "確認中は予約を保つ");
+        assert!(app.tab_freeze.is_none());
+        // 破棄して閉じる → 次のフレームで据え置きが始まる (残り 3 枚)
+        app.run(&ctx, Action::DiscardAndClose(id));
+        let over_bar = egui::Event::PointerMoved(app.bar_local.unwrap().center());
+        frame(&ctx, &mut app, &mut t, vec![over_bar], false);
+        assert!(app.tab_freeze_pending.is_none());
+        let f = app.tab_freeze.expect("据え置きが始まる");
+        assert_eq!(f.n_tabs, app.n_tabs());
+        // 取り消した場合は始まらない
+        let mut app = TestApp::blank(ctx.clone());
+        app.new_doc();
+        edit(&mut app, 0, |s| *s = "x".into());
+        let id = app[0].id;
+        frame(&ctx, &mut app, &mut t, vec![], false);
+        app.run(&ctx, Action::Close(0));
+        app.tab_freeze_pending = Some((id, 150.0));
+        app.run(&ctx, Action::DismissModal);
+        frame(&ctx, &mut app, &mut t, vec![], false);
+        assert!(app.tab_freeze_pending.is_none());
+        assert!(app.tab_freeze.is_none());
+    }
+
+    /// ウィンドウを狭めて選択中のタブが見える範囲の外に出たら、見える所までスクロールする
+    #[test]
+    fn tab_bar_rescrolls_selected_tab_when_strip_narrows() {
+        let ctx = egui::Context::default();
+        let mut app = TestApp::blank(ctx.clone());
+        for _ in 0..19 {
+            app.new_doc();
+        }
+        let n = app.n_tabs();
+        app.active = n - 1;
+        let mut t = 0.0;
+        let run = |app: &mut TestApp, w: f32, t: &mut f64| {
+            *t += 0.05;
+            let raw = egui::RawInput {
+                time: Some(*t),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(w, 600.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| app.update_ui(ctx, 0));
+        };
+        for _ in 0..3 {
+            run(&mut app, 1600.0, &mut t);
+        }
+        // 20 枚が 1600 に収まる (最小幅 80 で足りる) 幅から、収まらない 500 へ狭める
+        for _ in 0..4 {
+            run(&mut app, 500.0, &mut t);
+        }
+        let last = app.tab_rects_local.last().unwrap().1;
+        assert!(
+            last.right() <= 500.0 + 1.0,
+            "選択中 (右端) のタブが見える範囲に入る: {last:?}"
+        );
+    }
+
+    /// 多数のタブでも、描画してタブの幅がそろい、上限・下限の中に収まる
+    #[test]
+    fn tab_bar_tabs_share_one_width() {
+        let ctx = egui::Context::default();
+        let mut app = TestApp::blank(ctx.clone());
+        for _ in 0..9 {
+            app.new_doc();
+        }
+        let mut t = 0.0;
+        frame(&ctx, &mut app, &mut t, vec![], false);
+        frame(&ctx, &mut app, &mut t, vec![], false);
+        let rects = &app.tab_rects_local;
+        assert_eq!(rects.len(), 10);
+        let w0 = rects[0].1.width();
+        assert!(rects.iter().all(|(_, r)| (r.width() - w0).abs() < 0.5), "{rects:?}");
+        assert!(w0 <= TAB_MAX_WIDTH + 0.5 && w0 >= TAB_MIN_WIDTH - 0.5);
     }
 
     fn tab_ids(app: &TestApp) -> Vec<u64> {
@@ -12623,7 +12929,14 @@ x");
             modifiers: Modifiers::NONE,
         };
         prod_frame(&ctx, &shared, w1, vec![ptr(center), press(center, true)], Modifiers::NONE, true, &mut t);
-        let moved = center - egui::vec2(85.0, 0.0); // A の中心より左へ引いて離す
+        // 実際に描いた A の矩形から、A の中心より左の解放位置を決める (タブ幅が変わっても成り立つ)
+        let a_center = {
+            let g = shared.lock().unwrap();
+            let r = win(&g, w1).ui.tab_rects_local.iter().find(|(id, _)| *id == a).unwrap().1;
+            r.center()
+        };
+        let moved = egui::pos2(a_center.x - 20.0, center.y);
+        assert!(moved.x < a_center.x && moved.x < center.x, "解放位置は A の中心より左");
         prod_frame(&ctx, &shared, w1, vec![ptr(moved)], Modifiers::NONE, true, &mut t);
         prod_frame(&ctx, &shared, w1, vec![ptr(moved - egui::vec2(1.0, 0.0))], Modifiers::NONE, true, &mut t);
         assert!(
