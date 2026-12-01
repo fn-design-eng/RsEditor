@@ -212,6 +212,10 @@ pub trait Sys: Send {
     /// ウィンドウ (切り離し元など) を勝手にアクティブにして前面へ出してしまうので、それを避ける。
     /// ドラッグ中に空になった運搬用のウィンドウを、壊さずに預かる (`Core::park_carried`) のに使う
     fn hide_window(&self, hwnd: isize);
+    /// ウィンドウ (`hwnd`) が最小化されていれば元の大きさに戻す (`IsIconic` + `ShowWindow(SW_RESTORE)`)。
+    /// winit の `focus_window` は最小化中のウィンドウには何もしないので、ユーザーの操作で
+    /// ウィンドウを前面に出すときは、先にこれで戻してから `Focus` を送る (`Core::raise_window`)
+    fn restore_window(&self, hwnd: isize);
     /// OS のウィンドウ移動ループを始める (`ReleaseCapture` + `WM_NCLBUTTONDOWN(HTCAPTION)` の投函。
     /// winit の `drag_window` と同じ中身だが、フォーカスを待たず、egui の命令の往復も要らない)。
     /// 投函するだけなので、ループは外側のメッセージポンプから動く
@@ -506,6 +510,19 @@ impl Sys for WinSys {
         }
     }
 
+    fn restore_window(&self, hwnd: isize) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindow, SW_RESTORE};
+        if hwnd == 0 {
+            return;
+        }
+        // SAFETY: 最小化されているときだけ元に戻す。無効なハンドルなら IsIconic が 0 を返して何もしない
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+        }
+    }
+
     fn start_move_loop(&self, hwnd: isize) {
         use windows_sys::Win32::Foundation::POINT;
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
@@ -554,6 +571,7 @@ impl Sys for WinSys {
     }
     fn show_window(&self, _: isize) {}
     fn hide_window(&self, _: isize) {}
+    fn restore_window(&self, _: isize) {}
     fn start_move_loop(&self, _: isize) {}
     fn is_visible(&self, _: isize) -> bool {
         true
@@ -590,6 +608,8 @@ pub mod fake {
         pub shows: Vec<isize>,
         /// `hide_window` の呼び出しの記録
         pub hides: Vec<isize>,
+        /// `restore_window` の呼び出しの記録
+        pub restores: Vec<isize>,
         /// `start_move_loop` の呼び出しの記録
         pub starts: Vec<isize>,
         /// `set_window_pos` / `show_window` / `start_move_loop` を呼んだ順 (順序の確認用)
@@ -614,6 +634,8 @@ pub mod fake {
         Hide(isize),
         Start(isize),
         Title(isize),
+        /// `restore_window`
+        Restore(isize),
     }
 
     #[derive(Clone, Default)]
@@ -666,6 +688,11 @@ pub mod fake {
             s.hides.push(hwnd);
             s.visible.retain(|h| *h != hwnd);
             s.ops.push(Op::Hide(hwnd));
+        }
+        fn restore_window(&self, hwnd: isize) {
+            let mut s = self.0.lock().unwrap();
+            s.restores.push(hwnd);
+            s.ops.push(Op::Restore(hwnd));
         }
         fn start_move_loop(&self, hwnd: isize) {
             let mut s = self.0.lock().unwrap();

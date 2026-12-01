@@ -116,7 +116,31 @@ impl Settings {
         Some(Settings::parse(&String::from_utf8_lossy(&bytes)))
     }
 
-    /// 一時ファイルへ書いてから置き換える。成功したかを返す (呼び出し側は無視してよい)
+    /// `base` (前回の読み込み/保存時点の値) から `self` で変わった項目だけを `target` に反映する
+    pub fn apply_changes_onto(&self, base: &Settings, target: &mut Settings) {
+        if self.wrap != base.wrap {
+            target.wrap = self.wrap;
+        }
+        if self.show_line_numbers != base.show_line_numbers {
+            target.show_line_numbers = self.show_line_numbers;
+        }
+        if self.auto_indent != base.auto_indent {
+            target.auto_indent = self.auto_indent;
+        }
+        if self.indent_fullwidth != base.indent_fullwidth {
+            target.indent_fullwidth = self.indent_fullwidth;
+        }
+        if self.font_size != base.font_size {
+            target.font_size = self.font_size;
+        }
+        if self.dark != base.dark {
+            target.dark = self.dark;
+        }
+    }
+
+    /// 一時ファイルへ書いてから置き換える。成功したかを返す。
+    /// 他のプロセスの変更は考えず全項目をそのまま書く (複数プロセスでは `save_merged` を使う)
+    #[cfg(test)]
     pub fn save_to(&self, path: &Path) -> bool {
         let Some(dir) = path.parent() else {
             return false;
@@ -124,18 +148,128 @@ impl Settings {
         if std::fs::create_dir_all(dir).is_err() {
             return false;
         }
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        if std::fs::write(&tmp, self.to_text()).is_err() {
+        write_atomic(path, &self.to_text())
+    }
+
+    /// 複数の RsEditor プロセスが同時に保存しても壊れないように保存する。
+    /// ロックファイルで他プロセスの保存と直列にし、ロック中に現在のファイルを読み直して、
+    /// `base` から変わった項目だけを重ねて書く (他プロセスが変えた項目を巻き戻さない)。
+    /// 成功したかを返す。ロックが取れない・書けないときは `false` (呼び出し側が後で再試行する)
+    pub fn save_merged(&self, base: &Settings, path: &Path) -> bool {
+        let Some(dir) = path.parent() else {
+            return false;
+        };
+        if std::fs::create_dir_all(dir).is_err() {
             return false;
         }
-        if std::fs::rename(&tmp, path).is_err() {
+        let Some(_lock) = SaveLock::acquire(path) else {
+            return false;
+        };
+        // 読めなかった (ファイルが無い以外の失敗) ときは、古い `base` から全項目を書いて他の
+        // プロセスの変更を巻き戻さないよう、保存をやめる (呼び出し側が後で再試行する)
+        let mut merged = match std::fs::read(path) {
+            Ok(bytes) => Settings::parse(&String::from_utf8_lossy(&bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => base.clone(),
+            Err(_) => return false,
+        };
+        self.apply_changes_onto(base, &mut merged);
+        write_atomic(path, &merged.to_text())
+    }
+}
+
+/// 保存の直列化に使うロックファイル (`settings.ini.lock`)。Windows では、共有なし
+/// (`share_mode(0)`) で開いたハンドルを保存の間ずっと持つことがロックで、閉じる (プロセスが
+/// 落ちても OS が閉じる) と `FILE_FLAG_DELETE_ON_CLOSE` で消える。他のプロセスのロックは消さない。
+/// 開けない間は、期限 (`WAIT`) まで短い待ちを挟んで再試行する。どの経路でも必ず期限に達する
+pub(crate) struct SaveLock {
+    _file: std::fs::File,
+    #[cfg(not(windows))]
+    path: PathBuf,
+}
+
+impl SaveLock {
+    /// UI のスレッドから呼ばれるので短くする。取れなければ呼び出し側が後で再試行する
+    const WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+
+    pub(crate) fn acquire(target: &Path) -> Option<SaveLock> {
+        let mut lp = target.as_os_str().to_owned();
+        lp.push(".lock");
+        let path = PathBuf::from(lp);
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(l) = Self::try_open(&path) {
+                return Some(l);
+            }
+            if start.elapsed() >= Self::WAIT {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(windows)]
+    fn try_open(path: &Path) -> Option<SaveLock> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(path)
+            .ok()
+            .map(|f| SaveLock { _file: f })
+    }
+
+    #[cfg(not(windows))]
+    fn try_open(path: &Path) -> Option<SaveLock> {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .ok()
+            .map(|f| SaveLock {
+                _file: f,
+                path: path.to_path_buf(),
+            })
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for SaveLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// 保存ごとに固有の一時ファイル (プロセス ID と連番つき、`create_new`) へ書いて置き換える。
+/// 失敗したときは一時ファイルを消す
+fn write_atomic(path: &Path, text: &str) -> bool {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    for _ in 0..16 {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = name.to_owned();
+        tmp_name.push(format!(".{}.{}.tmp", std::process::id(), n));
+        let tmp = path.with_file_name(tmp_name);
+        let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return false,
+        };
+        let ok = f.write_all(text.as_bytes()).is_ok() && f.flush().is_ok();
+        drop(f);
+        if !ok || std::fs::rename(&tmp, path).is_err() {
             let _ = std::fs::remove_file(&tmp);
             return false;
         }
-        true
+        return true;
     }
+    false
 }
 
 #[cfg(test)]
@@ -166,7 +300,112 @@ mod tests {
         let s2 = Settings { wrap: true, ..s };
         assert!(s2.save_to(&p));
         assert_eq!(Settings::load_from(&p), Some(s2));
-        assert!(!p.with_extension("ini.tmp").exists());
+        // 一時ファイルが残らない (settings.ini だけ)
+        assert_eq!(std::fs::read_dir(p.parent().unwrap()).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn merged_save_keeps_other_process_changes() {
+        let d = temp_dir("merge");
+        let p = d.join("settings.ini");
+        let base = Settings::default();
+        // 別プロセスが dark と font_size を変えて保存済み
+        let other = Settings { dark: false, font_size: 20.0, ..base.clone() };
+        assert!(other.save_to(&p));
+        // このプロセスは wrap だけ変えた (dark は古い値のまま)
+        let mine = Settings { wrap: false, ..base.clone() };
+        assert!(mine.save_merged(&base, &p));
+        let got = Settings::load_from(&p).unwrap();
+        assert!(!got.wrap);
+        assert!(!got.dark);
+        assert_eq!(got.font_size, 20.0);
+        // ロックと一時ファイルは残らない
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn merged_save_fails_while_locked_and_recovers() {
+        let d = temp_dir("lock");
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("settings.ini");
+        let base = Settings::default();
+        let mine = Settings { wrap: false, ..base.clone() };
+        // 他のプロセスが保存中 (ロックを持っている) のつもり
+        let held = SaveLock::acquire(&p).unwrap();
+        let t0 = std::time::Instant::now();
+        assert!(!mine.save_merged(&base, &p));
+        assert!(t0.elapsed() < std::time::Duration::from_secs(3));
+        assert!(!p.exists());
+        drop(held);
+        assert!(mine.save_merged(&base, &p));
+        assert!(!Settings::load_from(&p).unwrap().wrap);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 開けない (読み取り専用の) ロックファイルが残っていても、期限内に失敗を返して固まらない
+    #[cfg(windows)]
+    #[test]
+    fn unopenable_lock_file_fails_within_deadline() {
+        let d = temp_dir("rolock");
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("settings.ini");
+        let lock = d.join("settings.ini.lock");
+        std::fs::write(&lock, "").unwrap();
+        let mut perm = std::fs::metadata(&lock).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&lock, perm.clone()).unwrap();
+        let base = Settings::default();
+        let mine = Settings { wrap: false, ..base.clone() };
+        let t0 = std::time::Instant::now();
+        assert!(!mine.save_merged(&base, &p));
+        assert!(t0.elapsed() < std::time::Duration::from_secs(3), "期限内に戻る");
+        perm.set_readonly(false);
+        std::fs::set_permissions(&lock, perm).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 現在のファイルを読めない (ファイル以外の失敗) ときは、古い値で書かずに失敗する
+    #[test]
+    fn unreadable_settings_aborts_instead_of_overwriting() {
+        let d = temp_dir("unread");
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("settings.ini");
+        // 読めない = 同じ名前のフォルダがある (NotFound ではない失敗)
+        std::fs::create_dir_all(&p).unwrap();
+        let base = Settings::default();
+        let mine = Settings { wrap: false, ..base.clone() };
+        assert!(!mine.save_merged(&base, &p));
+        assert!(p.is_dir());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn concurrent_merged_saves_do_not_lose_keys() {
+        let d = temp_dir("conc");
+        let p = d.join("settings.ini");
+        let base = Settings::default();
+        assert!(base.save_to(&p));
+        let mut hs = Vec::new();
+        for i in 0..6 {
+            let (p, base) = (p.clone(), base.clone());
+            hs.push(std::thread::spawn(move || {
+                let mut mine = base.clone();
+                match i % 3 {
+                    0 => mine.wrap = false,
+                    1 => mine.dark = false,
+                    _ => mine.font_size = 30.0,
+                }
+                assert!(mine.save_merged(&base, &p));
+            }));
+        }
+        for h in hs {
+            h.join().unwrap();
+        }
+        let got = Settings::load_from(&p).unwrap();
+        assert!(!got.wrap && !got.dark && got.font_size == 30.0);
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
 
