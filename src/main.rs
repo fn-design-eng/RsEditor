@@ -15,7 +15,7 @@ use egui::{Key, KeyboardShortcut, Modifiers, ViewportCommand};
 use encoding::{Enc, Eol};
 use fileio::Fingerprint;
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
@@ -1733,6 +1733,8 @@ struct Shared {
     settings_path: Option<PathBuf>,
     /// 最後に保存した (または読み込んだ) 設定。これと違えば保存する
     saved_settings: settings::Settings,
+    /// 設定の保存に失敗したとき、次に再試行してよい時刻 (それまでは再試行しない)
+    settings_retry_at: Option<std::time::Instant>,
     /// エディタのウィンドウのアイコン (読み込めなければ無し)
     icon: Option<Arc<egui::IconData>>,
     /// ウィンドウを増減する・文書をウィンドウの間で動かす・全体を終了する要求。
@@ -1942,21 +1944,41 @@ impl Shared {
     }
 
     /// 設定が最後の保存から変わっていれば保存する (毎フレーム呼ぶ。変化が無ければ比較だけ)。
-    /// 失敗しても黙って無視し、次に変わったときにやり直す
+    /// 失敗しても画面には出さない。失敗したときは `saved_settings` を更新せず、2 秒後
+    /// (以降も失敗が続けば 2 秒ごと) に再試行する。保存は他のプロセスの変更と合流する
+    /// (`Settings::save_merged`)
     fn save_settings_if_changed(&mut self) {
         let Some(path) = self.settings_path.clone() else {
             return;
         };
         let cur = self.current_settings();
         if cur == self.saved_settings {
+            self.settings_retry_at = None;
             return;
         }
         // スライダーのドラッグ中は書かず、離したときにまとめて書く
         if self.ctx.input(|i| i.pointer.any_down()) {
             return;
         }
-        let _ = cur.save_to(&path);
-        self.saved_settings = cur;
+        self.try_save_settings(&path, cur);
+    }
+
+    /// 設定を保存し、成功したときだけ `saved_settings` を更新する。失敗なら再試行の時刻を決める
+    fn try_save_settings(&mut self, path: &Path, cur: settings::Settings) {
+        const RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+        if let Some(t) = self.settings_retry_at {
+            if std::time::Instant::now() < t {
+                self.ctx.request_repaint_after(t - std::time::Instant::now());
+                return;
+            }
+        }
+        if cur.save_merged(&self.saved_settings, path) {
+            self.saved_settings = cur;
+            self.settings_retry_at = None;
+        } else {
+            self.settings_retry_at = Some(std::time::Instant::now() + RETRY);
+            self.ctx.request_repaint_after(RETRY);
+        }
     }
 }
 
@@ -1996,6 +2018,7 @@ impl Core {
                 activate_requests: Vec::new(),
                 settings_path: None,
                 saved_settings: settings::Settings::default(),
+                settings_retry_at: None,
                 icon: None,
                 requests: Vec::new(),
                 live_windows: 0,
@@ -2685,7 +2708,7 @@ impl Core {
                     let end = self.window(to).map_or(0, |w| w.tabs.len());
                     if self.move_doc(doc, to, end) {
                         if let Some(w) = self.window(to) {
-                            ctx.send_viewport_cmd_to(w.ui.viewport, ViewportCommand::Focus);
+                            raise_window(&*self.sh.sys, ctx, w.ui.viewport, w.ui.hwnd);
                         }
                     }
                 }
@@ -3250,8 +3273,9 @@ impl Core {
                         w.ui.active = i;
                         w.ui.focus_editor = true;
                     }
-                    ctx.send_viewport_cmd_to(w.ui.viewport, ViewportCommand::Focus);
-                    ctx.request_repaint_of(w.ui.viewport);
+                    let (vp, hwnd) = (w.ui.viewport, w.ui.hwnd);
+                    raise_window(&*self.sh.sys, ctx, vp, hwnd);
+                    ctx.request_repaint_of(vp);
                 }
             }
             tabdrag::Phase::Carrying { win } => {
@@ -3379,11 +3403,11 @@ impl Core {
             if !w.ui.modals.iter().any(|m| matches!(m, Modal::ConfirmExit)) {
                 w.ui.modals.push_back(Modal::ConfirmExit);
             }
-            let vp = w.ui.viewport;
+            let (vp, hwnd) = (w.ui.viewport, w.ui.hwnd);
             if let Some(ex) = &mut self.sh.exit {
                 ex.asking = Some(next);
             }
-            ctx.send_viewport_cmd_to(vp, ViewportCommand::Focus);
+            raise_window(&*self.sh.sys, ctx, vp, hwnd);
             ctx.request_repaint_of(vp);
             return;
         }
@@ -3535,12 +3559,23 @@ impl Core {
                 if let Some(i) = w.tabs.iter().position(|&t| t == doc_id) {
                     w.ui.active = i;
                     w.ui.focus_editor = true;
-                    ctx.send_viewport_cmd_to(w.ui.viewport, ViewportCommand::Focus);
+                    raise_window(&*self.sh.sys, ctx, w.ui.viewport, w.ui.hwnd);
                     ctx.request_repaint_of(w.ui.viewport);
                 }
             }
         }
     }
+}
+
+/// ユーザーの操作でウィンドウを前面に出す。最小化されていれば先に戻す
+/// (winit の `focus_window` は最小化中のウィンドウには効かないので、確認の画面などが見えなくなる)。
+/// ハンドルが分かっていれば OS に直接頼み (同期)、分からなくても `Minimized(false)` を送る
+fn raise_window(sys: &dyn tabdrag::Sys, ctx: &egui::Context, viewport: egui::ViewportId, hwnd: isize) {
+    if hwnd != 0 {
+        sys.restore_window(hwnd);
+    }
+    ctx.send_viewport_cmd_to(viewport, ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd_to(viewport, ViewportCommand::Focus);
 }
 
 /// 1 つのウィンドウに対する操作。共有の状態 (`sh`・文書) と、そのウィンドウの状態 (`w`・タブ) を
@@ -5244,7 +5279,11 @@ impl Ctl<'_> {
                         } else {
                             egui::Stroke::NONE
                         });
-                    let shown = frame.show(ui, |ui| {
+                    // 各タブの部品の egui の id は、描く順ではなく文書の id で決める。
+                    // 描く順で決まると、タブを取り除いたとき (切り離し・移動) に後ろのタブが
+                    // 前のタブの id を引き継ぎ、前のタブの「ボタンを離した」がそのタブに当たって
+                    // 並べ替え・選択が起きてしまう
+                    let shown = ui.push_id(("tab", d.id), |ui| frame.show(ui, |ui| {
                         ui.horizontal(|ui| {
                             // ドラッグで並べ替えるため、クリックとドラッグの両方を受ける
                             // (`selectable_label` はクリックだけ)。egui は少し動かしてから
@@ -5299,7 +5338,7 @@ impl Ctl<'_> {
                                 acts.push(Action::Close(i));
                             }
                         });
-                    });
+                    })).inner;
                     rects.push(shown.response.rect);
                     tab_rects.push((d.id, shown.response.rect));
                     if selected && scroll_to_active {
@@ -7800,6 +7839,104 @@ mod app_tests {
         );
         assert_eq!(std::fs::read(&a).unwrap(), b"a");
         assert!(app[1].dirty);
+    }
+
+    /// 設定の保存に失敗したら `saved_settings` を更新せず、一定時間後に再試行する
+    #[test]
+    fn settings_save_failure_is_retried_later() {
+        let t = Tmp::new();
+        let path = t.0.join("settings.ini");
+        // 他のプロセスが保存中 (ロック中) のつもり
+        let held = settings::SaveLock::acquire(&path);
+        let mut app = app();
+        app.core.sh.settings_path = Some(path.clone());
+        app.core.sh.saved_settings = app.core.sh.current_settings();
+        let base = app.core.sh.saved_settings.clone();
+        app.core.sh.wrap = !base.wrap;
+        let cur = app.core.sh.current_settings();
+        app.core.sh.try_save_settings(&path, cur.clone());
+        assert_eq!(app.core.sh.saved_settings, base, "失敗したので保存済みにしない");
+        assert!(app.core.sh.settings_retry_at.is_some());
+        assert!(!path.exists());
+        // ロックが外れても、待ち時間の間は試さない
+        drop(held);
+        app.core.sh.try_save_settings(&path, cur.clone());
+        assert!(!path.exists());
+        // 時刻が来たら保存され、保存済みになる
+        app.core.sh.settings_retry_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        app.core.sh.try_save_settings(&path, cur.clone());
+        assert_eq!(app.core.sh.saved_settings, cur);
+        assert!(app.core.sh.settings_retry_at.is_none());
+        assert_eq!(settings::Settings::load_from(&path), Some(cur));
+    }
+
+    /// ユーザーの操作でウィンドウを前面に出すときは、最小化されていれば先に戻してから `Focus` する
+    #[test]
+    fn raising_a_window_restores_it_before_focus() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        let doc = win(&core, w1).tabs[0];
+        core.window_mut(w1).unwrap().ui.hwnd = 41;
+        core.window_mut(w2).unwrap().ui.hwnd = 42;
+        let run_in = |ctx: &egui::Context, wid: WindowId, f: &mut dyn FnMut(&egui::Context)| {
+            let vid = window_viewport_id(wid);
+            let mut raw = egui::RawInput {
+                viewport_id: vid,
+                time: Some(1.0),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0))),
+                ..Default::default()
+            };
+            raw.viewports.clear();
+            raw.viewports.insert(vid, egui::ViewportInfo::default());
+            ctx.run(raw, |c| f(c))
+        };
+        let check = |out: &egui::FullOutput, wid: WindowId| {
+            let cmds = cmds_of(out, wid);
+            let m = cmds.iter().position(|c| matches!(c, ViewportCommand::Minimized(false)));
+            let f = cmds.iter().position(|c| matches!(c, ViewportCommand::Focus));
+            assert!(m.is_some() && f.is_some() && m < f, "{cmds:?}");
+        };
+        // 他のウィンドウで開いているファイルを開き直そうとした
+        core.sh.activate_requests.push(doc);
+        let out = run_in(&ctx, w1, &mut |c| core.serve_activate_requests(c));
+        check(&out, w1);
+        assert_eq!(sys.0.lock().unwrap().restores, vec![41]);
+        // 「別のウィンドウへ移動」
+        core.sh.requests.push(Request::MoveToWindow { doc, to: w2 });
+        let out = run_in(&ctx, w2, &mut |c| core.pump(c));
+        check(&out, w2);
+        assert_eq!(sys.0.lock().unwrap().restores, vec![41, 42]);
+    }
+
+    /// 「すべて終了」の確認は、最小化されたウィンドウに出すときも、先にウィンドウを戻す
+    #[test]
+    fn exit_all_restores_minimized_window_that_asks() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let _w2 = core.add_window();
+        core.window_mut(w1).unwrap().ui.hwnd = 41;
+        core.with_window(w1, |c| {
+            c.docs[0].text.push('x');
+            c.docs[0].edited();
+            c.docs[0].update_dirty();
+        });
+        core.sh.requests.push(Request::ExitAll);
+        let vid = window_viewport_id(w1);
+        let mut raw = egui::RawInput {
+            viewport_id: vid,
+            time: Some(1.0),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0))),
+            ..Default::default()
+        };
+        raw.viewports.clear();
+        raw.viewports.insert(vid, egui::ViewportInfo::default());
+        let out = ctx.run(raw, |c| core.pump(c));
+        assert!(matches!(win(&core, w1).ui.modals.front(), Some(Modal::ConfirmExit)));
+        assert_eq!(sys.0.lock().unwrap().restores, vec![41]);
+        let cmds = cmds_of(&out, w1);
+        assert!(cmds.iter().any(|c| matches!(c, ViewportCommand::Minimized(false))), "{cmds:?}");
+        assert!(cmds.iter().any(|c| matches!(c, ViewportCommand::Focus)), "{cmds:?}");
     }
 
     /// 書き込みに失敗したら、エラーを表示して変更ありのまま (元のファイルも無事)
@@ -11724,6 +11861,59 @@ x");
         let c = shared.lock().unwrap();
         assert_eq!(c.docs[&d].text, "a");
         assert_eq!(c.docs[&b].text, "z");
+    }
+
+    /// タブを切り離した後、元のウィンドウに差し込む「ボタンを離した」通知が、残ったタブ
+    /// (取り除いたタブの後ろにいたタブ) に当たって、並べ替え・選択を起こさない
+    /// (タブの部品の egui の id を、描く順ではなく文書の id で決める)
+    #[test]
+    fn tear_off_release_does_not_reorder_or_select_neighbours() {
+        let (mut core, _, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        let b = add_tab(&mut core, w1);
+        let c = add_tab(&mut core, w1);
+        core.window_mut(w1).unwrap().ui.active = 0;
+        let shared = Mutex::new(core);
+        let mut t = 0.0;
+        for _ in 0..3 {
+            prod_frame(&ctx, &shared, w1, vec![], Modifiers::NONE, true, &mut t);
+        }
+        let center = {
+            let g = shared.lock().unwrap();
+            let r = win(&g, w1).ui.tab_rects_local.iter().find(|(id, _)| *id == b).unwrap().1;
+            r.center()
+        };
+        let ptr = |p: egui::Pos2| egui::Event::PointerMoved(p);
+        let press = |p: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        prod_frame(&ctx, &shared, w1, vec![ptr(center), press(center, true)], Modifiers::NONE, true, &mut t);
+        let moved = center - egui::vec2(85.0, 0.0); // A の中心より左へ引いて離す
+        prod_frame(&ctx, &shared, w1, vec![ptr(moved)], Modifiers::NONE, true, &mut t);
+        prod_frame(&ctx, &shared, w1, vec![ptr(moved - egui::vec2(1.0, 0.0))], Modifiers::NONE, true, &mut t);
+        assert!(
+            ctx.input_for(window_viewport_id(w1), |i| i.pointer.is_decidedly_dragging()),
+            "B がドラッグされている"
+        );
+        {
+            let mut g = shared.lock().unwrap();
+            // 切り離し: B は別のウィンドウへ行き、元のウィンドウには離した通知が差し込まれる
+            assert!(g.move_doc(b, w2, 0));
+            g.window_mut(w1).unwrap().ui.synth_release = true;
+            g.window_mut(w1).unwrap().ui.pointer_pos = Some(moved);
+            assert_eq!(tabs_of(&g, w1), vec![a, c]);
+        }
+        for _ in 0..3 {
+            prod_frame(&ctx, &shared, w1, vec![], Modifiers::NONE, true, &mut t);
+        }
+        let g = shared.lock().unwrap();
+        assert_eq!(tabs_of(&g, w1), vec![a, c], "残ったタブの順序は変わらない");
+        assert_eq!(win(&g, w1).ui.active, 0, "残ったタブが選択されない");
     }
 
     /// 処理中 (`in_flight`) のウィンドウが絡む移動・切り離しは断る
