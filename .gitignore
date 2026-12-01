@@ -3,3 +3,7 @@
 *.pdb
 ~$*.pptx
 /dist
+
+# Claude 用 (公開リポジトリに含めない)
+/CLAUDE.md
+/.claude/
