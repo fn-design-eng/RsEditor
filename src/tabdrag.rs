@@ -212,6 +212,10 @@ pub trait Sys: Send {
     /// ウィンドウ (切り離し元など) を勝手にアクティブにして前面へ出してしまうので、それを避ける。
     /// ドラッグ中に空になった運搬用のウィンドウを、壊さずに預かる (`Core::park_carried`) のに使う
     fn hide_window(&self, hwnd: isize);
+    /// 閉じるウィンドウ (`hwnd`) を、すぐ画面から消す (`ShowWindow(SW_HIDE)`)。`hide_window` と違い、
+    /// アクティブなウィンドウなら Windows が次のウィンドウを自然にアクティブにする (閉じるときは
+    /// それが望ましい)。eframe がウィンドウを壊すまでの間に、背景色だけの黒い画面が見えないようにする
+    fn hide_closing_window(&self, hwnd: isize);
     /// ウィンドウ (`hwnd`) が最小化されていれば元の大きさに戻す (`IsIconic` + `ShowWindow(SW_RESTORE)`)。
     /// winit の `focus_window` は最小化中のウィンドウには何もしないので、ユーザーの操作で
     /// ウィンドウを前面に出すときは、先にこれで戻してから `Focus` を送る (`Core::raise_window`)
@@ -510,6 +514,17 @@ impl Sys for WinSys {
         }
     }
 
+    fn hide_closing_window(&self, hwnd: isize) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+        if hwnd == 0 {
+            return;
+        }
+        // SAFETY: 隠すだけ。無効なハンドルなら失敗するだけ
+        unsafe {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+
     fn restore_window(&self, hwnd: isize) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindow, SW_RESTORE};
         if hwnd == 0 {
@@ -571,6 +586,7 @@ impl Sys for WinSys {
     }
     fn show_window(&self, _: isize) {}
     fn hide_window(&self, _: isize) {}
+    fn hide_closing_window(&self, _: isize) {}
     fn restore_window(&self, _: isize) {}
     fn start_move_loop(&self, _: isize) {}
     fn is_visible(&self, _: isize) -> bool {
@@ -608,6 +624,8 @@ pub mod fake {
         pub shows: Vec<isize>,
         /// `hide_window` の呼び出しの記録
         pub hides: Vec<isize>,
+        /// `hide_closing_window` の呼び出しの記録 (`ops` には入れない)
+        pub closing_hides: Vec<isize>,
         /// `restore_window` の呼び出しの記録
         pub restores: Vec<isize>,
         /// `start_move_loop` の呼び出しの記録
@@ -688,6 +706,10 @@ pub mod fake {
             s.hides.push(hwnd);
             s.visible.retain(|h| *h != hwnd);
             s.ops.push(Op::Hide(hwnd));
+        }
+        fn hide_closing_window(&self, hwnd: isize) {
+            let mut s = self.0.lock().unwrap();
+            s.closing_hides.push(hwnd);
         }
         fn restore_window(&self, hwnd: isize) {
             let mut s = self.0.lock().unwrap();

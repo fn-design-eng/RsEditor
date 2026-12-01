@@ -1,5 +1,6 @@
 //! ファイルの読み書き。UI に依存しない部分 (安全な保存・外部変更の検出・読み込み)
 
+use crate::dataclasys;
 use crate::encoding::{self, Enc, Eol};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -130,6 +131,17 @@ pub fn fingerprint_digested(path: &Path) -> Option<Fingerprint> {
     let mut fp = Fingerprint::from_file(&f)?;
     fp.digest = digest_of_reader(&mut f).ok();
     Some(fp)
+}
+
+/// ファイルの内容を 1 回で読み、その内容に基づく指紋 (内容の要約つき) と一緒に返す。
+/// 読んだ内容を調べてから、同じ内容の指紋を使いたいとき (別の版を混ぜない) に使う
+pub fn read_with_digest(path: &Path) -> Option<(Vec<u8>, Fingerprint)> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut fp = Fingerprint::from_file(&f)?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes).ok()?;
+    fp.digest = Some(content_digest(&bytes));
+    Some((bytes, fp))
 }
 
 /// 控えておいた指紋と今のファイルが違うか (削除された・作り直された場合も含む)
@@ -905,11 +917,34 @@ pub struct Loaded {
     pub lossy: bool,
     /// 読み込んだ時点のファイルの指紋
     pub fingerprint: Option<Fingerprint>,
+    /// 本文のもとになったバイト列 (DataClasys で復号したものは、復号後) の要約。
+    /// 保存のときに、ディスクの変更が「暗号化し直されただけ」かの判定に使う
+    pub plain_digest: u64,
+    /// DataClasys で復号して読み込んだか
+    pub decrypted: bool,
+    /// 利用者に知らせること (DataClasys で復号した一時ファイルを削除できなかった、など)。
+    /// 文書は開いたうえで、知らせる
+    pub notice: Option<String>,
+}
+
+/// ファイルを読み込んでデコードする (`load_with`。テストでは、実機の DataClasys を使う `load`)
+#[cfg(test)]
+pub fn load(path: &Path, forced: Option<Enc>) -> Result<Loaded, LoadError> {
+    load_with(path, forced, false, &dataclasys::Env::system(dataclasys::LOAD_TIMEOUT))
 }
 
 /// ファイルを読み込んでデコードする (バックグラウンドのスレッドから呼ぶ)。
-/// `forced` を指定すると、その文字コードで読む。失敗は表示用のメッセージで返す
-pub fn load(path: &Path, forced: Option<Enc>) -> Result<Loaded, LoadError> {
+/// `forced` を指定すると、その文字コードで読む。失敗は表示用のメッセージで返す。
+/// `env` は DataClasys の復号の環境。クライアントがあり、内容が文字に見えないときは、
+/// 複写を復号した内容を読み込む (元のファイルは書き換えない)。
+/// `known_encrypted` は、復号して開いた文書の開き直し。文字コードを UTF-16 と指定していても、
+/// 先に復号してから、指定の文字コードを適用する
+pub fn load_with(
+    path: &Path,
+    forced: Option<Enc>,
+    known_encrypted: bool,
+    env: &dataclasys::Env,
+) -> Result<Loaded, LoadError> {
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     // 読み込み前の指紋 (読み込み中に変更されたら、次の保存で検出できる)
     let meta = file.metadata().map_err(|e| e.to_string())?;
@@ -920,8 +955,48 @@ pub fn load(path: &Path, forced: Option<Enc>) -> Result<Loaded, LoadError> {
         .map_err(|_| "メモリが足りないため、ファイルを読み込めません".to_string())?;
     file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     // 読んだ内容の要約 (退避した控えを消してよいかの最後の確認に使う)
+    let disk_digest = content_digest(&bytes);
     if let Some(fp) = fp.as_mut() {
-        fp.digest = Some(content_digest(&bytes));
+        fp.digest = Some(disk_digest);
+    }
+    // DataClasys で暗号化されたファイルは、復号した内容を開く (元のファイルは書き換えない)。
+    // 復号するのは、いま読んだ内容 (指紋・要約と同じ版)。文字コードを UTF-16 と指定して開くときは、
+    // 文字のファイルとして扱う (BOM なしの UTF-16 は NUL を含み、暗号文に見えてしまう)。
+    // ただし、復号して開いた文書の開き直し (`known_encrypted`) では、先に復号する
+    let mut plain_digest = disk_digest;
+    let mut decrypted = false;
+    let mut notice = None;
+    let forced_utf16 = matches!(
+        forced,
+        Some(Enc::Utf16Le | Enc::Utf16Be | Enc::Utf16LeNoBom | Enc::Utf16BeNoBom)
+    );
+    // 復号して開いた履歴があるのに、いまの内容が文字に見えず復号もできないときは、
+    // 暗号文を本文として取り込まずに中止する
+    if known_encrypted && !env.available() && !dataclasys::looks_like_text(&bytes) {
+        return Err(LoadError::Message(
+            "DataClasys のクライアントが見つからないため、暗号化されたファイルを開き直せません（暗号文を本文として読み込まないよう中止しました）"
+                .to_string(),
+        ));
+    }
+    if env.available() && (known_encrypted || !forced_utf16) && !dataclasys::looks_like_text(&bytes) {
+        let name = path.file_name().unwrap_or_else(|| std::ffi::OsStr::new("file"));
+        let (result, removal_notice) = dataclasys::decrypt_bytes_notice(&bytes, name, env);
+        let plain = result.map_err(|detail| {
+            // 復号に失敗しても、平文の作業コピーを消せなかったことは知らせる
+            let extra = removal_notice
+                .as_deref()
+                .map(|n| format!("
+{n}"))
+                .unwrap_or_default();
+            LoadError::Message(format!(
+                "DataClasys の復号に失敗しました（暗号化されていないバイナリファイルの可能性もあります）:
+{detail}{extra}"
+            ))
+        })?;
+        bytes = plain;
+        notice = removal_notice;
+        plain_digest = content_digest(&bytes);
+        decrypted = true;
     }
     if forced.is_none() {
         if let Some(name) = encoding::unsupported_bom(&bytes) {
@@ -943,6 +1018,9 @@ pub fn load(path: &Path, forced: Option<Enc>) -> Result<Loaded, LoadError> {
         mixed_eol,
         lossy,
         fingerprint: fp,
+        plain_digest,
+        decrypted,
+        notice,
     })
 }
 
@@ -1241,6 +1319,120 @@ mod tests {
         assert_eq!(after.len, fp.len);
         assert_eq!(after.modified, fp.modified);
         assert!(changed_since(&fp, &a), "ファイルの識別子の違いで検出する");
+    }
+
+    /// 数えるだけの代役で復号する環境 (呼ばれた回数も返す)
+    fn counting_env(root: &Path) -> (dataclasys::Env, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c2 = calls.clone();
+        let runner: std::sync::Arc<dataclasys::Runner> = std::sync::Arc::new(move |_c, f, _t| {
+            c2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let b = std::fs::read(f).map_err(|e| e.to_string())?;
+            let p = dataclasys::test_support::decrypt(&b).ok_or("暗号文ではない")?;
+            std::fs::write(f, p).map_err(|e| e.to_string())
+        });
+        let env = dataclasys::Env {
+            client: Some(PathBuf::from("fake.exe")),
+            runner,
+            timeout: std::time::Duration::from_secs(10),
+            poll: std::time::Duration::from_millis(20),
+            root: root.join("work"),
+        };
+        (env, calls)
+    }
+
+    fn utf16le(s: &str) -> Vec<u8> {
+        s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
+    }
+
+    /// 復号して開いた文書を UTF-16 を指定して開き直すとき: 先に復号してから、指定の文字コードを適用する
+    #[test]
+    fn forced_utf16_reopen_of_decrypted_document_decrypts_first() {
+        let d = TempDir::new();
+        let text = "UTF-16 body text for the test\r\nsecond line of the file.\r\n";
+        let p = d.file("enc.txt");
+        std::fs::write(&p, dataclasys::test_support::encrypt(&utf16le(text))).unwrap();
+        let (env, calls) = counting_env(&d.0);
+        let l = load_with(&p, Some(Enc::Utf16LeNoBom), true, &env).unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "復号のクライアントが呼ばれる");
+        assert!(l.decrypted);
+        assert_eq!(l.text, text.replace("\r\n", "\n"));
+        assert_eq!(l.enc, Enc::Utf16LeNoBom);
+        // 復号済みと知らない (ふつうの) 指定では、従来どおり復号しない
+        let (env2, calls2) = counting_env(&d.0);
+        let l2 = load_with(&p, Some(Enc::Utf16LeNoBom), false, &env2).unwrap();
+        assert_eq!(calls2.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!l2.decrypted);
+    }
+
+    /// 復号済みの履歴があるのに、いまの内容が暗号文でクライアントも無いときは、
+    /// 暗号文を本文として取り込まずに中止する
+    #[test]
+    fn known_encrypted_reload_without_client_aborts() {
+        let d = TempDir::new();
+        let p = d.file("enc.txt");
+        std::fs::write(&p, dataclasys::test_support::encrypt(&utf16le("secret body text for test\r\n"))).unwrap();
+        let (mut env, calls) = counting_env(&d.0);
+        env.client = None;
+        let e = load_with(&p, Some(Enc::Utf16LeNoBom), true, &env).err().expect("中止する");
+        assert!(matches!(&e, LoadError::Message(m) if m.contains("見つからない")));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // 復号済みの履歴がなければ、従来どおり読む (文字のファイルとして扱う)
+        assert!(load_with(&p, Some(Enc::Utf16LeNoBom), false, &env).is_ok());
+        // 復号済みの履歴があっても、平文なら読める
+        let q = d.file("plain.txt");
+        std::fs::write(&q, "plain\n").unwrap();
+        assert!(load_with(&q, None, true, &env).is_ok());
+    }
+
+    /// 復号に失敗し、さらに作業コピーも消せないとき: エラーに削除失敗の知らせ (作業パス) を含める
+    #[cfg(windows)]
+    #[test]
+    fn decrypt_failure_with_removal_failure_reports_both() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = TempDir::new();
+        let p = d.file("enc.txt");
+        std::fs::write(&p, dataclasys::test_support::encrypt(b"x")).unwrap();
+        let held: std::sync::Arc<std::sync::Mutex<Option<std::fs::File>>> = Default::default();
+        let h2 = held.clone();
+        let runner: std::sync::Arc<dataclasys::Runner> = std::sync::Arc::new(move |_c, f, _t| {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .share_mode(0)
+                .open(f.parent().unwrap().join("held.lock"))
+                .map_err(|e| e.to_string())?;
+            *h2.lock().unwrap() = Some(file);
+            Err("終了コード 9".into())
+        });
+        let env = dataclasys::Env {
+            client: Some(PathBuf::from("fake.exe")),
+            runner,
+            timeout: std::time::Duration::from_secs(5),
+            poll: std::time::Duration::from_millis(20),
+            root: d.0.join("work"),
+        };
+        let e = load_with(&p, None, false, &env).err().expect("失敗する");
+        let LoadError::Message(m) = e else { panic!("メッセージのエラーのはず") };
+        assert!(m.contains("終了コード 9"), "{m}");
+        assert!(m.contains("復号した一時ファイルを削除できませんでした"), "{m}");
+        assert!(m.contains("work"), "作業パスを含む: {m}");
+        held.lock().unwrap().take();
+        dataclasys::retry_pending_removals();
+    }
+
+    /// 暗号化されていない BOM なしの UTF-16 を UTF-16 と指定して開くとき: クライアントは呼ばない
+    #[test]
+    fn forced_utf16_of_plain_bomless_file_does_not_call_client() {
+        let d = TempDir::new();
+        let text = "日本語だけの文章です。\r\n";
+        let p = d.file("plain16.txt");
+        std::fs::write(&p, utf16le(text)).unwrap();
+        let (env, calls) = counting_env(&d.0);
+        let l = load_with(&p, Some(Enc::Utf16LeNoBom), false, &env).unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "クライアントは呼ばれない");
+        assert!(!l.decrypted);
+        assert_eq!(l.text, text.replace("\r\n", "\n"));
     }
 
     #[test]
