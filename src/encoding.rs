@@ -95,7 +95,7 @@ pub fn utf16_alternative(bytes: &[u8]) -> Option<Enc> {
 /// ASCII 中心の UTF-16 は NUL バイトを多く含み (LE なら奇数番目、BE なら偶数番目に集中)、
 /// そのままでも UTF-8 として妥当になってしまうため、UTF-8 の判定より前に確かめる。
 /// 判定: 長さが偶数で、片側の位置の 30% 以上が 0 かつ、もう片側の 0 が 5% 以下。
-fn guess_utf16_without_bom(bytes: &[u8]) -> Option<Enc> {
+pub fn guess_utf16_without_bom(bytes: &[u8]) -> Option<Enc> {
     if bytes.len() < 4 || bytes.len() % 2 != 0 {
         return None;
     }

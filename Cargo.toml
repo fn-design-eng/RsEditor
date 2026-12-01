@@ -1,6 +1,6 @@
 [package]
 name = "rs_editor"
-version = "1.0.3"
+version = "1.0.4-dev1"
 edition = "2021"
 description = "Tabbed text editor with character encoding conversion"
 license = "MIT"
@@ -24,7 +24,8 @@ winresource = "0.1"
 
 
 # IME の文節 (IMM32) の取得 (フォーカスのあるウィンドウのハンドルは GetFocus) と、保存時のファイル置き換え (ReplaceFileW)、
-# タブをウィンドウ間でドラッグするときのカーソル位置・ボタン状態・ウィンドウ移動 (UI_WindowsAndMessaging) に使う
+# タブをウィンドウ間でドラッグするときのカーソル位置・ボタン状態・ウィンドウ移動 (UI_WindowsAndMessaging)、
+# 2 回目以降の起動を動いている RsEditor へ渡す名前付きパイプ (System_Pipes / System_IO) に使う
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.52"
 features = [
@@ -33,6 +34,9 @@ features = [
     "Win32_Graphics_Dwm",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Input_Ime",

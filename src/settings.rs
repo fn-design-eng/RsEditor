@@ -15,8 +15,26 @@ pub struct Settings {
     pub show_line_numbers: bool,
     pub auto_indent: bool,
     pub indent_fullwidth: bool,
+    /// 他から開いたファイル (2 回目以降の起動・エクスプローラーなど) を、今のウィンドウのタブで開く
+    pub open_in_tab: bool,
     pub font_size: f32,
     pub dark: bool,
+    /// DataClasys のクライアント (`CLSUClient.exe`) のパス。メニューには出さず、settings.ini だけで
+    /// 指定する。空なら自動 (インストール先から探す)
+    pub dataclasys_client: String,
+}
+
+/// 設定ファイルの 1 行に収まる値にする。改行・NUL などの制御文字を取り除き、前後の空白と
+/// 全体を囲む二重引用符 (パスを引用符つきで貼り付けたとき) を外す。`=` はそのまま残せる
+/// (読み込みは最初の `=` だけで分ける)
+pub fn sanitize_path_value(v: &str) -> String {
+    let cleaned: String = v.chars().filter(|c| !c.is_control()).collect();
+    let t = cleaned.trim();
+    let t = t
+        .strip_prefix('"')
+        .and_then(|x| x.strip_suffix('"'))
+        .unwrap_or(t);
+    t.trim().to_string()
 }
 
 impl Default for Settings {
@@ -26,8 +44,10 @@ impl Default for Settings {
             show_line_numbers: true,
             auto_indent: true,
             indent_fullwidth: false,
+            open_in_tab: true,
             font_size: 15.0,
             dark: true,
+            dataclasys_client: String::new(),
         }
     }
 }
@@ -80,10 +100,18 @@ impl Settings {
                         s.indent_fullwidth = x;
                     }
                 }
+                "open_in_tab" => {
+                    if let Some(x) = b() {
+                        s.open_in_tab = x;
+                    }
+                }
                 "dark" => {
                     if let Some(x) = b() {
                         s.dark = x;
                     }
+                }
+                "dataclasys_client" => {
+                    s.dataclasys_client = sanitize_path_value(v);
                 }
                 "font_size" => {
                     if let Ok(x) = v.parse::<f32>() {
@@ -100,13 +128,15 @@ impl Settings {
 
     pub fn to_text(&self) -> String {
         format!(
-            "wrap={}\nshow_line_numbers={}\nauto_indent={}\nindent_fullwidth={}\nfont_size={}\ndark={}\n",
+            "wrap={}\nshow_line_numbers={}\nauto_indent={}\nindent_fullwidth={}\nopen_in_tab={}\nfont_size={}\ndark={}\ndataclasys_client={}\n",
             self.wrap,
             self.show_line_numbers,
             self.auto_indent,
             self.indent_fullwidth,
+            self.open_in_tab,
             self.font_size,
-            self.dark
+            self.dark,
+            sanitize_path_value(&self.dataclasys_client)
         )
     }
 
@@ -130,11 +160,17 @@ impl Settings {
         if self.indent_fullwidth != base.indent_fullwidth {
             target.indent_fullwidth = self.indent_fullwidth;
         }
+        if self.open_in_tab != base.open_in_tab {
+            target.open_in_tab = self.open_in_tab;
+        }
         if self.font_size != base.font_size {
             target.font_size = self.font_size;
         }
         if self.dark != base.dark {
             target.dark = self.dark;
+        }
+        if self.dataclasys_client != base.dataclasys_client {
+            target.dataclasys_client = self.dataclasys_client.clone();
         }
     }
 
@@ -291,8 +327,10 @@ mod tests {
             show_line_numbers: false,
             auto_indent: false,
             indent_fullwidth: true,
+            open_in_tab: false,
             font_size: 22.5,
             dark: false,
+            dataclasys_client: r"C:\Program Files\日本語 dir\a=b\CLSUClient.exe".into(),
         };
         assert!(s.save_to(&p));
         assert_eq!(Settings::load_from(&p), Some(s.clone()));
@@ -427,6 +465,73 @@ mod tests {
         assert_eq!(s.font_size, d.font_size);
         assert_eq!(s.dark, d.dark);
         assert_eq!(Settings::parse("\u{0}\u{1}garbage\n==\n"), d);
+    }
+
+    #[test]
+    fn open_in_tab_defaults_on_and_parses() {
+        assert!(Settings::default().open_in_tab);
+        assert!(Settings::parse("wrap=false\n").open_in_tab, "キーが無ければ既定 (オン)");
+        assert!(!Settings::parse("open_in_tab=false\n").open_in_tab);
+        assert!(Settings::parse("open_in_tab=maybe\n").open_in_tab, "不正な値は既定のまま");
+        let off = Settings {
+            open_in_tab: false,
+            ..Settings::default()
+        };
+        assert_eq!(Settings::parse(&off.to_text()), off);
+        // 変えた項目だけが重なる
+        let mut target = Settings::default();
+        off.apply_changes_onto(&Settings::default(), &mut target);
+        assert!(!target.open_in_tab);
+    }
+
+    #[test]
+    fn dataclasys_client_round_trips_safely() {
+        assert_eq!(Settings::default().dataclasys_client, "");
+        assert_eq!(Settings::parse("wrap=false\n").dataclasys_client, "");
+        // 空白・日本語・'=' を含むパスはそのまま往復する
+        let path = r"D:\ツール フォルダ\a=b c\CLSUClient.exe";
+        let s = Settings {
+            dataclasys_client: path.into(),
+            ..Settings::default()
+        };
+        assert_eq!(Settings::parse(&s.to_text()).dataclasys_client, path);
+        // 引用符つきで貼り付けても、前後の空白があっても外す
+        assert_eq!(
+            Settings::parse(&format!("dataclasys_client = \"{path}\" \n")).dataclasys_client,
+            path
+        );
+        // 改行を含む値で、ほかの行 (キー) を壊さない・増やさない
+        let evil = Settings {
+            dataclasys_client: "C:/x.exe\nwrap=false\r\ndark=false".into(),
+            ..Settings::default()
+        };
+        let text = evil.to_text();
+        assert_eq!(text.lines().count(), 8, "{text:?}");
+        let back = Settings::parse(&text);
+        assert!(back.wrap && back.dark, "ほかの項目は壊れない");
+        assert!(!back.dataclasys_client.contains('\n') && !back.dataclasys_client.contains('\r'));
+        assert_eq!(back.dataclasys_client, "C:/x.exewrap=falsedark=false");
+        // 変えた項目だけが重なる (変えていなければ、他のプロセスの値を消さない)
+        let base = Settings::default();
+        let mut target = Settings {
+            dataclasys_client: "from-other".into(),
+            ..Settings::default()
+        };
+        Settings { wrap: false, ..base.clone() }.apply_changes_onto(&base, &mut target);
+        assert_eq!(target.dataclasys_client, "from-other");
+        s.apply_changes_onto(&base, &mut target);
+        assert_eq!(target.dataclasys_client, path);
+        // 保存 (マージ) でも、ファイルに手で書いた値が消えない
+        let d = temp_dir("dcclient");
+        let p = d.join("settings.ini");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(&p, format!("dataclasys_client={path}\nwrap=true\n")).unwrap();
+        let mine = Settings { wrap: false, ..base.clone() };
+        assert!(mine.save_merged(&base, &p));
+        let got = Settings::load_from(&p).unwrap();
+        assert!(!got.wrap);
+        assert_eq!(got.dataclasys_client, path);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

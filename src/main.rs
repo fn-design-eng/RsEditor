@@ -1,9 +1,12 @@
 // リリースビルドではコンソールウィンドウを表示しない
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod dataclasys;
 mod encoding;
 mod fileio;
 mod ime;
+#[cfg(windows)]
+mod instance;
 mod search;
 mod settings;
 mod tabdrag;
@@ -163,6 +166,12 @@ struct Doc {
     saved: Snapshot,
     /// 保存・読み込みした時点のファイルの指紋。外部での変更の検出に使う
     fingerprint: Option<Fingerprint>,
+    /// ディスク上にあると最後に知っていた内容 (平文のバイト列。DataClasys で復号して開いた
+    /// ファイルは復号後) の要約。保存のときに、ディスクの変更が暗号化し直されただけかの判定に使う
+    plain_digest: Option<u64>,
+    /// DataClasys で復号して開いた文書か。文字コードを指定して開き直すときに、
+    /// 復号してから指定の文字コードを適用するために覚える
+    decrypted: bool,
     /// 保存した直後に、保存先が書いた内容と一致するか確かめられなかった
     /// (`fileio::Written::Unverified`)。指紋が当てにならないので、次の保存の前に確認する
     disk_unverified: bool,
@@ -195,6 +204,8 @@ impl Doc {
             lossy_load: false,
             saved: Snapshot::of("", Enc::Utf8, Eol::CrLf),
             fingerprint: None,
+            plain_digest: None,
+            decrypted: false,
             disk_unverified: false,
             cursor_idx: 0,
             line_col: (1, 1),
@@ -217,6 +228,8 @@ impl Doc {
         d.lossy_load = l.lossy;
         d.mixed_eol = l.mixed_eol;
         d.fingerprint = l.fingerprint;
+        d.plain_digest = Some(l.plain_digest);
+        d.decrypted = l.decrypted;
         d.mark_saved();
         d
     }
@@ -1539,6 +1552,12 @@ struct WinUi {
     in_exit_all: bool,
     /// 「すべて終了」の確認に答え終わった (閉じてよい)
     exit_ok: bool,
+    /// 直前の保存で出した、平文の複写を消せなかった通知 (保存は成功している)。
+    /// 保存の続き (`resume`) が受け取り、続きがあれば `after_info` へ移す
+    save_notice: Option<String>,
+    /// 保存の続き (閉じる・終了) を、この通知を閉じた後まで待たせている。
+    /// 通知を読む前にウィンドウが閉じて、平文が残った場所を確かめられなくなるのを防ぐ
+    after_info: Option<(String, Then)>,
     /// このフレームの入力が、`raw_input_hook` から `update_ui` の完了までの間にある (処理中)。
     /// 持ち越しの入力を `raw_input` へ戻した後でも、フレームの前の `pump` がタブを動かすと、
     /// その入力が別の文書へ届いてしまう。処理中は動かさない (`Core::has_pending_input`)
@@ -1550,6 +1569,8 @@ struct WinUi {
     /// このウィンドウのハンドル (まだ分からなければ 0)。最初の描画で、作るときに付けたタイトルの印
     /// から見つける (`Core::note_frame`)。フォーカスを得たときの `GetFocus` は控え
     hwnd: isize,
+    /// 閉じるために、OS のウィンドウを隠し済み (`Sys::hide_closing_window`)
+    close_hidden: bool,
     /// 前のフレームで、このウィンドウにフォーカスがあったか
     focused: bool,
     /// 作るときの位置と大きさ (切り離す・新しいウィンドウで開くとき)
@@ -1663,9 +1684,12 @@ impl WinUi {
             pointer_down: false,
             in_exit_all: false,
             exit_ok: false,
+            save_notice: None,
+            after_info: None,
             in_flight: false,
             synth_release: false,
             hwnd: 0,
+            close_hidden: false,
             focused: false,
             init_geom: None,
             place_at: None,
@@ -1711,6 +1735,19 @@ impl WindowState {
     }
 }
 
+/// 他のプロセス (2 回目以降の起動) から届いた「開く」の依頼。
+/// 依頼した側 (待ち受けのスレッド) は `reply` の返事を待ち、引き受けた (`true`) ときだけ、
+/// 起動した側に「渡せた」と伝えて終わらせる。断る (`false`)・返事が間に合わない
+/// ときは、起動した側が自分でファイルを開く
+pub(crate) struct ExtOpen {
+    pub paths: Vec<PathBuf>,
+    pub reply: mpsc::Sender<bool>,
+}
+
+/// ドラッグ中に届いた依頼を、処理できないまま待たせる最長 (これを過ぎたら断る)。
+/// 待ち受け側が返事を待つ時間 (5 秒) より短い
+const EXT_DRAG_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+
 /// すべてのウィンドウで共有する状態 (文書・ウィンドウ以外)
 struct Shared {
     next_id: u64,
@@ -1722,6 +1759,17 @@ struct Shared {
     auto_indent: bool,
     /// 自動インデントで全角スペース (U+3000) も引き継ぐか (既定は切。ソースコードでの混入を避ける)
     indent_fullwidth: bool,
+    /// 他から開いたファイル (2 回目以降の起動) を、今のウィンドウのタブで開くか。切なら新しいウィンドウ
+    open_in_tab: bool,
+    /// settings.ini の `dataclasys_client` (メニューには無い。空なら自動)
+    dataclasys_client: String,
+    /// 最後にフォーカスのあった本物のエディタのウィンドウ (他から開いたファイルの行き先)
+    last_focused: Option<WindowId>,
+    /// 2 回目以降の起動から届くファイルの一覧の受け口 (単一インスタンスの待ち受けスレッドが送る)
+    ext_rx: Option<mpsc::Receiver<ExtOpen>>,
+    /// 届いたが、まだ処理していない依頼と、届いた時刻 (ドラッグ中は、処理できるまで待たせる。
+    /// 長引いたら断る)
+    ext_queue: VecDeque<(std::time::Instant, ExtOpen)>,
     /// バックグラウンドスレッドから描画を促すために使う
     ctx: egui::Context,
     /// 実行中の読み込み (どのウィンドウの頼みかは `PendingLoad::window`)
@@ -1922,6 +1970,8 @@ impl Shared {
             show_line_numbers: self.show_line_numbers,
             auto_indent: self.auto_indent,
             indent_fullwidth: self.indent_fullwidth,
+            dataclasys_client: self.dataclasys_client.clone(),
+            open_in_tab: self.open_in_tab,
             font_size: self.font_size,
             dark: self.ctx.style().visuals.dark_mode,
         }
@@ -1933,6 +1983,9 @@ impl Shared {
         self.show_line_numbers = st.show_line_numbers;
         self.auto_indent = st.auto_indent;
         self.indent_fullwidth = st.indent_fullwidth;
+        self.dataclasys_client = st.dataclasys_client.clone();
+        dataclasys::set_client_setting(&self.dataclasys_client);
+        self.open_in_tab = st.open_in_tab;
         self.font_size = st.font_size;
         if self.ctx.style().visuals.dark_mode != st.dark {
             self.ctx.set_visuals(if st.dark {
@@ -2013,6 +2066,11 @@ impl Core {
                 show_line_numbers: true,
                 auto_indent: true,
                 indent_fullwidth: false,
+                open_in_tab: true,
+                dataclasys_client: String::new(),
+                last_focused: None,
+                ext_rx: None,
+                ext_queue: VecDeque::new(),
                 ctx,
                 loads: Vec::new(),
                 activate_requests: Vec::new(),
@@ -2660,22 +2718,149 @@ impl Core {
         self.trace_spare_ready(id);
     }
 
+    /// 空のタブ 1 つだけの新しいウィンドウを開く (`from` から少しずらした位置に。`None` なら既定の位置)。
+    /// 予備がすぐ使えるなら、それを置いてから表示する。使えなければ作る。開いたウィンドウを返す
+    fn open_new_window(&mut self, from: Option<WindowId>) -> WindowId {
+        let init = from.and_then(|f| self.offset_geom(f));
+        if let Some(sid) = self.ready_fresh_spare() {
+            // 予備がすぐ使える: 空のタブ 1 つを入れて、置いてから表示する
+            self.with_window(sid, |c| c.new_doc());
+            self.show_spare_at(sid, spare_place(init), init.map(spare_size));
+            sid
+        } else {
+            self.sh.trace(&format!("new window: spare not ready ({})", self.spare_unready_reason()));
+            let id = self.add_window();
+            if let Some(w) = self.window_mut(id) {
+                w.ui.set_init(init);
+            }
+            id
+        }
+    }
+
+    /// 他のプロセス (2 回目以降の起動) から頼まれたファイルの行き先にできるウィンドウ:
+    /// 最後にフォーカスのあった本物のウィンドウ。それが無ければ、ほかの本物のウィンドウ。
+    /// 予備・タブの無いウィンドウ・閉じる途中・退役待ち (`dying`) は除く
+    fn external_target(&self) -> Option<WindowId> {
+        let live = |w: &WindowState| {
+            !w.ui.spare
+                && !w.ui.closing
+                && !w.tabs.is_empty()
+                && !self.sh.dying.iter().any(|d| d.win == w.ui.id)
+        };
+        if let Some(w) = self.sh.last_focused.and_then(|id| self.window(id)) {
+            if live(w) {
+                return Some(w.ui.id);
+            }
+        }
+        self.windows.iter().find(|w| live(w)).map(|w| w.ui.id)
+    }
+
+    /// 他のプロセスから頼まれたファイル `paths` を開く。
+    /// 設定 `open_in_tab` が入で本物のウィンドウがあれば、その 1 つ (`external_target`) のタブとして開いて
+    /// 前面に出す。切、またはウィンドウが無ければ、新しいウィンドウで開く。
+    /// 一覧が空なら、空のタブ (新しいウィンドウなら空のウィンドウ) を開く。
+    /// 既に別のウィンドウで開いているファイルは、そのウィンドウのタブを選択して前面に出す
+    fn handle_external_open(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        let target = if self.sh.open_in_tab { self.external_target() } else { None };
+        if let Some(id) = target {
+            self.with_window(id, |c| {
+                if paths.is_empty() {
+                    c.new_doc();
+                } else {
+                    for p in paths {
+                        c.open_path(p);
+                    }
+                }
+            });
+            if let Some(w) = self.window(id) {
+                raise_window(&*self.sh.sys, ctx, w.ui.viewport, w.ui.hwnd);
+                ctx.request_repaint_of(w.ui.viewport);
+            }
+            return;
+        }
+        // 新しいウィンドウで開く。既に開いているファイルは、そのウィンドウを前面に出すだけ
+        // (空のウィンドウを増やさない)
+        let mut fresh = Vec::new();
+        for p in paths.iter().cloned() {
+            let key = fileio::FileKey::of(&p);
+            let open = self
+                .docs
+                .values()
+                .find(|d| d.path.as_deref().is_some_and(|dp| fileio::FileKey::of(dp).same_as(&key)))
+                .map(|d| d.id);
+            match open {
+                Some(doc) => {
+                    self.sh.activate_requests.push(doc);
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+                None => fresh.push(p),
+            }
+        }
+        if !paths.is_empty() && fresh.is_empty() {
+            return;
+        }
+        let from = self.sh.last_focused;
+        let id = self.open_new_window(from);
+        self.with_window(id, |c| {
+            for p in fresh {
+                c.open_path(p);
+            }
+        });
+        if let Some(w) = self.window(id) {
+            ctx.request_repaint_of(w.ui.viewport);
+        }
+    }
+
+    /// 届いた依頼を処理する (ホストの更新で呼ぶ)。処理すると決めた (引き受けた) ときに、
+    /// 依頼元へ `true` を返す。
+    /// - 「すべて終了」の確認中・ウィンドウを閉じ終える途中: 引き受けず、すぐ `false` を返す
+    ///   (引き受けても、そのままプロセスが終わって、ファイルが開かれないため)
+    /// - ドラッグ中: 終わるまで待たせて、終わってから引き受ける。`EXT_DRAG_WAIT` を過ぎたら `false`
+    /// - 依頼元が既に諦めていた (返事を受け取る側が無い) 依頼は、依頼元が自分で開くので処理しない
+    fn serve_external_opens(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.sh.ext_rx {
+            while let Ok(m) = rx.try_recv() {
+                self.sh.ext_queue.push_back((std::time::Instant::now(), m));
+            }
+        }
+        if self.sh.ext_queue.is_empty() {
+            return;
+        }
+        // 「すべて終了」の依頼がまだ処理されていない (このフレームの `pump` で始まる) ときも引き受けない
+        let exit_pending = self.sh.requests.iter().any(|r| matches!(r, Request::ExitAll));
+        if self.sh.exit.is_some() || self.sh.root_close_sent || exit_pending {
+            for (_, m) in self.sh.ext_queue.drain(..) {
+                let _ = m.reply.send(false);
+            }
+            return;
+        }
+        if self.sh.drag.is_some() {
+            let now = std::time::Instant::now();
+            self.sh.ext_queue.retain(|(since, m)| {
+                let keep = now.duration_since(*since) < EXT_DRAG_WAIT;
+                if !keep {
+                    let _ = m.reply.send(false);
+                }
+                keep
+            });
+            if !self.sh.ext_queue.is_empty() {
+                ctx.request_repaint_after_for(std::time::Duration::from_millis(100), egui::ViewportId::ROOT);
+            }
+            return;
+        }
+        while let Some((_, m)) = self.sh.ext_queue.pop_front() {
+            if m.reply.send(true).is_err() {
+                continue;
+            }
+            self.handle_external_open(ctx, m.paths);
+        }
+    }
+
     fn serve_requests(&mut self, ctx: &egui::Context) {
         for r in std::mem::take(&mut self.sh.requests) {
             match r {
                 Request::NewWindow { from } => {
-                    let init = self.offset_geom(from);
-                    if let Some(sid) = self.ready_fresh_spare() {
-                        // 予備がすぐ使える: 空のタブ 1 つを入れて、置いてから表示する
-                        self.with_window(sid, |c| c.new_doc());
-                        self.show_spare_at(sid, spare_place(init), init.map(spare_size));
-                    } else {
-                        self.sh.trace(&format!("new window: spare not ready ({})", self.spare_unready_reason()));
-                        let id = self.add_window();
-                        if let Some(w) = self.window_mut(id) {
-                            w.ui.set_init(init);
-                        }
-                    }
+                    self.open_new_window(Some(from));
                 }
                 Request::MoveToNewWindow { from, doc } => {
                     // 移す前に反映すべき持ち越しの入力が残っていれば、次の `pump` で再試行する
@@ -3542,12 +3727,27 @@ impl Core {
                 continue;
             }
             let w = self.windows.remove(i);
+            // ホストが宣言をやめて eframe が壊すまでの間に、黒い画面が見えないよう、先に隠す
+            if !w.ui.spare && !w.ui.close_hidden && w.ui.hwnd != 0 {
+                self.sh.sys.hide_closing_window(w.ui.hwnd);
+            }
             for id in &w.tabs {
                 forget_editor_state(ctx, editor_id(*id));
                 self.docs.remove(id);
             }
             // そのウィンドウの頼みの読み込みの結果は、受け取る先が無いので捨てる
             self.sh.loads.retain(|l| l.window != w.ui.id);
+        }
+    }
+
+    /// 閉じる途中 (`closing`) のウィンドウを、OS のウィンドウとして隠す。ホストの更新の中で、
+    /// `closing` が立った直後 (eframe が壊すより前) に呼ぶ。隠れた予備・預かりのウィンドウは対象外
+    fn hide_closing_windows(&mut self) {
+        for w in &mut self.windows {
+            if w.ui.closing && !w.ui.spare && !w.ui.close_hidden && w.ui.hwnd != 0 {
+                w.ui.close_hidden = true;
+                self.sh.sys.hide_closing_window(w.ui.hwnd);
+            }
         }
     }
 
@@ -3630,6 +3830,9 @@ fn editor_window_frame(core: &Mutex<Core>, id: WindowId, ctx: &egui::Context) {
     {
         core.with_window(id, |c| {
             c.w.focused = focused;
+            if focused && !c.w.spare {
+                c.sh.last_focused = Some(c.w.id);
+            }
             // 変換中は IME から文節を取得する
             let hwnd = if c.w.ime_guard.composing { focus_hwnd } else { 0 };
             c.update_ui(ctx, hwnd);
@@ -3639,13 +3842,15 @@ fn editor_window_frame(core: &Mutex<Core>, id: WindowId, ctx: &egui::Context) {
             // 隠して作ったウィンドウは、最初の描画 (中身が入った状態) の後に、置いてから表示する
             c.reveal_if_hidden(ctx);
         });
-    } else if core.window(id).is_some_and(|w| w.tabs.is_empty()) {
+    } else {
         // タブの無い (予備の) ウィンドウ: 作った直後の 1 回だけ描かれる (隠れたウィンドウは
         // 再描画されない)。eframe の消去色 (濃い灰色) でなく、ふだんの背景で塗っておく。
-        // 使うときに表示した直後の、中身が入る前の 1 フレームが、同じ背景で見える
+        // 使うときに表示した直後の、中身が入る前の 1 フレームが、同じ背景で見える。
+        // 閉じる途中のウィンドウ (ホストが宣言をやめるまでの間に、まれに描かれる) も、
+        // 黒でなく同じ背景で塗る
         egui::CentralPanel::default().show(ctx, |_| {});
         // 予備は ROOT の宣言し直しを待つ: 待たせない (ホストを起こす)
-        if core.window(id).is_some_and(|w| w.ui.spare && !w.ui.redeclared) {
+        if core.window(id).is_some_and(|w| w.ui.spare && !w.ui.redeclared && w.tabs.is_empty()) {
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
     }
@@ -3793,7 +3998,11 @@ fn host_frame(core: &mut Core, ctx: &egui::Context) -> bool {
         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         core.sh.requests.push(Request::ExitAll);
     }
+    // 他のプロセス (2 回目以降の起動) から届いたファイル
+    core.serve_external_opens(ctx);
     core.pump(ctx);
+    // このフレームで閉じることになったウィンドウ (「すべて終了」など) は、eframe が壊す前に隠す
+    core.hide_closing_windows();
     // 読み込みの完了は ROOT へ知らされる (読み込みの途中でウィンドウの間を動いた文書の
     // 持ち主は、いま持っているウィンドウ)。持ち主のウィンドウを起こして取り込ませる
     for vp in core.load_owner_viewports() {
@@ -4006,11 +4215,20 @@ impl Ctl<'_> {
                 }
             }
         }
-        self.start_load(path, key, LoadKind::Open, forced);
+        self.start_load(path, key, LoadKind::Open, forced, false);
     }
 
     /// 読み込みをバックグラウンドのスレッドで始める (読み込み中も他のタブを操作できる)
-    fn start_load(&mut self, path: PathBuf, key: fileio::FileKey, kind: LoadKind, forced: Option<Enc>) {
+    /// `known_encrypted` は、DataClasys で復号して開いた文書の開き直し (文字コードを指定していても、
+    /// 先に復号する)
+    fn start_load(
+        &mut self,
+        path: PathBuf,
+        key: fileio::FileKey,
+        kind: LoadKind,
+        forced: Option<Enc>,
+        known_encrypted: bool,
+    ) {
         let (tx, rx) = mpsc::channel();
         let ctx = self.sh.ctx.clone();
         // 結果を取り込むのは、読み込みの持ち主のウィンドウのフレーム。持ち主は途中で変わりうる
@@ -4018,10 +4236,12 @@ impl Ctl<'_> {
         // ホストがその時点の持ち主を起こす (`Core::load_owner_viewports`)。
         // (`request_repaint` は「いま処理中の viewport」を指すので、スレッドからは使えない)
         let p = path.clone();
+        // DataClasys の復号の環境 (クライアントの場所など) は、UI のスレッドで決めて渡す
+        let env = dataclasys::Env::system(dataclasys::LOAD_TIMEOUT);
         let spawned = std::thread::Builder::new()
             .name("load".into())
             .spawn(move || {
-                let _ = tx.send(fileio::load(&p, forced));
+                let _ = tx.send(fileio::load_with(&p, forced, known_encrypted, &env));
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             });
         if let Err(e) = spawned {
@@ -4121,6 +4341,13 @@ impl Ctl<'_> {
         let follow = self.w.deferred_events.is_none()
             && !self.w.find.focus_query
             && self.user_unchanged_since(ctx, &origin);
+        // 文書は開いたうえで、知らせることがあれば知らせる (復号した一時ファイルを消せなかった、など)
+        let mut result = result;
+        if let Ok(l) = result.as_mut() {
+            if let Some(n) = l.notice.take() {
+                self.push_modal(Modal::Info(n));
+            }
+        }
         match (kind, result) {
             (LoadKind::Open, Err(fileio::LoadError::Utf32 { name, as_utf16 })) => {
                 self.push_modal(Modal::Utf32 {
@@ -4225,6 +4452,11 @@ impl Ctl<'_> {
                 d.lossy_load = loaded.lossy;
                 d.mixed_eol = loaded.mixed_eol;
                 d.fingerprint = loaded.fingerprint;
+                d.plain_digest = Some(loaded.plain_digest);
+                // 同じ場所では、一度でも復号して開いた履歴を保ちつづける (平文のまま開き直しても、
+                // 次に暗号化し直されたときに、暗号文を本文として読み込まないため)。
+                // 別の場所へ保存したときだけ、保存側でリセットする
+                d.decrypted |= loaded.decrypted;
                 d.disk_unverified = false;
                 d.mark_saved();
                 d.edited();
@@ -4286,6 +4518,13 @@ impl Ctl<'_> {
 
     /// 保存の後に続けてやることを行う
     fn resume(&mut self, ctx: &egui::Context, then: Then) {
+        // 保存の途中で平文の削除失敗の通知を出したときは、続きを通知への応答後に回す
+        if let Some(n) = self.w.save_notice.take() {
+            if then != Then::None {
+                self.w.after_info = Some((n, then));
+                return;
+            }
+        }
         match then {
             Then::None => {}
             Then::Close(id) => {
@@ -4306,6 +4545,11 @@ impl Ctl<'_> {
                 self.w.active = i;
                 if !self.try_save(ctx, i, false, Then::SaveAll) {
                     return; // キャンセル・失敗・確認待ちのときは終了を中止
+                }
+                // 保存は成功したが通知を出した: 通知を閉じた後に、残りの保存と終了を続ける
+                if let Some(n) = self.w.save_notice.take() {
+                    self.w.after_info = Some((n, Then::SaveAll));
+                    return;
                 }
             }
             i += 1;
@@ -4343,6 +4587,13 @@ impl Ctl<'_> {
     /// eframe がウィンドウを破棄する) なので、印を付けてホストを起こす
     fn close_window(&mut self, ctx: &egui::Context) {
         self.w.closing = true;
+        // 閉じると決まったらすぐ画面から消す。ホストが宣言をやめて eframe が壊すまでの間、
+        // 何も描かないウィンドウが黒く見え、閉じるのが遅く感じられる。隠すと Windows が
+        // 次のウィンドウを自然にアクティブにする
+        if self.w.hwnd != 0 && !self.w.close_hidden {
+            self.w.close_hidden = true;
+            self.sh.sys.hide_closing_window(self.w.hwnd);
+        }
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 
@@ -4361,6 +4612,8 @@ impl Ctl<'_> {
         then: Then,
         ok: Confirmed,
     ) -> bool {
+        // 前回の保存の通知の持ち越しを捨てる (この保存で出した通知だけを、続きの判断に使う)
+        self.w.save_notice = None;
         let key = fileio::FileKey::of(&path);
         // 別のタブで開いているファイルへは保存しない (同じファイルの二重管理になるため)
         let this_id = self.docs[idx].id;
@@ -4408,9 +4661,9 @@ impl Ctl<'_> {
                 .clone()
         };
         // 前回の保存の直後に、保存先を確かめられなかった (指紋が当てにならない) とき
-        let unverified =
+        let mut unverified =
             ok.conflict.is_none() && ok.baseline.is_none() && same_file && d.disk_unverified;
-        let expected = if unverified {
+        let mut expected = if unverified {
             None // 使わない (確認の画面へ進む)
         } else {
             match (&ok.conflict, &ok.baseline) {
@@ -4424,6 +4677,32 @@ impl Ctl<'_> {
                 },
             }
         };
+        // DataClasys: 保存先が変わっていても、最後に知っていた内容 (平文) を暗号化し直しただけ
+        // (サーバーの自動暗号化) なら、他のプログラムによる変更とはみなさず、確認せずに上書きする。
+        // ディスクの内容は 1 回だけ読み、その内容から指紋も作る (調べた版と、上書きしてよいと認める
+        // 版を同じにする)。復号の間にまた変わっていれば、書く直前の確認 (`atomic_write`) で
+        // 衝突として扱われる。この復号は UI のスレッドで待つので、待ち時間は短くしてある
+        // (復号できなければ、通常の「外部で変更された」確認へ進む)
+        if (unverified || current != expected) && same_file && current.is_some() {
+            if let Some(known) = d.plain_digest {
+                let env = dataclasys::Env::system(dataclasys::SAVE_TIMEOUT);
+                if env.available() {
+                    if let Some((disk, seen)) = fileio::read_with_digest(&path) {
+                        let name = path.file_name().unwrap_or_else(|| std::ffi::OsStr::new("file"));
+                        let r = dataclasys::is_reencryption_of(&disk, name, known, &env);
+                        // 復号の成否や一致とは独立に、平文の複写を消せなかったことは知らせる
+                        if let Some(n) = r.notice {
+                            self.w.save_notice = Some(n.clone());
+                            self.w.modals.push_back(Modal::Info(n));
+                        }
+                        if r.matched {
+                            expected = Some(seen);
+                            unverified = false;
+                        }
+                    }
+                }
+            }
+        }
         if unverified || current != expected {
             // 承知してもらう版には、内容の要約も付ける (退避した控えを消してよいかの確認用)
             let seen = digested().or(current);
@@ -4522,7 +4801,13 @@ impl Ctl<'_> {
 
         // ここから先は失敗しない処理だけ
         let d = &mut self.docs[idx];
+        if d.path.as_deref() != Some(path.as_path()) {
+            // 別の場所へ保存した: そこは復号して開いたファイルではない
+            d.decrypted = false;
+        }
         d.path = Some(path.clone());
+        // ディスクに書いた内容 (平文)。次の保存で、暗号化し直されただけかの判定に使う
+        d.plain_digest = Some(fileio::content_digest(&bytes));
         let mut note = String::new();
         // 保存を「成功」として続き (タブを閉じる・終了) へ進めてよいか。
         // 他のプログラムの版を退避したときは、利用者に知らせて止める
@@ -4664,6 +4949,7 @@ impl Ctl<'_> {
         }
         let key = fileio::FileKey::of(&path);
         let generation = self.docs[i].generation;
+        let known_encrypted = self.docs[i].decrypted;
         self.start_load(
             path,
             key,
@@ -4672,6 +4958,7 @@ impl Ctl<'_> {
                 generation,
             },
             Some(enc),
+            known_encrypted,
         );
     }
 
@@ -5061,7 +5348,17 @@ impl Ctl<'_> {
                 self.pop_modal();
                 self.open_path_checked(path, true, Some(enc));
             }
-            Action::DismissModal => self.pop_modal(),
+            Action::DismissModal => {
+                let popped = self.w.modals.pop_front();
+                // 通知を閉じるのを待っていた保存の続きを再開する
+                if let Some(Modal::Info(m)) = popped {
+                    if self.w.after_info.as_ref().is_some_and(|(n, _)| *n == m) {
+                        if let Some((_, then)) = self.w.after_info.take() {
+                            self.resume(ctx, then);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -5209,6 +5506,7 @@ impl Ctl<'_> {
                     self.sh.auto_indent,
                     egui::Checkbox::new(&mut self.sh.indent_fullwidth, "全角スペースもインデントにする"),
                 );
+                ui.checkbox(&mut self.sh.open_in_tab, "他から開いたファイルを今のウィンドウのタブで開く");
                 ui.add(egui::Slider::new(&mut self.sh.font_size, 8.0..=40.0).text("文字サイズ"));
                 ui.separator();
                 let mut dark = ui.ctx().style().visuals.dark_mode;
@@ -6459,7 +6757,29 @@ fn main() -> eframe::Result<()> {
         viewport: host_viewport(&icon),
         ..Default::default()
     };
-    eframe::run_native(
+    // 引数 (「プログラムから開く」やexeへのドラッグ&ドロップのファイル) は、絶対パスにする。
+    // 2 回目以降の起動は、動いている RsEditor へ渡して終わる (Windows のみ。失敗したら単独で起動する)
+    #[cfg(windows)]
+    let args = instance::args_absolute();
+    #[cfg(not(windows))]
+    let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    #[cfg(windows)]
+    let mut server = None;
+    #[cfg(windows)]
+    match instance::claim() {
+        instance::Role::Primary(s) => server = Some(s),
+        instance::Role::Secondary => {
+            if instance::forward(&args) {
+                std::process::exit(0);
+            }
+        }
+        instance::Role::Standalone => {}
+    }
+    // 前回までに取り残された DataClasys の作業フォルダを消す (起動を待たせない)
+    let _ = std::thread::Builder::new()
+        .name("dataclasys-cleanup".into())
+        .spawn(dataclasys::cleanup_stale);
+    let result = eframe::run_native(
         APP_NAME,
         options,
         Box::new(|cc| {
@@ -6477,19 +6797,30 @@ fn main() -> eframe::Result<()> {
                 core.sh.apply_settings(&st);
                 core.sh.saved_settings = st;
             }
+            // 2 回目以降の起動から届くファイルを受け取る (待ち受けのスレッドは UI を止めない)
+            #[cfg(windows)]
+            if let Some(s) = server {
+                let (tx, rx) = mpsc::channel();
+                core.sh.ext_rx = Some(rx);
+                let ctx = cc.egui_ctx.clone();
+                s.run(tx, move || ctx.request_repaint_of(egui::ViewportId::ROOT));
+            }
             let first = core.add_window();
             // コマンドライン引数 (「プログラムから開く」やexeへのドラッグ&ドロップ) のファイルは、
             // 最初のウィンドウで開く
             core.with_window(first, |c| {
-                for arg in std::env::args_os().skip(1) {
-                    c.open_path(PathBuf::from(arg));
+                for p in args {
+                    c.open_path(p);
                 }
             });
             Ok(Box::new(Host {
                 core: Arc::new(Mutex::new(core)),
             }))
         }),
-    )
+    );
+    // 終了するとき、削除できなかった DataClasys の作業フォルダを、最後にもう一度消す
+    dataclasys::retry_pending_removals();
+    result
 }
 
 /// 置換の取り消し (Undo) を、画面を出さずに egui を動かして確かめるテスト
@@ -7771,6 +8102,405 @@ mod app_tests {
         confirm(&mut app);
         assert_eq!(std::fs::read(&p).unwrap(), b"one-mine");
         assert!(app.tabs_iter().all(|d| d.id != id), "保存して閉じた");
+    }
+
+    // ---- DataClasys (暗号化されたファイルの復号) ----
+
+    mod dc {
+        use super::*;
+        use crate::dataclasys::test_support::{encrypt, install, sync_runner};
+        use crate::dataclasys::Runner;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        /// 復号の作業フォルダに何も残っていないこと
+        fn no_leftovers() {
+            let root = crate::dataclasys::test_support::current().unwrap().root;
+            if let Ok(rd) = std::fs::read_dir(&root) {
+                assert_eq!(rd.count(), 0, "作業フォルダが残っている");
+            }
+        }
+
+        fn mtime_gap() {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+
+        #[test]
+        fn encrypted_file_opens_decrypted_and_disk_is_untouched() {
+            let _g = install(sync_runner());
+            let t = Tmp::new();
+            let cipher = encrypt("あいう\r\n二行目\r\n".as_bytes());
+            let p = t.file("secret.txt", &cipher);
+            let mut app = app();
+            open(&mut app, &p);
+            assert_eq!(app.n_tabs(), 1);
+            assert_eq!(app[0].text, "あいう\n二行目\n");
+            assert_eq!(app[0].path.as_deref(), Some(p.as_path()));
+            assert!(!app[0].dirty);
+            assert_eq!(std::fs::read(&p).unwrap(), cipher, "元のファイルは書き換えない");
+            assert!(app.modal().is_none());
+            no_leftovers();
+            // 文字コードを指定して開き直しても、復号して読む
+            let id = app[0].id;
+            app.ctl(|c| c.start_reload(id, Enc::Utf8));
+            wait_loads(&mut app);
+            assert_eq!(app[0].text, "あいう\n二行目\n");
+            assert_eq!(std::fs::read(&p).unwrap(), cipher);
+            no_leftovers();
+        }
+
+        #[test]
+        fn plain_text_file_is_not_sent_to_the_client() {
+            let called = Arc::new(AtomicUsize::new(0));
+            let c2 = called.clone();
+            let runner: Arc<Runner> = Arc::new(move |_c, _f, _t| {
+                c2.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            });
+            let _g = install(runner);
+            let t = Tmp::new();
+            let p = t.file("plain.txt", "平文です\n".as_bytes());
+            let mut app = app();
+            open(&mut app, &p);
+            assert_eq!(app[0].text, "平文です\n");
+            assert_eq!(called.load(Ordering::SeqCst), 0);
+        }
+
+        /// NUL を多く含む BOM なしの UTF-16 (ASCII 中心) は、暗号文と取り違えてクライアントへ送らない。
+        /// 文字コードを UTF-16 と指定して開き直すときも同じ
+        #[test]
+        fn bomless_utf16_is_not_sent_to_the_client() {
+            let called = Arc::new(AtomicUsize::new(0));
+            let c2 = called.clone();
+            let runner: Arc<Runner> = Arc::new(move |_c, _f, _t| {
+                c2.fetch_add(1, Ordering::SeqCst);
+                Err("呼ばれてはならない".into())
+            });
+            let _g = install(runner);
+            let t = Tmp::new();
+            let mut le = Vec::new();
+            for u in "Hello world\r\nplain ascii line\r\n".encode_utf16() {
+                le.extend(u.to_le_bytes());
+            }
+            let p = t.file("u16.txt", &le);
+            let mut app = app();
+            open(&mut app, &p);
+            assert_eq!(app[0].text, "Hello world\nplain ascii line\n");
+            assert!(app.modal().is_none());
+            let id = app[0].id;
+            app.ctl(|c| c.start_reload(id, Enc::Utf16LeNoBom));
+            wait_loads(&mut app);
+            assert_eq!(app[0].text, "Hello world\nplain ascii line\n");
+            assert_eq!(called.load(Ordering::SeqCst), 0);
+        }
+
+        /// 復号した一時ファイルを消せなかったときは、文書は開いたうえで、そのことを知らせる
+        #[cfg(windows)]
+        #[test]
+        fn undeletable_work_copy_opens_the_document_and_shows_a_notice() {
+            use std::os::windows::fs::OpenOptionsExt;
+            let held: Arc<Mutex<Option<std::fs::File>>> = Arc::new(Mutex::new(None));
+            let h2 = held.clone();
+            let runner: Arc<Runner> = Arc::new(move |_c, f, _t| {
+                let b = std::fs::read(f).map_err(|e| e.to_string())?;
+                std::fs::write(f, crate::dataclasys::test_support::decrypt(&b).unwrap()).map_err(|e| e.to_string())?;
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .share_mode(0)
+                    .open(f.parent().unwrap().join("held.lock"))
+                    .map_err(|e| e.to_string())?;
+                *h2.lock().unwrap() = Some(file);
+                Ok(())
+            });
+            let _g = install(runner);
+            let t = Tmp::new();
+            let p = t.file("n.txt", &encrypt(b"opened anyway\n"));
+            let mut app = app();
+            open(&mut app, &p);
+            assert_eq!(app[0].text, "opened anyway\n");
+            match app.modal() {
+                Some(Modal::Info(m)) => {
+                    assert!(m.contains("復号した一時ファイルを削除できませんでした"), "{m}");
+                }
+                other => panic!("通知が出ない (modal あり: {})", other.is_some()),
+            }
+            held.lock().unwrap().take();
+            crate::dataclasys::retry_pending_removals();
+            no_leftovers();
+        }
+
+        /// 保存時の再暗号化の確認で、平文の削除失敗の通知が出ても、保存は成功として記録する。
+        /// 「すべて保存して終了」の終了は、通知を閉じた後まで待つ
+        #[cfg(windows)]
+        #[test]
+        fn save_all_and_exit_waits_for_removal_notice() {
+            use std::os::windows::fs::OpenOptionsExt;
+            use std::sync::atomic::AtomicBool;
+            let hold = Arc::new(AtomicBool::new(false));
+            let held: Arc<Mutex<Option<std::fs::File>>> = Arc::new(Mutex::new(None));
+            let (hold2, held2) = (hold.clone(), held.clone());
+            let runner: Arc<Runner> = Arc::new(move |_c, f, _t| {
+                let b = std::fs::read(f).map_err(|e| e.to_string())?;
+                if let Some(p) = crate::dataclasys::test_support::decrypt(&b) {
+                    std::fs::write(f, p).map_err(|e| e.to_string())?;
+                }
+                if hold2.load(Ordering::SeqCst) {
+                    let file = std::fs::OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .share_mode(0)
+                        .open(f.parent().unwrap().join("held.lock"))
+                        .map_err(|e| e.to_string())?;
+                    *held2.lock().unwrap() = Some(file);
+                }
+                Ok(())
+            });
+            let _g = install(runner);
+            let t = Tmp::new();
+            let p = t.file("n.txt", &encrypt(b"same\r\n"));
+            let mut app = app();
+            open(&mut app, &p);
+            mtime_gap();
+            std::fs::write(&p, encrypt(b"same\r\n")).unwrap(); // 暗号化し直し
+            hold.store(true, Ordering::SeqCst);
+            edit(&mut app, 0, |s| s.push_str("mine\n"));
+            let ctx = app.core.sh.ctx.clone();
+            app.run(&ctx, Action::SaveAllAndExit);
+            assert_eq!(std::fs::read(&p).unwrap(), b"same\r\nmine\r\n", "保存は成功している");
+            assert!(!app[0].dirty);
+            assert!(matches!(
+                app.modal(),
+                Some(Modal::Info(m)) if m.contains("復号した一時ファイルを削除できませんでした")
+            ));
+            assert!(!app.allow_exit, "通知を閉じるまでは終了しない");
+            app.run(&ctx, Action::DismissModal);
+            assert!(app.modal().is_none());
+            assert!(app.allow_exit, "通知を閉じた後に終了する");
+            held.lock().unwrap().take();
+            crate::dataclasys::retry_pending_removals();
+        }
+
+        /// 同じ場所では「復号して開いた」履歴を保つ (平文で開き直しても)。別の場所へ保存したらリセットする
+        #[test]
+        fn decrypted_flag_survives_plain_reload_at_same_path() {
+            let _g = install(sync_runner());
+            let t = Tmp::new();
+            let p = t.file("k.txt", &encrypt(b"abc\r\n"));
+            let mut app = app();
+            open(&mut app, &p);
+            assert!(app[0].decrypted);
+            let id = app[0].id;
+            std::fs::write(&p, b"abc\r\n").unwrap(); // 平文のまま
+            app.ctl(|c| c.start_reload(id, Enc::Utf8));
+            wait_loads(&mut app);
+            assert!(app[0].decrypted, "平文で開き直しても履歴は残る");
+            // 別の場所へ保存すると、復号して開いたファイルではなくなる
+            let q = t.0.join("other.txt");
+            let ctx = app.core.sh.ctx.clone();
+            assert!(app.write_doc(&ctx, 0, q, Then::None, Confirmed::default()));
+            assert!(!app[0].decrypted);
+        }
+
+        #[test]
+        fn decrypt_failure_shows_notice_and_opens_nothing() {
+            let runner: Arc<Runner> = Arc::new(|_c, _f, _t| Err("終了コード 1".into()));
+            let _g = install(runner);
+            let t = Tmp::new();
+            let p = t.file("bin.dat", &encrypt(b"x"));
+            let mut app = app();
+            open(&mut app, &p);
+            match app.modal() {
+                Some(Modal::Info(m)) => {
+                    assert!(m.contains("DataClasys の復号に失敗しました"), "{m}");
+                    assert!(m.contains("終了コード 1"), "{m}");
+                    assert!(m.contains("bin.dat"), "{m}");
+                }
+                other => panic!("通知が出ない (modal あり: {})", other.is_some()),
+            }
+            assert!(app[0].path.is_none(), "開かない (空のタブのまま)");
+            no_leftovers();
+        }
+
+        #[test]
+        fn async_decrypt_is_waited_for() {
+            let runner: Arc<Runner> = Arc::new(|_c, f, _t| {
+                let f = f.to_path_buf();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    let b = std::fs::read(&f).unwrap();
+                    std::fs::write(&f, crate::dataclasys::test_support::decrypt(&b).unwrap()).unwrap();
+                });
+                Ok(())
+            });
+            let _g = install(runner);
+            let t = Tmp::new();
+            let p = t.file("a.txt", &encrypt(b"later plain\n"));
+            let mut app = app();
+            open(&mut app, &p);
+            assert_eq!(app[0].text, "later plain\n");
+        }
+
+        #[test]
+        fn save_overwrites_with_plaintext() {
+            let _g = install(sync_runner());
+            let t = Tmp::new();
+            let p = t.file("s.txt", &encrypt(b"one\r\n"));
+            let mut app = app();
+            open(&mut app, &p);
+            edit(&mut app, 0, |s| s.push_str("two\n"));
+            let ctx = app.core.sh.ctx.clone();
+            app.run(&ctx, Action::Save);
+            assert!(app.modal().is_none());
+            assert_eq!(std::fs::read(&p).unwrap(), b"one\r\ntwo\r\n");
+            assert!(!app[0].dirty);
+            // 続けてもう一度保存しても確認は出ない (自分が書いた内容が、期待する状態)
+            edit(&mut app, 0, |s| s.push_str("three\n"));
+            app.run(&ctx, Action::Save);
+            assert!(app.modal().is_none());
+            assert_eq!(std::fs::read(&p).unwrap(), b"one\r\ntwo\r\nthree\r\n");
+        }
+
+        /// 復号して開いた後、サーバーが暗号化し直した (平文は同じ) ときは、確認せずに上書きする
+        #[test]
+        fn reencryption_of_same_plaintext_does_not_conflict() {
+            let _g = install(sync_runner());
+            let t = Tmp::new();
+            let p = t.file("r.txt", &encrypt(b"same\r\n"));
+            let mut app = app();
+            open(&mut app, &p);
+            mtime_gap();
+            std::fs::write(&p, encrypt(b"same\r\n")).unwrap(); // 暗号化し直し (更新日時だけ変わる)
+            edit(&mut app, 0, |s| s.push_str("mine\n"));
+            let ctx = app.core.sh.ctx.clone();
+            app.run(&ctx, Action::Save);
+            assert!(app.modal().is_none(), "確認は出ない");
+            assert_eq!(std::fs::read(&p).unwrap(), b"same\r\nmine\r\n");
+            assert!(!app[0].dirty);
+            no_leftovers();
+        }
+
+        /// 平文のまま開いたファイルを、サーバーが後から暗号化した場合も同じ
+        #[test]
+        fn plain_open_then_server_encrypts_does_not_conflict() {
+            let _g = install(sync_runner());
+            let t = Tmp::new();
+            let p = t.file("pe.txt", b"hello\r\n");
+            let mut app = app();
+            open(&mut app, &p);
+            mtime_gap();
+            std::fs::write(&p, encrypt(b"hello\r\n")).unwrap();
+            edit(&mut app, 0, |s| s.push_str("more\n"));
+            let ctx = app.core.sh.ctx.clone();
+            app.run(&ctx, Action::Save);
+            assert!(app.modal().is_none());
+            assert_eq!(std::fs::read(&p).unwrap(), b"hello\r\nmore\r\n");
+            no_leftovers();
+        }
+
+        /// 保存した内容が暗号化された後の保存 (保存で覚える内容が更新されている)
+        #[test]
+        fn second_save_after_reencryption_still_works() {
+            let _g = install(sync_runner());
+            let t = Tmp::new();
+            let p = t.file("two.txt", &encrypt(b"a\r\n"));
+            let mut app = app();
+            open(&mut app, &p);
+            let ctx = app.core.sh.ctx.clone();
+            edit(&mut app, 0, |s| s.push_str("b\n"));
+            app.run(&ctx, Action::Save);
+            mtime_gap();
+            std::fs::write(&p, encrypt(b"a\r\nb\r\n")).unwrap(); // 保存した内容が暗号化された
+            edit(&mut app, 0, |s| s.push_str("c\n"));
+            app.run(&ctx, Action::Save);
+            assert!(app.modal().is_none());
+            assert_eq!(std::fs::read(&p).unwrap(), b"a\r\nb\r\nc\r\n");
+        }
+
+        /// 平文が違う暗号化ファイルへ置き換わっていたら、これまでどおり確認する
+        #[test]
+        fn different_plaintext_still_conflicts() {
+            let _g = install(sync_runner());
+            let t = Tmp::new();
+            let p = t.file("d.txt", &encrypt(b"orig\r\n"));
+            let mut app = app();
+            open(&mut app, &p);
+            mtime_gap();
+            let other = encrypt(b"someone else wrote this\r\n");
+            std::fs::write(&p, &other).unwrap();
+            edit(&mut app, 0, |s| s.push_str("mine\n"));
+            let ctx = app.core.sh.ctx.clone();
+            app.run(&ctx, Action::Save);
+            assert!(matches!(app.modal(), Some(Modal::Conflict { .. })));
+            assert_eq!(std::fs::read(&p).unwrap(), other, "確認の前には書かない");
+            no_leftovers();
+            confirm(&mut app);
+            assert_eq!(std::fs::read(&p).unwrap(), b"orig\r\nmine\r\n");
+        }
+
+        /// 文字のまま (暗号化されていない) 別の内容に変えられたときは、復号を試さず確認する
+        #[test]
+        fn plaintext_change_conflicts_without_decrypting() {
+            let called = Arc::new(AtomicUsize::new(0));
+            let c2 = called.clone();
+            let inner = sync_runner();
+            let runner: Arc<Runner> = Arc::new(move |c, f, t| {
+                c2.fetch_add(1, Ordering::SeqCst);
+                inner(c, f, t)
+            });
+            let _g = install(runner);
+            let t = Tmp::new();
+            let p = t.file("pc.txt", &encrypt(b"orig\r\n"));
+            let mut app = app();
+            open(&mut app, &p);
+            assert_eq!(called.load(Ordering::SeqCst), 1);
+            mtime_gap();
+            std::fs::write(&p, b"changed elsewhere").unwrap();
+            edit(&mut app, 0, |s| s.push_str("mine\n"));
+            let ctx = app.core.sh.ctx.clone();
+            app.run(&ctx, Action::Save);
+            assert!(matches!(app.modal(), Some(Modal::Conflict { .. })));
+            assert_eq!(called.load(Ordering::SeqCst), 1, "復号は試さない");
+        }
+
+        /// 保存の途中の復号が失敗したときも、これまでどおり確認する
+        #[test]
+        fn failed_decrypt_at_save_falls_back_to_conflict() {
+            // 開くときだけ成功する代役 (保存の途中では失敗する)
+            let n = Arc::new(AtomicUsize::new(0));
+            let n2 = n.clone();
+            let inner = sync_runner();
+            let runner: Arc<Runner> = Arc::new(move |c, f, t| {
+                if n2.fetch_add(1, Ordering::SeqCst) == 0 {
+                    inner(c, f, t)
+                } else {
+                    Err("失敗".into())
+                }
+            });
+            let _g = install(runner);
+            let t = Tmp::new();
+            let p = t.file("fl.txt", &encrypt(b"x\r\n"));
+            let mut app = app();
+            open(&mut app, &p);
+            mtime_gap();
+            std::fs::write(&p, encrypt(b"x\r\n")).unwrap();
+            edit(&mut app, 0, |s| s.push_str("mine\n"));
+            let ctx = app.core.sh.ctx.clone();
+            app.run(&ctx, Action::Save);
+            assert!(matches!(app.modal(), Some(Modal::Conflict { .. })));
+            no_leftovers();
+        }
+
+        /// クライアントが無い環境では、暗号文のようなバイナリも、これまでどおりそのまま開く
+        #[test]
+        fn without_client_binary_opens_as_before() {
+            let t = Tmp::new();
+            let p = t.file("b.bin", &encrypt(b"abc"));
+            let mut app = app();
+            open(&mut app, &p);
+            assert!(app.modal().is_none());
+            assert_eq!(app[0].path.as_deref(), Some(p.as_path()));
+        }
     }
 
     /// 開いた後に削除されたファイルへの保存も、確認する
@@ -13051,4 +13781,394 @@ x");
         assert_eq!(core.windows.len(), n + 2, "別に作る");
     }
 
+    // ---- 単一インスタンス (他のプロセスから届いたファイル) ----
+
+    /// 他のプロセスからのファイルの一覧を、本番と同じ経路 (受け口 → ホストの更新) で届ける。
+    /// ホストは、ウィンドウの viewport を宣言する (宣言されない viewport への命令は、egui が捨てる)
+    fn send_external(core: &mut Core, ctx: &egui::Context, paths: Vec<PathBuf>) -> egui::FullOutput {
+        thread_local! {
+            // 返事の受け口は、テストが終わるまで生かしておく (捨てると、依頼元が諦めたことになる)
+            static KEEP: std::cell::RefCell<Vec<mpsc::Receiver<bool>>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let (out, rx) = send_external_acked(core, ctx, paths);
+        KEEP.with(|k| k.borrow_mut().push(rx));
+        out
+    }
+
+    /// `send_external` と同じで、依頼元への返事の受け口も返す
+    /// (返事を受け取る側が生きていないと、依頼は処理されない)
+    fn send_external_acked(
+        core: &mut Core,
+        ctx: &egui::Context,
+        paths: Vec<PathBuf>,
+    ) -> (egui::FullOutput, mpsc::Receiver<bool>) {
+        let (tx, rx) = mpsc::channel();
+        let (rtx, rrx) = mpsc::channel();
+        tx.send(ExtOpen { paths, reply: rtx }).unwrap();
+        core.sh.ext_rx = Some(rx);
+        (host_run_declared(core, ctx), rrx)
+    }
+
+    /// ホストの 1 回の更新 (ウィンドウの viewport も宣言する)
+    fn host_run_declared(core: &mut Core, ctx: &egui::Context) -> egui::FullOutput {
+        // 別のウィンドウとして宣言する (既定は ROOT の中へ埋め込むので、命令が出力されない)
+        ctx.set_embed_viewports(false);
+        let mut raw = egui::RawInput {
+            viewport_id: egui::ViewportId::ROOT,
+            time: Some(1.0),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1.0, 1.0))),
+            ..Default::default()
+        };
+        raw.viewports.clear();
+        raw.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo::default());
+        ctx.run(raw, |ctx| {
+            host_frame(core, ctx);
+            for w in &core.windows {
+                ctx.show_viewport_deferred(w.ui.viewport, egui::ViewportBuilder::default(), |_, _| {});
+            }
+        })
+    }
+
+    /// ウィンドウ `wid` の viewport に、`Focus` の命令が送られたか
+    fn focused_by(out: &egui::FullOutput, wid: WindowId) -> bool {
+        out.viewport_output
+            .get(&window_viewport_id(wid))
+            .is_some_and(|o| o.commands.iter().any(|c| matches!(c, ViewportCommand::Focus)))
+    }
+
+    /// 実行中の読み込みを、`wins` のウィンドウで取り込み切る
+    fn settle_core_loads(core: &mut Core, ctx: &egui::Context, wins: &[WindowId]) {
+        for _ in 0..1000 {
+            for w in wins {
+                core.with_window(*w, |c| c.poll_loads(ctx));
+            }
+            if core.sh.loads.is_empty() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("読み込みが終わらない");
+    }
+
+    /// ハンドル 11・22 の 2 つのウィンドウに、それぞれ a.txt・b.txt を開いた状態
+    fn two_windows_with_files(t: &Tmp) -> (Core, FakeSys, egui::Context, WindowId, WindowId) {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        core.window_mut(w1).unwrap().ui.hwnd = 11;
+        core.window_mut(w2).unwrap().ui.hwnd = 22;
+        core_open(&mut core, w1, &t.file("a.txt", b"aaa"));
+        core_open(&mut core, w2, &t.file("b.txt", b"bbb"));
+        // 各ウィンドウの viewport を、egui に知らせておく (命令が出力に載る)
+        let mut clock = 0.0;
+        window_frame(&ctx, &mut core, w1, &mut clock, false);
+        window_frame(&ctx, &mut core, w2, &mut clock, false);
+        (core, sys, ctx, w1, w2)
+    }
+
+    /// 設定が入 (既定) なら、最後にフォーカスのあったウィンドウのタブとして開き、そのウィンドウを前面に出す
+    #[test]
+    fn external_open_goes_to_last_focused_window_as_a_tab() {
+        let t = Tmp::new();
+        let (mut core, sys, ctx, w1, w2) = two_windows_with_files(&t);
+        assert!(core.sh.open_in_tab, "既定は入");
+        core.sh.last_focused = Some(w2);
+        let c = t.file("c.txt", b"ccc");
+        let out = send_external(&mut core, &ctx, vec![c.clone()]);
+        assert_eq!(core.windows.len(), 2, "新しいウィンドウは作らない");
+        assert!(core.sh.loads.iter().all(|l| l.window == w2) && !core.sh.loads.is_empty());
+        settle_core_loads(&mut core, &ctx, &[w1, w2]);
+        assert_eq!(tabs_of(&core, w1).len(), 1);
+        assert_eq!(tabs_of(&core, w2).len(), 2, "ウィンドウ 2 のタブとして開く");
+        assert!(focused_by(&out, w2) && !focused_by(&out, w1));
+        assert_eq!(sys.0.lock().unwrap().restores, vec![22], "最小化なら戻してから前面へ");
+        // 開いているファイルを頼まれたら、そのウィンドウを選択して前面に出す (タブは増えない)
+        core.sh.last_focused = Some(w2);
+        let a = t.file("a.txt", b"aaa");
+        let out = send_external(&mut core, &ctx, vec![a]);
+        settle_core_loads(&mut core, &ctx, &[w1, w2]);
+        assert_eq!(tabs_of(&core, w1).len(), 1);
+        assert_eq!(tabs_of(&core, w2).len(), 2);
+        assert!(focused_by(&out, w1), "a.txt を持つウィンドウ 1 が前面に出る");
+    }
+
+    /// フォーカスしたウィンドウは `last_focused` に記録される (予備は記録しない)
+    #[test]
+    fn focused_window_is_recorded_as_last_focused() {
+        let (mut core, _, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        let sp = core.add_empty_window(None);
+        core.window_mut(sp).unwrap().ui.spare = true;
+        let shared = Mutex::new(core);
+        frame_of(&ctx, &shared, w1, true);
+        assert_eq!(shared.lock().unwrap().sh.last_focused, Some(w1));
+        frame_of(&ctx, &shared, w2, false);
+        assert_eq!(shared.lock().unwrap().sh.last_focused, Some(w1), "フォーカスが無いフレームでは変えない");
+        frame_of(&ctx, &shared, w2, true);
+        assert_eq!(shared.lock().unwrap().sh.last_focused, Some(w2));
+        frame_of(&ctx, &shared, sp, true);
+        assert_eq!(shared.lock().unwrap().sh.last_focused, Some(w2), "予備は記録しない");
+    }
+
+    /// 最後にフォーカスのあったウィンドウが閉じていたら、ほかの本物のウィンドウで開く
+    #[test]
+    fn external_open_falls_back_to_another_live_window() {
+        let t = Tmp::new();
+        let (mut core, _, ctx, w1, w2) = two_windows_with_files(&t);
+        core.sh.last_focused = Some(w2);
+        core.window_mut(w2).unwrap().ui.closing = true;
+        let out = send_external(&mut core, &ctx, vec![t.file("c.txt", b"ccc")]);
+        assert!(core.sh.loads.iter().all(|l| l.window == w1) && !core.sh.loads.is_empty());
+        assert!(focused_by(&out, w1));
+        settle_core_loads(&mut core, &ctx, &[w1]);
+        assert_eq!(tabs_of(&core, w1).len(), 2);
+        // 記録が無くても (まだ誰にもフォーカスが無い)、本物のウィンドウを選ぶ
+        core.sh.last_focused = None;
+        send_external(&mut core, &ctx, vec![t.file("d.txt", b"ddd")]);
+        settle_core_loads(&mut core, &ctx, &[w1]);
+        assert_eq!(tabs_of(&core, w1).len(), 3);
+    }
+
+    /// 予備は行き先にしない。本物のウィンドウが 1 つも無ければ、新しいウィンドウで開く
+    #[test]
+    fn external_open_ignores_spare_and_creates_a_window_when_none() {
+        let t = Tmp::new();
+        let (mut core, _, ctx) = core_with_sys();
+        let sp = core.add_empty_window(None);
+        core.window_mut(sp).unwrap().ui.spare = true;
+        core.sh.last_focused = Some(sp);
+        core.handle_external_open(&ctx, vec![t.file("a.txt", b"aaa")]);
+        assert_eq!(core.windows.len(), 2);
+        let nw = core.windows.last().unwrap().ui.id;
+        assert!(!win(&core, nw).ui.spare);
+        assert!(core.sh.loads.iter().all(|l| l.window == nw) && !core.sh.loads.is_empty());
+        assert!(win(&core, sp).tabs.is_empty(), "予備には入れない");
+    }
+
+    /// 設定が切なら、新しいウィンドウを作ってそこで開く (既存のウィンドウは触らない)
+    #[test]
+    fn external_open_with_setting_off_creates_a_new_window() {
+        let t = Tmp::new();
+        let (mut core, _, ctx, w1, w2) = two_windows_with_files(&t);
+        core.sh.open_in_tab = false;
+        core.sh.last_focused = Some(w2);
+        let out = send_external(&mut core, &ctx, vec![t.file("c.txt", b"ccc")]);
+        assert_eq!(core.windows.len(), 3);
+        let nw = core.windows.last().unwrap().ui.id;
+        assert!(core.sh.loads.iter().all(|l| l.window == nw) && !core.sh.loads.is_empty());
+        assert!(!focused_by(&out, w1) && !focused_by(&out, w2));
+        settle_core_loads(&mut core, &ctx, &[nw]);
+        assert_eq!(tabs_of(&core, w1).len(), 1);
+        assert_eq!(tabs_of(&core, w2).len(), 1);
+        assert_eq!(tabs_of(&core, nw).len(), 1, "空のタブは読み込んだ文書に置き換わる");
+        // 開いているファイルだけを頼まれたら、空のウィンドウは増やさず、そのウィンドウを前面に出す
+        let out = send_external(&mut core, &ctx, vec![t.file("a.txt", b"aaa")]);
+        assert_eq!(core.windows.len(), 3);
+        assert!(focused_by(&out, w1));
+        // 空の一覧なら、空のウィンドウを 1 つ開く
+        send_external(&mut core, &ctx, vec![]);
+        assert_eq!(core.windows.len(), 4);
+        assert_eq!(tabs_of(&core, core.windows.last().unwrap().ui.id).len(), 1);
+    }
+
+    /// 空の一覧 (引数なしの起動) は、設定が入なら今のウィンドウに空のタブを足して前面に出す
+    #[test]
+    fn external_open_with_empty_list_adds_an_untitled_tab() {
+        let t = Tmp::new();
+        let (mut core, _, ctx, w1, w2) = two_windows_with_files(&t);
+        core.sh.last_focused = Some(w1);
+        let out = send_external(&mut core, &ctx, vec![]);
+        assert_eq!(core.windows.len(), 2);
+        assert_eq!(tabs_of(&core, w1).len(), 2);
+        assert_eq!(tabs_of(&core, w2).len(), 1);
+        let d = &core.docs[win(&core, w1).tabs.last().unwrap()];
+        assert!(d.path.is_none() && d.text.is_empty(), "名前の無い空のタブ");
+        assert_eq!(win(&core, w1).ui.active, 1, "新しいタブが選ばれる");
+        assert!(focused_by(&out, w1));
+    }
+
+    /// 「すべて終了」の確認の途中に届いた依頼は、引き受けず、すぐ断る (依頼元が自分で開く)。
+    /// 引き受けて待たせると、そのままプロセスが終わって、ファイルが開かれないため
+    #[test]
+    fn external_open_is_declined_while_exit_all_is_in_progress() {
+        let t = Tmp::new();
+        let (mut core, _, ctx, w1, w2) = two_windows_with_files(&t);
+        dirty_edit(&mut core, w1);
+        core.with_window(w1, |c| c.run(&ctx, Action::Exit));
+        core.pump(&ctx);
+        assert!(core.sh.exit.is_some());
+        core.sh.last_focused = Some(w2);
+        let (out, ack) = send_external_acked(&mut core, &ctx, vec![t.file("c.txt", b"ccc")]);
+        assert_eq!(ack.try_recv(), Ok(false), "断る");
+        assert!(core.sh.ext_queue.is_empty(), "待たせない");
+        assert!(core.sh.loads.is_empty() && core.windows.len() == 2);
+        assert!(!focused_by(&out, w2));
+        // 確認が取り消された後に届いたものは、引き受けて処理する
+        core.sh.exit = None;
+        for w in &mut core.windows {
+            w.ui.in_exit_all = false;
+            w.ui.modals.clear();
+        }
+        let (out, ack) = send_external_acked(&mut core, &ctx, vec![t.file("d.txt", b"ddd")]);
+        assert_eq!(ack.try_recv(), Ok(true));
+        assert!(core.sh.loads.iter().all(|l| l.window == w2) && !core.sh.loads.is_empty());
+        assert!(focused_by(&out, w2));
+    }
+
+    /// ウィンドウを閉じ終える途中 (ホストを閉じると決めた後) に届いた依頼も断る
+    #[test]
+    fn external_open_is_declined_while_the_app_is_closing() {
+        let t = Tmp::new();
+        let (mut core, _, ctx, _w1, _w2) = two_windows_with_files(&t);
+        core.sh.root_close_sent = true;
+        let (_, ack) = send_external_acked(&mut core, &ctx, vec![t.file("c.txt", b"ccc")]);
+        assert_eq!(ack.try_recv(), Ok(false));
+        assert!(core.sh.ext_queue.is_empty() && core.sh.loads.is_empty());
+    }
+
+    /// 「すべて終了」の依頼がまだ処理されていない (ROOT の閉じる要求と同じフレームに届いた) ときも断る
+    /// (引き受けても、読み込みを取り込む前に全ウィンドウが閉じて、ファイルが開かれない)
+    #[test]
+    fn external_open_is_declined_when_exit_all_is_pending_in_the_same_frame() {
+        let t = Tmp::new();
+        let (mut core, _, ctx, _w1, _w2) = two_windows_with_files(&t);
+        core.sh.requests.push(Request::ExitAll);
+        let (_, ack) = send_external_acked(&mut core, &ctx, vec![t.file("c.txt", b"ccc")]);
+        assert_eq!(ack.try_recv(), Ok(false), "断る");
+        assert!(core.sh.ext_queue.is_empty() && core.sh.loads.is_empty());
+    }
+
+    /// 依頼元が諦めた (返事を受け取る側が無い) 依頼は、処理しない (依頼元が自分で開くので、二重に開かない)
+    #[test]
+    fn external_open_whose_sender_gave_up_is_not_handled() {
+        let t = Tmp::new();
+        let (mut core, _, ctx, _w1, w2) = two_windows_with_files(&t);
+        core.sh.last_focused = Some(w2);
+        let (_, ack) = {
+            let (tx, rx) = mpsc::channel();
+            let (rtx, rrx) = mpsc::channel();
+            tx.send(ExtOpen { paths: vec![t.file("c.txt", b"ccc")], reply: rtx }).unwrap();
+            drop(rrx);
+            core.sh.ext_rx = Some(rx);
+            (host_run_declared(&mut core, &ctx), ())
+        };
+        let _ = ack;
+        assert!(core.sh.ext_queue.is_empty() && core.sh.loads.is_empty());
+    }
+
+    /// ドラッグ中は引き受けを待たせ、終われば引き受ける。待たせすぎたら断る
+    #[test]
+    fn external_open_during_drag_waits_then_is_declined_after_the_limit() {
+        let t = Tmp::new();
+        let (mut core, _, ctx, _w1, _w2) = two_windows_with_files(&t);
+        core.sh.drag = Some(tabdrag::DragSession {
+            doc: 1,
+            phase: tabdrag::Phase::Carrying { win: 99 },
+            grab: egui::vec2(0.0, 0.0),
+            native_attempts: 0,
+            last_attempt: 0.0,
+            native_seen: false,
+        });
+        let (_, ack) = send_external_acked(&mut core, &ctx, vec![t.file("c.txt", b"ccc")]);
+        assert!(ack.try_recv().is_err(), "まだ返事をしない");
+        assert_eq!(core.sh.ext_queue.len(), 1);
+        // 期限を過ぎたら断る
+        core.sh.ext_queue[0].0 = std::time::Instant::now() - EXT_DRAG_WAIT - std::time::Duration::from_millis(10);
+        host_run_declared(&mut core, &ctx);
+        assert_eq!(ack.try_recv(), Ok(false));
+        assert!(core.sh.ext_queue.is_empty());
+    }
+
+    /// 閉じるウィンドウは、× で閉じると決まった時点ですぐ OS のウィンドウを隠す
+    #[test]
+    fn closing_via_x_hides_the_os_window_at_once() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        core.window_mut(w1).unwrap().ui.hwnd = 5;
+        core.window_mut(w2).unwrap().ui.hwnd = 6;
+        let mut clock = 0.0;
+        for _ in 0..2 {
+            window_frame(&ctx, &mut core, w1, &mut clock, false);
+            window_frame(&ctx, &mut core, w2, &mut clock, false);
+        }
+        assert!(sys.0.lock().unwrap().closing_hides.is_empty());
+        window_frame(&ctx, &mut core, w1, &mut clock, true);
+        assert!(win(&core, w1).ui.closing);
+        assert_eq!(sys.0.lock().unwrap().closing_hides, vec![5], "ウィンドウ 2 は隠さない");
+        // 取り除くときに、重ねて隠さない
+        core.reap_closed(&ctx);
+        assert_eq!(sys.0.lock().unwrap().closing_hides, vec![5]);
+        // 未保存の確認が出ている間は、まだ閉じない・隠さない
+        core.with_window(w2, |c| {
+            c.docs[0].text.push('x');
+            c.docs[0].edited();
+            c.docs[0].update_dirty();
+        });
+        window_frame(&ctx, &mut core, w2, &mut clock, true);
+        assert!(!win(&core, w2).ui.closing);
+        assert_eq!(sys.0.lock().unwrap().closing_hides, vec![5]);
+    }
+
+    /// 取り除かれるウィンドウは、まだ隠していなければ隠す。予備 (隠れている) は触らない
+    #[test]
+    fn reaping_hides_closing_windows_but_not_spares() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        let sp = core.add_empty_window(None);
+        core.window_mut(w1).unwrap().ui.hwnd = 5;
+        core.window_mut(w2).unwrap().ui.hwnd = 6;
+        {
+            let s = core.window_mut(sp).unwrap();
+            s.ui.hwnd = 9;
+            s.ui.spare = true;
+        }
+        for w in [w1, sp] {
+            core.window_mut(w).unwrap().ui.closing = true;
+        }
+        core.reap_closed(&ctx);
+        assert_eq!(sys.0.lock().unwrap().closing_hides, vec![5]);
+        assert_eq!(core.windows.len(), 1);
+    }
+
+    /// 「すべて終了」で閉じることになったウィンドウは、そのホストの更新のうちに隠す
+    #[test]
+    fn exit_all_hides_every_window_in_the_same_host_frame() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        core.window_mut(w1).unwrap().ui.hwnd = 5;
+        core.window_mut(w2).unwrap().ui.hwnd = 6;
+        core.sh.requests.push(Request::ExitAll);
+        host_run(&ctx, &mut core, false);
+        assert!(core.windows.iter().all(|w| w.ui.closing), "未保存が無いので、すべて閉じる");
+        let mut hid = sys.0.lock().unwrap().closing_hides.clone();
+        hid.sort();
+        assert_eq!(hid, vec![5, 6]);
+        // 次のホストの更新で取り除くときに、重ねて隠さない
+        host_run(&ctx, &mut core, false);
+        assert_eq!(sys.0.lock().unwrap().closing_hides.len(), 2);
+    }
+
+    /// 閉じる途中のウィンドウが描かれても、何も描かず黒くならない (ふだんの背景で塗る)
+    #[test]
+    fn closing_window_paints_the_normal_background() {
+        let (mut core, _, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        core.window_mut(w1).unwrap().ui.closing = true;
+        let shared = Mutex::new(core);
+        let vid = window_viewport_id(w1);
+        let mut raw = egui::RawInput {
+            viewport_id: vid,
+            time: Some(1.0),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        raw.viewports.clear();
+        raw.viewports.insert(vid, egui::ViewportInfo::default());
+        let out = ctx.run(raw, |ctx| editor_window_frame(&shared, w1, ctx));
+        assert!(!out.shapes.is_empty(), "背景の塗りがある");
+    }
 }
