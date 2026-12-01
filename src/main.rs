@@ -6010,9 +6010,21 @@ impl Ctl<'_> {
         if d.mixed_eol {
             eol_cost += measure(&mixed_text) + gap;
         }
+        // このウィンドウの読み込み中かどうか (左側のスピナーと「読み込み中…」の幅を確保するため、判定より前に求める)
+        let loading = self.sh.loads.iter().any(|l| l.window == self.w.id);
+        // 左側に確保する幅: 状態メッセージの「…」の分は常に、読み込み中はスピナーと「読み込み中…」の分も足す
+        // (右側の項目だけを測って判定すると、狭いときに左側がその分だけ右側へ重なるため)
+        let mut left_reserve = measure("…") + spacing;
+        if loading {
+            left_reserve += ui.spacing().interact_size.y + spacing + measure("読み込み中…") + spacing;
+        }
         // 丸め誤差の分の余裕を少し持たせる
-        let (show_chars, show_eol) =
-            status_items_to_show(ui.available_width() - 4.0, base, chars_cost, eol_cost);
+        let (show_chars, show_eol) = status_items_to_show(
+            ui.available_width() - 4.0 - left_reserve,
+            base,
+            chars_cost,
+            eol_cost,
+        );
         // 右側の項目を先に並べ、残りの幅に左側の状態表示を入れる
         // (ウィンドウが狭いときに状態表示が右側へ重ならないよう、入りきらない分は「…」で省略する)
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -6036,8 +6048,10 @@ impl Ctl<'_> {
             }
             ui.label(lc_text);
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                // 右側の項目に重ならないよう、左側は残りの領域で切り取る
+                ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
                 // このウィンドウの頼みの読み込みだけを表示する
-                if self.sh.loads.iter().any(|l| l.window == self.w.id) {
+                if loading {
                     ui.spinner();
                     ui.label("読み込み中…");
                 }
