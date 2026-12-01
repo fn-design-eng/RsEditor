@@ -29,6 +29,10 @@ const APP_NAME: &str = "RsEditor";
 const USE_NATIVE_MOVE_LOOP: bool = true;
 /// Cargo.toml の version (例: "1.0.0")
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// ウィンドウの最小の大きさ (点)。普通の桁数で、下の状態表示の右側
+/// (行・列・文字数・改行・文字コード・版) が収まり、左側のメッセージにも少し残る幅にする
+const MIN_WINDOW_W: f32 = 560.0;
+const MIN_WINDOW_H: f32 = 300.0;
 
 /// 行番号の欄の右側の余白 (px)
 const GUTTER_PAD: f32 = 12.0;
@@ -3973,6 +3977,20 @@ fn window_title_marker(id: WindowId) -> String {
     tabdrag::title_marker(APP_NAME, APP_VERSION, id)
 }
 
+/// 下の状態表示の右側で、文字数と改行を表示するかを決める (`(文字数, 改行)`)。
+/// `avail` は右側に使える幅、`base` は必須の項目 (行・列、文字コード、版と、その間の区切り) の幅、
+/// `chars_cost`・`eol_cost` は各項目とその区切りの幅 (改行は改行混在の警告を含む)。
+/// 入りきらないときは、優先度の低い順に文字数、改行を隠す。必須の項目は常に表示する
+fn status_items_to_show(avail: f32, base: f32, chars_cost: f32, eol_cost: f32) -> (bool, bool) {
+    if base + chars_cost + eol_cost <= avail {
+        (true, true)
+    } else if base + eol_cost <= avail {
+        (false, true)
+    } else {
+        (false, false)
+    }
+}
+
 /// エディタのウィンドウの初期設定 (大きさ・最小の大きさ・ファイルのドロップ・アイコン)。
 /// `hidden` なら隠した状態で作る (置いてから `Sys::show_window` で表示する)
 fn editor_viewport(
@@ -3984,7 +4002,7 @@ fn editor_viewport(
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(window_title_marker(id))
         .with_inner_size([1000.0, 700.0])
-        .with_min_inner_size([400.0, 300.0])
+        .with_min_inner_size([MIN_WINDOW_W, MIN_WINDOW_H])
         .with_drag_and_drop(true);
     // 隠して作る (最初の宣言にだけ付ける。毎回付けると egui は `Visible` の命令を出し続ける)
     if hidden {
@@ -5970,32 +5988,60 @@ impl Ctl<'_> {
     fn status_bar(&self, ui: &mut egui::Ui) {
         let d = &self.docs[self.w.active];
         let chars = d.stats.as_ref().map_or(0, |s| s.chars);
-        ui.horizontal(|ui| {
-            ui.label(&self.w.status);
-            // このウィンドウの頼みの読み込みだけを表示する
-            if self.sh.loads.iter().any(|l| l.window == self.w.id) {
-                ui.spinner();
-                ui.label("読み込み中…");
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.weak(format!("{} v{}", APP_NAME, APP_VERSION));
-                ui.separator();
-                ui.label(d.enc.label());
-                ui.separator();
-                ui.label(d.eol.label());
+        let ver_text = format!("{} v{}", APP_NAME, APP_VERSION);
+        let enc_text = d.enc.label().to_string();
+        let eol_text = d.eol.label().to_string();
+        let mixed_text = format!("改行混在 → {} で保存", d.eol.label());
+        let chars_text = format!("{} 文字", chars);
+        let lc_text = format!("{} 行, {} 列", d.line_col.0, d.line_col.1);
+        // 右側の項目の必要幅を測り、入りきらないときは優先度の低い順 (文字数 → 改行) に隠す
+        // (行・列、文字コード、版は常に表示する)
+        let font_id = egui::TextStyle::Body.resolve(ui.style());
+        let color = ui.visuals().text_color();
+        let measure = |text: &str| -> f32 {
+            ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font_id.clone(), color).size().x)
+        };
+        let spacing = ui.spacing().item_spacing.x;
+        // 項目と項目の間 = 間隔 + 区切り線 (6px) + 間隔
+        let gap = spacing * 2.0 + 6.0;
+        let base = measure(&ver_text) + measure(&enc_text) + measure(&lc_text) + gap * 2.0;
+        let chars_cost = measure(&chars_text) + gap;
+        let mut eol_cost = measure(&eol_text) + gap;
+        if d.mixed_eol {
+            eol_cost += measure(&mixed_text) + gap;
+        }
+        // 丸め誤差の分の余裕を少し持たせる
+        let (show_chars, show_eol) =
+            status_items_to_show(ui.available_width() - 4.0, base, chars_cost, eol_cost);
+        // 右側の項目を先に並べ、残りの幅に左側の状態表示を入れる
+        // (ウィンドウが狭いときに状態表示が右側へ重ならないよう、入りきらない分は「…」で省略する)
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.weak(ver_text);
+            ui.separator();
+            ui.label(enc_text);
+            ui.separator();
+            if show_eol {
+                ui.label(eol_text);
                 ui.separator();
                 if d.mixed_eol {
                     // 読み込み時の改行コードの混在は、保存して統一するまで表示し続ける
                     // (状態表示は他のタブの読み込みなどで書き換わるため)
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        format!("改行混在 → {} で保存", d.eol.label()),
-                    );
+                    ui.colored_label(ui.visuals().warn_fg_color, mixed_text);
                     ui.separator();
                 }
-                ui.label(format!("{} 文字", chars));
+            }
+            if show_chars {
+                ui.label(chars_text);
                 ui.separator();
-                ui.label(format!("{} 行, {} 列", d.line_col.0, d.line_col.1));
+            }
+            ui.label(lc_text);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                // このウィンドウの頼みの読み込みだけを表示する
+                if self.sh.loads.iter().any(|l| l.window == self.w.id) {
+                    ui.spinner();
+                    ui.label("読み込み中…");
+                }
+                ui.add(egui::Label::new(&self.w.status).truncate());
             });
         });
     }
@@ -7811,6 +7857,22 @@ mod undo_tests {
 mod app_tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn status_items_hide_in_priority_order() {
+        // base=300, 文字数=60, 改行=50
+        // 全部入る
+        assert_eq!(status_items_to_show(410.0, 300.0, 60.0, 50.0), (true, true));
+        // 文字数だけ隠す
+        assert_eq!(status_items_to_show(409.0, 300.0, 60.0, 50.0), (false, true));
+        assert_eq!(status_items_to_show(350.0, 300.0, 60.0, 50.0), (false, true));
+        // 改行も隠す
+        assert_eq!(status_items_to_show(349.0, 300.0, 60.0, 50.0), (false, false));
+        // それでも入らなくても、必須の 3 項目だけは (はみ出しても) 残る
+        assert_eq!(status_items_to_show(100.0, 300.0, 60.0, 50.0), (false, false));
+        // 改行混在の警告で改行の幅が大きいと、文字数より先に改行を隠すことはない
+        assert_eq!(status_items_to_show(500.0, 300.0, 60.0, 190.0), (false, true));
+    }
 
     /// テストごとの作業フォルダ (終わると削除)
     struct Tmp(PathBuf);
