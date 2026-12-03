@@ -6,6 +6,8 @@
 //! 左の欄に書いた文章を右に表示する。空行で段落を分け、`$$...$$` だけの段落は
 //! ブロックの数式、それ以外の段落の `$...$` は行内の数式として描く。
 
+// 本体に取り込むまでは、デモで使わない関数もある
+#[allow(dead_code)]
 #[path = "../src/math.rs"]
 mod math;
 
@@ -28,7 +30,15 @@ $$\lim_{n\to\infty}\left(1+\frac{1}{n}\right)^n = e, \qquad \nabla \cdot \mathbf
 
 $$\text{面積} = \pi r^2 \quad (r\text{ は半径})$$
 
-行内の総和 $\sum_{k=1}^n k$ と積分 $\int_0^1 x\,dx$ は添字が横に付く。誤り: $\frac{a}{$ は赤字で元の文字列を出す。"#;
+化学式: 硫酸 $\ce{H2SO4}$、硫酸イオン $\ce{SO4^2-}$、炭素 14 $\ce{^{14}_{6}C}$ も書ける。
+
+$$\ce{2H2 + O2 -> 2H2O}, \qquad \ce{CH4 + 2O2 -> CO2 + 2H2O}$$
+
+$$\ce{Fe^{3+} + 3OH- <=> Fe(OH)3 v}, \qquad \ce{CaCO3 ->[\Delta] CaO + CO2 ^}$$
+
+$$(a+b)^{10} = a^{10} + 10a^9b + 45a^8b^2 + 120a^7b^3 + 210a^6b^4 + 252a^5b^5 + 210a^4b^6 + 120a^3b^7 + 45a^2b^8 + 10ab^9 + b^{10}$$
+
+行内の総和 $\sum_{k=1}^n k$ と積分 $\int_0^1 x\,dx$ は添字が横に付く。誤り: $\frac{a}$ は赤字で元の文字列を出す。数式にマウスを重ねると元の LaTeX が出て、右クリックでコピーできる。"#;
 
 struct App {
     src: String,
@@ -70,8 +80,10 @@ fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     for file in ["meiryo.ttc", "YuGothM.ttc", "msgothic.ttc"] {
         if let Ok(b) = std::fs::read(format!("{dir}\\{file}")) {
-            math::set_fallback_font(b.clone(), 0);
-            fonts.font_data.insert("jp".into(), egui::FontData::from_owned(b));
+            // egui と数式で同じバイト列を共有する（数 MB を複製しない）
+            let b: &'static [u8] = b.leak();
+            math::set_fallback_font(b, 0);
+            fonts.font_data.insert("jp".into(), egui::FontData::from_static(b));
             for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
                 fonts.families.entry(fam).or_default().push("jp".into());
             }
@@ -83,7 +95,7 @@ fn setup_fonts(ctx: &egui::Context) {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.cache.begin_frame();
+        self.cache.begin_frame(ctx);
         egui::TopBottomPanel::top("bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if ui.selectable_label(!self.dark, "ライト").clicked() {
@@ -96,11 +108,16 @@ impl eframe::App for App {
                 ui.label("文字の大きさ");
                 ui.add(egui::Slider::new(&mut self.font_size, 10.0..=40.0).step_by(1.0));
                 ui.label("拡大率");
-                ui.add(egui::Slider::new(&mut self.zoom, 0.5..=3.0).step_by(0.25));
+                // ドラッグ中に拡大率を変えるとスライダーの位置がずれるので、離したときに反映する
+                let r = ui.add(egui::Slider::new(&mut self.zoom, 0.5..=3.0).step_by(0.25));
+                if !r.dragged() && (ctx.zoom_factor() - self.zoom).abs() > 1e-3 {
+                    ctx.set_zoom_factor(self.zoom);
+                }
                 ui.separator();
                 ui.label(format!(
-                    "キャッシュ {} 件 / 前のフレームの描画 {:.1} ms",
+                    "キャッシュ {} 件（描画待ち {}）/ 前のフレームの描画 {:.1} ms",
                     self.cache.len(),
+                    self.cache.pending(),
                     self.last_ms
                 ));
             });
@@ -110,9 +127,6 @@ impl eframe::App for App {
         } else {
             egui::Visuals::light()
         });
-        if (ctx.zoom_factor() - self.zoom).abs() > 1e-3 {
-            ctx.set_zoom_factor(self.zoom);
-        }
 
         egui::SidePanel::left("src")
             .resizable(true)
@@ -140,7 +154,7 @@ impl eframe::App for App {
                     if let Some(body) = p.strip_prefix("$$").and_then(|s| s.strip_suffix("$$")) {
                         math::display_math(ui, &mut self.cache, body.trim(), self.font_size);
                     } else {
-                        math::inline_paragraph(ui, &mut self.cache, &p.replace('\n', " "), font.clone());
+                        math::inline_paragraph(ui, &mut self.cache, p, font.clone());
                     }
                     ui.add_space(self.font_size * 0.6);
                 }
@@ -152,7 +166,7 @@ impl eframe::App for App {
                     for mode in [MathMode::Inline, MathMode::Display] {
                         if let Ok(m) = self.cache.get(ui.ctx(), r"\sum_{i=1}^n \frac{1}{i^2}", mode, self.font_size, c) {
                             let (r, _) = ui.allocate_exact_size(m.size() + egui::vec2(24.0, 0.0), egui::Sense::hover());
-                            m.paint_at_baseline(ui.painter(), egui::pos2(r.left(), r.top() + m.ascent));
+                            self.cache.paint(ui.painter(), &m, egui::pos2(r.left(), r.top() + m.ascent));
                         }
                     }
                 });
@@ -176,5 +190,9 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{body}: {e}"));
             }
         }
+        // 誤りの例は、行内の数式として切り出され、組版で誤りになる（赤字で出る）
+        let segs = super::math::split_inline_math(super::SAMPLE);
+        assert!(segs.iter().any(|s| matches!(s, super::math::Segment::Math(m) if *m == r"\frac{a}")));
+        assert!(super::math::render_math(r"\frac{a}", super::MathMode::Inline, 24.0, eframe::egui::Color32::BLACK).is_err());
     }
 }
