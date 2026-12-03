@@ -1,0 +1,179 @@
+//! Markdown のプレビュー (v2.0.0〜)。
+//!
+//! - `parse`: pulldown-cmark で解析し、原文のバイト範囲つきのブロックの一覧 (`MdDoc`) を作る
+//! - `view`: `MdDoc` を egui で描く (dev1 は読み取り専用)
+//!
+//! ブロックに原文の範囲を持たせるのは、スクロール位置の同期 (dev2) とプレビューでの編集 (dev3) で、
+//! 表示したブロックと原文を対応づけるため。
+
+use std::ops::Range;
+use std::path::Path;
+
+pub mod parse;
+pub mod view;
+
+pub use parse::parse;
+
+/// Markdown のタブの表示モード
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewMode {
+    Source,
+    Split,
+    Preview,
+}
+
+impl ViewMode {
+    /// Ctrl+E の順番: ソース → 分割 → プレビュー → ソース
+    pub fn next(self) -> Self {
+        match self {
+            ViewMode::Source => ViewMode::Split,
+            ViewMode::Split => ViewMode::Preview,
+            ViewMode::Preview => ViewMode::Source,
+        }
+    }
+
+    /// settings.ini に書く値
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ViewMode::Source => "source",
+            ViewMode::Split => "split",
+            ViewMode::Preview => "preview",
+        }
+    }
+
+    /// settings.ini の値から。不明な値は `None`
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim() {
+            "source" => Some(ViewMode::Source),
+            "split" => Some(ViewMode::Split),
+            "preview" => Some(ViewMode::Preview),
+            _ => None,
+        }
+    }
+
+    /// 切り替えボタン・メニューの表示名
+    pub fn label(self) -> &'static str {
+        match self {
+            ViewMode::Source => "ソース",
+            ViewMode::Split => "分割",
+            ViewMode::Preview => "プレビュー",
+        }
+    }
+
+    pub const ALL: [ViewMode; 3] = [ViewMode::Source, ViewMode::Split, ViewMode::Preview];
+}
+
+impl Default for ViewMode {
+    /// まだモードを選んだことがないときの既定
+    fn default() -> Self {
+        ViewMode::Split
+    }
+}
+
+/// Markdown として扱うファイルか (拡張子 `.md`・`.markdown`、大文字小文字を区別しない)
+pub fn is_markdown(path: Option<&Path>) -> bool {
+    path.and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
+}
+
+/// 解析した文書
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MdDoc {
+    pub blocks: Vec<Block>,
+}
+
+/// ブロック。`src` は原文 (`Doc::text`) のバイト範囲
+#[derive(Clone, Debug, PartialEq)]
+pub struct Block {
+    pub src: Range<usize>,
+    pub kind: BlockKind,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum BlockKind {
+    /// 見出し (level は 1〜6)
+    Heading { level: u8, inlines: Vec<Inline> },
+    Paragraph { inlines: Vec<Inline> },
+    /// コードブロック。`lang` は情報文字列の最初の語 (無ければ空)。`text` は中身 (末尾の改行を含む)
+    Code { lang: String, text: String },
+    Quote { blocks: Vec<Block> },
+    /// リスト。`start` は番号付きのときの最初の番号
+    List { ordered: bool, start: u64, items: Vec<Item> },
+    Table { aligns: Vec<Align>, head: Vec<Vec<Inline>>, rows: Vec<Vec<Vec<Inline>>> },
+    Rule,
+    /// 埋め込み HTML のブロック (描画せず、原文を薄く出す)
+    Html { raw: String },
+}
+
+/// リストの項目。`task` はタスクリストのとき `Some(チェック済みか)`
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    pub src: Range<usize>,
+    pub task: Option<bool>,
+    /// 項目の中身。tight なリストの文字も `Paragraph` に包んで入れる
+    pub blocks: Vec<Block>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Align {
+    None,
+    Left,
+    Center,
+    Right,
+}
+
+/// 行内の要素
+#[derive(Clone, Debug, PartialEq)]
+pub enum Inline {
+    Text { text: String, style: Style },
+    /// 原文の改行 (段落の中)。描画では、前後が日本語なら詰め、英数字なら空白にする
+    SoftBreak,
+    /// 強制改行 (行末の 2 つの空白・バックスラッシュ)
+    HardBreak,
+    Image { url: String, alt: String, style: Style },
+    /// 行内の HTML (描画せず、原文を薄く出す)
+    Html(String),
+}
+
+/// 行内の書式
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Style {
+    pub strong: bool,
+    pub emph: bool,
+    pub strike: bool,
+    pub code: bool,
+    /// リンクの中なら、その行き先
+    pub link: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn markdown_extensions() {
+        let md = |s: &str| is_markdown(Some(&PathBuf::from(s)));
+        assert!(md(r"D:\x\a.md"));
+        assert!(md(r"D:\x\a.MD"));
+        assert!(md(r"D:\x\a.markdown"));
+        assert!(md(r"D:\x\a.Markdown"));
+        assert!(!md(r"D:\x\a.txt"));
+        assert!(!md(r"D:\x\md"));
+        assert!(!md(r"D:\x\a.md.txt"));
+        assert!(!is_markdown(None));
+    }
+
+    #[test]
+    fn view_mode_cycle_and_names() {
+        assert_eq!(ViewMode::Source.next(), ViewMode::Split);
+        assert_eq!(ViewMode::Split.next(), ViewMode::Preview);
+        assert_eq!(ViewMode::Preview.next(), ViewMode::Source);
+        for m in ViewMode::ALL {
+            assert_eq!(ViewMode::from_str(m.as_str()), Some(m));
+        }
+        assert_eq!(ViewMode::from_str("bogus"), None);
+        assert_eq!(ViewMode::default(), ViewMode::Split);
+    }
+}

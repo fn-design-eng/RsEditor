@@ -1,0 +1,993 @@
+//! pulldown-cmark で解析し、原文のバイト範囲つきのブロックの一覧を作る
+//!
+//! イベントの列をスタック (`Frame`) で組み立てる。ブロックの範囲は pulldown-cmark の
+//! オフセットをそのまま使う。入れ子の深さに関わらず再帰を使わず、文字数に対して線形で動く。
+
+use std::ops::Range;
+
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+
+use super::{Align, Block, BlockKind, Inline, Item, MdDoc, Style};
+
+/// Markdown を解析する
+pub fn parse(text: &str) -> MdDoc {
+    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let mut b = Builder::new();
+    for (ev, range) in Parser::new_ext(text, options).into_offset_iter() {
+        b.handle(ev, range);
+    }
+    b.finish()
+}
+
+/// ブロックを入れる入れ物 (文書全体・引用・リストの項目)
+#[derive(Default)]
+struct Container {
+    blocks: Vec<Block>,
+    /// tight なリストの項目に直接並ぶ行内要素 (まだ段落になっていない分)
+    pending: Option<(Range<usize>, Vec<Inline>)>,
+}
+
+#[derive(Clone, Copy)]
+enum InlKind {
+    Paragraph,
+    Heading(u8),
+    Cell,
+}
+
+enum Frame {
+    Root(Container),
+    Quote { src: Range<usize>, c: Container },
+    List { src: Range<usize>, ordered: bool, start: u64, items: Vec<Item> },
+    Item { src: Range<usize>, task: Option<bool>, c: Container },
+    Inl { src: Range<usize>, kind: InlKind, inlines: Vec<Inline> },
+    Table {
+        src: Range<usize>,
+        aligns: Vec<Align>,
+        head: Vec<Vec<Inline>>,
+        rows: Vec<Vec<Vec<Inline>>>,
+        cur_row: Vec<Vec<Inline>>,
+        in_head: bool,
+    },
+    Code { src: Range<usize>, lang: String, text: String },
+    Html { src: Range<usize>, raw: String },
+}
+
+struct Builder {
+    stack: Vec<Frame>,
+    strong: usize,
+    emph: usize,
+    strike: usize,
+    links: Vec<String>,
+    /// 画像の中 (url, alt)。中の文字は alt に集める
+    images: Vec<(String, String)>,
+}
+
+impl Builder {
+    fn new() -> Self {
+        Builder {
+            stack: vec![Frame::Root(Container::default())],
+            strong: 0,
+            emph: 0,
+            strike: 0,
+            links: Vec::new(),
+            images: Vec::new(),
+        }
+    }
+
+    fn finish(mut self) -> MdDoc {
+        self.flush();
+        // 閉じ忘れ (通常は起きない) があっても根まで畳む
+        while self.stack.len() > 1 {
+            self.stack.pop();
+        }
+        match self.stack.pop() {
+            Some(Frame::Root(c)) => MdDoc { blocks: c.blocks },
+            _ => MdDoc::default(),
+        }
+    }
+
+    fn style(&self) -> Style {
+        Style {
+            strong: self.strong > 0,
+            emph: self.emph > 0,
+            strike: self.strike > 0,
+            code: false,
+            link: self.links.last().cloned(),
+        }
+    }
+
+    fn container_mut(&mut self) -> Option<&mut Container> {
+        match self.stack.last_mut() {
+            Some(Frame::Root(c)) | Some(Frame::Quote { c, .. }) | Some(Frame::Item { c, .. }) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// 入れ物に溜まった行内要素を段落にする
+    fn flush(&mut self) {
+        let Some(c) = self.container_mut() else { return };
+        if let Some((src, inl)) = c.pending.take() {
+            if !inl.is_empty() {
+                c.blocks.push(Block { src, kind: BlockKind::Paragraph { inlines: linkify(inl) } });
+            }
+        }
+    }
+
+    fn push_block(&mut self, block: Block) {
+        self.flush();
+        if let Some(c) = self.container_mut() {
+            c.blocks.push(block);
+        }
+    }
+
+    /// 入れ物の直下の行内要素の範囲を広げる (tight なリスト用)
+    fn touch(&mut self, r: &Range<usize>) {
+        if let Some(c) = self.container_mut() {
+            match &mut c.pending {
+                Some((src, _)) => {
+                    src.start = src.start.min(r.start);
+                    src.end = src.end.max(r.end);
+                }
+                None => c.pending = Some((r.clone(), Vec::new())),
+            }
+        }
+    }
+
+    fn add_inline(&mut self, inl: Inline, range: &Range<usize>) {
+        self.touch(range);
+        let target = match self.stack.last_mut() {
+            Some(Frame::Inl { inlines, .. }) => inlines,
+            Some(Frame::Root(c)) | Some(Frame::Quote { c, .. }) | Some(Frame::Item { c, .. }) => {
+                match &mut c.pending {
+                    Some((_, v)) => v,
+                    None => return,
+                }
+            }
+            _ => return,
+        };
+        // 同じ書式の文字が続くなら 1 つにまとめる
+        if let Inline::Text { text, style } = &inl {
+            if !style.code {
+                if let Some(Inline::Text { text: t, style: s }) = target.last_mut() {
+                    if s == style {
+                        t.push_str(text);
+                        return;
+                    }
+                }
+            }
+        }
+        target.push(inl);
+    }
+
+    fn handle(&mut self, ev: Event<'_>, range: Range<usize>) {
+        match ev {
+            Event::Start(tag) => self.start(tag, range),
+            Event::End(end) => self.end(end),
+            Event::Text(s) => {
+                if let Some(Frame::Code { text, .. }) = self.stack.last_mut() {
+                    text.push_str(&s);
+                } else if let Some((_, alt)) = self.images.last_mut() {
+                    alt.push_str(&s);
+                } else if !s.is_empty() {
+                    let style = self.style();
+                    self.add_inline(Inline::Text { text: s.into_string(), style }, &range);
+                }
+            }
+            Event::Code(s) => {
+                if let Some((_, alt)) = self.images.last_mut() {
+                    alt.push_str(&s);
+                } else {
+                    let mut style = self.style();
+                    style.code = true;
+                    self.add_inline(Inline::Text { text: s.into_string(), style }, &range);
+                }
+            }
+            Event::SoftBreak => {
+                if let Some((_, alt)) = self.images.last_mut() {
+                    alt.push(' ');
+                } else {
+                    self.add_inline(Inline::SoftBreak, &range);
+                }
+            }
+            Event::HardBreak => {
+                if let Some((_, alt)) = self.images.last_mut() {
+                    alt.push(' ');
+                } else {
+                    self.add_inline(Inline::HardBreak, &range);
+                }
+            }
+            Event::Html(s) => {
+                if let Some(Frame::Html { raw, .. }) = self.stack.last_mut() {
+                    raw.push_str(&s);
+                } else if self.images.is_empty() {
+                    self.add_inline(Inline::Html(s.into_string()), &range);
+                }
+            }
+            Event::InlineHtml(s) => {
+                if self.images.is_empty() {
+                    self.add_inline(Inline::Html(s.into_string()), &range);
+                }
+            }
+            Event::Rule => self.push_block(Block { src: range, kind: BlockKind::Rule }),
+            Event::TaskListMarker(checked) => {
+                if let Some(Frame::Item { task, .. }) = self.stack.last_mut() {
+                    *task = Some(checked);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn start(&mut self, tag: Tag<'_>, range: Range<usize>) {
+        match tag {
+            Tag::Paragraph => {
+                self.flush();
+                self.stack.push(Frame::Inl { src: range, kind: InlKind::Paragraph, inlines: Vec::new() });
+            }
+            Tag::Heading { level, .. } => {
+                self.flush();
+                self.stack.push(Frame::Inl { src: range, kind: InlKind::Heading(level as u8), inlines: Vec::new() });
+            }
+            Tag::BlockQuote(_) => {
+                self.flush();
+                self.stack.push(Frame::Quote { src: range, c: Container::default() });
+            }
+            Tag::CodeBlock(kind) => {
+                self.flush();
+                let lang = match kind {
+                    CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or("").to_string(),
+                    CodeBlockKind::Indented => String::new(),
+                };
+                self.stack.push(Frame::Code { src: range, lang, text: String::new() });
+            }
+            Tag::HtmlBlock => {
+                self.flush();
+                self.stack.push(Frame::Html { src: range, raw: String::new() });
+            }
+            Tag::List(start) => {
+                self.flush();
+                self.stack.push(Frame::List {
+                    src: range,
+                    ordered: start.is_some(),
+                    start: start.unwrap_or(1),
+                    items: Vec::new(),
+                });
+            }
+            Tag::Item => {
+                self.flush();
+                self.stack.push(Frame::Item { src: range, task: None, c: Container::default() });
+            }
+            Tag::Table(aligns) => {
+                self.flush();
+                let aligns = aligns
+                    .into_iter()
+                    .map(|a| match a {
+                        Alignment::None => Align::None,
+                        Alignment::Left => Align::Left,
+                        Alignment::Center => Align::Center,
+                        Alignment::Right => Align::Right,
+                    })
+                    .collect();
+                self.stack.push(Frame::Table {
+                    src: range,
+                    aligns,
+                    head: Vec::new(),
+                    rows: Vec::new(),
+                    cur_row: Vec::new(),
+                    in_head: false,
+                });
+            }
+            Tag::TableHead => {
+                if let Some(Frame::Table { in_head, .. }) = self.stack.last_mut() {
+                    *in_head = true;
+                }
+            }
+            Tag::TableRow => {
+                if let Some(Frame::Table { cur_row, .. }) = self.stack.last_mut() {
+                    cur_row.clear();
+                }
+            }
+            Tag::TableCell => {
+                self.stack.push(Frame::Inl { src: range, kind: InlKind::Cell, inlines: Vec::new() });
+            }
+            Tag::Emphasis => {
+                self.touch(&range);
+                self.emph += 1;
+            }
+            Tag::Strong => {
+                self.touch(&range);
+                self.strong += 1;
+            }
+            Tag::Strikethrough => {
+                self.touch(&range);
+                self.strike += 1;
+            }
+            Tag::Link { dest_url, .. } => {
+                self.touch(&range);
+                self.links.push(dest_url.into_string());
+            }
+            Tag::Image { dest_url, .. } => {
+                self.touch(&range);
+                self.images.push((dest_url.into_string(), String::new()));
+            }
+            _ => {}
+        }
+    }
+
+    fn end(&mut self, end: TagEnd) {
+        match end {
+            TagEnd::Paragraph | TagEnd::Heading(_) => {
+                if let Some(Frame::Inl { src, kind, inlines }) = self.pop_if(|f| matches!(f, Frame::Inl { .. })) {
+                    let inlines = linkify(inlines);
+                    let kind = match kind {
+                        InlKind::Heading(level) => BlockKind::Heading { level, inlines },
+                        _ => BlockKind::Paragraph { inlines },
+                    };
+                    self.push_block(Block { src, kind });
+                }
+            }
+            TagEnd::BlockQuote(_) => {
+                self.flush();
+                if let Some(Frame::Quote { src, c }) = self.pop_if(|f| matches!(f, Frame::Quote { .. })) {
+                    self.push_block(Block { src, kind: BlockKind::Quote { blocks: c.blocks } });
+                }
+            }
+            TagEnd::CodeBlock => {
+                if let Some(Frame::Code { src, lang, text }) = self.pop_if(|f| matches!(f, Frame::Code { .. })) {
+                    self.push_block(Block { src, kind: BlockKind::Code { lang, text } });
+                }
+            }
+            TagEnd::HtmlBlock => {
+                if let Some(Frame::Html { src, raw }) = self.pop_if(|f| matches!(f, Frame::Html { .. })) {
+                    self.push_block(Block { src, kind: BlockKind::Html { raw } });
+                }
+            }
+            TagEnd::List(_) => {
+                if let Some(Frame::List { src, ordered, start, items }) =
+                    self.pop_if(|f| matches!(f, Frame::List { .. }))
+                {
+                    self.push_block(Block { src, kind: BlockKind::List { ordered, start, items } });
+                }
+            }
+            TagEnd::Item => {
+                self.flush();
+                if let Some(Frame::Item { src, task, c }) = self.pop_if(|f| matches!(f, Frame::Item { .. })) {
+                    let item = Item { src, task, blocks: c.blocks };
+                    if let Some(Frame::List { items, .. }) = self.stack.last_mut() {
+                        items.push(item);
+                    }
+                }
+            }
+            TagEnd::TableCell => {
+                if let Some(Frame::Inl { inlines, .. }) = self.pop_if(|f| matches!(f, Frame::Inl { .. })) {
+                    let cell = linkify(inlines);
+                    if let Some(Frame::Table { head, cur_row, in_head, .. }) = self.stack.last_mut() {
+                        if *in_head {
+                            head.push(cell);
+                        } else {
+                            cur_row.push(cell);
+                        }
+                    }
+                }
+            }
+            TagEnd::TableRow => {
+                if let Some(Frame::Table { rows, cur_row, .. }) = self.stack.last_mut() {
+                    rows.push(std::mem::take(cur_row));
+                }
+            }
+            TagEnd::TableHead => {
+                if let Some(Frame::Table { in_head, .. }) = self.stack.last_mut() {
+                    *in_head = false;
+                }
+            }
+            TagEnd::Table => {
+                if let Some(Frame::Table { src, aligns, head, rows, .. }) =
+                    self.pop_if(|f| matches!(f, Frame::Table { .. }))
+                {
+                    self.push_block(Block { src, kind: BlockKind::Table { aligns, head, rows } });
+                }
+            }
+            TagEnd::Emphasis => self.emph = self.emph.saturating_sub(1),
+            TagEnd::Strong => self.strong = self.strong.saturating_sub(1),
+            TagEnd::Strikethrough => self.strike = self.strike.saturating_sub(1),
+            TagEnd::Link => {
+                self.links.pop();
+            }
+            TagEnd::Image => {
+                if let Some((url, alt)) = self.images.pop() {
+                    let style = self.style();
+                    // 範囲は開始時に広げてあるので、ここでは広げない
+                    self.add_inline_no_touch(Inline::Image { url, alt, style });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 範囲を広げずに行内要素を足す (画像の終わり用。開始時に範囲は広げてある)
+    fn add_inline_no_touch(&mut self, inl: Inline) {
+        let target = match self.stack.last_mut() {
+            Some(Frame::Inl { inlines, .. }) => inlines,
+            Some(Frame::Root(c)) | Some(Frame::Quote { c, .. }) | Some(Frame::Item { c, .. }) => {
+                match &mut c.pending {
+                    Some((_, v)) => v,
+                    None => return,
+                }
+            }
+            _ => return,
+        };
+        target.push(inl);
+    }
+
+    fn pop_if(&mut self, f: impl Fn(&Frame) -> bool) -> Option<Frame> {
+        if self.stack.len() > 1 && self.stack.last().is_some_and(f) {
+            self.stack.pop()
+        } else {
+            None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 裸の URL のリンク化 (GFM の拡張 autolink)
+// ---------------------------------------------------------------------------
+
+/// リンクでもコードでもない文字の中の `http://`・`https://`・`www.` をリンクにする
+fn linkify(inlines: Vec<Inline>) -> Vec<Inline> {
+    let mut out = Vec::with_capacity(inlines.len());
+    for inl in inlines {
+        match inl {
+            Inline::Text { text, style } if !style.code && style.link.is_none() => {
+                split_urls(text, style, &mut out)
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn split_urls(text: String, style: Style, out: &mut Vec<Inline>) {
+    let mut found: Vec<(usize, usize, String)> = Vec::new();
+    {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if matches!(bytes[i], b'h' | b'H' | b'w' | b'W') && prev_allows_url(&text, i) {
+                if let Some((end, url)) = match_url(&text, i) {
+                    found.push((i, end, url));
+                    i = end;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    if found.is_empty() {
+        out.push(Inline::Text { text, style });
+        return;
+    }
+    let mut last = 0;
+    for (start, end, url) in found {
+        if start > last {
+            out.push(Inline::Text { text: text[last..start].to_string(), style: style.clone() });
+        }
+        let mut s = style.clone();
+        s.link = Some(url);
+        out.push(Inline::Text { text: text[start..end].to_string(), style: s });
+        last = end;
+    }
+    if last < text.len() {
+        out.push(Inline::Text { text: text[last..].to_string(), style });
+    }
+}
+
+/// URL の直前の文字が、URL の始まりとして自然か (文頭・空白・括弧や強調の記号・全角文字)
+fn prev_allows_url(text: &str, i: usize) -> bool {
+    match text[..i].chars().next_back() {
+        None => true,
+        Some(c) => c.is_whitespace() || !c.is_ascii() || "*_~(['\"".contains(c),
+    }
+}
+
+fn starts_with_ci(s: &str, prefix: &str) -> bool {
+    let (b, p) = (s.as_bytes(), prefix.as_bytes());
+    b.len() >= p.len() && b[..p.len()].eq_ignore_ascii_case(p)
+}
+
+/// `text[i..]` から始まる URL を探す。見つかれば (終わりの位置, リンク先) を返す
+fn match_url(text: &str, i: usize) -> Option<(usize, String)> {
+    let rest = &text[i..];
+    let (scheme_len, is_www) = if starts_with_ci(rest, "https://") {
+        (8, false)
+    } else if starts_with_ci(rest, "http://") {
+        (7, false)
+    } else if starts_with_ci(rest, "www.") {
+        (4, true)
+    } else {
+        return None;
+    };
+    // 空白・`<`・制御文字・全角 (日本語など) の手前まで
+    let mut end = rest.len();
+    for (j, c) in rest.char_indices() {
+        if c.is_whitespace() || c == '<' || c.is_control() || (c as u32) >= 0x2000 {
+            end = j;
+            break;
+        }
+    }
+    let mut url = &rest[..end];
+    // 末尾の句読点を落とす。`)` は括弧が釣り合っていなければ落とす
+    let open = url.matches('(').count();
+    let mut close = url.matches(')').count();
+    while let Some(c) = url.chars().next_back() {
+        if matches!(c, '.' | ',' | ':' | ';' | '!' | '?' | '\'' | '"') {
+            url = &url[..url.len() - 1];
+        } else if c == ')' && close > open {
+            close -= 1;
+            url = &url[..url.len() - 1];
+        } else {
+            break;
+        }
+    }
+    if url.len() <= scheme_len || !url[scheme_len..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let link = if is_www { format!("http://{url}") } else { url.to_string() };
+    Some((i + url.len(), link))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn st() -> Style {
+        Style::default()
+    }
+
+    fn t(s: &str) -> Inline {
+        Inline::Text { text: s.to_string(), style: st() }
+    }
+
+    fn ts(s: &str, style: Style) -> Inline {
+        Inline::Text { text: s.to_string(), style }
+    }
+
+    fn link_style(url: &str) -> Style {
+        Style { link: Some(url.to_string()), ..Style::default() }
+    }
+
+    fn para_inlines(b: &Block) -> &Vec<Inline> {
+        match &b.kind {
+            BlockKind::Paragraph { inlines } => inlines,
+            other => panic!("段落ではない: {other:?}"),
+        }
+    }
+
+    // ---- 代表的な文書 ----
+
+    #[test]
+    fn empty_and_whitespace_documents() {
+        assert!(parse("").blocks.is_empty());
+        assert!(parse("   \n\n  \r\n").blocks.is_empty());
+    }
+
+    #[test]
+    fn headings_and_paragraph() {
+        let text = "# 見出し1\n\n## Second\n\n本文です。\n";
+        let doc = parse(text);
+        assert_eq!(doc.blocks.len(), 3);
+        assert_eq!(doc.blocks[0].kind, BlockKind::Heading { level: 1, inlines: vec![t("見出し1")] });
+        assert_eq!(doc.blocks[1].kind, BlockKind::Heading { level: 2, inlines: vec![t("Second")] });
+        assert_eq!(&text[doc.blocks[0].src.clone()].trim_end(), &"# 見出し1");
+        assert_eq!(para_inlines(&doc.blocks[2]), &vec![t("本文です。")]);
+        assert_eq!(text[doc.blocks[2].src.clone()].trim_end(), "本文です。");
+        let h6 = parse("###### x");
+        assert_eq!(h6.blocks[0].kind, BlockKind::Heading { level: 6, inlines: vec![t("x")] });
+    }
+
+    #[test]
+    fn inline_styles() {
+        let doc = parse("a *b* **c** ~~d~~ `e` ***f***");
+        let inl = para_inlines(&doc.blocks[0]);
+        let emph = Style { emph: true, ..st() };
+        let strong = Style { strong: true, ..st() };
+        let strike = Style { strike: true, ..st() };
+        let code = Style { code: true, ..st() };
+        let both = Style { emph: true, strong: true, ..st() };
+        assert_eq!(
+            inl,
+            &vec![
+                t("a "),
+                ts("b", emph),
+                t(" "),
+                ts("c", strong),
+                t(" "),
+                ts("d", strike),
+                t(" "),
+                ts("e", code),
+                t(" "),
+                ts("f", both),
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_style_in_link() {
+        let doc = parse("[**bold** text](https://example.com/a)");
+        let inl = para_inlines(&doc.blocks[0]);
+        let l = link_style("https://example.com/a");
+        assert_eq!(
+            inl,
+            &vec![ts("bold", Style { strong: true, ..l.clone() }), ts(" text", l)]
+        );
+    }
+
+    #[test]
+    fn links_images_and_autolink_brackets() {
+        let doc = parse("[ラベル](http://example.com/x) ![alt *te*xt](img/a.png) <https://example.org/p>");
+        let inl = para_inlines(&doc.blocks[0]);
+        assert_eq!(
+            inl,
+            &vec![
+                ts("ラベル", link_style("http://example.com/x")),
+                t(" "),
+                Inline::Image { url: "img/a.png".into(), alt: "alt text".into(), style: st() },
+                t(" "),
+                ts("https://example.org/p", link_style("https://example.org/p")),
+            ]
+        );
+    }
+
+    #[test]
+    fn breaks() {
+        let doc = parse("one\ntwo  \nthree\\\nfour");
+        let inl = para_inlines(&doc.blocks[0]);
+        assert_eq!(
+            inl,
+            &vec![
+                t("one"),
+                Inline::SoftBreak,
+                t("two"),
+                Inline::HardBreak,
+                t("three"),
+                Inline::HardBreak,
+                t("four")
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_html() {
+        let doc = parse("a <b>x</b> c");
+        let inl = para_inlines(&doc.blocks[0]);
+        assert_eq!(
+            inl,
+            &vec![t("a "), Inline::Html("<b>".into()), t("x"), Inline::Html("</b>".into()), t(" c")]
+        );
+    }
+
+    #[test]
+    fn html_block() {
+        let doc = parse("<div>\nhello\n</div>\n\nafter\n");
+        assert_eq!(doc.blocks.len(), 2);
+        match &doc.blocks[0].kind {
+            BlockKind::Html { raw } => assert_eq!(raw, "<div>\nhello\n</div>\n"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(para_inlines(&doc.blocks[1]), &vec![t("after")]);
+    }
+
+    #[test]
+    fn fenced_and_indented_code() {
+        let text = "```rust ignore\nfn main() {}\n```\n\n```\nplain\n```\n\n    indented\n    code\n";
+        let doc = parse(text);
+        assert_eq!(doc.blocks.len(), 3);
+        assert_eq!(
+            doc.blocks[0].kind,
+            BlockKind::Code { lang: "rust".into(), text: "fn main() {}\n".into() }
+        );
+        assert_eq!(doc.blocks[1].kind, BlockKind::Code { lang: "".into(), text: "plain\n".into() });
+        assert_eq!(
+            doc.blocks[2].kind,
+            BlockKind::Code { lang: "".into(), text: "indented\ncode\n".into() }
+        );
+        assert!(text[doc.blocks[0].src.clone()].starts_with("```rust"));
+    }
+
+    #[test]
+    fn rule_and_quote_with_list() {
+        let text = "> 引用\n>\n> - a\n> - b\n\n---\n";
+        let doc = parse(text);
+        assert_eq!(doc.blocks.len(), 2);
+        let BlockKind::Quote { blocks } = &doc.blocks[0].kind else { panic!() };
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(para_inlines(&blocks[0]), &vec![t("引用")]);
+        let BlockKind::List { ordered, items, .. } = &blocks[1].kind else { panic!() };
+        assert!(!ordered);
+        assert_eq!(items.len(), 2);
+        assert_eq!(doc.blocks[1].kind, BlockKind::Rule);
+    }
+
+    #[test]
+    fn nested_lists_ordered_bullet_task() {
+        let text = "3. one\n4. two\n   - [ ] todo\n   - [x] done\n5. three\n";
+        let doc = parse(text);
+        assert_eq!(doc.blocks.len(), 1);
+        let BlockKind::List { ordered, start, items } = &doc.blocks[0].kind else { panic!() };
+        assert!(*ordered);
+        assert_eq!(*start, 3);
+        assert_eq!(items.len(), 3);
+        // tight なので段落に包まれている
+        assert_eq!(para_inlines(&items[0].blocks[0]), &vec![t("one")]);
+        assert_eq!(text[items[0].blocks[0].src.clone()].trim_end(), "one");
+        assert_eq!(items[1].blocks.len(), 2);
+        let BlockKind::List { ordered, items: sub, .. } = &items[1].blocks[1].kind else { panic!() };
+        assert!(!ordered);
+        assert_eq!(sub[0].task, Some(false));
+        assert_eq!(sub[1].task, Some(true));
+        assert_eq!(para_inlines(&sub[0].blocks[0]), &vec![t("todo")]);
+        assert_eq!(items[0].task, None);
+        assert_eq!(para_inlines(&items[2].blocks[0]), &vec![t("three")]);
+    }
+
+    #[test]
+    fn tight_item_range_covers_styled_text() {
+        let text = "- **bold** and `code`\n- x\n";
+        let doc = parse(text);
+        let BlockKind::List { items, .. } = &doc.blocks[0].kind else { panic!() };
+        assert_eq!(&text[items[0].blocks[0].src.clone()], "**bold** and `code`");
+    }
+
+    #[test]
+    fn loose_list_keeps_paragraphs() {
+        let doc = parse("- a\n\n- b\n");
+        let BlockKind::List { items, .. } = &doc.blocks[0].kind else { panic!() };
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].blocks.len(), 1);
+        assert_eq!(para_inlines(&items[1].blocks[0]), &vec![t("b")]);
+    }
+
+    #[test]
+    fn table_with_alignments() {
+        let text = "| 左 | 中 | 右 | 既定 |\n|:---|:---:|---:|---|\n| a | **b** | c | d |\n| e | f | g | h |\n";
+        let doc = parse(text);
+        assert_eq!(doc.blocks.len(), 1);
+        let BlockKind::Table { aligns, head, rows } = &doc.blocks[0].kind else { panic!() };
+        assert_eq!(aligns, &vec![Align::Left, Align::Center, Align::Right, Align::None]);
+        assert_eq!(head.len(), 4);
+        assert_eq!(head[0], vec![t("左")]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][1], vec![ts("b", Style { strong: true, ..st() })]);
+        assert_eq!(rows[1][3], vec![t("h")]);
+    }
+
+    // ---- 範囲の検査 ----
+
+    fn check_blocks(blocks: &[Block], parent: &Range<usize>, text: &str) {
+        let mut prev_end = parent.start;
+        for b in blocks {
+            check_range(&b.src, parent, prev_end, text);
+            prev_end = b.src.end;
+            match &b.kind {
+                BlockKind::Quote { blocks } => check_blocks(blocks, &b.src, text),
+                BlockKind::List { items, .. } => {
+                    let mut p = b.src.start;
+                    for it in items {
+                        check_range(&it.src, &b.src, p, text);
+                        p = it.src.end;
+                        check_blocks(&it.blocks, &it.src, text);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn check_range(r: &Range<usize>, parent: &Range<usize>, prev_end: usize, text: &str) {
+        assert!(r.start <= r.end, "範囲が逆: {r:?}");
+        assert!(r.start >= prev_end, "重なり・順序の乱れ: {r:?} (前の終わり {prev_end})");
+        assert!(r.end <= parent.end, "親の外: {r:?} / {parent:?}");
+        assert!(r.end <= text.len());
+        assert!(text.is_char_boundary(r.start), "境界でない開始: {r:?}");
+        assert!(text.is_char_boundary(r.end), "境界でない終了: {r:?}");
+    }
+
+    #[test]
+    fn range_invariants() {
+        let deep_quote = format!("{}深い\n", "> ".repeat(60));
+        let mut deep_list = String::new();
+        for i in 0..40 {
+            deep_list.push_str(&"  ".repeat(i));
+            deep_list.push_str("- 項目あ\n");
+        }
+        let inputs: Vec<String> = vec![
+            "".into(),
+            "   \n \n".into(),
+            "日本語の段落です。\n続きの行。\n\n# 見出し　全角\n\n- 項目あ\n- 項目い\n\n> 引用文\n".into(),
+            "# h\r\n\r\ntext\r\nmore\r\n\r\n- a\r\n- b\r\n\r\n```rs\r\ncode\r\n```\r\n\r\n> q\r\n> r\r\n".into(),
+            "```rust\nfn x() {\n".into(),
+            "~~~\nunterminated 日本語".into(),
+            "> a\n>> b\n>>> c\n>>>> d\n".into(),
+            deep_quote,
+            deep_list,
+            "1. a\n   > q\n   > - n\n2. b\n\n   para in item\n\n3. c\n".into(),
+            "| a | b |\n|---|---|\n| 1 | 2 |\n\ntext\n\n---\n\n<div>x</div>\n\n    indented\n".into(),
+            "- [ ] あ\n- [x] い\n  - う\n\n\n- え\n".into(),
+            "*a **b ~~c `d".into(),
+            "[x](<a b>) ![i](u) <b>raw</b>\n\n<!-- c -->\n".into(),
+            "\r\n\r\n\r\n".into(),
+            "https://example.com/日本語 と www.example.com。\n".into(),
+        ];
+        for text in &inputs {
+            let doc = parse(text);
+            check_blocks(&doc.blocks, &(0..text.len()), text);
+        }
+    }
+
+    #[test]
+    fn deep_nesting_does_not_panic() {
+        let quotes = format!("{}x\n", "> ".repeat(500));
+        let doc = parse(&quotes);
+        assert!(!doc.blocks.is_empty());
+        let mut lists = String::new();
+        for i in 0..300 {
+            lists.push_str(&" ".repeat(i * 2));
+            lists.push_str("- a\n");
+        }
+        let doc = parse(&lists);
+        assert!(!doc.blocks.is_empty());
+    }
+
+    #[test]
+    fn crlf_line_endings() {
+        let text = "# 題\r\n\r\n- a\r\n- b\r\n\r\n段落\r\n続き\r\n";
+        let doc = parse(text);
+        assert_eq!(doc.blocks.len(), 3);
+        let inl = para_inlines(&doc.blocks[2]);
+        assert_eq!(inl, &vec![t("段落"), Inline::SoftBreak, t("続き")]);
+    }
+
+    // ---- 裸の URL ----
+
+    #[test]
+    fn bare_url_inside_text() {
+        let doc = parse("see https://example.com/a?b=1 for more");
+        let inl = para_inlines(&doc.blocks[0]);
+        assert_eq!(
+            inl,
+            &vec![
+                t("see "),
+                ts("https://example.com/a?b=1", link_style("https://example.com/a?b=1")),
+                t(" for more")
+            ]
+        );
+    }
+
+    #[test]
+    fn bare_url_trailing_punctuation() {
+        for (src, url, rest) in [
+            ("go http://example.com/a.", "http://example.com/a", "."),
+            ("go http://example.com/a, ok", "http://example.com/a", ", ok"),
+            ("go http://example.com/a?!", "http://example.com/a", "?!"),
+            ("go http://example.com/a\"", "http://example.com/a", "\""),
+        ] {
+            let doc = parse(src);
+            let inl = para_inlines(&doc.blocks[0]);
+            assert_eq!(inl[0], t("go "), "{src}");
+            assert_eq!(inl[1], ts(url, link_style(url)), "{src}");
+            assert_eq!(inl[2], t(rest), "{src}");
+        }
+    }
+
+    #[test]
+    fn bare_url_parentheses() {
+        // 閉じ括弧だけが余るなら外す
+        let doc = parse("(see https://example.com/a)");
+        let inl = para_inlines(&doc.blocks[0]);
+        assert_eq!(
+            inl,
+            &vec![
+                t("(see "),
+                ts("https://example.com/a", link_style("https://example.com/a")),
+                t(")")
+            ]
+        );
+        // 釣り合っていれば残す
+        let doc = parse("https://example.com/a_(b)");
+        let inl = para_inlines(&doc.blocks[0]);
+        assert_eq!(inl, &vec![ts("https://example.com/a_(b)", link_style("https://example.com/a_(b)"))]);
+    }
+
+    #[test]
+    fn bare_www_url() {
+        let doc = parse("visit www.example.com/x now");
+        let inl = para_inlines(&doc.blocks[0]);
+        assert_eq!(
+            inl,
+            &vec![
+                t("visit "),
+                ts("www.example.com/x", link_style("http://www.example.com/x")),
+                t(" now")
+            ]
+        );
+    }
+
+    #[test]
+    fn bare_url_followed_by_japanese() {
+        let doc = parse("詳細はhttps://example.com/pageを見てください。");
+        let inl = para_inlines(&doc.blocks[0]);
+        assert_eq!(
+            inl,
+            &vec![
+                t("詳細は"),
+                ts("https://example.com/page", link_style("https://example.com/page")),
+                t("を見てください。")
+            ]
+        );
+        let doc = parse("https://example.com/。");
+        let inl = para_inlines(&doc.blocks[0]);
+        assert_eq!(inl[0], ts("https://example.com/", link_style("https://example.com/")));
+        assert_eq!(inl[1], t("。"));
+    }
+
+    #[test]
+    fn bare_url_not_in_code_or_existing_link() {
+        let doc = parse("`https://example.com/a` [https://example.com/b](https://example.com/c) <https://example.com/d>");
+        let inl = para_inlines(&doc.blocks[0]);
+        assert_eq!(
+            inl,
+            &vec![
+                ts("https://example.com/a", Style { code: true, ..st() }),
+                t(" "),
+                ts("https://example.com/b", link_style("https://example.com/c")),
+                t(" "),
+                ts("https://example.com/d", link_style("https://example.com/d")),
+            ]
+        );
+        // コードブロックの中は対象外
+        let doc = parse("```\nhttps://example.com/e\n```\n");
+        assert_eq!(
+            doc.blocks[0].kind,
+            BlockKind::Code { lang: "".into(), text: "https://example.com/e\n".into() }
+        );
+    }
+
+    #[test]
+    fn bare_url_keeps_style_and_rejects_bad_hosts() {
+        let doc = parse("**https://example.com/s**");
+        let inl = para_inlines(&doc.blocks[0]);
+        assert_eq!(
+            inl,
+            &vec![ts("https://example.com/s", Style { strong: true, link: Some("https://example.com/s".into()), ..st() })]
+        );
+        // ホストが無い・語の途中は対象外
+        let doc = parse("http:// xhttps://a.com www. wwww.a.com");
+        let inl = para_inlines(&doc.blocks[0]);
+        assert_eq!(inl, &vec![t("http:// xhttps://a.com www. wwww.a.com")]);
+    }
+
+    #[test]
+    fn bare_url_in_table_and_heading() {
+        let doc = parse("# https://example.com/h\n\n| a |\n|---|\n| www.example.com |\n");
+        let BlockKind::Heading { inlines, .. } = &doc.blocks[0].kind else { panic!() };
+        assert_eq!(inlines, &vec![ts("https://example.com/h", link_style("https://example.com/h"))]);
+        let BlockKind::Table { rows, .. } = &doc.blocks[1].kind else { panic!() };
+        assert_eq!(rows[0][0], vec![ts("www.example.com", link_style("http://www.example.com"))]);
+    }
+
+    #[test]
+    fn bare_url_in_tight_list_item() {
+        let doc = parse("- https://example.com/i\n- b\n");
+        let BlockKind::List { items, .. } = &doc.blocks[0].kind else { panic!() };
+        assert_eq!(
+            para_inlines(&items[0].blocks[0]),
+            &vec![ts("https://example.com/i", link_style("https://example.com/i"))]
+        );
+    }
+
+    #[test]
+    fn many_trailing_parens_is_linear() {
+        let text = format!("https://example.com/{}", ")".repeat(50_000));
+        let doc = parse(&text);
+        assert_eq!(doc.blocks.len(), 1);
+    }
+}
