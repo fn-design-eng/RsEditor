@@ -56,6 +56,10 @@
     "cc0-1.0": {
       "url": "https://creativecommons.org/publicdomain/zero/1.0/legalcode.txt",
       "note": "公式の CC0 1.0 法的文書"
+    },
+    "enum-map-c788a9c": {
+      "url": "https://codeberg.org/xfix/enum-map/src/commit/c788a9c4bd0431308d889942719f7a38761d9884",
+      "note": "crates.io の .cargo_vcs_info.json に記録されたコミット。クレートの LICENSES/ に同梱の本文 (CC0-1.0 はビルドスクリプト等向けで適用外)"
     }
   },
   "crates": {
@@ -137,6 +141,12 @@
         "egui-fe368ba/LICENSE-MIT"
       ]
     },
+    "egui_extras 0.29.1": {
+      "files": [
+        "egui-fe368ba/LICENSE-APACHE",
+        "egui-fe368ba/LICENSE-MIT"
+      ]
+    },
     "egui_glow 0.29.1": {
       "files": [
         "egui-fe368ba/LICENSE-APACHE",
@@ -147,6 +157,18 @@
       "files": [
         "egui-fe368ba/LICENSE-APACHE",
         "egui-fe368ba/LICENSE-MIT"
+      ]
+    },
+    "enum-map 2.7.3": {
+      "files": [
+        "enum-map-c788a9c/Apache-2.0.txt",
+        "enum-map-c788a9c/MIT.txt"
+      ]
+    },
+    "enum-map-derive 0.17.0": {
+      "files": [
+        "enum-map-c788a9c/Apache-2.0.txt",
+        "enum-map-c788a9c/MIT.txt"
       ]
     },
     "epaint 0.29.1": {
@@ -241,6 +263,8 @@
     "wgpu-5c5c8b1/LICENSE.MIT": "c7fea58d1cfe49634cd92e54fc10a9d871f4b275321a4cd8c09e449122caaeb4",
     "profiling-8271551/LICENSE-APACHE": "10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551",
     "profiling-8271551/LICENSE-MIT": "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333",
-    "rspirv-e91a5de/LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    "rspirv-e91a5de/LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "enum-map-c788a9c/Apache-2.0.txt": "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff",
+    "enum-map-c788a9c/MIT.txt": "b85dcd3e453d05982552c52b5fc9e0bdd6d23c6f8e844b984a88af32570b0cc0"
   }
 }
