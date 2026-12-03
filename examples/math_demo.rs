@@ -115,7 +115,7 @@ impl eframe::App for App {
                 }
                 ui.separator();
                 ui.label(format!(
-                    "キャッシュ {} 件（描画待ち {}）/ 前のフレームの描画 {:.1} ms",
+                    "キャッシュ {} 件（描画待ち {}）/ 直近に組み直したフレームのプレビュー処理 {:.1} ms",
                     self.cache.len(),
                     self.cache.pending(),
                     self.last_ms
@@ -146,11 +146,8 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let font = egui::FontId::proportional(self.font_size);
-                for para in self.src.split("\n\n") {
-                    let p = para.trim();
-                    if p.is_empty() {
-                        continue;
-                    }
+                for para in paragraphs(&self.src) {
+                    let p = para.as_str();
                     if let Some(body) = p.strip_prefix("$$").and_then(|s| s.strip_suffix("$$")) {
                         math::display_math(ui, &mut self.cache, body.trim(), self.font_size);
                     } else {
@@ -179,13 +176,40 @@ impl eframe::App for App {
     }
 }
 
+/// 空行（空白だけの行も含む）で段落に分ける。前後の空白は取り除く
+fn paragraphs(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur: Vec<&str> = Vec::new();
+    for line in src.lines() {
+        if line.trim().is_empty() {
+            if !cur.is_empty() {
+                out.push(cur.join("\n").trim().to_owned());
+                cur.clear();
+            }
+        } else {
+            cur.push(line);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur.join("\n").trim().to_owned());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
+    fn splits_paragraphs_on_blank_lines() {
+        // 空白だけの行も段落の区切り
+        assert_eq!(super::paragraphs("$a\n \nb$"), vec!["$a", "b$"]);
+        assert_eq!(super::paragraphs("a\nb\n\n\nc"), vec!["a\nb", "c"]);
+    }
+
+    #[test]
     fn sample_formulas_render() {
         // サンプルのブロックの数式がすべて解析・描画できる
-        for para in super::SAMPLE.split("\n\n") {
-            if let Some(body) = para.trim().strip_prefix("$$").and_then(|s| s.strip_suffix("$$")) {
+        for para in super::paragraphs(super::SAMPLE) {
+            if let Some(body) = para.strip_prefix("$$").and_then(|s| s.strip_suffix("$$")) {
                 super::math::render_math(body, super::MathMode::Display, 24.0, eframe::egui::Color32::BLACK)
                     .unwrap_or_else(|e| panic!("{body}: {e}"));
             }
