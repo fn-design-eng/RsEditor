@@ -60,6 +60,14 @@
     "ratex-9085bdd": {
       "url": "https://github.com/erweixin/RaTeX/tree/9085bdd60c67d5fa1efeb1f46e9b3dcebebf7e54",
       "note": "crates.io の .cargo_vcs_info.json に記録されたコミット"
+    },
+    "katex-v0.16.22": {
+      "url": "https://github.com/KaTeX/KaTeX/tree/v0.16.22",
+      "note": "ratex-parser の mhchem は KaTeX の contrib/mhchem/mhchem.js（mhchem 3.3.0）の移植。LICENSE は KaTeX の MIT、mhchem-notice.txt は contrib/mhchem/mhchem.js の 5〜43 行目の著作権表示（RaTeX 9085bdd の tools/mhchem_reference.js と同じ）"
+    },
+    "apache-2.0": {
+      "url": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+      "note": "公式の Apache License 2.0 本文（mhchem の MathJax Consortium・Martin Hensel の部分）"
     }
   },
   "crates": {
@@ -238,7 +246,10 @@
     },
     "ratex-parser 0.1.16": {
       "files": [
-        "ratex-9085bdd/LICENSE"
+        "ratex-9085bdd/LICENSE",
+        "katex-v0.16.22/LICENSE",
+        "katex-v0.16.22/mhchem-notice.txt",
+        "apache-2.0/LICENSE-2.0.txt"
       ]
     },
     "ratex-types 0.1.16": {
@@ -276,6 +287,9 @@
     "profiling-8271551/LICENSE-APACHE": "10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551",
     "profiling-8271551/LICENSE-MIT": "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333",
     "rspirv-e91a5de/LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-    "ratex-9085bdd/LICENSE": "f65e10eaa978c50a58c5e792110b4be5014b865edcb2ade49076bfcc98fa92b0"
+    "ratex-9085bdd/LICENSE": "f65e10eaa978c50a58c5e792110b4be5014b865edcb2ade49076bfcc98fa92b0",
+    "katex-v0.16.22/LICENSE": "766ccc1f306c885aa45542a9846bbd0a505b27a0374f146778171c2254ce18e3",
+    "katex-v0.16.22/mhchem-notice.txt": "873c7534b70f1d505a031d05d38b02a743aa6f9eba6f03713edcb293a88d6a73",
+    "apache-2.0/LICENSE-2.0.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
   }
 }

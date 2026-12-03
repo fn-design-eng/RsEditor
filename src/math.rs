@@ -188,15 +188,137 @@ const MAX_PIXELS: u64 = 4096 * 4096;
 /// 小さければ、そちらに合わせる。
 const MAX_SIDE: u32 = 8192;
 
-/// 数式の箱の幅・高さ・深さと、画像の余白（物理ピクセル）
-fn box_metrics(list: &DisplayList, em_px: f32) -> (f32, f32, f32, f32) {
-    let pad = (em_px * 0.15).ceil() + 1.0;
-    (
-        (list.width * em_px as f64) as f32,
-        (list.height * em_px as f64) as f32,
-        (list.depth * em_px as f64) as f32,
-        pad,
-    )
+/// 数式の箱（幅・高さ・深さ）と、画像の箱の外の余白（左・上・右・下）。物理ピクセル
+#[derive(Clone, Copy)]
+struct Metrics {
+    bw: f32,
+    bh: f32,
+    bd: f32,
+    pad_l: f32,
+    pad_t: f32,
+    pad_r: f32,
+    pad_b: f32,
+    /// インクが箱からはみ出している量（左・上・右・下）。当たり判定に使う
+    ink: [f32; 4],
+}
+
+/// 箱からはみ出した字形などを描く余白の上限（em）。これより外は切れる
+/// （遠くに置かれた命令で画像が巨大にならないように）
+const MAX_OVERHANG_EM: f64 = 2.0;
+
+fn box_metrics(list: &DisplayList, em_px: f32) -> Metrics {
+    let base = (em_px * 0.15).ceil() + 1.0;
+    let (l, t, r, b) = overhang(list);
+    let px = |em: f64| (em * em_px as f64).ceil() as f32;
+    Metrics {
+        bw: (list.width * em_px as f64) as f32,
+        bh: (list.height * em_px as f64) as f32,
+        bd: (list.depth * em_px as f64) as f32,
+        pad_l: base + px(l),
+        pad_t: base + px(t),
+        pad_r: base + px(r),
+        pad_b: base + px(b),
+        ink: [px(l), px(t), px(r), px(b)],
+    }
+}
+
+/// 描画命令のインクが箱からはみ出している量（em。左・上・右・下）。
+/// 例えば `\kern-1em x\kern1em` は、幅は正でも x が箱の左に出る
+fn overhang(list: &DisplayList) -> (f64, f64, f64, f64) {
+    let w = list.width;
+    let hh = list.height + list.depth;
+    let (mut x0, mut y0, mut x1, mut y1) = (0.0f64, 0.0f64, w.max(0.0), hh.max(0.0));
+    let mut add = |xa: f64, ya: f64, xb: f64, yb: f64| {
+        if [xa, ya, xb, yb].iter().all(|v| v.is_finite()) {
+            x0 = x0.min(xa.min(xb));
+            y0 = y0.min(ya.min(yb));
+            x1 = x1.max(xa.max(xb));
+            y1 = y1.max(ya.max(yb));
+        }
+    };
+    let faces = katex_faces();
+    let fallback = fallback_face();
+    for item in &list.items {
+        match item {
+            DisplayItem::GlyphPath {
+                x,
+                y,
+                scale,
+                font,
+                char_code,
+                ..
+            } => {
+                if let Some((face, ch)) = find_glyph(faces, fallback.as_ref(), font, *char_code) {
+                    if let Some(bb) = face.glyph_index(ch).and_then(|g| face.glyph_bounding_box(g)) {
+                        let s = *scale / face.units_per_em() as f64;
+                        add(
+                            x + bb.x_min as f64 * s,
+                            y - bb.y_max as f64 * s,
+                            x + bb.x_max as f64 * s,
+                            y - bb.y_min as f64 * s,
+                        );
+                    }
+                }
+            }
+            DisplayItem::Line {
+                x, y, width, thickness, ..
+            } => add(*x, y - thickness / 2.0, x + width, y + thickness / 2.0),
+            DisplayItem::Rect {
+                x, y, width, height, ..
+            } => add(*x, *y, x + width, y + height),
+            DisplayItem::Path { x, y, commands, .. } => {
+                for c in commands {
+                    let pts: &[(f64, f64)] = &match *c {
+                        PathCommand::MoveTo { x, y } | PathCommand::LineTo { x, y } => vec![(x, y)],
+                        PathCommand::CubicTo {
+                            x1,
+                            y1,
+                            x2,
+                            y2,
+                            x,
+                            y,
+                        } => vec![(x1, y1), (x2, y2), (x, y)],
+                        PathCommand::QuadTo { x1, y1, x, y } => vec![(x1, y1), (x, y)],
+                        PathCommand::Close => vec![],
+                    };
+                    for &(px, py) in pts {
+                        add(x + px, y + py, x + px, y + py);
+                    }
+                }
+            }
+        }
+    }
+    let c = |v: f64| v.clamp(0.0, MAX_OVERHANG_EM);
+    (c(-x0), c(-y0), c(x1 - w.max(0.0)), c(y1 - hh.max(0.0)))
+}
+
+/// 描画命令のグリフを描くフォントと文字を探す。
+/// 数式用の英数字（𝐀 など）は、KaTeX のフォントの中では ASCII の字形で入っている。
+/// 指定のフォント → 数式用の英数字のフォント → Main-Regular → 代わりのフォントの順
+fn find_glyph<'f>(
+    faces: &'f HashMap<&'static str, ttf_parser::Face<'static>>,
+    fallback: Option<&'f ttf_parser::Face<'static>>,
+    font: &str,
+    char_code: u32,
+) -> Option<(&'f ttf_parser::Face<'static>, char)> {
+    let mut tries: Vec<(&str, u32)> = Vec::with_capacity(3);
+    match ratex_font::FontId::parse(font) {
+        Some(fid) => tries.push((font, ratex_font::katex_ttf_glyph_char(fid, char_code) as u32)),
+        None => tries.push((font, char_code)),
+    }
+    if let Some((fid, c)) = ratex_font::font_and_metric_for_mathematical_alphanumeric(char_code) {
+        tries.push((fid.as_str(), c));
+    }
+    tries.push(("Main-Regular", char_code));
+    for (name, code) in tries {
+        if let (Some(face), Some(ch)) = (faces.get(name), char::from_u32(code)) {
+            if face.glyph_index(ch).is_some() {
+                return Some((face, ch));
+            }
+        }
+    }
+    let ch = char::from_u32(char_code)?;
+    fallback.filter(|f| f.glyph_index(ch).is_some()).map(|f| (f, ch))
 }
 
 /// 画像の大きさ（物理ピクセル）。大きすぎて画像にできなければ Err。
@@ -204,13 +326,17 @@ fn raster_size(list: &DisplayList, em_px: f32, max_side: u32) -> Result<(u32, u3
     if !(em_px.is_finite() && em_px > 0.0) {
         return Err("文字の大きさが不正です".into());
     }
-    let (bw, bh, bd, pad) = box_metrics(list, em_px);
+    checked_size(&box_metrics(list, em_px), max_side)
+}
+
+/// 箱と余白から、画像の大きさ（物理ピクセル）を求める。大きすぎて画像にできなければ Err。
+fn checked_size(m: &Metrics, max_side: u32) -> Result<(u32, u32), String> {
     // 箱の寸法そのものが有限であること（-∞ の幅などを UI に渡さない）
-    if ![bw, bh, bd, pad].iter().all(|v| v.is_finite()) {
+    if ![m.bw, m.bh, m.bd, m.pad_l, m.pad_t, m.pad_r, m.pad_b].iter().all(|v| v.is_finite()) {
         return Err("数式が大きすぎます".into());
     }
-    let w = (bw as f64 + 2.0 * pad as f64).ceil().max(1.0);
-    let h = (bh as f64 + bd as f64 + 2.0 * pad as f64).ceil().max(1.0);
+    let w = (m.bw as f64 + m.pad_l as f64 + m.pad_r as f64).ceil().max(1.0);
+    let h = (m.bh as f64 + m.bd as f64 + m.pad_t as f64 + m.pad_b as f64).ceil().max(1.0);
     let max = max_side.min(MAX_SIDE) as f64;
     // 整数にする前に、有限であることと一辺の上限を確かめる（両辺が上限以下なら面積は u64 に収まる）
     if !(w.is_finite() && h.is_finite()) || w > max || h > max {
@@ -224,12 +350,19 @@ fn raster_size(list: &DisplayList, em_px: f32, max_side: u32) -> Result<(u32, u3
 }
 
 pub fn rasterize(list: &DisplayList, em_px: f32) -> Result<MathRaster, String> {
-    let (w, h) = raster_size(list, em_px, MAX_SIDE)?;
+    if !(em_px.is_finite() && em_px > 0.0) {
+        return Err("文字の大きさが不正です".into());
+    }
+    rasterize_with(list, em_px, &box_metrics(list, em_px), MAX_SIDE)
+}
+
+/// 組版のときに求めた箱と余白（`m`）を使って画像にする（インクの範囲を調べ直さない）
+fn rasterize_with(list: &DisplayList, em_px: f32, m: &Metrics, max_side: u32) -> Result<MathRaster, String> {
+    let (w, h) = checked_size(m, max_side)?;
     let mut pixmap = Pixmap::new(w, h).ok_or("画像を作れません")?;
-    let (_, _, _, pad) = box_metrics(list, em_px);
-    // 箱の左上を (pad, pad) に置く。描画命令の y は箱の上端からの距離（下向き）。
-    let ox = pad;
-    let oy = pad;
+    // 箱の左上を (左の余白, 上の余白) に置く。描画命令の y は箱の上端からの距離（下向き）。
+    let ox = m.pad_l;
+    let oy = m.pad_t;
     let faces = katex_faces();
     let fallback = fallback_face();
 
@@ -247,34 +380,8 @@ pub fn rasterize(list: &DisplayList, em_px: f32) -> Result<MathRaster, String> {
                 let px = ox + *x as f32 * em_px;
                 let py = oy + *y as f32 * em_px;
                 let paint = paint_of(color);
-                // 数式用の英数字（𝐀 など）は、KaTeX のフォントの中では ASCII の字形で入っている
-                let mut tries: Vec<(&str, u32)> = Vec::with_capacity(4);
-                if let Some(fid) = ratex_font::FontId::parse(font) {
-                    tries.push((font.as_str(), ratex_font::katex_ttf_glyph_char(fid, *char_code) as u32));
-                } else {
-                    tries.push((font.as_str(), *char_code));
-                }
-                if let Some((fid, c)) =
-                    ratex_font::font_and_metric_for_mathematical_alphanumeric(*char_code)
-                {
-                    tries.push((fid.as_str(), c));
-                }
-                // KaTeX の別のフォント → 代わりのフォントの順に探す
-                tries.push(("Main-Regular", *char_code));
-                let mut drawn = false;
-                for (name, code) in tries {
-                    let (Some(face), Some(ch)) = (faces.get(name), char::from_u32(code)) else {
-                        continue;
-                    };
-                    if draw_glyph(&mut pixmap, face, ch, px, py, size, &paint) {
-                        drawn = true;
-                        break;
-                    }
-                }
-                if !drawn {
-                    if let (Some(face), Some(ch)) = (&fallback, char::from_u32(*char_code)) {
-                        draw_glyph(&mut pixmap, face, ch, px, py, size, &paint);
-                    }
+                if let Some((face, ch)) = find_glyph(faces, fallback.as_ref(), font, *char_code) {
+                    draw_glyph(&mut pixmap, face, ch, px, py, size, &paint);
                 }
             }
             DisplayItem::Line {
@@ -524,8 +631,10 @@ pub struct MathBox {
     pub ascent: f32,
     /// ベースラインより下の深さ
     pub descent: f32,
-    /// 画像の端から箱までの余白
-    pad: f32,
+    /// 画像の端から箱までの余白（左・上・右・下）
+    pads: [f32; 4],
+    /// インクが箱からはみ出している量（左・上・右・下）
+    ink: [f32; 4],
     key: Key,
 }
 
@@ -533,6 +642,16 @@ impl MathBox {
     /// 箱の大きさ
     pub fn size(&self) -> egui::Vec2 {
         egui::vec2(self.width, self.ascent + self.descent)
+    }
+
+    /// 箱の左端・ベースラインに置いたときの、マウスが反応する範囲
+    /// （箱と、箱からはみ出したインクの範囲。透明な余白は含めない）
+    pub fn hit_rect(&self, left_baseline: egui::Pos2) -> egui::Rect {
+        let [l, t, r, b] = self.ink;
+        egui::Rect::from_min_max(
+            egui::pos2(left_baseline.x - l, left_baseline.y - self.ascent - t),
+            egui::pos2(left_baseline.x + self.width + r, left_baseline.y + self.descent + b),
+        )
     }
 }
 
@@ -571,18 +690,17 @@ fn lay_out(key: &Key, max_side: u32) -> Result<Laid, String> {
         return Err("数式が大きすぎます".into());
     }
     let em_px = key.em_px();
-    raster_size(&list, em_px, max_side)?;
-    let (bw, bh, bd, pad) = box_metrics(&list, em_px);
+    // インクの範囲を調べるのはここで 1 回だけ（画像の大きさの判定や画像化でも使い回す）
+    let m = box_metrics(&list, em_px);
+    let size = checked_size(&m, max_side)?;
     // 数式の中の負のカーンはよいが、箱の幅が負だと後ろの文字が前に戻ってしまう
-    if bw < 0.0 {
+    if m.bw < 0.0 {
         return Err("数式の幅が負です".into());
     }
     Ok(Laid {
         list: Some(Arc::new(list)),
-        bw,
-        bh,
-        bd,
-        pad,
+        m,
+        size,
         image: Image::None,
     })
 }
@@ -601,10 +719,10 @@ enum Image {
 struct Laid {
     /// 描画命令。画像を作ったあとや、しばらく画面に出ないときは捨てる（必要になったら組み直す）
     list: Option<Arc<DisplayList>>,
-    bw: f32,
-    bh: f32,
-    bd: f32,
-    pad: f32,
+    /// 箱・余白・インクのはみ出し
+    m: Metrics,
+    /// 画像の大きさ（物理ピクセル）
+    size: (u32, u32),
     image: Image,
 }
 
@@ -633,10 +751,12 @@ enum Task {
     /// 組版だけ（長い数式や、組版の持ち時間を超えたとき）
     Layout,
     /// 画像にする（描画命令を捨てていたら組み直してから）
-    Raster(Option<Arc<DisplayList>>),
+    Raster(Option<(Arc<DisplayList>, Metrics)>),
 }
 
 struct Job {
+    /// 結果のおおよその大きさ（バイト）。頼んだときに見積もる
+    bytes: usize,
     /// 仕事ごとに一意の番号（同じ数式を取り消して頼み直したとき、古い結果を取り違えないように）
     id: u64,
     key: Key,
@@ -709,17 +829,8 @@ fn list_bytes(list: &DisplayList) -> usize {
         .sum()
 }
 
-/// その仕事の結果のおおよその大きさ（バイト）。画像にする仕事は、画像の大きさを先に見積もる
-fn job_bytes(job: &Job) -> usize {
-    match &job.task {
-        // 大きすぎて描けない仕事はすぐ誤りになる（画像は作らない）
-        Task::Raster(Some(list)) => raster_size(list, job.key.em_px(), job.max_side)
-            .map_or(0, |(w, h)| w as usize * h as usize * 4),
-        // 組み直してから描く仕事は、描ける最大の画像として見積もる
-        Task::Raster(None) => MAX_PIXELS as usize * 4,
-        Task::Layout => 0,
-    }
-}
+/// 組み直してから描く仕事の結果の見積もり（描ける最大の画像）
+const RELAYOUT_RASTER_BYTES: usize = MAX_PIXELS as usize * 4;
 
 /// 別のスレッドとの受け渡し
 #[derive(Default)]
@@ -757,7 +868,7 @@ impl Worker {
                             return;
                         }
                         let held = sh.done_bytes.load(Ordering::Relaxed);
-                        let fits = |j: &Job| held == 0 || held + job_bytes(j) <= DONE_BUDGET;
+                        let fits = |j: &Job| held == 0 || held + j.bytes <= DONE_BUDGET;
                         if let Some(j) = q.take_next(fits) {
                             break j;
                         }
@@ -776,13 +887,13 @@ impl Worker {
                 let out = match job.task {
                     Task::Layout => Outcome::Laid(lay_out(&job.key, job.max_side)),
                     // 頼んだときの GPU の上限で確かめてから描く
-                    Task::Raster(Some(list)) => Outcome::Raster(
-                        raster_size(&list, em_px, job.max_side).and_then(|_| rasterize(&list, em_px)),
-                    ),
-                    Task::Raster(None) => Outcome::Raster(
-                        lay_out(&job.key, job.max_side)
-                            .and_then(|l| rasterize(l.list.as_deref().ok_or("組版できません")?, em_px)),
-                    ),
+                    Task::Raster(Some((list, m))) => {
+                        Outcome::Raster(rasterize_with(&list, em_px, &m, job.max_side))
+                    }
+                    Task::Raster(None) => Outcome::Raster(lay_out(&job.key, job.max_side).and_then(|l| {
+                        let list = l.list.as_deref().ok_or("組版できません")?;
+                        rasterize_with(list, em_px, &l.m, job.max_side)
+                    })),
                 };
                 if sh.stop.load(Ordering::Relaxed) {
                     return;
@@ -800,9 +911,11 @@ impl Worker {
     }
 
     /// 仕事を頼む。`urgent` は画面に出ている数式の仕事
-    fn submit(&self, id: u64, key: Key, task: Task, max_side: u32, urgent: bool) {
+    /// `bytes` は結果のおおよその大きさ（画像にする仕事は画像の大きさ。組版だけなら 0）
+    fn submit(&self, id: u64, key: Key, task: Task, max_side: u32, urgent: bool, bytes: usize) {
         self.shared.wanted.lock().unwrap().insert(id);
         let job = Job {
+            bytes,
             id,
             key,
             task,
@@ -893,7 +1006,8 @@ pub struct MathCache {
     /// 最後に割り当てた仕事の番号
     next_job: u64,
     /// 選ばれている数式（部品の Id・番号、Markdown の書き方の元の文字列）
-    selected: Option<(egui::Id, String)>,
+    /// 選ばれている数式（部品の Id、Markdown の書き方、最後に表示を確かめたフレーム）
+    selected: Option<(egui::Id, String, u64)>,
 }
 
 impl MathCache {
@@ -902,10 +1016,18 @@ impl MathCache {
     }
 
     /// 別のスレッドに仕事を頼み、その番号を返す
-    fn submit(&mut self, ctx: &egui::Context, key: Key, task: Task, max_side: u32, urgent: bool) -> u64 {
+    fn submit(
+        &mut self,
+        ctx: &egui::Context,
+        key: Key,
+        task: Task,
+        max_side: u32,
+        urgent: bool,
+        bytes: usize,
+    ) -> u64 {
         self.next_job += 1;
         let id = self.next_job;
-        self.worker(ctx).submit(id, key, task, max_side, urgent);
+        self.worker(ctx).submit(id, key, task, max_side, urgent, bytes);
         id
     }
 
@@ -1051,7 +1173,12 @@ impl MathCache {
                 i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
             )
         });
-        if let Some((_, text)) = &self.selected {
+        // 前のフレームで、同じ部品に同じ数式が表示されていなければ選択を外す
+        // （書き換えられた数式や、もう表示されていない数式をコピーしない）
+        if self.selected.as_ref().is_some_and(|(_, _, seen)| seen + 1 < f) {
+            self.selected = None;
+        }
+        if let Some((_, text, _)) = &self.selected {
             // 文字の入力欄にフォーカスがあるときは、その欄のコピーを優先する
             if copy && ctx.memory(|m| m.focused().is_none()) {
                 ctx.copy_text(text.clone());
@@ -1108,6 +1235,9 @@ impl MathCache {
         let ppp = ctx.pixels_per_point();
         // KaTeX の 1em は本文より少し大きく見えるので、本文の大きさに合わせて 1.1 倍にする
         let em_px = (font_size * 1.1 * ppp * 4.0).round() / 4.0;
+        if !(em_px.is_finite() && em_px > 0.0) {
+            return Err("文字の大きさが不正です".into());
+        }
         let key = Key {
             src: src.to_owned(),
             mode,
@@ -1119,17 +1249,19 @@ impl MathCache {
         // （同じ em_px でも、文字の大きさと拡大率の組み合わせが違うことがある）
         let to_box = |state: &State, key: Key| match state {
             State::Laid(l) => Ok(MathBox {
-                width: l.bw / ppp,
-                ascent: l.bh / ppp,
-                descent: l.bd / ppp,
-                pad: l.pad / ppp,
+                width: l.m.bw / ppp,
+                ascent: l.m.bh / ppp,
+                descent: l.m.bd / ppp,
+                pads: [l.m.pad_l, l.m.pad_t, l.m.pad_r, l.m.pad_b].map(|v| v / ppp),
+                ink: l.m.ink.map(|v| v / ppp),
                 key,
             }),
             State::Laying => Ok(MathBox {
                 width: font_size,
                 ascent: font_size * 0.8,
                 descent: font_size * 0.2,
-                pad: 0.0,
+                pads: [0.0; 4],
+                ink: [0.0; 4],
                 key,
             }),
             State::Failed(err) => Err(err.clone()),
@@ -1146,7 +1278,7 @@ impl MathCache {
             if self.worker.as_ref().is_some_and(|w| w.queued_ahead() >= MAX_QUEUED) {
                 return to_box(&State::Laying, key);
             }
-            job = self.submit(ctx, key.clone(), Task::Layout, max_side, false);
+            job = self.submit(ctx, key.clone(), Task::Layout, max_side, false, 0);
             State::Laying
         } else {
             let t0 = Instant::now();
@@ -1178,9 +1310,10 @@ impl MathCache {
         let ctx = painter.ctx();
         let ppp = ctx.pixels_per_point();
         // 物理ピクセルの境目にそろえて、にじまないようにする
-        let min = egui::pos2(left_baseline.x - m.pad, left_baseline.y - m.ascent - m.pad);
+        let [pl, pt, pr, pb] = m.pads;
+        let min = egui::pos2(left_baseline.x - pl, left_baseline.y - m.ascent - pt);
         let min = egui::pos2((min.x * ppp).round() / ppp, (min.y * ppp).round() / ppp);
-        let outer = egui::Rect::from_min_size(min, m.size() + egui::Vec2::splat(2.0 * m.pad));
+        let outer = egui::Rect::from_min_size(min, m.size() + egui::vec2(pl + pr, pt + pb));
         if !painter.clip_rect().intersects(outer) {
             return;
         }
@@ -1193,7 +1326,7 @@ impl MathCache {
         let max_side = ctx.input(|i| i.max_texture_side).min(u32::MAX as usize) as u32;
         let Some(e) = self.map.get_mut(&m.key) else {
             // 待ちの列が長くて、まだ組版を頼んでいなかった数式。画面に出たので先に組む
-            let job = self.submit(ctx, m.key.clone(), Task::Layout, max_side, true);
+            let job = self.submit(ctx, m.key.clone(), Task::Layout, max_side, true, 0);
             self.map.insert(
                 m.key.clone(),
                 Entry {
@@ -1233,9 +1366,14 @@ impl MathCache {
             Image::None => l.list.clone(),
         };
         let em_px = m.key.em_px();
+        let (metrics, (w, h)) = (l.m, l.size);
+        // 組版のあとに GPU の上限が下がっていたら描かない
+        if w as usize > max_side as usize || h as usize > max_side as usize {
+            e.state = State::Failed("数式が大きすぎます".into());
+            return;
+        }
         // 小さくて命令の少ない画像だけ、持ち時間の中でその場で描く
         let sync = list.as_deref().is_some_and(|list| {
-            let (w, h) = raster_size(list, em_px, max_side).unwrap_or((u32::MAX, u32::MAX));
             (w as u64) * (h as u64) <= SYNC_MAX_PIXELS && list.items.len() <= SYNC_MAX_ITEMS
         });
         if sync && self.sync_spent < SYNC_BUDGET {
@@ -1243,7 +1381,7 @@ impl MathCache {
             let r = list
                 .as_deref()
                 .ok_or_else(|| "組版できません".to_string())
-                .and_then(|list| rasterize(list, em_px))
+                .and_then(|list| rasterize_with(list, em_px, &metrics, max_side))
                 .and_then(|r| upload(ctx, &m.key.src, &r));
             self.sync_spent += t0.elapsed();
             if let Some(e) = self.map.get_mut(&m.key) {
@@ -1261,21 +1399,34 @@ impl MathCache {
             }
         } else {
             l.image = Image::Pending;
-            let job = self.submit(ctx, m.key.clone(), Task::Raster(list), max_side, true);
+            let bytes = match &list {
+                Some(_) => w as usize * h as usize * 4,
+                None => RELAYOUT_RASTER_BYTES,
+            };
+            let task = Task::Raster(list.map(|list| (list, metrics)));
+            let job = self.submit(ctx, m.key.clone(), task, max_side, true, bytes);
             if let Some(e) = self.map.get_mut(&m.key) {
                 e.job = job;
             }
         }
     }
 
-    /// 数式を選んだ状態にする（`id` は部品ごとに一意に）。`text` は Ctrl+C でコピーされる文字列。
+    /// 数式を選んだ状態にする（`id` は部品ごとに一意に）。`text` は Ctrl+C でコピーされる文字列
+    /// （Markdown の書き方）。
     pub fn select(&mut self, id: egui::Id, text: String) {
-        self.selected = Some((id, text));
+        self.selected = Some((id, text, self.frame));
     }
 
-    /// その数式が選ばれているか
-    pub fn is_selected(&self, id: egui::Id) -> bool {
-        self.selected.as_ref().is_some_and(|(s, _)| *s == id)
+    /// その部品に表示している数式（`text` は Markdown の書き方）が選ばれているか。
+    /// 選んだ数式が表示され続けていることの確認も兼ねるので、画面の外でも毎フレーム呼ぶ。
+    pub fn is_selected(&mut self, id: egui::Id, text: &str) -> bool {
+        match &mut self.selected {
+            Some((s, t, seen)) if *s == id && t == text => {
+                *seen = self.frame;
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -1299,6 +1450,12 @@ fn paint_selection(ui: &egui::Ui, rect: egui::Rect) {
         .rect_filled(rect.expand(1.0), 2.0, v.selection.bg_fill.gamma_multiply(0.6));
 }
 
+/// ブロックの数式の箱の左端。はみ出したインクも含めた幅（`full_w`）を、幅 `w` の場所の中央に置く
+/// （場所より広いときは左に寄せる。左右どちらのインクも場所からはみ出さない）
+fn block_left(left: f32, w: f32, full_w: f32, ink_l: f32) -> f32 {
+    left + ((w - full_w) * 0.5).max(0.0) + ink_l
+}
+
 /// ブロックの数式（`$$...$$`）を中央に描く部品。解析できないときは元の文字列を赤で出す。
 pub fn display_math(
     ui: &mut egui::Ui,
@@ -1311,26 +1468,31 @@ pub fn display_math(
         Ok(m) => {
             let avail = ui.available_width();
             let margin = font_size * 0.5;
-            let h = m.ascent + m.descent + 2.0 * margin;
+            let [ink_l, ink_t, ink_r, ink_b] = m.ink;
+            let (top, bottom) = (margin.max(ink_t), margin.max(ink_b));
+            let h = top + m.ascent + m.descent + bottom;
+            // はみ出したインクも含めた幅（横スクロールの要否と内容の幅に使う）
+            let full_w = ink_l + m.width + ink_r;
             // 箱の中で数式を描く。マウスを重ねると元の LaTeX、クリックで選択（Ctrl+C でコピー）、
             // 右クリックでコピーのメニュー
             let draw = |ui: &mut egui::Ui, cache: &mut MathCache, w: f32| {
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
+                let (rect, alloc) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
                 // 数式そのものの範囲だけを反応させる
-                let left = (rect.center().x - m.width / 2.0).max(rect.left());
-                let math_rect = egui::Rect::from_min_size(
-                    egui::pos2(left, rect.top() + margin),
-                    egui::vec2(m.width, m.ascent + m.descent),
-                );
+                let left = block_left(rect.left(), rect.width(), full_w, ink_l);
+                let baseline = egui::pos2(left, rect.top() + top + m.ascent);
+                let math_rect = m.hit_rect(baseline);
+                // インクが場所の外にはみ出していても、見えている所をクリックできるようにする
+                let resp = ui.interact(rect.union(math_rect), alloc.id.with("math"), egui::Sense::click());
                 let over = ui.rect_contains_pointer(math_rect);
                 if resp.clicked() && over {
                     cache.select(resp.id, markdown_source(src, MathMode::Display));
                 }
-                if ui.is_rect_visible(rect) {
-                    if cache.is_selected(resp.id) {
+                let selected = cache.is_selected(resp.id, &markdown_source(src, MathMode::Display));
+                if ui.is_rect_visible(math_rect) {
+                    if selected {
                         paint_selection(ui, math_rect);
                     }
-                    cache.paint(ui.painter(), &m, egui::pos2(left, math_rect.top() + m.ascent));
+                    cache.paint(ui.painter(), &m, baseline);
                 }
                 if resp.secondary_clicked() {
                     let v = over.then(|| (src.to_owned(), markdown_source(src, MathMode::Display)));
@@ -1343,7 +1505,7 @@ pub fn display_math(
                     resp
                 }
             };
-            if m.width <= avail {
+            if full_w <= avail {
                 draw(ui, cache, avail)
             } else {
                 // 幅に収まらない数式は横にスクロールさせる（折り返しはしない）。
@@ -1351,11 +1513,11 @@ pub fn display_math(
                 let id = ui.next_auto_id();
                 egui::ScrollArea::horizontal()
                     .id_salt(id)
-                    .show(ui, |ui| draw(ui, cache, m.width))
+                    .show(ui, |ui| draw(ui, cache, full_w))
                     .inner
             }
         }
-        Err(e) => error_label(ui, src, &e),
+        Err(e) => error_label(ui, cache, src, &e, MathMode::Display),
     }
 }
 
@@ -1367,17 +1529,38 @@ pub fn markdown_source(src: &str, mode: MathMode) -> String {
     }
 }
 
+/// コピーのメニューを開いている部品の Id と、コピーする数式（LaTeX・Markdown）を置く場所。
+/// アプリ全体で 1 件だけ持ち、メニューを閉じたら捨てる
+fn menu_owner_key() -> egui::Id {
+    egui::Id::new("math-copy-menu-owner")
+}
+fn menu_source_key() -> egui::Id {
+    egui::Id::new("math-copy-menu-source")
+}
+
 /// 右クリックしたときの数式を記録する（None なら数式の外なのでメニューを出さない）
 fn set_menu_source(ui: &egui::Ui, id: egui::Id, v: Option<(String, String)>) {
     ui.data_mut(|d| match v {
-        Some(v) => d.insert_temp(id, v),
-        None => d.remove::<(String, String)>(id),
+        Some(v) => {
+            d.insert_temp(menu_owner_key(), id);
+            d.insert_temp(menu_source_key(), v);
+        }
+        None => {
+            if d.get_temp::<egui::Id>(menu_owner_key()) == Some(id) {
+                d.remove::<egui::Id>(menu_owner_key());
+                d.remove::<(String, String)>(menu_source_key());
+            }
+        }
     });
 }
 
-/// 右クリックで開くメニュー。右クリックしたときの数式（`resp.id` に記録）をコピーできる。
+/// 右クリックで開くメニュー。右クリックしたときの数式をコピーできる。
 fn copy_menu(ui: &egui::Ui, resp: &egui::Response) {
-    let Some((latex, markdown)) = ui.data(|d| d.get_temp::<(String, String)>(resp.id)) else {
+    // メニューを開いている部品でなければ何もしない（文字列は複製しない）
+    if ui.data(|d| d.get_temp::<egui::Id>(menu_owner_key())) != Some(resp.id) {
+        return;
+    }
+    let Some((latex, markdown)) = ui.data(|d| d.get_temp::<(String, String)>(menu_source_key())) else {
         return;
     };
     resp.context_menu(|ui| {
@@ -1390,6 +1573,10 @@ fn copy_menu(ui: &egui::Ui, resp: &egui::Response) {
             ui.close_menu();
         }
     });
+    // メニューが閉じたら、覚えていた数式を捨てる
+    if !resp.context_menu_opened() && !resp.secondary_clicked() {
+        set_menu_source(ui, resp.id, None);
+    }
 }
 
 /// 行内の文字列の一部分
@@ -1405,7 +1592,8 @@ pub enum Segment<'a> {
 /// - 数式の外の `\$` は `$` そのもの、`\\` は `\`（Markdown のエスケープ）
 /// - 数式の中の `\$`、波括弧 `{...}` の中の `$`、`%` から行末までのコメントの中の `$` では閉じない
 ///
-/// 閉じの見つからない `$` が多くても、同じところを何度も調べないので、長さに比例する時間で終わる。
+/// 閉じの見つからない `$` が多くても、同じところ（同じ行の空白を含む）を何度も調べないので、
+/// ほぼ長さに比例する時間で終わる（改行ごとの表は二分探索で引く）。
 pub fn split_inline_math(text: &str) -> Vec<Segment<'_>> {
     let mut out = Vec::new();
     let b = text.as_bytes();
@@ -1453,18 +1641,47 @@ struct MathScan<'a> {
     group_end: HashMap<usize, usize>,
     /// 改行の位置（昇順）
     newlines: Vec<usize>,
+    /// newlines の各改行について、次の行が空行（空白だけの行）か
+    blank_after: Vec<bool>,
+}
+
+/// 行内の文字を、行を折り返してよい単位に分ける（英数字・記号の続きは 1 つにまとめる）
+fn text_pieces(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut chars = s.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let end = i + c.len_utf8();
+        if let Some(&(_, n)) = chars.peek() {
+            // 次が結合文字（濁点・アクセント・異体字セレクタなど）かゼロ幅接合子、またはこの文字が
+            // ゼロ幅接合子なら、ここでは区切らない（濁点だけや絵文字の片方だけが次の行に行かないように）
+            if is_extend(n) || n == '\u{200D}' || c == '\u{200D}' {
+                continue;
+            }
+            let word = |c: char| c.is_ascii_alphanumeric() || c.is_ascii_punctuation();
+            if word(c) && word(n) {
+                continue;
+            }
+        }
+        out.push(&s[start..end]);
+        start = end;
+    }
+    out
 }
 
 const UNCLOSED: usize = usize::MAX;
 
 impl<'a> MathScan<'a> {
     fn new(text: &'a str) -> Self {
+        let newlines: Vec<usize> = text.match_indices('\n').map(|(i, _)| i).collect();
+        let blank_after = Self::compute_blank_after(text, &newlines);
         Self {
             text,
             b: text.as_bytes(),
             doomed: vec![false; text.len()],
             group_end: HashMap::new(),
-            newlines: text.match_indices('\n').map(|(i, _)| i).collect(),
+            newlines,
+            blank_after,
         }
     }
 
@@ -1473,10 +1690,42 @@ impl<'a> MathScan<'a> {
         j + 1 + self.text[j + 1..].chars().next().map_or(0, char::len_utf8)
     }
 
-    /// `%` から行末までのコメントを飛ばした位置（改行がなければ None）
+    /// `%` から行末までのコメントを飛ばした位置（改行がなければ、または次の行が空行なら None）
     fn after_comment(&self, j: usize) -> Option<usize> {
         let k = self.newlines.partition_point(|&n| n < j);
-        self.newlines.get(k).map(|&n| n + 1)
+        let n = *self.newlines.get(k)?;
+        (!self.blank_line_after(n)).then_some(n + 1)
+    }
+
+    /// 各改行について、次の行が空行かを求める（各行を 1 回ずつ見るだけ）
+    fn compute_blank_after(text: &str, newlines: &[usize]) -> Vec<bool> {
+        newlines
+            .iter()
+            .map(|&n| {
+                for c in text[n + 1..].chars() {
+                    match c {
+                        '\n' => return true,
+                        c if c.is_whitespace() => {}
+                        _ => return false,
+                    }
+                }
+                // 文字の終わりまで空白だけなら、それも段落の終わり
+                true
+            })
+            .collect()
+    }
+
+    /// `n` の改行の次の行が空行（空白だけの行）か。行内の数式は空行（段落の区切り）を越えない
+    fn blank_line_after(&self, n: usize) -> bool {
+        match self.newlines.binary_search(&n) {
+            Ok(k) => self.blank_after[k],
+            Err(_) => false,
+        }
+    }
+
+    /// `j` の `\` が改行をエスケープしていて、その次の行が空行か（エスケープでも段落は越えない）
+    fn escaped_paragraph_end(&self, j: usize) -> bool {
+        self.b.get(j + 1) == Some(&b'\n') && self.blank_line_after(j + 1)
     }
 
     /// `g` の `{` に対応する `}` の次の位置。閉じなければ None。
@@ -1500,7 +1749,9 @@ impl<'a> MathScan<'a> {
                 return unclosed(self, stack);
             };
             match c {
+                b'\\' if self.escaped_paragraph_end(k) => return unclosed(self, stack),
                 b'\\' => k = self.after_escape(k),
+                b'\n' if self.blank_line_after(k) => return unclosed(self, stack),
                 b'%' => match self.after_comment(k) {
                     Some(n) => k = n,
                     None => return unclosed(self, stack),
@@ -1540,7 +1791,9 @@ impl<'a> MathScan<'a> {
             }
             path.push(j);
             match self.b[j] {
+                b'\\' if self.escaped_paragraph_end(j) => break None,
                 b'\\' => j = self.after_escape(j),
+                b'\n' if self.blank_line_after(j) => break None,
                 b'%' => match self.after_comment(j) {
                     Some(n) => j = n,
                     None => break None,
@@ -1622,20 +1875,7 @@ pub fn inline_paragraph(
             Segment::Text(s) => {
                 // 文字の中の改行は空白にする（数式の中の改行は、% のコメントの終わりなので残す）
                 let s = s.replace('\n', " ");
-                let mut start = 0;
-                let mut chars = s.char_indices().peekable();
-                while let Some((i, c)) = chars.next() {
-                    let end = i + c.len_utf8();
-                    let is_word = c.is_ascii_alphanumeric() || c.is_ascii_punctuation();
-                    if is_word {
-                        if let Some(&(_, n)) = chars.peek() {
-                            if n.is_ascii_alphanumeric() || n.is_ascii_punctuation() {
-                                continue;
-                            }
-                        }
-                    }
-                    let piece = &s[start..end];
-                    start = end;
+                for piece in text_pieces(&s) {
                     let (g, base) = text_item(piece, color);
                     let (w, h) = (g.size().x, g.size().y);
                     let ws = piece.chars().all(char::is_whitespace);
@@ -1671,10 +1911,17 @@ pub fn inline_paragraph(
         width = width.max(x);
     }
 
+    // 数式のインクが左右にはみ出す量（場所の幅に足し、横スクロールで端まで届くようにする）
+    let (ink_l, ink_r) = placed.iter().fold((0.0f32, width), |(l, r), p| match &p.item {
+        Item::Math(m, _) => (l.max(m.ink[0] - p.x), r.max(p.x + m.width + m.ink[2])),
+        _ => (l, r),
+    });
+    let full_w = ink_l + ink_r;
     let gap = font_id.size * 0.15;
     let total_h: f32 = lines.iter().map(|(a, d)| a + d).sum::<f32>() + gap * (lines.len() - 1) as f32;
     let draw = |ui: &mut egui::Ui, cache: &mut MathCache| {
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(width.max(1.0), total_h), egui::Sense::click());
+        let (rect, alloc) = ui.allocate_exact_size(egui::vec2(full_w.max(1.0), total_h), egui::Sense::hover());
+        let x0 = rect.left() + ink_l;
         // マウスの下の数式（LaTeX と Markdown の書き方）
         let mut hovered: Option<(egui::Id, String, String)> = None;
         let mut tooltip = None;
@@ -1684,10 +1931,18 @@ pub fn inline_paragraph(
             baselines.push(y + a);
             y += a + d + gap;
         }
-        let hover = if ui.rect_contains_pointer(rect) { ui.ctx().pointer_hover_pos() } else { None };
+        // 数式のインクが段落の外にはみ出していても、見えている所をクリックできるようにする
+        let mut area = rect;
+        for p in &placed {
+            if let Item::Math(m, _) = &p.item {
+                area = area.union(m.hit_rect(egui::pos2(x0 + p.x, baselines[p.line])));
+            }
+        }
+        let resp = ui.interact(area, alloc.id.with("math"), egui::Sense::click());
+        let hover = if ui.rect_contains_pointer(area) { ui.ctx().pointer_hover_pos() } else { None };
         let visible = ui.is_rect_visible(rect);
         for (i, p) in placed.into_iter().enumerate() {
-            let bl = egui::pos2(rect.left() + p.x, baselines[p.line]);
+            let bl = egui::pos2(x0 + p.x, baselines[p.line]);
             let id = resp.id.with(i);
             match p.item {
                 Item::Text(g, base) => {
@@ -1696,14 +1951,17 @@ pub fn inline_paragraph(
                     }
                 }
                 Item::Math(m, src) => {
-                    let r = egui::Rect::from_min_size(egui::pos2(bl.x, bl.y - m.ascent), m.size());
+                    let r = m.hit_rect(bl);
+                    // 上下にはみ出したインクだけが見えていても描く
+                    let visible = ui.is_rect_visible(r);
+                    let selected = cache.is_selected(id, &markdown_source(&src, MathMode::Inline));
                     if hover.is_some_and(|h| r.contains(h)) {
                         let md = markdown_source(&src, MathMode::Inline);
                         tooltip = Some(md.clone());
                         hovered = Some((id, src, md));
                     }
                     if visible {
-                        if cache.is_selected(id) {
+                        if selected {
                             paint_selection(ui, r);
                         }
                         cache.paint(ui.painter(), &m, bl);
@@ -1711,12 +1969,13 @@ pub fn inline_paragraph(
                 }
                 Item::Error(g, base, e, src) => {
                     let r = egui::Rect::from_min_size(egui::pos2(bl.x, bl.y - base), g.size());
+                    let selected = cache.is_selected(id, &markdown_source(&src, MathMode::Inline));
                     if hover.is_some_and(|h| r.contains(h)) {
                         tooltip = Some(e);
                         hovered = Some((id, src.clone(), markdown_source(&src, MathMode::Inline)));
                     }
                     if visible {
-                        if cache.is_selected(id) {
+                        if selected {
                             paint_selection(ui, r);
                         }
                         ui.painter().galley(r.min, g, err_color);
@@ -1740,7 +1999,7 @@ pub fn inline_paragraph(
             None => resp,
         }
     };
-    if width <= avail_w {
+    if full_w <= avail_w {
         draw(ui, cache)
     } else {
         // 行より広い数式があるときは、段落ごと横にスクロールさせる
@@ -1752,14 +2011,55 @@ pub fn inline_paragraph(
     }
 }
 
-/// 解析できなかった数式を、元の文字列と理由で示す
-pub fn error_label(ui: &mut egui::Ui, src: &str, err: &str) -> egui::Response {
-    ui.label(
-        egui::RichText::new(src)
-            .monospace()
-            .color(ui.visuals().error_fg_color),
+/// 前の文字と組み合わせて 1 字になる文字（結合文字・異体字セレクタ・肌の色の修飾など）か。
+/// 主な範囲だけを見る簡易な判定
+fn is_extend(c: char) -> bool {
+    matches!(c as u32,
+        0x0300..=0x036F   // ダイアクリティカルマーク
+        | 0x1AB0..=0x1AFF
+        | 0x1DC0..=0x1DFF
+        | 0x20D0..=0x20FF // 記号用の結合文字
+        | 0x3099..=0x309A // 結合用の濁点・半濁点
+        | 0xFE00..=0xFE0F // 異体字セレクタ
+        | 0xFE20..=0xFE2F
+        | 0x1F3FB..=0x1F3FF // 肌の色の修飾
+        | 0xE0100..=0xE01EF // 異体字セレクタ補助
     )
-    .on_hover_text(err)
+}
+
+/// 解析できなかった数式を、元の文字列と理由で示す
+/// 正しい数式と同じく、クリックで選択（Ctrl+C でコピー）、右クリックでコピーのメニューが使える
+pub fn error_label(
+    ui: &mut egui::Ui,
+    cache: &mut MathCache,
+    src: &str,
+    err: &str,
+    mode: MathMode,
+) -> egui::Response {
+    let md = markdown_source(src, mode);
+    // 選択の背景を文字の下に塗るため、先に場所を取っておく
+    let bg = ui.painter().add(egui::Shape::Noop);
+    let resp = ui.add(
+        egui::Label::new(
+            egui::RichText::new(src)
+                .monospace()
+                .color(ui.visuals().error_fg_color),
+        )
+        .selectable(false)
+        .sense(egui::Sense::click()),
+    );
+    if resp.clicked() {
+        cache.select(resp.id, md.clone());
+    }
+    if cache.is_selected(resp.id, &md) {
+        let fill = ui.visuals().selection.bg_fill.gamma_multiply(0.6);
+        ui.painter().set(bg, egui::Shape::rect_filled(resp.rect.expand(1.0), 2.0, fill));
+    }
+    if resp.secondary_clicked() {
+        set_menu_source(ui, resp.id, Some((src.to_owned(), md)));
+    }
+    copy_menu(ui, &resp);
+    resp.on_hover_text(err)
 }
 
 #[cfg(test)]
@@ -1834,6 +2134,9 @@ mod tests {
             split_inline_math(r"$\colorbox{aqua}{$x$}$"),
             vec![Math(r"\colorbox{aqua}{$x$}")]
         );
+        // 空行（空白だけの行も）を越えて閉じない
+        assert_eq!(split_inline_math("$a\n \nb$"), vec![Text("$a\n \nb$".into())]);
+        assert_eq!(split_inline_math("$a\nb$"), vec![Math("a\nb")]);
         // % から行末まではコメントなので、その中の $ では閉じない
         assert_eq!(
             split_inline_math("$a % $ c\n + b$ d"),
@@ -1849,12 +2152,23 @@ mod tests {
             "${".repeat(50_000),
             "$a ".repeat(50_000),
             "$a%".repeat(50_000),
+            // コメントのあとに長い字下げの行が続いても、次の行が空行かを何度も調べ直さない
+            format!("{}\n{}x", "$a%".repeat(20_000), " ".repeat(20_000)),
         ] {
             let t0 = Instant::now();
             let segs = split_inline_math(&text);
             assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
             assert!(segs.iter().all(|s| matches!(s, Segment::Text(_))));
         }
+    }
+
+    #[test]
+    fn escaped_newline_does_not_cross_blank_line() {
+        // \ と改行のあとが空行なら、段落の終わり（数式は閉じない）
+        assert!(split_inline_math("$a\\\n\nb$").iter().all(|s| matches!(s, Segment::Text(_))));
+        assert!(split_inline_math("$\\text{a\\\n \nb}$").iter().all(|s| matches!(s, Segment::Text(_))));
+        // 空行でなければ閉じる
+        assert_eq!(split_inline_math("$a\\\nb$"), vec![Segment::Math("a\\\nb")]);
     }
 
     #[test]
@@ -1941,9 +2255,9 @@ mod tests {
         };
         let next = |w: &Worker| w.shared.jobs.lock().unwrap().take_next(|_| true).map(|j| j.id);
         // 画面の外の先読み（1, 2）より、画面内の仕事（3）が先
-        w.submit(1, key("a"), Task::Layout, 2048, false);
-        w.submit(2, key("b"), Task::Layout, 2048, false);
-        w.submit(3, key("c"), Task::Layout, 2048, true);
+        w.submit(1, key("a"), Task::Layout, 2048, false, 0);
+        w.submit(2, key("b"), Task::Layout, 2048, false, 0);
+        w.submit(3, key("c"), Task::Layout, 2048, true, 0);
         assert_eq!(next(&w), Some(3));
         // A → B → A と表示を切り替えると、A が次
         w.promote(1);
@@ -1951,21 +2265,118 @@ mod tests {
         w.promote(1);
         assert_eq!(next(&w), Some(1));
         // 画面に出なくなった B は先読みに戻り、そのあとに頼んだ画面内の仕事が先
-        w.submit(4, key("d"), Task::Layout, 2048, false);
+        w.submit(4, key("d"), Task::Layout, 2048, false, 0);
         w.demote(&HashSet::from([2]));
-        w.submit(5, key("e"), Task::Layout, 2048, true);
+        w.submit(5, key("e"), Task::Layout, 2048, true, 0);
         assert_eq!(next(&w), Some(5));
         // 先読み同士は、最後に入ったものから（さっきまで画面にあった B が先）
         assert_eq!(next(&w), Some(2));
         assert_eq!(next(&w), Some(4));
         assert_eq!(next(&w), None);
         // 結果を溜める余裕のない仕事は飛ばし、収まる仕事を先にする（飛ばした仕事は列に残る）
-        w.submit(6, key("f"), Task::Layout, 2048, true);
-        w.submit(7, key("g"), Task::Layout, 2048, true);
+        w.submit(6, key("f"), Task::Layout, 2048, true, 0);
+        w.submit(7, key("g"), Task::Layout, 2048, true, 0);
         let mut q = w.shared.jobs.lock().unwrap();
         assert_eq!(q.take_next(|j| j.id != 7).map(|j| j.id), Some(6));
         assert_eq!(q.take_next(|j| j.id != 7).map(|j| j.id), None);
         assert_eq!(q.take_next(|_| true).map(|j| j.id), Some(7));
+    }
+
+    #[test]
+    fn ink_outside_the_box_is_kept() {
+        // 幅は正でも、字形が箱の左にはみ出す数式は、はみ出した分だけ余白を広げて描く
+        let list = layout_math(r"\kern-1em x\kern1em", MathMode::Inline, egui::Color32::BLACK).unwrap();
+        let em_px = 32.0;
+        let m = box_metrics(&list, em_px);
+        let base = (em_px * 0.15).ceil() + 1.0;
+        assert!(m.pad_l > base + em_px * 0.5, "{}", m.pad_l);
+        let r = rasterize(&list, em_px).unwrap();
+        // 箱の左端より左（左の余白の中）にインクがある
+        let left_ink = (0..r.height as usize).any(|y| {
+            (0..(m.pad_l - base) as usize).any(|x| r.rgba[(y * r.width as usize + x) * 4 + 3] > 0)
+        });
+        assert!(left_ink);
+        // 遠くに置かれた命令は、上限（2em）より外は切る（画像は巨大にならない）
+        let far = layout_math(r"x\mathrlap{\kern1000em y}", MathMode::Inline, egui::Color32::BLACK).unwrap();
+        assert!(box_metrics(&far, em_px).pad_r <= base + em_px * MAX_OVERHANG_EM as f32 + 1.0);
+    }
+
+    #[test]
+    fn selection_follows_displayed_formula() {
+        // 選んだ部品の数式が書き換えられたら選択は効かず、表示されなくなったら外れる
+        let ctx = egui::Context::default();
+        let mut cache = MathCache::default();
+        let id = egui::Id::new("f");
+        cache.begin_frame(&ctx);
+        cache.select(id, "$x$".into());
+        assert!(cache.is_selected(id, "$x$"));
+        assert!(!cache.is_selected(id, "$y$"));
+        cache.begin_frame(&ctx);
+        assert!(!cache.is_selected(id, "$y$"));
+        cache.begin_frame(&ctx);
+        assert!(cache.selected.is_none());
+    }
+
+    #[test]
+    fn combining_marks_stay_with_base() {
+        assert!(is_extend('\u{3099}')); // 結合用の濁点
+        assert!(is_extend('\u{0301}'));
+        assert!(!is_extend('か'));
+        // 濁点・ゼロ幅接合子でつないだ絵文字は分けない
+        assert_eq!(text_pieces("か\u{3099}a+b 字"), vec!["か\u{3099}", "a+b", " ", "字"]);
+        let zwj = "\u{1F469}\u{200D}\u{1F4BB}";
+        assert_eq!(text_pieces(&format!("x {zwj}y")), vec!["x", " ", zwj, "y"]);
+    }
+
+    #[test]
+    fn overhanging_ink_is_clickable() {
+        // 数式の送り幅より右にはみ出したインクをクリックしても、その数式が選ばれる。
+        // はみ出した分も段落の場所に含める（横スクロールで端まで届くように）
+        let ctx = egui::Context::default();
+        let mut cache = MathCache::default();
+        let src = r"\kern1em x\kern-1em";
+        let mut events = Vec::new();
+        let mut para = egui::Rect::NOTHING;
+        let mut area = egui::Rect::NOTHING;
+        for frame in 0..4 {
+            let input = egui::RawInput { events: std::mem::take(&mut events), ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                cache.begin_frame(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    // 段落が場所として取った範囲（はみ出したインクは含まない）
+                    let r = ui.horizontal(|ui| {
+                        inline_paragraph(ui, &mut cache, &format!("a ${src}$"), egui::FontId::proportional(16.0))
+                    });
+                    para = r.response.rect;
+                    area = r.inner.rect;
+                });
+            });
+            if frame == 1 {
+                // 段落の場所はインクの右端まで広がる
+                let m = cache.get(&ctx, src, MathMode::Inline, 16.0, egui::Color32::BLACK).unwrap();
+                assert!(m.ink[2] > 4.0, "{:?}", m.ink);
+                assert!((area.right() - para.right()).abs() < 0.5, "{area:?} {para:?}");
+                let p = egui::pos2(area.right() - 2.0, area.center().y);
+                events = vec![
+                    egui::Event::PointerMoved(p),
+                    egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+                    egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+                ];
+            }
+        }
+        assert_eq!(cache.selected.as_ref().map(|s| s.1.as_str()), Some(format!("${src}$").as_str()));
+    }
+
+    #[test]
+    fn block_ink_stays_inside_its_place() {
+        // 箱 100・左のはみ出し 0・右 20 なら、場所 120 にちょうど収まる
+        let left = block_left(0.0, 120.0, 120.0, 0.0);
+        assert_eq!((left, left + 100.0 + 20.0), (0.0, 120.0));
+        // 場所が広ければ、インクを含めて中央に置く
+        let left = block_left(0.0, 200.0, 120.0, 0.0);
+        assert_eq!((left, left + 120.0), (40.0, 160.0));
+        // 左にはみ出すときは、その分だけ右に寄せる
+        assert_eq!(block_left(0.0, 130.0, 130.0, 10.0), 10.0);
     }
 
     #[test]
@@ -1976,6 +2387,9 @@ mod tests {
         assert!(cache.get(&ctx, r"\kern-100em", MathMode::Inline, 16.0, egui::Color32::BLACK).is_err());
         // 中の負のカーンはよい
         assert!(cache.get(&ctx, r"a\kern-0.1em b", MathMode::Inline, 16.0, egui::Color32::BLACK).is_ok());
+        // 大きさが 0 や NaN の文字は組まない
+        assert!(cache.get(&ctx, "x", MathMode::Inline, 0.0, egui::Color32::BLACK).is_err());
+        assert!(cache.get(&ctx, "x", MathMode::Inline, f32::NAN, egui::Color32::BLACK).is_err());
     }
 
     #[test]
