@@ -5,6 +5,7 @@ mod dataclasys;
 mod encoding;
 mod fileio;
 mod ime;
+mod markdown;
 #[cfg(windows)]
 mod instance;
 mod search;
@@ -17,6 +18,7 @@ use egui::widgets::text_edit::TextEditState;
 use egui::{Key, KeyboardShortcut, Modifiers, ViewportCommand};
 use encoding::{Enc, Eol};
 use fileio::Fingerprint;
+use markdown::{view, MdDoc, ViewMode};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -192,6 +194,40 @@ struct Doc {
     find_cache: Option<FindCache>,
     stats: Option<DocStats>,
     row_lines: Option<RowLines>,
+    /// Markdown のタブの表示モード (Markdown でないタブでは使わず、常にソース)。
+    /// 文書が持つので、タブを別のウィンドウへ移しても保たれる
+    view_mode: ViewMode,
+    /// Markdown の解析結果。`rev` が変わったときだけ解析し直す (`md_refresh`)
+    md: Option<MdCache>,
+    /// 最後に本文を入力で編集した時刻 (egui の time)。プレビューの解析を、入力が止まるまで待たせる
+    last_edit_at: Option<f64>,
+}
+
+/// Markdown の解析結果のキャッシュ (`rev` はその解析の元にした本文の版)
+struct MdCache {
+    rev: u64,
+    doc: MdDoc,
+}
+
+/// 入力が止まってから、プレビューを解析し直すまでの待ち (秒)
+const MD_DEBOUNCE_SECS: f64 = 0.2;
+
+/// プレビューの解析をやり直すか。キャッシュが無ければ (最初の表示) すぐ解析し、
+/// 版が違うときは、最後の入力から `MD_DEBOUNCE_SECS` 以上たっているときだけ解析する
+fn should_reparse(cache_rev: Option<u64>, rev: u64, idle_secs: f64) -> bool {
+    match cache_rev {
+        None => true,
+        Some(r) => r != rev && idle_secs >= MD_DEBOUNCE_SECS,
+    }
+}
+
+/// 文書の保存先に合わせた表示モード。Markdown なら `chosen` (最後に選んだモード)、そうでなければソース
+fn view_mode_for_path(path: Option<&Path>, chosen: ViewMode) -> ViewMode {
+    if markdown::is_markdown(path) {
+        chosen
+    } else {
+        ViewMode::Source
+    }
 }
 
 impl Doc {
@@ -219,12 +255,17 @@ impl Doc {
             find_cache: None,
             stats: None,
             row_lines: None,
+            view_mode: ViewMode::Source,
+            md: None,
+            last_edit_at: None,
         }
     }
 
     /// 読み込んだ内容から文書を作る
-    fn from_loaded(id: u64, path: PathBuf, l: fileio::Loaded) -> Self {
+    /// `md_view` は、最後に選んだ Markdown の表示モード (Markdown のファイルのときだけ使う)
+    fn from_loaded(id: u64, path: PathBuf, l: fileio::Loaded, md_view: ViewMode) -> Self {
         let mut d = Doc::blank(id, 0);
+        d.view_mode = view_mode_for_path(Some(&path), md_view);
         d.path = Some(path);
         d.enc = l.enc;
         d.eol = l.eol;
@@ -236,6 +277,34 @@ impl Doc {
         d.decrypted = l.decrypted;
         d.mark_saved();
         d
+    }
+
+    /// Markdown のタブで、プレビューを出す (分割・プレビュー) か
+    fn shows_preview(&self) -> bool {
+        markdown::is_markdown(self.path.as_deref()) && self.view_mode != ViewMode::Source
+    }
+
+    /// Markdown のタブで、ソースの編集欄を出す (ソース・分割。Markdown でなければ常に出す) か
+    fn shows_source(&self) -> bool {
+        !markdown::is_markdown(self.path.as_deref()) || self.view_mode != ViewMode::Preview
+    }
+
+    /// プレビューの解析結果を、必要なら作り直す。`now` は egui の time。
+    /// 入力の途中 (版が違うが入力が止まっていない) は古いまま返し、あと何秒待つかを返す
+    fn md_refresh(&mut self, now: f64) -> Option<f64> {
+        let idle = self.last_edit_at.map_or(f64::INFINITY, |t| now - t);
+        let cache_rev = self.md.as_ref().map(|c| c.rev);
+        if should_reparse(cache_rev, self.rev, idle) {
+            self.md = Some(MdCache {
+                rev: self.rev,
+                doc: markdown::parse(&self.text),
+            });
+            None
+        } else if cache_rev != Some(self.rev) {
+            Some((MD_DEBOUNCE_SECS - idle).max(0.0))
+        } else {
+            None
+        }
     }
 
     /// 本文を変更したとき (版と世代を進める)
@@ -1215,6 +1284,10 @@ enum Action {
     FindPrev,
     ReplaceOne,
     ReplaceAll,
+    /// Markdown のタブの表示モードを選ぶ (ボタン・「表示」メニュー)
+    SetView(ViewMode),
+    /// Markdown のタブの表示モードを ソース → 分割 → プレビュー の順に切り替える (Ctrl+E)
+    CycleView,
     /// タブのドラッグで並べ替える。`to_index` は、移した後にその文書が来る位置。
     /// 文書の id で指すので、同じフレームの他の操作が先に実行されても取り違えない
     MoveTab { from_id: u64, to_index: usize },
@@ -1901,6 +1974,8 @@ struct Shared {
     indent_fullwidth: bool,
     /// 他から開いたファイル (2 回目以降の起動) を、今のウィンドウのタブで開くか。切なら新しいウィンドウ
     open_in_tab: bool,
+    /// Markdown のタブで最後に選んだ表示モード (新しく開いた Markdown のタブの初期モード)
+    markdown_view: ViewMode,
     /// settings.ini の `dataclasys_client` (メニューには無い。空なら自動)
     dataclasys_client: String,
     /// 最後にフォーカスのあった本物のエディタのウィンドウ (他から開いたファイルの行き先)
@@ -2135,6 +2210,7 @@ impl Shared {
             open_in_tab: self.open_in_tab,
             font_size: self.font_size,
             dark: self.ctx.style().visuals.dark_mode,
+            markdown_view: self.markdown_view,
         }
     }
 
@@ -2147,6 +2223,7 @@ impl Shared {
         self.dataclasys_client = st.dataclasys_client.clone();
         dataclasys::set_client_setting(&self.dataclasys_client);
         self.open_in_tab = st.open_in_tab;
+        self.markdown_view = st.markdown_view;
         self.font_size = st.font_size;
         if self.ctx.style().visuals.dark_mode != st.dark {
             self.ctx.set_visuals(if st.dark {
@@ -2228,6 +2305,7 @@ impl Core {
                 auto_indent: true,
                 indent_fullwidth: false,
                 open_in_tab: true,
+                markdown_view: ViewMode::default(),
                 dataclasys_client: String::new(),
                 last_focused: None,
                 ext_rx: None,
@@ -4842,7 +4920,7 @@ impl Ctl<'_> {
                 }
                 let notes = load_notes(loaded.lossy, loaded.mixed_eol, loaded.eol);
                 let id = self.alloc_id();
-                let doc = Doc::from_loaded(id, path, loaded);
+                let doc = Doc::from_loaded(id, path, loaded, self.sh.markdown_view);
                 // Undo 履歴の件数を、本文の大きさに合わせる
                 reset_editor_state(ctx, editor_id(id), doc.text.len());
                 self.w.status = if follow {
@@ -5262,10 +5340,22 @@ impl Ctl<'_> {
         };
 
         // ここから先は失敗しない処理だけ
+        let md_view = self.sh.markdown_view;
         let d = &mut self.docs[idx];
         if d.path.as_deref() != Some(path.as_path()) {
             // 別の場所へ保存した: そこは復号して開いたファイルではない
             d.decrypted = false;
+            // 表示モード: Markdown でなくなればソースへ。Markdown になったときは、最後に選んだモードへ
+            // (すでに Markdown だったタブは、そのタブのモードを保つ)
+            d.view_mode = if markdown::is_markdown(Some(&path)) {
+                if markdown::is_markdown(d.path.as_deref()) {
+                    d.view_mode
+                } else {
+                    md_view
+                }
+            } else {
+                ViewMode::Source
+            };
         }
         d.path = Some(path.clone());
         // ディスクに書いた内容 (平文)。次の保存で、暗号化し直されただけかの判定に使う
@@ -5463,6 +5553,30 @@ impl Ctl<'_> {
         }
     }
 
+    /// 選択中の Markdown のタブの表示モードを変える。本文・変更あり・Undo の履歴は変えない。
+    /// 最後に選んだモードとして設定にも覚える (次に開く Markdown のタブの初期モード)
+    fn set_view_mode(&mut self, mode: ViewMode) {
+        let d = &mut self.docs[self.w.active];
+        if !markdown::is_markdown(d.path.as_deref()) {
+            return;
+        }
+        d.view_mode = mode;
+        self.sh.markdown_view = mode;
+        if mode != ViewMode::Preview {
+            // ソースの欄を出すので、そこへフォーカスを戻す
+            self.w.focus_editor = true;
+        }
+        self.sh.ctx.request_repaint();
+    }
+
+    /// 検索・置換でソースの一致を見せるため、プレビューだけのタブは分割にする
+    fn reveal_source(&mut self) {
+        let d = &mut self.docs[self.w.active];
+        if d.view_mode == ViewMode::Preview && markdown::is_markdown(d.path.as_deref()) {
+            d.view_mode = ViewMode::Split;
+        }
+    }
+
     /// 検索バーを開く。1行の選択範囲があれば検索語に入れる
     fn open_find(&mut self, ctx: &egui::Context, replace: bool) {
         let d = &self.docs[self.w.active];
@@ -5506,6 +5620,8 @@ impl Ctl<'_> {
             self.w.status = "見つかりません".into();
             return;
         };
+        self.reveal_source();
+        let d = &mut self.docs[self.w.active];
         let s = search::byte_to_char(&d.text, bs);
         let e = s + d.text[bs..be].chars().count();
         let doc_id = d.id;
@@ -5586,6 +5702,7 @@ impl Ctl<'_> {
         let doc_id = d.id;
         // Ctrl+Z ですぐ取り消せるよう、編集欄にフォーカスを戻す
         self.w.focus_editor = true;
+        self.reveal_source();
         if next.is_some() {
             self.w.scroll_req = Some((doc_id, ts));
         }
@@ -5638,6 +5755,7 @@ impl Ctl<'_> {
         d.cursor_idx = cur;
         d.line_col = line_col(&d.text, cur);
         self.w.focus_editor = true;
+        self.reveal_source();
         self.w.status = format!("{} 件を置換しました (Ctrl+Z で元に戻せます)", n);
         ctx.request_repaint();
     }
@@ -5684,6 +5802,8 @@ impl Ctl<'_> {
                 | Action::FindPrev
                 | Action::ReplaceOne
                 | Action::ReplaceAll
+                | Action::SetView(_)
+                | Action::CycleView
         )
     }
 
@@ -5710,6 +5830,13 @@ impl Ctl<'_> {
             Action::FindPrev => self.find_jump(ctx, false),
             Action::ReplaceOne => self.replace_one(ctx),
             Action::ReplaceAll => self.replace_all_matches(ctx),
+            Action::SetView(m) => self.set_view_mode(m),
+            Action::CycleView => {
+                let d = &self.docs[self.w.active];
+                if markdown::is_markdown(d.path.as_deref()) {
+                    self.set_view_mode(d.view_mode.next());
+                }
+            }
             Action::New => self.new_doc(),
             Action::Open => self.open_dialog(),
             Action::Save => {
@@ -5856,6 +5983,10 @@ impl Ctl<'_> {
             if i.consume_shortcut(&sc(c, Key::H)) {
                 acts.push(Action::OpenFind(true));
             }
+            // Markdown の表示モードの切り替え (編集欄に渡る前に取り除く)
+            if i.consume_shortcut(&sc(c, Key::E)) {
+                acts.push(Action::CycleView);
+            }
             // F3 も Shift 付きを先に判定する
             if i.consume_shortcut(&sc(Modifiers::SHIFT, Key::F3)) {
                 acts.push(Action::FindPrev);
@@ -5960,6 +6091,10 @@ impl Ctl<'_> {
                 }
             });
 
+            let (md_active, md_mode) = {
+                let d = &self.docs[self.w.active];
+                (markdown::is_markdown(d.path.as_deref()), d.view_mode)
+            };
             ui.menu_button("表示", |ui| {
                 ui.checkbox(&mut self.sh.wrap, "右端で折り返す");
                 ui.checkbox(&mut self.sh.show_line_numbers, "行番号を表示");
@@ -5979,7 +6114,31 @@ impl Ctl<'_> {
                         egui::Visuals::light()
                     });
                 }
+                // Markdown のタブの表示モード (Markdown でないタブでは無効)
+                ui.separator();
+                ui.add_enabled_ui(md_active, |ui| {
+                    ui.label(egui::RichText::new("Markdown の表示 (Ctrl+E で切り替え)").weak());
+                    for m in ViewMode::ALL {
+                        if ui.radio(md_active && md_mode == m, m.label()).clicked() {
+                            acts.push(Action::SetView(m));
+                            ui.close_menu();
+                        }
+                    }
+                });
             });
+        });
+    }
+
+    /// Markdown のタブの表示モードの切り替えの帯 (右端にボタンを 3 つ)
+    fn mode_bar(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
+        let cur = self.docs[self.w.active].view_mode;
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // 右から並べるので、逆順に置く
+            for m in ViewMode::ALL.into_iter().rev() {
+                if ui.selectable_label(cur == m, m.label()).clicked() {
+                    acts.push(Action::SetView(m));
+                }
+            }
         });
     }
 
@@ -6428,7 +6587,95 @@ impl Ctl<'_> {
         });
     }
 
+    /// 中央の欄。Markdown のタブは表示モードに従い、ソース・プレビュー・左右に並べた分割を描く
+    /// (Markdown でないタブは常にソースだけ)
     fn editor(&mut self, ui: &mut egui::Ui) {
+        let (src, prev) = {
+            let d = &mut self.docs[self.w.active];
+            let (src, prev) = (d.shows_source(), d.shows_preview());
+            if !prev {
+                // プレビューを出さないタブは、解析結果を持たない (メモリを空ける)
+                d.md = None;
+            }
+            (src, prev)
+        };
+        let mut jump = None;
+        match (src, prev) {
+            (true, true) => {
+                // 左右半分ずつ (間に細い線)
+                const GAP: f32 = 9.0;
+                let full = ui.available_rect_before_wrap();
+                let half = ((full.width() - GAP) / 2.0).floor().max(0.0);
+                let left = egui::Rect::from_min_size(full.min, egui::vec2(half, full.height()));
+                let right = egui::Rect::from_min_max(
+                    egui::pos2(full.min.x + half + GAP, full.min.y),
+                    full.max,
+                );
+                let line_x = full.min.x + half + GAP / 2.0;
+                ui.painter().vline(
+                    line_x,
+                    full.y_range(),
+                    ui.visuals().widgets.noninteractive.bg_stroke,
+                );
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(left), |ui| {
+                    ui.set_clip_rect(left.intersect(ui.clip_rect()));
+                    self.source_editor(ui);
+                });
+                // プレビューは、ソースの編集の後に描く (このフレームの入力を反映した版で解析する)
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(right), |ui| {
+                    ui.set_clip_rect(right.intersect(ui.clip_rect()));
+                    jump = self.preview_pane(ui);
+                });
+            }
+            (false, true) => jump = self.preview_pane(ui),
+            _ => self.source_editor(ui),
+        }
+        if let Some(byte) = jump {
+            self.jump_from_preview(ui.ctx(), byte);
+        }
+    }
+
+    /// プレビューを描く。ブロックがダブルクリックされたら、その原文のバイト位置を返す
+    fn preview_pane(&mut self, ui: &mut egui::Ui) -> Option<usize> {
+        let now = ui.input(|i| i.time);
+        let opts = view::ViewOpts {
+            font_size: self.sh.font_size,
+        };
+        let win = self.w.id;
+        let d = &mut self.docs[self.w.active];
+        // 入力の途中は古い解析結果のまま描き、入力が止まる頃に描き直す
+        if let Some(wait) = d.md_refresh(now) {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(wait + 0.01));
+        }
+        let salt = egui::Id::new(("md_preview", win, d.id));
+        let md = d.md.as_ref()?;
+        view::show(ui, &md.doc, &opts, salt).dblclick_src
+    }
+
+    /// プレビューのダブルクリック: 原文のその位置へカーソルを移し、ソースの欄で見せる
+    /// (プレビューだけのタブは分割にする)
+    fn jump_from_preview(&mut self, ctx: &egui::Context, byte: usize) {
+        let d = &mut self.docs[self.w.active];
+        let mut b = byte.min(d.text.len());
+        while !d.text.is_char_boundary(b) {
+            b -= 1;
+        }
+        let c = search::byte_to_char(&d.text, b);
+        if d.view_mode == ViewMode::Preview {
+            d.view_mode = ViewMode::Split;
+        }
+        d.cursor_idx = c;
+        d.line_col = line_col(&d.text, c);
+        let (id, doc_id) = (editor_id(d.id), d.id);
+        set_editor_sel(ctx, id, c, c);
+        self.w.focus_editor = true;
+        self.w.scroll_req = Some((doc_id, c));
+        ctx.request_repaint();
+    }
+
+    /// ソースの編集欄 (行番号・折り返し・検索の強調・IME・自動インデント)
+    fn source_editor(&mut self, ui: &mut egui::Ui) {
         let font = egui::FontId::monospace(self.sh.font_size);
         let wrap = self.sh.wrap;
         let show_ln = self.sh.show_line_numbers;
@@ -6619,6 +6866,7 @@ impl Ctl<'_> {
             // 版を上げ、保存済みの内容と比べて変更あり (dirty) を更新する。
             // キャッシュは版で判定するので、次の描画で作り直される
             d.edited();
+            d.last_edit_at = Some(ui.input(|i| i.time));
             d.update_dirty();
             // 文書が大きくなって履歴の件数の段階が下がったら、履歴を作り直す
             let want = undo_limit(d.text.len());
@@ -7016,6 +7264,11 @@ impl Ctl<'_> {
         egui::TopBottomPanel::top(egui::Id::new(("tabs", self.w.id))).show(ctx, |ui| {
             ui.add_enabled_ui(enabled, |ui| self.tab_bar(ui, &mut acts));
         });
+        if markdown::is_markdown(self.docs[self.w.active].path.as_deref()) {
+            egui::TopBottomPanel::top(egui::Id::new(("mdbar", self.w.id))).show(ctx, |ui| {
+                ui.add_enabled_ui(enabled, |ui| self.mode_bar(ui, &mut acts));
+            });
+        }
         if self.w.find.open {
             egui::TopBottomPanel::top(egui::Id::new(("find", self.w.id))).show(ctx, |ui| {
                 ui.add_enabled_ui(enabled, |ui| self.find_bar(ui, &mut acts));
@@ -7396,6 +7649,24 @@ fn setup_fonts(ctx: &egui::Context) {
                 fonts.families.entry(fam).or_default().push(name.into());
             }
         }
+    }
+    // Markdown のプレビューの太字用。太字のフォントがあるときだけ登録する
+    // (無ければ、プレビューは強調色で代用する)。続きの字形は Proportional と同じ
+    if let Some(b) = load(&["meiryob.ttc", "YuGothB.ttc"]) {
+        fonts
+            .font_data
+            .insert("jp_bold".into(), egui::FontData::from_owned(b));
+        let mut list = vec!["jp_bold".to_owned()];
+        list.extend(
+            fonts
+                .families
+                .get(&egui::FontFamily::Proportional)
+                .cloned()
+                .unwrap_or_default(),
+        );
+        fonts
+            .families
+            .insert(egui::FontFamily::Name(view::BOLD_FAMILY.into()), list);
     }
     ctx.set_fonts(fonts);
 }
@@ -8505,6 +8776,132 @@ mod app_tests {
     fn open(app: &mut TestApp, p: &Path) {
         app.open_path(p.to_path_buf());
         wait_loads(app);
+    }
+
+    /// 解析をやり直すかの判定: 最初は即、版が同じなら不要、版が違えば入力が止まってから
+    #[test]
+    fn md_reparse_gating() {
+        assert!(should_reparse(None, 5, 0.0), "キャッシュが無ければ待たずに解析する");
+        assert!(!should_reparse(Some(5), 5, 10.0), "版が同じなら解析しない");
+        assert!(!should_reparse(Some(4), 5, 0.05), "入力の途中は待つ");
+        assert!(should_reparse(Some(4), 5, MD_DEBOUNCE_SECS), "入力が止まったら解析する");
+        assert!(should_reparse(Some(4), 5, f64::INFINITY));
+        // Doc 経由: 版が変わるまで解析し直さず、入力の途中は待ち時間を返す
+        let mut d = Doc::blank(1, 1);
+        d.text = "# a".into();
+        assert_eq!(d.md_refresh(0.0), None);
+        assert_eq!(d.md.as_ref().map(|c| c.rev), Some(0));
+        d.text.push('b');
+        d.edited();
+        d.last_edit_at = Some(1.0);
+        let wait = d.md_refresh(1.05).expect("入力の途中は待つ");
+        assert!(wait > 0.0 && wait <= MD_DEBOUNCE_SECS);
+        assert_eq!(d.md.as_ref().map(|c| c.rev), Some(0), "まだ古いまま");
+        assert_eq!(d.md_refresh(1.3), None);
+        assert_eq!(d.md.as_ref().map(|c| c.rev), Some(d.rev));
+    }
+
+    /// 表示モードの切り替えは、本文・変更あり・版を変えない。Ctrl+E は Markdown のタブだけ
+    #[test]
+    fn md_view_mode_switch_keeps_document() {
+        let t = Tmp::new();
+        let md = t.file("a.md", b"# t
+
+body
+");
+        let txt = t.file("b.txt", b"plain");
+        let mut app = app();
+        open(&mut app, &md);
+        open(&mut app, &txt);
+        let ctx = app.core.sh.ctx.clone();
+        let md_idx = app.tabs_iter().position(|d| d.path.as_deref() == Some(md.as_path())).unwrap();
+        let txt_idx = 1 - md_idx;
+        assert_eq!(app[md_idx].view_mode, ViewMode::Split, "初回の既定は分割");
+        assert_eq!(app[txt_idx].view_mode, ViewMode::Source);
+        edit(&mut app, md_idx, |s| s.push('x'));
+        let (text, rev, dirty) = (app[md_idx].text.clone(), app[md_idx].rev, app[md_idx].dirty);
+        assert!(dirty);
+        app.active = md_idx;
+        let mut modes = Vec::new();
+        for _ in 0..3 {
+            app.run(&ctx, Action::CycleView);
+            modes.push(app[md_idx].view_mode);
+        }
+        assert_eq!(modes, [ViewMode::Preview, ViewMode::Source, ViewMode::Split]);
+        for m in ViewMode::ALL {
+            app.run(&ctx, Action::SetView(m));
+            assert_eq!(app[md_idx].view_mode, m);
+            assert_eq!(app.core.sh.markdown_view, m, "最後に選んだモードを覚える");
+        }
+        assert_eq!((app[md_idx].text.as_str(), app[md_idx].rev, app[md_idx].dirty), (text.as_str(), rev, dirty));
+        // Markdown でないタブでは、何も起きない
+        app.active = txt_idx;
+        app.run(&ctx, Action::CycleView);
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        assert_eq!(app[txt_idx].view_mode, ViewMode::Source);
+        assert!(!app[txt_idx].dirty);
+        // 新しく開く .md は、最後に選んだモード
+        app.run(&ctx, Action::SetView(ViewMode::Split)); // 無効 (最後に選んだモードは変わらない)
+        app.active = md_idx;
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        let md2 = t.file("c.md", b"x");
+        open(&mut app, &md2);
+        let i2 = app.tabs_iter().position(|d| d.path.as_deref() == Some(md2.as_path())).unwrap();
+        assert_eq!(app[i2].view_mode, ViewMode::Preview);
+    }
+
+    /// 名前を付けて保存で拡張子が変わると、モードも変わる
+    #[test]
+    fn md_save_as_updates_view_mode() {
+        let t = Tmp::new();
+        let mut app = app();
+        app.core.sh.markdown_view = ViewMode::Preview;
+        let ctx = app.core.sh.ctx.clone();
+        assert_eq!(app[0].view_mode, ViewMode::Source);
+        let md = t.0.join("n.md");
+        assert!(app.write_doc(&ctx, 0, md.clone(), Then::None, Confirmed::default()));
+        assert_eq!(app[0].view_mode, ViewMode::Preview, ".md になったら最後に選んだモード");
+        app[0].view_mode = ViewMode::Source;
+        assert!(app.write_doc(&ctx, 0, md, Then::None, Confirmed::default()));
+        assert_eq!(app[0].view_mode, ViewMode::Source, "同じ場所への保存では変えない");
+        assert!(app.write_doc(&ctx, 0, t.0.join("n.txt"), Then::None, Confirmed::default()));
+        assert_eq!(app[0].view_mode, ViewMode::Source, ".md でなくなったらソース");
+        app[0].view_mode = ViewMode::Split; // (あり得ない状態でも .md 以外ならソースとして扱う)
+        assert!(!app[0].shows_preview() && app[0].shows_source());
+    }
+
+    /// プレビューだけのタブで検索・置換すると分割に切り替わる。描画しても本文は変わらない
+    #[test]
+    fn md_find_switches_preview_to_split_and_frames_run() {
+        let t = Tmp::new();
+        let md = t.file("a.md", "# 見出し\n\nabc abc\n".as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        for m in ViewMode::ALL {
+            app.run(&ctx, Action::SetView(m));
+            let _ = frame(&ctx, &mut app, &mut time, vec![], false);
+            assert!(!app[0].dirty);
+        }
+        assert!(app[0].md.is_none() || app[0].view_mode != ViewMode::Source);
+        app.find.query = "abc".into();
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        app.run(&ctx, Action::FindNext);
+        assert_eq!(app[0].view_mode, ViewMode::Split);
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        app.find.replacement = "z".into();
+        app.run(&ctx, Action::ReplaceAll);
+        assert_eq!(app[0].view_mode, ViewMode::Split);
+        assert!(app[0].text.contains("z z"));
+        // プレビューのダブルクリック: 原文の位置へカーソルを移して分割にする (全角は文字位置に直す)
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        let byte = app[0].text.find("z z").unwrap();
+        app.ctl(|c| c.jump_from_preview(&ctx, byte));
+        assert_eq!(app[0].view_mode, ViewMode::Split);
+        assert_eq!(app[0].cursor_idx, "# 見出し\n\n".chars().count());
+        assert_eq!(app.scroll_req, Some((app[0].id, app[0].cursor_idx)));
+        assert!(app.focus_editor);
     }
 
     /// 文書を編集した状態にする (編集欄の変更と同じ手順)

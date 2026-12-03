@@ -4,6 +4,7 @@
 //! 不明なキー・空行・`#` の注釈・不正な値は無視する (そのキーは既定値のまま)。
 //! 保存の失敗は黙って無視する (画面を出さず、編集を妨げない)。
 
+use crate::markdown::ViewMode;
 use std::path::{Path, PathBuf};
 
 pub const FONT_MIN: f32 = 8.0;
@@ -19,6 +20,8 @@ pub struct Settings {
     pub open_in_tab: bool,
     pub font_size: f32,
     pub dark: bool,
+    /// Markdown のタブで最後に選んだ表示モード (新しく開いた .md の初期モード)
+    pub markdown_view: ViewMode,
     /// DataClasys のクライアント (`CLSUClient.exe`) のパス。メニューには出さず、settings.ini だけで
     /// 指定する。空なら自動 (インストール先から探す)
     pub dataclasys_client: String,
@@ -47,6 +50,7 @@ impl Default for Settings {
             open_in_tab: true,
             font_size: 15.0,
             dark: true,
+            markdown_view: ViewMode::default(),
             dataclasys_client: String::new(),
         }
     }
@@ -110,6 +114,11 @@ impl Settings {
                         s.dark = x;
                     }
                 }
+                "markdown_view" => {
+                    if let Some(x) = ViewMode::from_str(v) {
+                        s.markdown_view = x;
+                    }
+                }
                 "dataclasys_client" => {
                     s.dataclasys_client = sanitize_path_value(v);
                 }
@@ -128,7 +137,7 @@ impl Settings {
 
     pub fn to_text(&self) -> String {
         format!(
-            "wrap={}\nshow_line_numbers={}\nauto_indent={}\nindent_fullwidth={}\nopen_in_tab={}\nfont_size={}\ndark={}\ndataclasys_client={}\n",
+            "wrap={}\nshow_line_numbers={}\nauto_indent={}\nindent_fullwidth={}\nopen_in_tab={}\nfont_size={}\ndark={}\nmarkdown_view={}\ndataclasys_client={}\n",
             self.wrap,
             self.show_line_numbers,
             self.auto_indent,
@@ -136,6 +145,7 @@ impl Settings {
             self.open_in_tab,
             self.font_size,
             self.dark,
+            self.markdown_view.as_str(),
             sanitize_path_value(&self.dataclasys_client)
         )
     }
@@ -168,6 +178,9 @@ impl Settings {
         }
         if self.dark != base.dark {
             target.dark = self.dark;
+        }
+        if self.markdown_view != base.markdown_view {
+            target.markdown_view = self.markdown_view;
         }
         if self.dataclasys_client != base.dataclasys_client {
             target.dataclasys_client = self.dataclasys_client.clone();
@@ -330,6 +343,7 @@ mod tests {
             open_in_tab: false,
             font_size: 22.5,
             dark: false,
+            markdown_view: ViewMode::Preview,
             dataclasys_client: r"C:\Program Files\日本語 dir\a=b\CLSUClient.exe".into(),
         };
         assert!(s.save_to(&p));
@@ -485,6 +499,31 @@ mod tests {
     }
 
     #[test]
+    fn markdown_view_round_trips_and_merges() {
+        assert_eq!(Settings::default().markdown_view, ViewMode::Split);
+        assert_eq!(Settings::parse("wrap=false
+").markdown_view, ViewMode::Split, "キーが無ければ既定 (分割)");
+        for m in ViewMode::ALL {
+            let s = Settings { markdown_view: m, ..Settings::default() };
+            assert_eq!(Settings::parse(&s.to_text()).markdown_view, m);
+        }
+        assert_eq!(Settings::parse("markdown_view=preview
+").markdown_view, ViewMode::Preview);
+        assert_eq!(Settings::parse("markdown_view=bogus
+").markdown_view, ViewMode::Split, "不正な値は既定");
+        // 変えた項目だけが重なる
+        let base = Settings::default();
+        let mine = Settings { markdown_view: ViewMode::Source, ..base.clone() };
+        let mut target = Settings { wrap: false, ..base.clone() };
+        mine.apply_changes_onto(&base, &mut target);
+        assert_eq!(target.markdown_view, ViewMode::Source);
+        assert!(!target.wrap);
+        let mut target2 = Settings { markdown_view: ViewMode::Preview, ..base.clone() };
+        base.apply_changes_onto(&base, &mut target2);
+        assert_eq!(target2.markdown_view, ViewMode::Preview, "変えていなければ他の値を消さない");
+    }
+
+    #[test]
     fn dataclasys_client_round_trips_safely() {
         assert_eq!(Settings::default().dataclasys_client, "");
         assert_eq!(Settings::parse("wrap=false\n").dataclasys_client, "");
@@ -506,7 +545,7 @@ mod tests {
             ..Settings::default()
         };
         let text = evil.to_text();
-        assert_eq!(text.lines().count(), 8, "{text:?}");
+        assert_eq!(text.lines().count(), 9, "{text:?}");
         let back = Settings::parse(&text);
         assert!(back.wrap && back.dark, "ほかの項目は壊れない");
         assert!(!back.dataclasys_client.contains('\n') && !back.dataclasys_client.contains('\r'));
