@@ -1,6 +1,6 @@
 [package]
 name = "rs_editor"
-version = "2.0.0-dev1"
+version = "2.0.0-dev2"
 edition = "2021"
 description = "Tabbed text editor with character encoding conversion"
 license = "MIT"
@@ -12,6 +12,10 @@ rfd = "0.15"
 encoding_rs = "0.8"
 chardetng = "0.1"
 pulldown-cmark = { version = "0.13", default-features = false }
+# Markdown のプレビュー: ローカル画像 (file:// の読み込み、SVG) と、コードの色分け
+egui_extras = { version = "0.29.1", default-features = false, features = ["file", "image", "svg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
+syntect = { version = "5", default-features = false, features = ["default-fancy"] }
 
 [profile.release]
 opt-level = 3
@@ -26,7 +30,8 @@ winresource = "0.1"
 
 # IME の文節 (IMM32) の取得 (フォーカスのあるウィンドウのハンドルは GetFocus) と、保存時のファイル置き換え (ReplaceFileW)、
 # タブをウィンドウ間でドラッグするときのカーソル位置・ボタン状態・ウィンドウ移動 (UI_WindowsAndMessaging)、
-# 2 回目以降の起動を動いている RsEditor へ渡す名前付きパイプ (System_Pipes / System_IO) に使う
+# 2 回目以降の起動を動いている RsEditor へ渡す名前付きパイプ (System_Pipes / System_IO)、
+# Markdown のリンクを関連付けで開く (UI_Shell の ShellExecuteW) に使う
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.52"
 features = [
@@ -44,5 +49,6 @@ features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input_Ime",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]

@@ -1232,6 +1232,8 @@ enum Modal {
         name: &'static str,
         as_utf16: Option<Enc>,
     },
+    /// Markdown のリンクを開く前の確認 (実行系のファイル・未知のスキーム)。`exec` は実行系のファイルか
+    ConfirmOpenLink { target: std::ffi::OsString, exec: bool },
     Info(String),
 }
 
@@ -1276,6 +1278,8 @@ enum Action {
     OpenAnyway(PathBuf),
     /// 文字コードを指定して (新しいタブで) 開く
     OpenAs(PathBuf, Enc),
+    /// 確認のうえ、Markdown のリンクの行き先を Windows の関連付けで開く
+    OpenLinkNow(std::ffi::OsString),
     DismissModal,
     /// 検索バーを開く (true なら置換の行も表示する)
     OpenFind(bool),
@@ -1674,6 +1678,10 @@ struct WinUi {
     find_pos: FindPos,
     /// 一致箇所を画面内にスクロールする要求 (文書id, 文字位置)。次の描画で処理する
     scroll_req: Option<(u64, usize)>,
+    /// プレビューで見せる見出しの名前 (`#名前` のリンクを開いたとき。見せたら空にする)
+    md_scroll_to: Option<String>,
+    /// 分割表示のスクロール位置の同期の状態
+    md_sync: markdown::sync::MdSync,
     /// タブの列をスクロールして見せ終わった、選択中の文書 (選択が変わったときだけスクロールする)
     tab_shown: Option<u64>,
     /// マウスで閉じた直後のタブの幅の据え置き (`tab_freeze_step`)
@@ -1882,6 +1890,8 @@ impl WinUi {
             find: FindState::default(),
             find_pos: FindPos::default(),
             scroll_req: None,
+            md_scroll_to: None,
+            md_sync: Default::default(),
             tab_shown: None,
             tab_freeze: None,
             tab_freeze_pending: None,
@@ -4986,6 +4996,8 @@ impl Ctl<'_> {
                     return;
                 }
                 let notes = load_notes(loaded.lossy, loaded.mixed_eol, loaded.eol);
+                // 読み直したときは、プレビューの画像も読み直す (画像のファイルが変わっているかもしれない)
+                ctx.forget_all_images();
                 d.text = loaded.text;
                 d.enc = loaded.enc;
                 d.eol = loaded.eol;
@@ -5560,7 +5572,10 @@ impl Ctl<'_> {
         if !markdown::is_markdown(d.path.as_deref()) {
             return;
         }
+        let (os, op) = (d.shows_source(), d.shows_preview());
         d.view_mode = mode;
+        let (ns, np) = (d.shows_source(), d.shows_preview());
+        self.w.md_sync.mode_changed(os, op, ns, np);
         self.sh.markdown_view = mode;
         if mode != ViewMode::Preview {
             // ソースの欄を出すので、そこへフォーカスを戻す
@@ -5936,6 +5951,10 @@ impl Ctl<'_> {
             Action::OpenAs(path, enc) => {
                 self.pop_modal();
                 self.open_path_checked(path, true, Some(enc));
+            }
+            Action::OpenLinkNow(target) => {
+                self.pop_modal();
+                self.shell_open_link(&target);
             }
             Action::DismissModal => {
                 let popped = self.w.modals.pop_front();
@@ -6630,6 +6649,13 @@ impl Ctl<'_> {
             (false, true) => jump = self.preview_pane(ui),
             _ => self.source_editor(ui),
         }
+        // 主の側に合わせて、もう一方のスクロール位置を決める (次のフレームで反映する)
+        {
+            let d = &self.docs[self.w.active];
+            if self.w.md_sync.step(&d.text, d.rev, src && prev) {
+                ui.ctx().request_repaint();
+            }
+        }
         if let Some(byte) = jump {
             self.jump_from_preview(ui.ctx(), byte);
         }
@@ -6638,11 +6664,15 @@ impl Ctl<'_> {
     /// プレビューを描く。ブロックがダブルクリックされたら、その原文のバイト位置を返す
     fn preview_pane(&mut self, ui: &mut egui::Ui) -> Option<usize> {
         let now = ui.input(|i| i.time);
+        let win = self.w.id;
+        let scroll_to = self.w.md_scroll_to.take();
+        let d = &mut self.docs[self.w.active];
         let opts = view::ViewOpts {
             font_size: self.sh.font_size,
+            base_dir: md_base_dir(d.path.as_deref()),
+            scroll_to: scroll_to.clone(),
+            set_scroll_y: self.w.md_sync.take_prev_set(d.id),
         };
-        let win = self.w.id;
-        let d = &mut self.docs[self.w.active];
         // 入力の途中は古い解析結果のまま描き、入力が止まる頃に描き直す
         if let Some(wait) = d.md_refresh(now) {
             ui.ctx()
@@ -6650,7 +6680,72 @@ impl Ctl<'_> {
         }
         let salt = egui::Id::new(("md_preview", win, d.id));
         let md = d.md.as_ref()?;
-        view::show(ui, &md.doc, &opts, salt).dblclick_src
+        let out = view::show(ui, &md.doc, &opts, salt);
+        self.w.md_sync.note_prev(
+            d.id,
+            markdown::sync::PrevSnap {
+                blocks: out.block_pos.clone(),
+                off: out.scroll_y,
+                view_h: out.view_h,
+                content_h: out.content_h,
+                rev: md.rev,
+            },
+            opts.set_scroll_y.is_some() && scroll_to.is_none(),
+        );
+        if scroll_to.is_some() && !out.scrolled {
+            self.w.status = "リンク先の見出しが見つかりません".into();
+        }
+        if let Some(dest) = out.open_link {
+            self.open_md_link(ui.ctx(), &dest);
+        }
+        out.dblclick_src
+    }
+
+    /// プレビューのリンクを Ctrl+クリックで開く。行き先の種類ごとの扱いは `markdown::link::classify`
+    fn open_md_link(&mut self, ctx: &egui::Context, dest: &str) {
+        use markdown::link::{self, Link};
+        let base = md_base_dir(self.docs[self.w.active].path.as_deref());
+        let missing = |p: &Path| format!("リンク先が見つかりません: {}", p.display());
+        match link::classify(dest, base.as_deref()) {
+            Link::Empty => {}
+            Link::Web(u) => self.shell_open_link(std::ffi::OsStr::new(&u)),
+            Link::Anchor(name) => {
+                self.w.md_scroll_to = Some(name);
+                ctx.request_repaint();
+            }
+            Link::Markdown(p) => {
+                if p.exists() {
+                    self.open_path(p);
+                } else {
+                    self.w.status = missing(&p);
+                }
+            }
+            Link::Local(p) => {
+                if p.exists() {
+                    self.shell_open_link(p.as_os_str());
+                } else {
+                    self.w.status = missing(&p);
+                }
+            }
+            Link::Executable(p) => {
+                if p.exists() {
+                    self.push_modal(Modal::ConfirmOpenLink { target: p.into_os_string(), exec: true });
+                } else {
+                    self.w.status = missing(&p);
+                }
+            }
+            Link::Other(u) => self.push_modal(Modal::ConfirmOpenLink { target: u.into(), exec: false }),
+            Link::NeedsBase => {
+                self.w.status = "保存していない文書からは、相対パスのリンクを開けません。先に保存してください".into();
+            }
+        }
+    }
+
+    /// Windows の関連付けで開く。失敗したら状態表示に出す
+    fn shell_open_link(&mut self, target: &std::ffi::OsStr) {
+        if let Err(e) = markdown::link::shell_open(target) {
+            self.w.status = format!("{}: {}", target.to_string_lossy(), e);
+        }
     }
 
     /// プレビューのダブルクリック: 原文のその位置へカーソルを移し、ソースの欄で見せる
@@ -6732,11 +6827,17 @@ impl Ctl<'_> {
         let digits = line_count.to_string().len();
         let cur_line = line_col_pos.0;
 
-        let scroll = if wrap {
+        let mut scroll = if wrap {
             egui::ScrollArea::vertical()
         } else {
             egui::ScrollArea::both()
         };
+        // 分割のスクロール位置の同期 (一致箇所へのスクロールの要求があるときは、そちらを優先する)
+        let src_set = self.w.md_sync.take_src_set(doc_id).filter(|_| scroll_req.is_none_or(|(r, _)| r != doc_id));
+        if let Some(y) = src_set {
+            scroll = scroll.vertical_scroll_offset(y);
+        }
+        let mut caret_state = (0usize, false);
         let changed = ui.horizontal_top(|ui| {
             // 行番号の欄はスクロール領域の「外」に置く。横スクロールしても左端に固定され、
             // 縦位置だけを本文 (galley) の位置に合わせて描く
@@ -6803,8 +6904,10 @@ impl Ctl<'_> {
                     ui.visuals_mut().selection.bg_fill = old_fill;
                     paint_preedit_for(ui, &out, composing, &segs, old_fill, fill_slot);
                     let changed = out.response.changed();
+                    let gy0 = out.galley_pos.y - ui.max_rect().min.y;
                     if let Some(cr) = out.cursor_range {
                         let idx = cr.primary.ccursor.index;
+                        caret_state = (idx, idx != *cursor_idx || changed);
                         if idx != *cursor_idx || changed {
                             *cursor_idx = idx;
                             *line_col_pos = line_col(text, idx);
@@ -6822,9 +6925,22 @@ impl Ctl<'_> {
                         }
                     }
 
-                    (out.galley.clone(), out.galley_pos, changed)
+                    (out.galley.clone(), out.galley_pos, changed, gy0)
                 });
-            let (galley, galley_pos, changed) = shown.inner;
+            let (galley, galley_pos, changed, gy0) = shown.inner;
+            self.w.md_sync.note_src(
+                doc_id,
+                markdown::sync::SrcSnap {
+                    galley: galley.clone(),
+                    gy0,
+                    off: shown.state.offset.y,
+                    view_h: shown.inner_rect.height(),
+                    content_h: shown.content_size.y,
+                    caret: caret_state.0,
+                },
+                src_set.is_some(),
+                caret_state.1,
+            );
 
             // 行番号: 論理行の先頭の行 (折り返しの 2 行目以降は番号を付けない) にだけ描く。
             // 見えている行から描く (表示行の先頭からたどらない)
@@ -7562,6 +7678,25 @@ impl Ctl<'_> {
                     });
                 });
             }
+            Modal::ConfirmOpenLink { target, exec } => {
+                win("リンクを開く").show(ctx, |ui| {
+                    let t = target.to_string_lossy();
+                    ui.label(if exec {
+                        format!("{}\nは、実行する可能性のあるファイルです。開きますか?", t)
+                    } else {
+                        format!("次の行き先を開きますか?\n{}", t)
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("開く").clicked() {
+                            acts.push(Action::OpenLinkNow(target.clone()));
+                        }
+                        if ui.button("キャンセル").clicked() {
+                            acts.push(Action::DismissModal);
+                        }
+                    });
+                });
+            }
             Modal::Utf32 {
                 path,
                 name,
@@ -7607,6 +7742,11 @@ impl Ctl<'_> {
 }
 
 /// egui の既定フォントには日本語が含まれないので、Windows のフォントを読み込む
+/// Markdown のあるフォルダー (相対リンク・相対の画像パスの基準)。無題なら `None`
+fn md_base_dir(path: Option<&Path>) -> Option<PathBuf> {
+    path.and_then(|p| p.parent()).filter(|d| !d.as_os_str().is_empty()).map(Path::to_path_buf)
+}
+
 fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let dir = PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()))
@@ -7709,6 +7849,8 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| {
             setup_fonts(&cc.egui_ctx);
+            // Markdown のプレビューのローカル画像 (ファイルの読み込みと画像の復号。全ウィンドウで共有)
+            egui_extras::install_image_loaders(&cc.egui_ctx);
             let mut core = Core::new(cc.egui_ctx.clone());
             core.sh.icon = icon;
             // 「表示」の設定を復元する (ファイルが無ければ既定のまま)

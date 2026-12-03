@@ -9,7 +9,10 @@
 use std::ops::Range;
 use std::path::Path;
 
+pub mod highlight;
+pub mod link;
 pub mod parse;
+pub mod sync;
 pub mod view;
 
 pub use parse::parse;
