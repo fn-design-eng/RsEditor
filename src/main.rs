@@ -7962,6 +7962,58 @@ fn bold_baseline_tweak(defs: &mut egui::FontDefinitions) {
     }
 }
 
+/// 英字 (Proportional の先頭のフォント) と日本語の本文のフォント (`jp_ui`) を同じ行に並べたときの、
+/// 「国」と「H」の字形の上下の中心の差 (国 − H、下向きが正)。
+/// 戻り値は (混ぜたとき, 日本語のフォントだけのとき)。フォントが無ければ `None`
+fn cjk_center_diffs(defs: &egui::FontDefinitions, size: f32, ppp: f32) -> Option<(f32, f32)> {
+    let latin = defs.families.get(&egui::FontFamily::Proportional)?.first()?.clone();
+    if latin == "jp_ui" || !defs.font_data.contains_key("jp_ui") {
+        return None;
+    }
+    let mut small = egui::FontDefinitions::empty();
+    small.font_data.insert(latin.clone(), defs.font_data.get(&latin)?.clone());
+    small.font_data.insert("jp_ui".into(), defs.font_data.get("jp_ui")?.clone());
+    let native = egui::FontFamily::Name("jp_only".into());
+    small.families.insert(egui::FontFamily::Proportional, vec![latin, "jp_ui".into()]);
+    small.families.insert(native.clone(), vec!["jp_ui".into()]);
+    let fonts = egui::epaint::text::Fonts::new(ppp, 8192, small);
+    let diff = |family: egui::FontFamily| -> Option<f32> {
+        let g = fonts.layout_no_wrap("H国".into(), egui::FontId::new(size, family), egui::Color32::WHITE);
+        let glyphs = &g.rows.first()?.glyphs;
+        let c = |i: usize| -> Option<f32> {
+            let gl = glyphs.get(i)?;
+            Some(gl.pos.y + gl.uv_rect.offset.y + gl.uv_rect.size.y / 2.0)
+        };
+        Some(c(1)? - c(0)?)
+    };
+    Some((diff(egui::FontFamily::Proportional)?, diff(native)?))
+}
+
+/// 日本語の本文のフォント (`jp_ui`) の字形を下げる補正 (`y_offset_factor`)。
+/// 英字と同じ行に並べると、日本語の字形が英字より上に描かれる (フォントごとの行の高さ・ascent の違い)。
+/// 日本語のフォントだけで書いたときと同じ「国」と「H」の上下の関係になるように、字形だけを下げる
+/// (行の高さ・基準線の値は変わらない)。丸めの誤差が無視できる大きな文字で測り、文字サイズに比例してずらす。
+/// 補正の効き方はフォントの寸法で変わるので、補正 0 と補正 `PROBE` の 2 回の差から、差が 0 になる補正を直線で求める
+fn cjk_offset_tweak(defs: &mut egui::FontDefinitions) {
+    const MEASURE: f32 = 400.0;
+    const PROBE: f32 = 0.1;
+    let mut measure = |f: f32| -> Option<f32> {
+        defs.font_data.get_mut("jp_ui")?.tweak.y_offset_factor = f;
+        let (mix, native) = cjk_center_diffs(defs, MEASURE, 1.0)?;
+        Some(mix - native)
+    };
+    let (d0, d1) = (measure(0.0), measure(PROBE));
+    let f = match (d0, d1) {
+        // 補正を変えても差が変わらなければ (想定外のフォント)、補正しない
+        (Some(d0), Some(d1)) if (d1 - d0).abs() >= 1.0 => -d0 * PROBE / (d1 - d0),
+        _ => 0.0,
+    };
+    let f = if f.is_finite() && f.abs() < 0.2 { f } else { 0.0 };
+    if let Some(data) = defs.font_data.get_mut("jp_ui") {
+        data.tweak.y_offset_factor = f;
+    }
+}
+
 /// 日本語の本文のフォント (メイリオなど) のバイト列。数 MB あり起動中ずっと使うので、1 回だけ読み込んで
 /// 共有する (`Vec::leak`。プログラムの終わりまで使うので漏れではない)。
 /// 数式の `\text{日本語}` が同じフォントで描けるよう、読み込んだときに `math` にも渡す
@@ -7994,6 +8046,8 @@ fn build_font_definitions() -> egui::FontDefinitions {
             .entry(egui::FontFamily::Monospace)
             .or_default()
             .push("jp_ui".into());
+        // 日本語が英字より上に描かれないように、日本語のフォントの字形を下げる
+        cjk_offset_tweak(&mut fonts);
     }
     // 等幅は MS ゴシック / BIZ UDゴシック を優先 (半角:全角 = 1:2 で揃う)
     if let Some(b) = load(&["msgothic.ttc", "BIZ-UDGothicR.ttc"]) {
@@ -8992,6 +9046,31 @@ mod app_tests {
                 assert_eq!(data.tweak.baseline_offset_factor, 0.0, "{name}");
             }
         }
+    }
+
+    #[test]
+    fn 日本語と英字の字形の上下がそろう() {
+        let defs = build_font_definitions();
+        let Some(data) = defs.font_data.get("jp_ui") else {
+            eprintln!("日本語のフォントが無いので省略");
+            return;
+        };
+        let f = data.tweak.y_offset_factor;
+        eprintln!("y_offset_factor = {f}");
+        assert!(f > 0.0 && f < 0.2, "日本語の字形を下げる補正 {f}");
+        // 混ぜたときの「国」と「H」の中心の差が、日本語のフォントだけのときと
+        // (物理画素の丸めの誤差を除いて) 同じになる
+        for ppp in [1.0, 1.25, 1.5, 1.75, 1.76, 2.0, 2.5] {
+            for size in [12.0, 14.0, 16.0, 20.0, 24.0, 28.0] {
+                let (mix, native) = cjk_center_diffs(&defs, size, ppp).expect("測れる");
+                assert!((mix - native).abs() <= 1.0 / ppp + 0.01, "ppp {ppp} size {size}: 混ぜたとき {mix} 日本語だけ {native}");
+            }
+        }
+        // 補正なしでは、大きな文字で日本語が上にずれる (補正が効いていることの確認)
+        let mut raw = defs.clone();
+        raw.font_data.get_mut("jp_ui").unwrap().tweak.y_offset_factor = 0.0;
+        let (mix, native) = cjk_center_diffs(&raw, 28.0, 2.0).unwrap();
+        assert!(mix - native < -1.0, "補正なし: 混ぜたとき {mix} 日本語だけ {native}");
     }
 
     #[test]

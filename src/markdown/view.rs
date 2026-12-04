@@ -760,13 +760,15 @@ fn math_anchors(galley: &Galley, maths: &[MathPh], ppp: f32) -> Vec<Option<egui:
                 continue;
             }
             let Some(gl) = row.glyphs.get(i - idx) else { break };
-            // 同じ行の隣の文字 (直前を優先、なければ直後。空白と場所取りは除く) のベースラインに合わせる。
-            // 日本語のフォントの文字は、半角英字より少し上に置かれるので、隣が日本語なら日本語に合わせる。
-            // 隣の文字がなければ、周りの文字 (上下の中央に置いた文字) と同じ式で求める。
+            // 同じ行のいちばん近い半角の文字 (直前を優先、なければ直後。空白と場所取りは除く) のベースラインに合わせる。
+            // 日本語のフォントの文字は、ベースラインの値が半角英字と少し違う (字形は補正で英字にそろえてある) ので使わない。
+            // 半角の文字がなければ、周りの文字 (上下の中央に置いた文字) と同じ式で求める。
             // 丸めたあとの位置に足してから丸めると物理ピクセル 1 つぶんずれることがあるので、丸める前の値から求める
             let pos = i - idx;
             let is_text = |g: &egui::epaint::text::Glyph| {
                 !g.chr.is_whitespace()
+                    && !g.chr.is_control()
+                    && !is_wide_char(g.chr)
                     && !galley.job.sections.get(g.section_index as usize).is_some_and(|s| is_math_ph(&s.format))
             };
             let neighbour = row.glyphs[..pos]
@@ -2246,37 +2248,55 @@ mod tests {
     /// のベースラインに、物理ピクセル 1 つ以内でそろう
     #[test]
     fn math_shares_baseline_with_neighbour_text() {
+        // 見出し・段落・リスト・太字のそれぞれで、英字だけ・日本語だけ・両方の行を作る
         let mut src = String::new();
-        for pre in ["Hx", "見出し"] {
-            for h in ["#", "##", "###", "####", "#####", "", "- "] {
-                src.push_str(&format!("{h}{}{pre} $E = mc^2$ {pre}
-
-", if h.is_empty() || h == "- " { "" } else { " " }));
-            }
-            src.push_str(&format!("**{pre} $E = mc^2$ {pre}**
+        let kinds = ["#", "##", "###", "####", "#####", "", "- ", "**"];
+        for h in kinds {
+            for pre in ["Hx", "見出し", "見出しHx"] {
+                let line = format!("{pre} $E = mc^2$ 見出し");
+                if h == "**" {
+                    src.push_str(&format!("**{line}**
 
 "));
+                } else {
+                    src.push_str(&format!("{h}{}{line}
+
+", if h.is_empty() || h == "- " { "" } else { " " }));
+                }
+            }
         }
-        // 行頭の数式 (直後の文字に合わせる)
+        // 行頭の数式 (日本語だけの行・英字のある行)
         src.push_str("$E = mc^2$ 見出し
 
-# $E = mc^2$ Hx
+$E = mc^2$ 見出しHx
 ");
         let doc = crate::markdown::parse::parse(&src);
+        let wide_base = |r: &Ink| r.glyphs.iter().find(|g| is_wide_char(g.0)).map(|g| g.3).expect("全角がある");
+        let lat_base = |r: &Ink| r.glyphs.iter().find(|g| !is_wide_char(g.0) && g.0 != 'i').map(|g| g.3);
         for ppp in [1.0f32, 1.5, 1.75] {
             for size in [14.0f32, 20.0] {
                 let ctx = real_ctx(ppp);
                 let m = measure_frame(&ctx, &doc, size);
                 let rows: Vec<&Ink> = m.inks.iter().filter(|i| i.text.contains("ii")).collect();
                 assert_eq!(rows.len(), m.maths.len());
-                assert_eq!(rows.len(), 2 * 8 + 2, "{:?}", rows.iter().map(|r| &r.text).collect::<Vec<_>>());
-                for (row, (lb, painted)) in rows.iter().zip(&m.maths) {
-                    let first = row.glyphs.iter().position(|g| g.0 == 'i').expect("場所取りがある");
-                    let near = if first > 0 { &row.glyphs[first - 1] } else { &row.glyphs[first + MATH_PH_COUNT] };
-                    // 置く位置は隣の文字のベースラインに一致する
-                    assert!((lb.y - near.3).abs() <= 0.01, "ppp {ppp} size {size} {:?}: 数式 {} 隣 {}", row.text, lb.y, near.3);
+                assert_eq!(rows.len(), kinds.len() * 3 + 2, "{:?}", rows.iter().map(|r| &r.text).collect::<Vec<_>>());
+                let tol = 1.0 / ppp + 0.01;
+                for (n, (row, (lb, painted))) in rows.iter().zip(&m.maths).enumerate() {
+                    let msg = format!("ppp {ppp} size {size} {:?}", row.text);
+                    // 英字のある行は、英字のベースラインに一致する
+                    // 日本語だけの行は、同じ種類の「両方」の行の英字と日本語のベースラインの差から求めた、英字のベースライン
+                    let expect = match lat_base(row) {
+                        Some(b) => b,
+                        None => {
+                            let mix = rows[n + 1];
+                            wide_base(row) + (lat_base(mix).unwrap() - wide_base(mix))
+                        }
+                    };
+                    let exact = lat_base(row).is_some();
+                    let d = (lb.y - expect).abs();
+                    assert!(if exact { d <= 0.01 } else { d <= tol }, "{msg}: 数式 {} 英字 {expect}", lb.y);
                     // 実際に描かれる位置 (画像の上端の丸め) も、物理ピクセル 1 つ以内
-                    assert!((painted - near.3).abs() <= 1.0 / ppp + 0.01, "ppp {ppp} size {size} {:?}: 描画 {painted} 隣 {}", row.text, near.3);
+                    assert!((painted - expect).abs() <= tol, "{msg}: 描画 {painted} 英字 {expect}");
                 }
             }
         }
