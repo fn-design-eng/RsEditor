@@ -17,6 +17,17 @@ egui_extras = { version = "0.29.1", default-features = false, features = ["file"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }
 
+# 数式の描画の試作（src/math.rs・examples/math_demo.rs）だけが使う。
+# 本体に取り込むときは [dependencies] へ移す。
+[dev-dependencies]
+ratex-parser = "0.1.16"
+ratex-layout = "0.1.16"
+ratex-types = "0.1.16"
+ratex-font = "0.1.16"
+ratex-katex-fonts = "0.1.16"
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+ttf-parser = "0.25"
+
 [profile.release]
 opt-level = 3
 lto = true
