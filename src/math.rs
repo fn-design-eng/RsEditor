@@ -647,6 +647,14 @@ impl MathBox {
         egui::vec2(self.width, self.ascent + self.descent)
     }
 
+    /// 箱の左端・ベースラインの y を `y` に置いて描いたとき、実際に描かれるベースラインの y
+    /// (画像の上端を物理ピクセルの境目にそろえるので、少し動く)
+    #[cfg(test)]
+    pub fn painted_baseline_y(&self, y: f32, ppp: f32) -> f32 {
+        let top = y - self.ascent - self.pads[1];
+        (top * ppp).round() / ppp + self.pads[1] + self.ascent
+    }
+
     /// 箱の左端・ベースラインに置いたときの、マウスが反応する範囲
     /// （箱と、箱からはみ出したインクの範囲。透明な余白は含めない）
     pub fn hit_rect(&self, left_baseline: egui::Pos2) -> egui::Rect {
