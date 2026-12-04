@@ -230,8 +230,20 @@ impl Builder {
             }
             Event::Rule => self.push_block(Block { src: range, kind: BlockKind::Rule }),
             Event::TaskListMarker(checked) => {
-                if let Some(Frame::Item { task, .. }) = self.stack.last_mut() {
-                    *task = Some(checked);
+                // tight なリストでは項目の直下に、空行で区切った（loose な）リストでは
+                // 項目の最初の段落の先頭に来る
+                let n = self.stack.len();
+                let at = match self.stack.last() {
+                    Some(Frame::Item { .. }) => Some(n - 1),
+                    Some(Frame::Inl { kind: InlKind::Paragraph, inlines, .. }) if inlines.is_empty() && n >= 2 => {
+                        Some(n - 2)
+                    }
+                    _ => None,
+                };
+                if let Some(Frame::Item { task, c, .. }) = at.and_then(|i| self.stack.get_mut(i)) {
+                    if c.blocks.is_empty() {
+                        *task = Some(checked);
+                    }
                 }
             }
             _ => {}
@@ -1099,5 +1111,30 @@ mod tests {
             para_inlines(&doc.blocks[0]),
             &vec![Inline::Image { url: "a.png".into(), alt: "式 x".into(), style: st() }]
         );
+    }
+
+    #[test]
+    fn task_marker_in_loose_list() {
+        // 空行で区切ったリストでは、チェックボックスの印が段落の中に来る
+        let text = "- a
+
+- b
+
+- [ ] c
+- [x] d
+";
+        let doc = parse(text);
+        assert_eq!(doc.blocks.len(), 1);
+        let BlockKind::List { items, .. } = &doc.blocks[0].kind else { panic!() };
+        let tasks: Vec<_> = items.iter().map(|i| i.task).collect();
+        assert_eq!(tasks, vec![None, None, Some(false), Some(true)]);
+        assert_eq!(para_inlines(&items[2].blocks[0]), &vec![t("c")]);
+        // loose なタスクリストだけでも同じ
+        let doc = parse("- [x] a
+
+- [ ] b
+");
+        let BlockKind::List { items, .. } = &doc.blocks[0].kind else { panic!() };
+        assert_eq!(items.iter().map(|i| i.task).collect::<Vec<_>>(), vec![Some(true), Some(false)]);
     }
 }
