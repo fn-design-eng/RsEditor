@@ -844,6 +844,88 @@ fn input_split(
     }
 }
 
+/// Markdown のソースの色分けの結果 (文書・版・配色・本文の長さごとに使い回す)
+struct MdSrcColor {
+    doc_id: u64,
+    rev: u64,
+    dark: bool,
+    /// 色分け (syntect) の読み込みが終わっていたか (終わったら作り直す)
+    hl_loaded: bool,
+    len: usize,
+    colors: Arc<Vec<(std::ops::Range<usize>, egui::Color32)>>,
+}
+
+/// Markdown のソースの色。`text` は `doc_id` の版 `rev` の本文のとき `cached` に覚えて使い回す。
+/// それ以外 (入力で本文が変わった後の 2 回目のレイアウト) は、覚えずにその場で求める
+fn md_source_colors(
+    cached: &mut Option<MdSrcColor>,
+    ctx: &egui::Context,
+    doc_id: u64,
+    rev: Option<u64>,
+    text: &str,
+    visuals: &egui::Visuals,
+) -> Option<Arc<Vec<(std::ops::Range<usize>, egui::Color32)>>> {
+    if text.is_empty() || text.len() > markdown::source_hl::MAX_BYTES {
+        return None;
+    }
+    let dark = visuals.dark_mode;
+    let hl = markdown::highlight::Highlighter::global(ctx);
+    let hl_loaded = hl.is_some();
+    if let (Some(c), Some(rev)) = (cached.as_ref(), rev) {
+        if c.doc_id == doc_id && c.rev == rev && c.dark == dark && c.hl_loaded == hl_loaded && c.len == text.len() {
+            return Some(c.colors.clone());
+        }
+    }
+    let pal = markdown::source_hl::Palette::from_visuals(visuals);
+    let analysis = markdown::source_hl::analyze(text);
+    let colors = Arc::new(markdown::source_hl::colorize(text, &analysis, &pal, hl));
+    if let Some(rev) = rev {
+        *cached = Some(MdSrcColor { doc_id, rev, dark, hl_loaded, len: text.len(), colors: colors.clone() });
+    }
+    Some(colors)
+}
+
+/// 前景色の範囲 (`fg`, Markdown の色) と背景色の範囲 (`bg`, 検索の一致) を重ね、
+/// 全体を隙間なく覆う LayoutJob 用のセクションにする。範囲が本文の外・文字の途中なら無視する
+fn merge_color_sections(
+    text: &str,
+    font: &egui::FontId,
+    base: egui::Color32,
+    fg: &[(std::ops::Range<usize>, egui::Color32)],
+    bg: &[(std::ops::Range<usize>, egui::Color32)],
+) -> Vec<egui::text::LayoutSection> {
+    let valid = |r: &std::ops::Range<usize>| {
+        r.start < r.end && r.end <= text.len() && text.is_char_boundary(r.start) && text.is_char_boundary(r.end)
+    };
+    // 区切り位置 (昇順・重複なし)
+    let mut cuts = vec![0, text.len()];
+    for (r, _) in fg.iter().chain(bg.iter()).filter(|(r, _)| valid(r)) {
+        cuts.push(r.start);
+        cuts.push(r.end);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let (mut fi, mut bi) = (0, 0);
+    let mut out = Vec::new();
+    for w in cuts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let find = |list: &[(std::ops::Range<usize>, egui::Color32)], i: &mut usize| {
+            while *i < list.len() && (!valid(&list[*i].0) || list[*i].0.end <= a) {
+                *i += 1;
+            }
+            list.get(*i).filter(|(r, _)| r.start <= a && b <= r.end).map(|(_, c)| *c)
+        };
+        let color = find(fg, &mut fi).unwrap_or(base);
+        let back = find(bg, &mut bi).unwrap_or(egui::Color32::TRANSPARENT);
+        out.push(egui::text::LayoutSection {
+            leading_space: 0.0,
+            byte_range: a..b,
+            format: egui::TextFormat { background: back, ..egui::TextFormat::simple(font.clone(), color) },
+        });
+    }
+    out
+}
+
 /// 一致箇所の背景を付けた LayoutJob 用のセクションを作る。全体を隙間なく覆うように並べる
 fn highlight_sections(
     text: &str,
@@ -1682,6 +1764,8 @@ struct WinUi {
     md_scroll_to: Option<String>,
     /// 分割表示のスクロール位置の同期の状態
     md_sync: markdown::sync::MdSync,
+    /// Markdown のソースの色分けの結果の使い回し (本文の版が変わるまで)
+    md_src_color: Option<MdSrcColor>,
     /// タブの列をスクロールして見せ終わった、選択中の文書 (選択が変わったときだけスクロールする)
     tab_shown: Option<u64>,
     /// マウスで閉じた直後のタブの幅の据え置き (`tab_freeze_step`)
@@ -1892,6 +1976,7 @@ impl WinUi {
             scroll_req: None,
             md_scroll_to: None,
             md_sync: Default::default(),
+            md_src_color: None,
             tab_shown: None,
             tab_freeze: None,
             tab_freeze_pending: None,
@@ -1986,6 +2071,8 @@ struct Shared {
     open_in_tab: bool,
     /// Markdown のタブで最後に選んだ表示モード (新しく開いた Markdown のタブの初期モード)
     markdown_view: ViewMode,
+    /// Markdown のソース (編集画面) を色分けするか
+    markdown_source_color: bool,
     /// settings.ini の `dataclasys_client` (メニューには無い。空なら自動)
     dataclasys_client: String,
     /// 最後にフォーカスのあった本物のエディタのウィンドウ (他から開いたファイルの行き先)
@@ -2221,6 +2308,7 @@ impl Shared {
             font_size: self.font_size,
             dark: self.ctx.style().visuals.dark_mode,
             markdown_view: self.markdown_view,
+            markdown_source_color: self.markdown_source_color,
         }
     }
 
@@ -2234,6 +2322,7 @@ impl Shared {
         dataclasys::set_client_setting(&self.dataclasys_client);
         self.open_in_tab = st.open_in_tab;
         self.markdown_view = st.markdown_view;
+        self.markdown_source_color = st.markdown_source_color;
         self.font_size = st.font_size;
         if self.ctx.style().visuals.dark_mode != st.dark {
             self.ctx.set_visuals(if st.dark {
@@ -2316,6 +2405,7 @@ impl Core {
                 indent_fullwidth: false,
                 open_in_tab: true,
                 markdown_view: ViewMode::default(),
+                markdown_source_color: true,
                 dataclasys_client: String::new(),
                 last_focused: None,
                 ext_rx: None,
@@ -6144,6 +6234,8 @@ impl Ctl<'_> {
                         }
                     }
                 });
+                // ソースの色分けは全タブ共通の設定 (すぐ反映される)
+                ui.checkbox(&mut self.sh.markdown_source_color, "Markdown のソースを色分け");
             });
         });
     }
@@ -6813,9 +6905,15 @@ impl Ctl<'_> {
             cursor_idx,
             line_col: line_col_pos,
             id: doc_id,
+            path: doc_path,
+            rev: doc_rev,
             ..
         } = &mut *d;
         let doc_id = *doc_id;
+        let doc_rev = *doc_rev;
+        // Markdown のソースの色分け (設定が有効な Markdown のタブだけ)
+        let md_color_on = self.sh.markdown_source_color && markdown::is_markdown(doc_path.as_deref());
+        let md_cache = &mut self.w.md_src_color;
         let find_cache = if find_on { find_cache.as_ref() } else { None };
         let byte_ranges: &[(usize, usize)] = find_cache.map_or(&[], |c| c.byte_ranges.as_slice());
         // 選択がちょうど一致箇所と同じなら、それを「現在の一致」として濃く表示する
@@ -6877,7 +6975,34 @@ impl Ctl<'_> {
                             text_color,
                             if wrap { wrap_width } else { f32::INFINITY },
                         );
-                        if first && !byte_ranges.is_empty() {
+                        // Markdown の色 (文字色だけ。字体・大きさは変えない)。版番号は描画の後で
+                        // 上げるので、使い回せるのは 1 回目だけ (2 回目は編集後の本文でその場で求める)
+                        let md_fg = if md_color_on {
+                            md_source_colors(
+                                md_cache,
+                                ui.ctx(),
+                                doc_id,
+                                first.then_some(doc_rev),
+                                s,
+                                ui.visuals(),
+                            )
+                        } else {
+                            None
+                        };
+                        let search = first && !byte_ranges.is_empty();
+                        if let Some(fg) = md_fg.as_deref().filter(|v| !v.is_empty() || search) {
+                            // 検索の一致の背景は、そのまま重ねる
+                            let bg: Vec<(std::ops::Range<usize>, egui::Color32)> = if search {
+                                byte_ranges
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, &(a, b))| (a..b, if Some(i) == exact { colors.1 } else { colors.0 }))
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            job.sections = merge_color_sections(s, &font, text_color, fg, &bg);
+                        } else if search {
                             let sections = highlight_sections(
                                 s, &font, text_color, byte_ranges, exact, colors,
                             );
@@ -7748,6 +7873,95 @@ fn md_base_dir(path: Option<&Path>) -> Option<PathBuf> {
 }
 
 fn setup_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(build_font_definitions());
+}
+
+/// 太字 (`view::BOLD_FAMILY`) と通常の文字 (Proportional) を同じ行に混ぜたときの、
+/// ラテン文字の基準線 (glyph.pos.y) の差 (太字 − 通常)。`sizes` の各文字サイズで測る。
+/// 太字のフォントが無ければ `None`。
+/// 太字用フォントの行の高さ・ascent が Proportional の先頭 (Ubuntu) と違うと、太字だけ下がる
+fn bold_baseline_diffs(defs: &egui::FontDefinitions, sizes: &[f32], ppp: f32) -> Option<Vec<f32>> {
+    let bold = egui::FontFamily::Name(view::BOLD_FAMILY.into());
+    if !defs.families.contains_key(&bold) {
+        return None;
+    }
+    let fonts = egui::epaint::text::Fonts::new(ppp, 4096, defs.clone());
+    sizes
+        .iter()
+        .map(|&size| {
+            let mut job = egui::text::LayoutJob::default();
+            job.wrap.max_width = f32::INFINITY;
+            for family in [egui::FontFamily::Proportional, bold.clone()] {
+                job.append(
+                    "A",
+                    0.0,
+                    egui::TextFormat {
+                        font_id: egui::FontId::new(size, family),
+                        line_height: Some(size * 1.45),
+                        ..Default::default()
+                    },
+                );
+            }
+            let galley = fonts.layout_job(job);
+            let g = &galley.rows.first()?.glyphs;
+            Some(g.get(1)?.pos.y - g.first()?.pos.y)
+        })
+        .collect()
+}
+
+/// 太字用フォントの基準線を通常の文字に合わせる補正 (`baseline_offset_factor`)。
+/// フォントごとに違う (meiryob / YuGothB) ので、実際にレイアウトして測る。
+/// 基準線は画素に丸められるので、丸めの誤差が無視できる大きな文字 (`MEASURE`) で測り、
+/// 補正 0 と補正 `PROBE` の 2 回の差から、差が 0 になる補正を直線で求める。
+/// 補正は文字サイズに比例してずらすので、どのサイズ・拡大率でも同じ値で揃う。
+/// 測るときは、通常の文字の先頭のフォント (ラテン文字) と太字のフォントだけで組み立てる (軽くするため)
+fn bold_baseline_tweak(defs: &mut egui::FontDefinitions) {
+    const MEASURE: f32 = 400.0;
+    const PROBE: f32 = -0.1;
+    let bold = egui::FontFamily::Name(view::BOLD_FAMILY.into());
+    let Some(latin) = defs
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .and_then(|l| l.first())
+        .cloned()
+    else {
+        return;
+    };
+    let (Some(latin_data), Some(bold_data)) =
+        (defs.font_data.get(&latin).cloned(), defs.font_data.get("jp_bold").cloned())
+    else {
+        return;
+    };
+    if !defs.families.contains_key(&bold) {
+        return;
+    }
+    let mut small = egui::FontDefinitions::empty();
+    small.font_data.insert(latin.clone(), latin_data);
+    small.font_data.insert("jp_bold".into(), bold_data);
+    small.families.insert(egui::FontFamily::Proportional, vec![latin]);
+    small.families.insert(bold, vec!["jp_bold".into()]);
+    let measure = |small: &mut egui::FontDefinitions, f: f32| {
+        if let Some(data) = small.font_data.get_mut("jp_bold") {
+            data.tweak.baseline_offset_factor = f;
+        }
+        bold_baseline_diffs(small, &[MEASURE], 1.0).and_then(|v| v.first().copied())
+    };
+    let (Some(d0), Some(d1)) = (measure(&mut small, 0.0), measure(&mut small, PROBE)) else {
+        return;
+    };
+    // 補正を変えても差が変わらなければ (想定外のフォント)、何もしない
+    if (d1 - d0).abs() < 1.0 {
+        return;
+    }
+    let f = -d0 * PROBE / (d1 - d0);
+    if f.is_finite() && f.abs() < 0.5 {
+        if let Some(data) = defs.font_data.get_mut("jp_bold") {
+            data.tweak.baseline_offset_factor = f;
+        }
+    }
+}
+
+fn build_font_definitions() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     let dir = PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()))
         .join("Fonts");
@@ -7807,8 +8021,10 @@ fn setup_fonts(ctx: &egui::Context) {
         fonts
             .families
             .insert(egui::FontFamily::Name(view::BOLD_FAMILY.into()), list);
+        // 太字だけ下がらないように、基準線を通常の文字に合わせる (jp_ui など他のフォントは変えない)
+        bold_baseline_tweak(&mut fonts);
     }
-    ctx.set_fonts(fonts);
+    fonts
 }
 
 fn main() -> eframe::Result<()> {
@@ -8730,6 +8946,101 @@ mod app_tests {
         assert_eq!(status_items_to_show(100.0, 300.0, 60.0, 50.0), (false, false));
         // 改行混在の警告で改行の幅が大きいと、文字数より先に改行を隠すことはない
         assert_eq!(status_items_to_show(500.0, 300.0, 60.0, 190.0), (false, true));
+    }
+
+    #[test]
+    fn 太字の基準線が通常の文字と揃う() {
+        let t0 = std::time::Instant::now();
+        let defs = build_font_definitions();
+        eprintln!("build_font_definitions: {:?}", t0.elapsed());
+        let bold = egui::FontFamily::Name(view::BOLD_FAMILY.into());
+        if !defs.families.contains_key(&bold) {
+            eprintln!("太字のフォントが無いので省略");
+            return;
+        }
+        let sizes = [12.0, 14.0, 16.0, 20.0, 24.0, 28.0];
+        for ppp in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let diffs = bold_baseline_diffs(&defs, &sizes, ppp).expect("測れる");
+            eprintln!("ppp {ppp}: {diffs:?}");
+            for (size, d) in sizes.iter().zip(&diffs) {
+                // 基準線は物理画素に丸められるので、1 画素 (論理では 1/ppp) までの差は残りうる
+                assert!(d.abs() <= 1.0 / ppp + 0.01, "size {size} ppp {ppp}: 太字との差 {d}");
+            }
+        }
+        // 補正なしでは、大きな文字ほど太字が下がる (補正が効いていることの確認)
+        let mut raw = defs.clone();
+        raw.font_data.get_mut("jp_bold").unwrap().tweak.baseline_offset_factor = 0.0;
+        let before = bold_baseline_diffs(&raw, &[28.0], 1.0).unwrap()[0];
+        let after = bold_baseline_diffs(&defs, &[28.0], 1.0).unwrap()[0];
+        assert!(after.abs() < before.abs() || before.abs() < 1.0, "補正前 {before} 補正後 {after}");
+        // 補正は太字用のフォントだけ (本文・UI のフォントは変えない)
+        for (name, data) in &defs.font_data {
+            if name != "jp_bold" {
+                assert_eq!(data.tweak.baseline_offset_factor, 0.0, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn 色の範囲と検索の背景を重ねる() {
+        use egui::Color32 as C;
+        let font = egui::FontId::monospace(14.0);
+        let text = "ab日本cd";
+        let (red, blue, base, yellow) = (C::RED, C::BLUE, C::WHITE, C::YELLOW);
+        let fg = vec![(0..2, red), (2..8, blue)];
+        // 一致は「本」(5..8) と範囲外・文字の途中 (無視される)
+        let bg = vec![(5..8, yellow), (3..4, yellow), (9..12, yellow)];
+        let secs = merge_color_sections(text, &font, base, &fg, &bg);
+        // 全体を隙間なく覆い、文字の境界で区切る
+        let mut pos = 0;
+        for s in &secs {
+            assert_eq!(s.byte_range.start, pos);
+            assert!(text.is_char_boundary(s.byte_range.end));
+            pos = s.byte_range.end;
+        }
+        assert_eq!(pos, text.len());
+        let at = |b: usize| secs.iter().find(|s| s.byte_range.contains(&b)).unwrap();
+        assert_eq!(at(0).format.color, red);
+        assert_eq!(at(0).format.background, C::TRANSPARENT);
+        assert_eq!(at(2).format.color, blue);
+        assert_eq!(at(5).format.color, blue, "一致の中でも文字色は Markdown の色");
+        assert_eq!(at(5).format.background, yellow, "一致の背景は残る");
+        assert_eq!(at(8).format.color, base, "色の範囲の外は基本色");
+        // 色の範囲が無くても全体を覆う
+        let only_bg = merge_color_sections(text, &font, base, &[], &[(2..5, yellow)]);
+        assert_eq!(only_bg.iter().map(|s| s.byte_range.len()).sum::<usize>(), text.len());
+        assert_eq!(only_bg[1].format.background, yellow);
+        assert_eq!(only_bg[1].format.color, base);
+    }
+
+    #[test]
+    fn markdown_の色のキャッシュ() {
+        let ctx = egui::Context::default();
+        let vis = egui::Visuals::dark();
+        let mut cache = None;
+        let t = "# a
+
+**b**
+";
+        let c1 = md_source_colors(&mut cache, &ctx, 1, Some(5), t, &vis).unwrap();
+        assert!(!c1.is_empty());
+        let c2 = md_source_colors(&mut cache, &ctx, 1, Some(5), t, &vis).unwrap();
+        assert!(Arc::ptr_eq(&c1, &c2), "同じ版は使い回す");
+        // 2 回目のレイアウト (版を渡さない) は、覚えずにその場で求める
+        let t2 = "# a
+
+**bb**
+";
+        let c3 = md_source_colors(&mut cache, &ctx, 1, None, t2, &vis).unwrap();
+        assert!(!Arc::ptr_eq(&c1, &c3));
+        let c4 = md_source_colors(&mut cache, &ctx, 1, Some(5), t, &vis).unwrap();
+        assert!(Arc::ptr_eq(&c1, &c4), "覚えているものは壊さない");
+        // 版・配色が変われば作り直す
+        let c5 = md_source_colors(&mut cache, &ctx, 1, Some(6), t, &vis).unwrap();
+        assert!(!Arc::ptr_eq(&c1, &c5));
+        let c6 = md_source_colors(&mut cache, &ctx, 1, Some(6), t, &egui::Visuals::light()).unwrap();
+        assert!(!Arc::ptr_eq(&c5, &c6));
+        assert!(md_source_colors(&mut cache, &ctx, 1, Some(7), "", &vis).is_none());
     }
 
     /// テストごとの作業フォルダ (終わると削除)

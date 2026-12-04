@@ -45,6 +45,9 @@ pub struct PreviewOutput {
     pub content_h: f32,
     /// 見えている範囲の高さ
     pub view_h: f32,
+    /// 描いた画像の範囲 (テスト用)
+    #[cfg(test)]
+    pub image_rects: Vec<egui::Rect>,
 }
 
 /// 描画中に持ち回る色・設定
@@ -76,6 +79,8 @@ struct Cx<'a> {
     slugger: AnchorSlugger,
     /// スクロールの内容の上端の画面上の y (ブロックの位置を内容の座標にするため)
     content_top: f32,
+    /// `scroll_to` の見出しの、内容の上端からの距離 (描き終えてからスクロール量にする)
+    scroll_target_y: Option<f32>,
 }
 
 /// 行内の文字 (`LayoutJob` の文字の位置。文字数) の範囲とリンクの行き先
@@ -84,6 +89,132 @@ struct LinkSpan {
     start: usize,
     end: usize,
     url: String,
+}
+
+/// 文字の範囲に自分で引く装飾の種類
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MarkKind {
+    /// 下線 (リンク)
+    Underline,
+    /// 取り消し線
+    Strike,
+    /// インラインコードの背景
+    Code,
+}
+
+/// 行内の文字 (文字数) の範囲と、その装飾。フォントごとに線の高さがずれないよう、
+/// `TextFormat` の下線・取り消し線・背景は使わず、ガリーを作ったあとで自分で描く
+#[derive(Clone, Debug, PartialEq)]
+struct Mark {
+    start: usize,
+    end: usize,
+    kind: MarkKind,
+    color: Color32,
+}
+
+/// 1 文字ぶんの位置 (ガリーの左上からの距離)
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GlyphBox {
+    x0: f32,
+    x1: f32,
+    /// ベースラインの y
+    base: f32,
+    ascent: f32,
+    height: f32,
+}
+
+/// 1 行のうちの装飾の範囲 (行の中の文字をまとめたもの。線の高さは行で 1 つ)
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Seg {
+    x0: f32,
+    x1: f32,
+    /// 範囲内の文字のベースラインのうち一番下
+    base: f32,
+    ascent: f32,
+    height: f32,
+}
+
+/// ガリーの各行の (行の先頭の文字の位置, 文字ごとの位置)。改行の文字も 1 文字として数える
+fn galley_glyph_rows(g: &Galley) -> Vec<(usize, Vec<GlyphBox>)> {
+    let mut idx = 0;
+    let mut out = Vec::with_capacity(g.rows.len());
+    for row in &g.rows {
+        let boxes = row
+            .glyphs
+            .iter()
+            .map(|gl| GlyphBox {
+                x0: gl.pos.x,
+                x1: gl.pos.x + gl.advance_width,
+                base: gl.pos.y,
+                ascent: gl.font_ascent,
+                height: gl.font_height,
+            })
+            .collect();
+        out.push((idx, boxes));
+        idx += row.glyphs.len() + usize::from(row.ends_with_newline);
+    }
+    out
+}
+
+/// 文字の範囲 `start..end` を、行ごとの区間にする
+fn mark_segments(rows: &[(usize, Vec<GlyphBox>)], start: usize, end: usize) -> Vec<Seg> {
+    let mut out = Vec::new();
+    for (first, boxes) in rows {
+        let lo = start.max(*first);
+        let hi = end.min(first + boxes.len());
+        if lo >= hi {
+            continue;
+        }
+        let sl = &boxes[lo - first..hi - first];
+        out.push(Seg {
+            x0: sl.iter().map(|b| b.x0).fold(f32::MAX, f32::min),
+            x1: sl.iter().map(|b| b.x1).fold(f32::MIN, f32::max),
+            base: sl.iter().map(|b| b.base).fold(f32::MIN, f32::max),
+            ascent: sl.iter().map(|b| b.ascent).fold(0.0, f32::max),
+            height: sl.iter().map(|b| b.height).fold(0.0, f32::max),
+        });
+    }
+    out
+}
+
+/// 下線の y (ベースラインの少し下)
+fn underline_y(s: &Seg) -> f32 {
+    s.base + (s.ascent * 0.15).max(1.5)
+}
+
+/// 取り消し線の y (小文字の高さの中ほど)
+fn strike_y(s: &Seg) -> f32 {
+    s.base - s.ascent * 0.3
+}
+
+/// 装飾の図形を作る: (文字の下に敷く背景, 文字の上に引く線)。`origin` はガリーの左上の画面上の位置
+fn mark_shapes(origin: egui::Pos2, g: &Galley, marks: &[Mark]) -> (Vec<egui::Shape>, Vec<egui::Shape>) {
+    let (mut bg, mut lines) = (Vec::new(), Vec::new());
+    if marks.is_empty() {
+        return (bg, lines);
+    }
+    let rows = galley_glyph_rows(g);
+    for m in marks {
+        for s in mark_segments(&rows, m.start, m.end) {
+            let p = |x: f32, y: f32| origin + egui::vec2(x, y);
+            match m.kind {
+                MarkKind::Code => {
+                    let top = s.base - s.ascent;
+                    let r = egui::Rect::from_min_max(p(s.x0, top), p(s.x1, top + s.height)).expand2(egui::vec2(1.0, 1.0));
+                    bg.push(egui::Shape::rect_filled(r, 3.0, m.color));
+                }
+                MarkKind::Underline => {
+                    let y = underline_y(&s);
+                    lines.push(egui::Shape::line_segment([p(s.x0, y), p(s.x1, y)], Stroke::new(1.0, m.color)));
+                }
+                MarkKind::Strike => {
+                    let y = strike_y(&s);
+                    lines.push(egui::Shape::line_segment([p(s.x0, y), p(s.x1, y)], Stroke::new(1.0, m.color)));
+                }
+            }
+        }
+    }
+    (bg, lines)
 }
 
 /// 色 `fg` を、背景 `bg` の上に割合 `a` で重ねた色
@@ -156,18 +287,28 @@ fn edge_char(inl: Option<&Inline>, last: bool) -> Option<char> {
 }
 
 /// 行内の要素を 1 つの `LayoutJob` にする
-fn build_job(inlines: &[Inline], base: Base, th: &Theme) -> (LayoutJob, Vec<LinkSpan>) {
+fn build_job(inlines: &[Inline], base: Base, th: &Theme) -> (LayoutJob, Vec<LinkSpan>, Vec<Mark>) {
     let mut job = LayoutJob::default();
     let mut links: Vec<LinkSpan> = Vec::new();
-    // リンクの範囲を、追加した文字の範囲で記録する
-    let mut add = |job: &mut LayoutJob, text: &str, fmt: TextFormat, link: Option<&String>| {
+    let mut marks: Vec<Mark> = Vec::new();
+    // リンクと装飾の範囲を、追加した文字の範囲で記録する
+    let mut add = |job: &mut LayoutJob, text: &str, fmt: TextFormat, link: Option<&String>, decos: &[(MarkKind, Color32)]| {
         let start = job.text.chars().count();
         job.append(text, 0.0, fmt);
+        let end = job.text.chars().count();
         if let Some(url) = link {
-            let end = job.text.chars().count();
             match links.last_mut() {
                 Some(l) if l.end == start && &l.url == url => l.end = end,
                 _ => links.push(LinkSpan { start, end, url: url.clone() }),
+            }
+        }
+        if start == end {
+            return;
+        }
+        for &(kind, color) in decos {
+            match marks.iter_mut().rev().find(|m| m.kind == kind) {
+                Some(m) if m.end == start && m.color == color => m.end = end,
+                _ => marks.push(Mark { start, end, kind, color }),
             }
         }
     };
@@ -184,9 +325,10 @@ fn build_job(inlines: &[Inline], base: Base, th: &Theme) -> (LayoutJob, Vec<Link
                     italics: style.emph,
                     ..Default::default()
                 };
+                let mut decos: Vec<(MarkKind, Color32)> = Vec::new();
                 if style.code {
                     fmt.font_id = FontId::new(base.size * 0.92, FontFamily::Monospace);
-                    fmt.background = th.code_bg;
+                    decos.push((MarkKind::Code, th.code_bg));
                 } else if strong && th.bold_font {
                     fmt.font_id = FontId::new(base.size, bold_family.clone());
                 }
@@ -195,12 +337,12 @@ fn build_job(inlines: &[Inline], base: Base, th: &Theme) -> (LayoutJob, Vec<Link
                 }
                 if style.link.is_some() {
                     fmt.color = th.link;
-                    fmt.underline = Stroke::new(1.0, th.link);
+                    decos.push((MarkKind::Underline, th.link));
                 }
                 if style.strike {
-                    fmt.strikethrough = Stroke::new(1.0, fmt.color);
+                    decos.push((MarkKind::Strike, fmt.color));
                 }
-                add(&mut job, text, fmt, style.link.as_ref());
+                add(&mut job, text, fmt, style.link.as_ref(), &decos);
             }
             Inline::SoftBreak => {
                 let j = softbreak_joiner(
@@ -214,7 +356,7 @@ fn build_job(inlines: &[Inline], base: Base, th: &Theme) -> (LayoutJob, Vec<Link
                         line_height: line_h,
                         ..Default::default()
                     };
-                    add(&mut job, j, fmt, None);
+                    add(&mut job, j, fmt, None, &[]);
                 }
             }
             Inline::HardBreak => {
@@ -224,19 +366,17 @@ fn build_job(inlines: &[Inline], base: Base, th: &Theme) -> (LayoutJob, Vec<Link
                     line_height: line_h,
                     ..Default::default()
                 };
-                add(&mut job, "\n", fmt, None);
+                add(&mut job, "\n", fmt, None, &[]);
             }
             Inline::Image { alt, style, .. } => {
-                let mut fmt = TextFormat {
+                let fmt = TextFormat {
                     font_id: FontId::new(base.size, FontFamily::Proportional),
                     color: th.weak,
                     line_height: line_h,
                     ..Default::default()
                 };
-                if style.link.is_some() {
-                    fmt.underline = Stroke::new(1.0, th.weak);
-                }
-                add(&mut job, &format!("[画像: {alt}]"), fmt, style.link.as_ref());
+                let decos: &[(MarkKind, Color32)] = if style.link.is_some() { &[(MarkKind::Underline, th.weak)] } else { &[] };
+                add(&mut job, &format!("[画像: {alt}]"), fmt, style.link.as_ref(), decos);
             }
             Inline::Html(raw) => {
                 let fmt = TextFormat {
@@ -245,11 +385,11 @@ fn build_job(inlines: &[Inline], base: Base, th: &Theme) -> (LayoutJob, Vec<Link
                     line_height: line_h,
                     ..Default::default()
                 };
-                add(&mut job, raw, fmt, None);
+                add(&mut job, raw, fmt, None, &[]);
             }
         }
     }
-    (job, links)
+    (job, links, marks)
 }
 
 /// プレビューを描く。縦スクロールは呼び出し側ではなく、ここで持つ (`id_salt` でスクロール位置を分ける)
@@ -266,12 +406,12 @@ pub fn show(ui: &mut egui::Ui, doc: &MdDoc, opts: &ViewOpts, id_salt: egui::Id) 
         link: v.hyperlink_color,
         code_bg: v.code_bg_color,
     };
-    let mut cx = Cx { th, out: &mut out, opts, slugger: AnchorSlugger::default(), content_top: 0.0 };
+    let mut cx = Cx { th, out: &mut out, opts, slugger: AnchorSlugger::default(), content_top: 0.0, scroll_target_y: None };
     let mut area = egui::ScrollArea::vertical().id_salt(id_salt).auto_shrink([false, false]);
     if let (Some(y), None) = (opts.set_scroll_y, opts.scroll_to.as_ref()) {
         area = area.vertical_scroll_offset(y.max(0.0));
     }
-    let shown = area.show(ui, |ui| {
+    let mut shown = area.show(ui, |ui| {
             cx.content_top = ui.cursor().top();
             egui::Frame::none().inner_margin(12.0).show(ui, |ui| {
                 // 間隔は自分で決める
@@ -279,6 +419,15 @@ pub fn show(ui: &mut egui::Ui, doc: &MdDoc, opts: &ViewOpts, id_salt: egui::Id) 
                 render_blocks(&mut cx, ui, &doc.blocks, id_salt, false);
             });
         });
+    let target_y = cx.scroll_target_y.take();
+    // 見出しへのスクロール。`scroll_to_rect` は入れ子の ScrollArea (表の横スクロールなど) に
+    // 縦の目標を取られてしまうので、スクロール量を直接決める
+    if let Some(y) = target_y {
+        let max = (shown.content_size.y - shown.inner_rect.height()).max(0.0);
+        shown.state.offset.y = (y - 8.0).clamp(0.0, max);
+        shown.state.store(ui.ctx(), shown.id);
+        ui.ctx().request_repaint();
+    }
     out.scroll_y = shown.state.offset.y;
     out.content_h = shown.content_size.y;
     out.view_h = shown.inner_rect.height();
@@ -323,9 +472,18 @@ fn link_response(cx: &mut Cx, ui: &egui::Ui, r: &egui::Response, url: &str) {
 
 /// 文字の塊 (`LayoutJob`) を 1 つのラベルとして置く。リンクの範囲があれば、ポインターの位置から
 /// リンクを判定する。折り返しは呼び出し側が `job.wrap` で決める
-fn add_job(cx: &mut Cx, ui: &mut egui::Ui, job: LayoutJob, links: &[LinkSpan]) -> egui::Response {
+fn add_job(cx: &mut Cx, ui: &mut egui::Ui, job: LayoutJob, links: &[LinkSpan], marks: &[Mark]) -> egui::Response {
     let galley = ui.fonts(|f| f.layout_job(job));
+    // インラインコードの背景は文字の下に敷く (場所だけ先に取っておく)
+    let bg_idx = marks.iter().any(|m| m.kind == MarkKind::Code).then(|| ui.painter().add(egui::Shape::Noop));
     let r = ui.add(Label::new(galley.clone()).selectable(true));
+    if !marks.is_empty() && ui.is_rect_visible(r.rect) {
+        let (bg, lines) = mark_shapes(r.rect.min, &galley, marks);
+        if let Some(i) = bg_idx {
+            ui.painter().set(i, egui::Shape::Vec(bg));
+        }
+        ui.painter().extend(lines);
+    }
     if !links.is_empty() && r.hovered() {
         if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
             if let Some(i) = char_at(&galley, p - r.rect.min) {
@@ -340,9 +498,9 @@ fn add_job(cx: &mut Cx, ui: &mut egui::Ui, job: LayoutJob, links: &[LinkSpan]) -
 
 /// 行内の要素を、欄の幅で折り返すラベルとして置く
 fn text_label(cx: &mut Cx, ui: &mut egui::Ui, inlines: &[Inline], base: Base) -> egui::Response {
-    let (mut job, links) = build_job(inlines, base, &cx.th);
+    let (mut job, links, marks) = build_job(inlines, base, &cx.th);
     job.wrap.max_width = ui.available_width();
-    add_job(cx, ui, job, &links)
+    add_job(cx, ui, job, &links, &marks)
 }
 
 /// SVG か (拡張子で判定)
@@ -361,7 +519,59 @@ type DimsEntry = (Option<std::time::SystemTime>, std::time::Instant, Option<(u32
 type DimsMap = std::collections::HashMap<PathBuf, DimsEntry>;
 static IMAGE_DIMS: std::sync::Mutex<Option<DimsMap>> = std::sync::Mutex::new(None);
 
-/// ラスター画像の縦横 (ヘッダーだけ読む)。読めなければ `None`。更新日時が変わったときだけ読み直す
+/// 画像の大きさを読む。ラスターはヘッダーだけ、SVG は `<svg>` の `width`・`height` (無ければ `viewBox`)
+fn read_image_dims(path: &std::path::Path) -> Option<(u32, u32)> {
+    if is_svg(path) {
+        let head = std::fs::read(path).ok()?;
+        let head = String::from_utf8_lossy(&head[..head.len().min(8192)]).into_owned();
+        svg_intrinsic_size(&head).map(|(w, h)| (w.round().max(1.0) as u32, h.round().max(1.0) as u32))
+    } else {
+        image::image_dimensions(path).ok()
+    }
+}
+
+/// SVG の本来の大きさ (`<svg>` の `width`・`height`。単位なし・px だけ扱う。無ければ `viewBox` の幅・高さ)
+fn svg_intrinsic_size(src: &str) -> Option<(f32, f32)> {
+    let start = src.find("<svg")?;
+    let tag = &src[start..start + src[start..].find('>')?];
+    let attr = |name: &str| -> Option<&str> {
+        let mut rest = tag;
+        while let Some(i) = rest.find(name) {
+            let before = rest[..i].chars().last();
+            let after = &rest[i + name.len()..];
+            let after_trim = after.trim_start();
+            if before.is_some_and(|c| c.is_whitespace()) && after_trim.starts_with('=') {
+                let v = after_trim[1..].trim_start();
+                let q = v.chars().next()?;
+                if q == '"' || q == '\'' {
+                    let v = &v[1..];
+                    return Some(&v[..v.find(q)?]);
+                }
+            }
+            rest = after;
+        }
+        None
+    };
+    let len = |v: &str| -> Option<f32> {
+        let v = v.trim();
+        let v = v.strip_suffix("px").unwrap_or(v);
+        v.parse::<f32>().ok().filter(|x| x.is_finite() && *x > 0.0)
+    };
+    if let (Some(w), Some(h)) = (attr("width").and_then(len), attr("height").and_then(len)) {
+        return Some((w, h));
+    }
+    let vb: Vec<f32> = attr("viewBox")?
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|t| !t.is_empty())
+        .filter_map(|t| t.parse().ok())
+        .collect();
+    match vb.as_slice() {
+        [_, _, w, h] if *w > 0.0 && *h > 0.0 => Some((*w, *h)),
+        _ => None,
+    }
+}
+
+/// 画像の縦横 (ピクセル。SVG は本来の大きさ)。読めなければ `None`。更新日時が変わったときだけ読み直す
 fn cached_image_dims(path: &std::path::Path) -> Option<(u32, u32)> {
     use std::time::{Duration, Instant};
     let now = Instant::now();
@@ -377,11 +587,11 @@ fn cached_image_dims(path: &std::path::Path) -> Option<(u32, u32)> {
             return *dims;
         }
         *mtime = cur;
-        *dims = image::image_dimensions(path).ok();
+        *dims = read_image_dims(path);
         return *dims;
     }
     let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-    let dims = image::image_dimensions(path).ok();
+    let dims = read_image_dims(path);
     if map.len() > 256 {
         map.clear();
     }
@@ -389,11 +599,20 @@ fn cached_image_dims(path: &std::path::Path) -> Option<(u32, u32)> {
     dims
 }
 
-/// 画像: ラスターは元の大きさで、幅が欄 (`avail`) より大きければ縮める (拡大はしない)。
-/// SVG は欄の幅に合わせて描く (描く大きさはテクスチャの上限 `max_side` 以内にする)
-fn local_image(uri: String, avail: f32, svg: bool, max_side: f32) -> egui::Image<'static> {
-    if svg {
-        egui::Image::from_uri(uri).max_size(egui::vec2(avail.min(max_side), max_side))
+/// 画像: 元の大きさで、幅が欄 (`avail`) より大きければ縮める (拡大はしない)。
+/// SVG は本来の大きさ (`svg_size`) から表示の大きさを決めて、その画素数で描く (高解像度の画面でもぼやけない)。
+/// 本来の大きさが分からない SVG は欄の幅に合わせる (描く大きさはテクスチャの上限 `max_side` 以内にする)。
+/// 大きさは欄の幅と画像自身の大きさだけで決める (`ui.available_size()` に頼らない。
+/// スクロールの内容の下の方では、残りの高さが 0 になるため)
+fn local_image(uri: String, avail: f32, svg: bool, svg_size: Option<(u32, u32)>, max_side: f32) -> egui::Image<'static> {
+    if let (true, Some((w, h))) = (svg, svg_size) {
+        let (w, h) = (w as f32, h as f32);
+        let s = 1.0f32.min(avail.max(1.0) / w).min(max_side / w).min(max_side / h);
+        egui::Image::from_uri(uri).fit_to_exact_size(egui::vec2((w * s).max(1.0), (h * s).max(1.0)))
+    } else if svg {
+        egui::Image::from_uri(uri)
+            .fit_to_exact_size(egui::vec2(avail.min(max_side).max(1.0), max_side))
+            .maintain_aspect_ratio(true)
     } else {
         egui::Image::from_uri(uri).fit_to_original_size(1.0).max_width(avail)
     }
@@ -406,10 +625,11 @@ fn max_side_points(ui: &egui::Ui) -> f32 {
 }
 
 /// 画像を egui の読み込みで扱えるか (読み込み中は扱える。未対応・失敗は `false`)
-fn image_loadable(ui: &egui::Ui, uri: &str, svg: bool) -> bool {
+fn image_loadable(ui: &egui::Ui, uri: &str, svg: bool, svg_size: Option<(u32, u32)>) -> bool {
     let max_side = max_side_points(ui);
-    local_image(uri.to_owned(), ui.available_width(), svg, max_side)
-        .load_for_size(ui.ctx(), egui::vec2(ui.available_width().min(max_side), max_side))
+    let avail = ui.available_width();
+    local_image(uri.to_owned(), avail, svg, svg_size, max_side)
+        .load_for_size(ui.ctx(), egui::vec2(avail.min(max_side), max_side))
         .is_ok()
 }
 
@@ -437,14 +657,15 @@ fn render_inlines(cx: &mut Cx, ui: &mut egui::Ui, inlines: &[Inline], base: Base
             continue;
         }
         let uri = image_uri(&path);
-        if !image_loadable(ui, &uri, svg) {
+        let svg_size = if svg { cached_image_dims(&path) } else { None };
+        if !image_loadable(ui, &uri, svg, svg_size) {
             continue; // 代替の文字のまま、文字の塊に含める
         }
         if start < i {
             rect = rect.union(text_label(cx, ui, &inlines[start..i], base).rect);
         }
         start = i + 1;
-        let img = local_image(uri, ui.available_width(), svg, max_side_points(ui)).sense(egui::Sense::click());
+        let img = local_image(uri, ui.available_width(), svg, svg_size, max_side_points(ui)).sense(egui::Sense::click());
         let r = ui.add(img);
         match &style.link {
             Some(l) if r.hovered() => link_response(cx, ui, &r, l),
@@ -453,6 +674,8 @@ fn render_inlines(cx: &mut Cx, ui: &mut egui::Ui, inlines: &[Inline], base: Base
             }
             _ => {}
         }
+        #[cfg(test)]
+        cx.out.image_rects.push(r.rect);
         rect = rect.union(r.rect);
     }
     if start < inlines.len() {
@@ -496,12 +719,13 @@ fn render_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, id: egui::Id) {
         BlockKind::Heading { level, inlines } => {
             let scale = heading_scale(*level);
             let color = if *level >= 6 { cx.th.weak } else { cx.th.strong };
+            let top = ui.cursor().top();
             let rect = render_inlines(cx, ui, inlines, Base { size: size * scale, color, bold: true });
             check_dblclick(cx, ui, rect, b.src.start);
             // `#名前` のリンクの行き先
             let slug = cx.slugger.next(&plain_text(inlines));
             if !cx.out.scrolled && cx.opts.scroll_to.as_deref() == Some(slug.as_str()) {
-                ui.scroll_to_rect(rect, Some(egui::Align::TOP));
+                cx.scroll_target_y = Some(top - cx.content_top);
                 cx.out.scrolled = true;
             }
             if *level <= 2 {
@@ -648,6 +872,41 @@ fn render_list(cx: &mut Cx, ui: &mut egui::Ui, ordered: bool, start: u64, items:
     }
 }
 
+/// 表のセルの余白 (左右・上下)
+const TABLE_PAD: egui::Vec2 = egui::vec2(10.0, 6.0);
+
+/// 表の各セルの文字の大きさ `sizes[行][列]` から、列の境の x と行の境の y を決める
+/// (どちらも先頭は 0 で、`列数 + 1`・`行数 + 1` 個)。列の幅は一番広いセル、行の高さは一番高いセルに
+/// 余白を足し、整数にそろえる。背景・罫線・文字は、すべてこの座標から決める
+fn table_grid(sizes: &[Vec<egui::Vec2>], pad: egui::Vec2, min_h: f32) -> (Vec<f32>, Vec<f32>) {
+    let ncol = sizes.iter().map(|r| r.len()).max().unwrap_or(0);
+    let mut xs = vec![0.0f32];
+    for c in 0..ncol {
+        let w = sizes.iter().filter_map(|r| r.get(c)).map(|s| s.x).fold(0.0, f32::max);
+        xs.push(xs[c] + (w + 2.0 * pad.x).ceil());
+    }
+    let mut ys = vec![0.0f32];
+    for r in sizes {
+        let h = r.iter().map(|s| s.y).fold(min_h, f32::max);
+        ys.push(ys[ys.len() - 1] + (h + 2.0 * pad.y).ceil());
+    }
+    (xs, ys)
+}
+
+/// セルの中の文字の左上の位置。左右は列の寄せ、上下は中央
+fn cell_text_pos(cell: egui::Rect, size: egui::Vec2, align: Align, pad_x: f32) -> egui::Pos2 {
+    let x = match align {
+        Align::Center => cell.center().x - size.x / 2.0,
+        Align::Right => cell.right() - pad_x - size.x,
+        _ => cell.left() + pad_x,
+    };
+    egui::pos2(x, cell.center().y - size.y / 2.0)
+}
+
+type Cell = (std::sync::Arc<Galley>, Vec<LinkSpan>, Vec<Mark>);
+
+/// 表を描く。`egui::Grid` は行の背景を前のフレームの高さで描き、罫線とずれるため使わない。
+/// セルの文字を先に配置して列の幅・行の高さを決め、背景・罫線・文字を同じ座標から描く
 fn render_table(
     cx: &mut Cx,
     ui: &mut egui::Ui,
@@ -662,82 +921,79 @@ fn render_table(
     if ncol == 0 {
         return;
     }
-    let mk = |cells: &[Vec<Inline>], bold: bool, th: &Theme| -> Vec<(LayoutJob, Vec<LinkSpan>)> {
+    let mk = |cells: &[Vec<Inline>], bold: bool, th: &Theme, ui: &egui::Ui| -> Vec<Cell> {
         (0..ncol)
             .map(|c| {
                 let inl: &[Inline] = cells.get(c).map(|v| v.as_slice()).unwrap_or(&[]);
-                let (mut j, links) = build_job(inl, Base { size, color: th.text, bold }, th);
+                let (mut j, links, marks) = build_job(inl, Base { size, color: th.text, bold }, th);
                 j.wrap.max_width = f32::INFINITY;
-                (j, links)
+                (ui.fonts(|f| f.layout_job(j)), links, marks)
             })
             .collect()
     };
-    let head_jobs = mk(head, true, &cx.th);
-    let row_jobs: Vec<Vec<(LayoutJob, Vec<LinkSpan>)>> = rows.iter().map(|r| mk(r, false, &cx.th)).collect();
-    // 列の幅 (一番広いセルに合わせる)
-    let mut widths = vec![0.0f32; ncol];
-    ui.fonts(|f| {
-        for r in std::iter::once(&head_jobs).chain(row_jobs.iter()) {
-            for (c, (j, _)) in r.iter().enumerate() {
-                widths[c] = widths[c].max(f.layout_job(j.clone()).size().x);
-            }
-        }
-    });
+    let mut table: Vec<Vec<Cell>> = vec![mk(head, true, &cx.th, ui)];
+    table.extend(rows.iter().map(|r| mk(r, false, &cx.th, ui)));
+    let sizes: Vec<Vec<egui::Vec2>> = table.iter().map(|r| r.iter().map(|c| c.0.size()).collect()).collect();
+    let (xs, ys) = table_grid(&sizes, TABLE_PAD, size * 1.45);
+    let total = egui::vec2(xs[xs.len() - 1], ys[ys.len() - 1]);
     // 色は、本文の色を背景 (パネル) に重ねて決める (ダーク・ライトで同じ考え方)
     let (panel, text) = (ui.visuals().panel_fill, cx.th.text);
     let head_bg = mix(panel, text, 0.12);
     let stripe_bg = mix(panel, text, 0.055);
     let border = Stroke::new(1.0, mix(panel, text, 0.35));
-    let spacing = egui::vec2(22.0, 10.0);
-    let fr = egui::Frame::none().stroke(border).inner_margin(6.0).show(ui, |ui| {
-        egui::ScrollArea::horizontal().id_salt(id.with("table_scroll")).auto_shrink([true, true]).show(ui, |ui| {
-            // 各セルの範囲 (罫線を引くために持つ)
-            let mut cells: Vec<Vec<egui::Rect>> = Vec::new();
-            egui::Grid::new(id.with("table"))
-                .spacing(spacing)
-                .with_row_color(move |row, _| match row {
-                    0 => Some(head_bg),
-                    r if r % 2 == 0 => Some(stripe_bg),
-                    _ => None,
-                })
-                .show(ui, |ui| {
-                    for r in std::iter::once(&head_jobs).chain(row_jobs.iter()) {
-                        let mut line = Vec::with_capacity(ncol);
-                        for (c, (j, links)) in r.iter().enumerate() {
-                            let a = match aligns.get(c).copied().unwrap_or(Align::None) {
-                                Align::Center => egui::Align::Center,
-                                Align::Right => egui::Align::Max,
-                                _ => egui::Align::Min,
-                            };
-                            let w = widths[c];
-                            let cell = ui.allocate_ui_with_layout(egui::vec2(w, 0.0), egui::Layout::top_down(a), |ui| {
-                                ui.set_width(w);
-                                add_job(cx, ui, j.clone(), links);
-                            });
-                            line.push(cell.response.rect);
-                        }
-                        cells.push(line);
-                        ui.end_row();
-                    }
-                });
-            // セルの罫線 (列の間・行の間)
-            if let (Some(first), Some(last)) = (cells.first().and_then(|r| r.first()), cells.last().and_then(|r| r.last())) {
-                let p = ui.painter();
-                let (left, right) = (first.left() - spacing.x / 2.0, last.right() + spacing.x / 2.0);
-                let (top, bottom) = (first.top() - spacing.y / 2.0, cells.last().map_or(0.0, |r| r.iter().map(|c| c.bottom()).fold(0.0, f32::max)) + spacing.y / 2.0);
-                for r in &cells[..cells.len() - 1] {
-                    let y = r.iter().map(|c| c.bottom()).fold(f32::MIN, f32::max) + spacing.y / 2.0;
-                    p.hline(left..=right, y, border);
+    let shown = egui::ScrollArea::horizontal().id_salt(id.with("table_scroll")).auto_shrink([true, true]).show(ui, |ui| {
+        // 外枠の線が切れないよう、1px の余白を取る
+        let (alloc, _) = ui.allocate_exact_size(total + egui::vec2(2.0, 2.0), egui::Sense::hover());
+        let rect = alloc.shrink(1.0);
+        let p = ui.painter().clone();
+        let at = |x: f32, y: f32| rect.min + egui::vec2(x, y);
+        // 見出しの背景・1 行おきの縞
+        for r in 0..table.len() {
+            let bg = match r {
+                0 => Some(head_bg),
+                r if r % 2 == 0 => Some(stripe_bg),
+                _ => None,
+            };
+            if let Some(col) = bg {
+                p.rect_filled(egui::Rect::from_min_max(at(0.0, ys[r]), at(total.x, ys[r + 1])), 0.0, col);
+            }
+        }
+        // 罫線 (行の間・列の間・外枠)
+        for &y in &ys[1..ys.len() - 1] {
+            p.hline(rect.x_range(), rect.top() + y, border);
+        }
+        for &x in &xs[1..xs.len() - 1] {
+            p.vline(rect.left() + x, rect.y_range(), border);
+        }
+        p.rect_stroke(rect, 0.0, border);
+        // セルの文字
+        let hover = ui.input(|i| i.pointer.hover_pos());
+        for (r, line) in table.iter().enumerate() {
+            for (c, (galley, links, marks)) in line.iter().enumerate() {
+                let cell = egui::Rect::from_min_max(at(xs[c], ys[r]), at(xs[c + 1], ys[r + 1]));
+                let a = aligns.get(c).copied().unwrap_or(Align::None);
+                let pos = cell_text_pos(cell, galley.size(), a, TABLE_PAD.x);
+                if !ui.is_rect_visible(cell) {
+                    continue;
                 }
-                if let Some(r0) = cells.first() {
-                    for c in &r0[..r0.len().saturating_sub(1)] {
-                        p.vline(c.right() + spacing.x / 2.0, top..=bottom, border);
+                let (bg, lines) = mark_shapes(pos, galley, marks);
+                p.extend(bg);
+                p.galley(pos, galley.clone(), text);
+                p.extend(lines);
+                if !links.is_empty() {
+                    let resp = ui.interact(cell, id.with(("table_cell", r, c)), egui::Sense::click());
+                    if resp.hovered() {
+                        if let Some(i) = hover.and_then(|h| char_at(galley, h - pos)) {
+                            if let Some(l) = links.iter().find(|l| l.start <= i && i < l.end) {
+                                link_response(cx, ui, &resp, &l.url);
+                            }
+                        }
                     }
                 }
             }
-        });
+        }
     });
-    check_dblclick(cx, ui, fr.response.rect, src_start);
+    check_dblclick(cx, ui, shown.inner_rect, src_start);
 }
 
 #[cfg(test)]
@@ -890,11 +1146,11 @@ mod tests {
             code_bg: Color32::BLACK,
         };
         let base = Base { size: 14.0, color: Color32::WHITE, bold: false };
-        let (j, _) = build_job(&[t("こんにちは"), Inline::SoftBreak, t("世界")], base, &th);
+        let (j, _, _) = build_job(&[t("こんにちは"), Inline::SoftBreak, t("世界")], base, &th);
         assert_eq!(j.text, "こんにちは世界");
-        let (j, _) = build_job(&[t("hello"), Inline::SoftBreak, t("world")], base, &th);
+        let (j, _, _) = build_job(&[t("hello"), Inline::SoftBreak, t("world")], base, &th);
         assert_eq!(j.text, "hello world");
-        let (j, _) = build_job(&[t("a"), Inline::HardBreak, t("b")], base, &th);
+        let (j, _, _) = build_job(&[t("a"), Inline::HardBreak, t("b")], base, &th);
         assert_eq!(j.text, "a\nb");
     }
 
@@ -924,7 +1180,7 @@ mod tests {
             Inline::Text { text: "別".into(), style: link_style("u2") },
             Inline::Image { url: "a.png".into(), alt: "図".into(), style: link_style("u3") },
         ];
-        let (job, links) = build_job(&inl, base, &test_theme());
+        let (job, links, _) = build_job(&inl, base, &test_theme());
         assert_eq!(job.text, "あリンク続き別[画像: 図]");
         assert_eq!(
             links,
@@ -989,6 +1245,18 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn svg_intrinsic_size_from_attributes_or_viewbox() {
+        assert_eq!(svg_intrinsic_size(r#"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" width="240" height="120px">"#), Some((240.0, 120.0)));
+        assert_eq!(svg_intrinsic_size(r#"<svg viewBox="0 0 48 24" stroke-width="2">"#), Some((48.0, 24.0)));
+        assert_eq!(svg_intrinsic_size("<svg width='10' height='5'>"), Some((10.0, 5.0)));
+        // 割合の指定は扱わず viewBox を使う
+        assert_eq!(svg_intrinsic_size(r#"<svg width="100%" height="100%" viewBox="0,0,30,20">"#), Some((30.0, 20.0)));
+        // stroke-width などに惑わされない
+        assert_eq!(svg_intrinsic_size(r#"<svg stroke-width="3" xmlns="x">"#), None);
+        assert_eq!(svg_intrinsic_size("not svg"), None);
     }
 
     #[test]
@@ -1119,5 +1387,176 @@ mod tests {
             ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
             run(&ctx, &doc, 2);
         }
+    }
+
+    #[test]
+    fn table_grid_lines_up_exactly() {
+        let v = egui::vec2;
+        let sizes = vec![vec![v(30.2, 17.0), v(10.0, 17.0)], vec![v(50.0, 40.5), v(12.0, 17.0)], vec![v(5.0, 8.0)]];
+        let pad = v(10.0, 6.0);
+        let (xs, ys) = table_grid(&sizes, pad, 20.0);
+        // 列は 2 つ (行によって足りないセルがあっても列数は最大)、行は 3 つ
+        assert_eq!(xs, vec![0.0, 70.0, 102.0]);
+        assert_eq!(ys.len(), 4);
+        assert_eq!(ys[1], (20.0f32 + 12.0).ceil());
+        assert_eq!(ys[2] - ys[1], (40.5f32 + 12.0).ceil());
+        assert_eq!(ys[3] - ys[2], (20.0f32 + 12.0).ceil());
+        // 隣り合うセルの境は、同じ値
+        assert!(xs.windows(2).all(|w| w[0] < w[1]) && ys.windows(2).all(|w| w[0] < w[1]));
+        assert!(xs.iter().chain(ys.iter()).all(|x| x.fract() == 0.0));
+        // 空の表
+        assert_eq!(table_grid(&[], pad, 20.0), (vec![0.0], vec![0.0]));
+    }
+
+    #[test]
+    fn cell_text_is_aligned_and_vertically_centered() {
+        let cell = egui::Rect::from_min_max(egui::pos2(100.0, 50.0), egui::pos2(200.0, 90.0));
+        let sz = egui::vec2(30.0, 16.0);
+        let l = cell_text_pos(cell, sz, Align::Left, 10.0);
+        let n = cell_text_pos(cell, sz, Align::None, 10.0);
+        let c = cell_text_pos(cell, sz, Align::Center, 10.0);
+        let r = cell_text_pos(cell, sz, Align::Right, 10.0);
+        assert_eq!((l.x, n.x, c.x, r.x), (110.0, 110.0, 135.0, 160.0));
+        for p in [l, n, c, r] {
+            assert_eq!(p.y, 62.0);
+        }
+    }
+
+    fn gb(x0: f32, x1: f32, base: f32) -> GlyphBox {
+        GlyphBox { x0, x1, base, ascent: 10.0, height: 14.0 }
+    }
+
+    #[test]
+    fn mark_segments_map_chars_to_rows_with_one_height() {
+        // 1 行目: 4 文字 + 改行、2 行目: 3 文字。ベースラインは文字ごとに少しずれている (日本語と英字)
+        let rows = vec![
+            (0, vec![gb(0.0, 8.0, 12.0), gb(8.0, 16.0, 13.0), gb(16.0, 24.0, 12.0), gb(24.0, 32.0, 13.0)]),
+            (5, vec![gb(0.0, 8.0, 32.0), gb(8.0, 16.0, 32.0), gb(16.0, 24.0, 33.0)]),
+        ];
+        // 1 行目の途中から 2 行目の途中まで
+        let segs = mark_segments(&rows, 1, 7);
+        assert_eq!(segs.len(), 2);
+        assert_eq!((segs[0].x0, segs[0].x1, segs[0].base), (8.0, 32.0, 13.0));
+        assert_eq!((segs[1].x0, segs[1].x1, segs[1].base), (0.0, 16.0, 32.0));
+        // 改行の文字 (4) だけの範囲は、どの行にも出ない
+        assert!(mark_segments(&rows, 4, 5).is_empty());
+        assert!(mark_segments(&rows, 3, 3).is_empty());
+        // 線の高さは行の区間で 1 つ (文字ごとにずれない)
+        let (u, s) = (underline_y(&segs[0]), strike_y(&segs[0]));
+        assert!(u > segs[0].base && s < segs[0].base);
+    }
+
+    #[test]
+    fn mark_ranges_follow_galley_rows() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let inl = vec![t("ab"), Inline::HardBreak, st("あいabc", |s| s.strike = true), t("末")];
+            let (job, _, marks) = build_job(&inl, Base { size: 14.0, color: Color32::WHITE, bold: false }, &test_theme());
+            assert_eq!(marks.len(), 1);
+            assert_eq!((marks[0].start, marks[0].end, marks[0].kind), (3, 8, MarkKind::Strike));
+            let g = ctx.fonts(|f| f.layout_job(job));
+            let rows = galley_glyph_rows(&g);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[1].0, 3);
+            let segs = mark_segments(&rows, marks[0].start, marks[0].end);
+            // 日本語と英字が混ざっても、1 行に区間は 1 つ
+            assert_eq!(segs.len(), 1);
+            assert!(segs[0].x1 > segs[0].x0);
+        });
+    }
+
+    #[test]
+    fn marks_merge_adjacent_ranges() {
+        let base = Base { size: 14.0, color: Color32::WHITE, bold: false };
+        let inl = vec![
+            t("あ"),
+            Inline::Text { text: "リンク".into(), style: link_style("u1") },
+            Inline::Text { text: "続き".into(), style: Style { link: Some("u1".into()), strong: true, ..Style::default() } },
+            st("code", |s| s.code = true),
+        ];
+        let (_, _, marks) = build_job(&inl, base, &test_theme());
+        let ul: Vec<_> = marks.iter().filter(|m| m.kind == MarkKind::Underline).map(|m| (m.start, m.end)).collect();
+        assert_eq!(ul, vec![(1, 6)]);
+        let code: Vec<_> = marks.iter().filter(|m| m.kind == MarkKind::Code).map(|m| (m.start, m.end)).collect();
+        assert_eq!(code, vec![(6, 10)]);
+    }
+
+    fn tall_frame(ctx: &egui::Context, doc: &MdDoc, opts: &ViewOpts, h: f32) -> PreviewOutput {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, h))),
+            ..Default::default()
+        };
+        let mut out = None;
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| out = Some(show(ui, doc, opts, egui::Id::new("t"))));
+        });
+        out.unwrap()
+    }
+
+    #[test]
+    fn anchor_scroll_sets_offset_even_with_tables() {
+        let table = || {
+            blk(BlockKind::Table {
+                aligns: vec![Align::Left, Align::Right],
+                head: vec![vec![t("a")], vec![t("b")]],
+                rows: vec![vec![vec![t("1")], vec![t("2")]], vec![vec![t("3")], vec![t("4")]]],
+            })
+        };
+        let mut blocks: Vec<Block> = (0..30).map(|i| para(vec![t(&format!("段落 {i}"))])).collect();
+        blocks.push(table());
+        blocks.extend((0..30).map(|i| para(vec![t(&format!("続き {i}"))])));
+        blocks.push(table());
+        blocks.push(blk(BlockKind::Heading { level: 2, inlines: vec![t("行き先")] }));
+        blocks.extend((0..40).map(|i| para(vec![t(&format!("末尾 {i}"))])));
+        let doc = MdDoc { blocks };
+        let ctx = egui::Context::default();
+        let plain = ViewOpts { font_size: 14.0, base_dir: None, scroll_to: None, set_scroll_y: None };
+        tall_frame(&ctx, &doc, &plain, 300.0);
+        let o = tall_frame(&ctx, &doc, &plain, 300.0);
+        assert_eq!(o.scroll_y, 0.0);
+        let go = ViewOpts { scroll_to: Some("行き先".into()), ..plain.clone() };
+        let o = tall_frame(&ctx, &doc, &go, 300.0);
+        assert!(o.scrolled);
+        assert!(o.scroll_y > 500.0, "scroll_y = {}", o.scroll_y);
+        // 次のフレームでも保たれ、見出しが見えている範囲の上端付近にある
+        let o2 = tall_frame(&ctx, &doc, &plain, 300.0);
+        assert!((o2.scroll_y - o.scroll_y).abs() < 1.0, "{} {}", o.scroll_y, o2.scroll_y);
+    }
+
+    #[test]
+    fn image_far_below_viewport_has_size() {
+        let dir = std::env::temp_dir().join(format!("rs_editor_md_img_far_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("a.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="red"/></svg>"#,
+        )
+        .unwrap();
+        let mut blocks: Vec<Block> = (0..60).map(|i| para(vec![t(&format!("段落 {i}"))])).collect();
+        blocks.push(para(vec![Inline::Image { url: "a.svg".into(), alt: "図".into(), style: Style::default() }]));
+        let doc = MdDoc { blocks };
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let opts = ViewOpts { font_size: 14.0, base_dir: Some(dir.clone()), scroll_to: None, set_scroll_y: None };
+        let mut last = None;
+        for _ in 0..8 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 800.0))),
+                max_texture_side: Some(16384),
+                ..Default::default()
+            };
+            let mut out = None;
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| out = Some(show(ui, &doc, &opts, egui::Id::new("t"))));
+            });
+            last = out;
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        let o = last.unwrap();
+        assert_eq!(o.image_rects.len(), 1, "画像として描かれていない");
+        let r = o.image_rects[0];
+        assert!(r.width() > 10.0 && r.height() > 5.0, "image rect = {r:?}");
+        assert!(r.top() > 800.0, "画像はビューの下にあるはず: {r:?}");
     }
 }
