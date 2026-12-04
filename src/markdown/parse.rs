@@ -11,12 +11,30 @@ use super::{Align, Block, BlockKind, Inline, Item, MdDoc, Style};
 
 /// Markdown を解析する
 pub fn parse(text: &str) -> MdDoc {
-    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_MATH;
     let mut b = Builder::new();
     for (ev, range) in Parser::new_ext(text, options).into_offset_iter() {
         b.handle(ev, range);
     }
     b.finish()
+}
+
+/// 段落の行内要素から、ブロックの種類を決める。
+/// `$$...$$` の数式だけの段落 (前後の空白・改行は無視) は、ブロックの数式にする
+fn paragraph_kind(inlines: Vec<Inline>) -> BlockKind {
+    let ignorable = |i: &Inline| match i {
+        Inline::SoftBreak => true,
+        Inline::Text { text, style } => !style.code && text.trim().is_empty(),
+        _ => false,
+    };
+    let math: Vec<&Inline> = inlines.iter().filter(|i| !ignorable(i)).collect();
+    if let [Inline::Math { tex, display: true }] = math.as_slice() {
+        return BlockKind::Math { tex: tex.clone() };
+    }
+    BlockKind::Paragraph { inlines }
 }
 
 /// ブロックを入れる入れ物 (文書全体・引用・リストの項目)
@@ -108,7 +126,7 @@ impl Builder {
         let Some(c) = self.container_mut() else { return };
         if let Some((src, inl)) = c.pending.take() {
             if !inl.is_empty() {
-                c.blocks.push(Block { src, kind: BlockKind::Paragraph { inlines: linkify(inl) } });
+                c.blocks.push(Block { src, kind: paragraph_kind(linkify(inl)) });
             }
         }
     }
@@ -182,6 +200,8 @@ impl Builder {
                     self.add_inline(Inline::Text { text: s.into_string(), style }, &range);
                 }
             }
+            Event::InlineMath(s) => self.math(s.into_string(), false, &range),
+            Event::DisplayMath(s) => self.math(s.into_string(), true, &range),
             Event::SoftBreak => {
                 if let Some((_, alt)) = self.images.last_mut() {
                     alt.push(' ');
@@ -215,6 +235,16 @@ impl Builder {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// 数式。画像の説明の中なら、文字として alt に集める
+    fn math(&mut self, tex: String, display: bool, range: &Range<usize>) {
+        if let Some((_, alt)) = self.images.last_mut() {
+            alt.push_str(&tex);
+        } else {
+            let tex = if display { tex.trim().to_string() } else { tex };
+            self.add_inline(Inline::Math { tex, display }, range);
         }
     }
 
@@ -321,7 +351,7 @@ impl Builder {
                     let inlines = linkify(inlines);
                     let kind = match kind {
                         InlKind::Heading(level) => BlockKind::Heading { level, inlines },
-                        _ => BlockKind::Paragraph { inlines },
+                        _ => paragraph_kind(inlines),
                     };
                     self.push_block(Block { src, kind });
                 }
@@ -989,5 +1019,85 @@ mod tests {
         let text = format!("https://example.com/{}", ")".repeat(50_000));
         let doc = parse(&text);
         assert_eq!(doc.blocks.len(), 1);
+    }
+
+    // ---- 数式 ----
+
+    fn math(tex: &str, display: bool) -> Inline {
+        Inline::Math { tex: tex.to_string(), display }
+    }
+
+    #[test]
+    fn inline_math_in_paragraph() {
+        let doc = parse("式 $x^2 + y$ です\n");
+        assert_eq!(doc.blocks.len(), 1);
+        assert_eq!(para_inlines(&doc.blocks[0]), &vec![t("式 "), math("x^2 + y", false), t(" です")]);
+    }
+
+    #[test]
+    fn display_math_alone_becomes_math_block() {
+        let text = "前\n\n$$\\frac{a}{b}$$\n\n後\n";
+        let doc = parse(text);
+        assert_eq!(doc.blocks.len(), 3);
+        assert_eq!(doc.blocks[1].kind, BlockKind::Math { tex: "\\frac{a}{b}".into() });
+        // 原文の範囲 (スクロールの同期・ダブルクリックでソースへ移動に使う)
+        assert_eq!(&text[doc.blocks[1].src.clone()].trim_end(), &"$$\\frac{a}{b}$$");
+        // 複数行・前後の空白と改行は無視する
+        let text = "$$\n  \\sum_{i=1}^n i\n$$\n";
+        let doc = parse(text);
+        assert_eq!(doc.blocks.len(), 1);
+        assert_eq!(doc.blocks[0].kind, BlockKind::Math { tex: "\\sum_{i=1}^n i".into() });
+        assert_eq!(doc.blocks[0].src.start, 0);
+        assert!(doc.blocks[0].src.end >= text.trim_end().len());
+    }
+
+    #[test]
+    fn display_math_with_other_text_stays_in_paragraph() {
+        let doc = parse("文 $$x$$ 文\n");
+        assert_eq!(para_inlines(&doc.blocks[0]), &vec![t("文 "), math("x", true), t(" 文")]);
+        // 数式が 2 つ並ぶ段落はブロックにしない
+        let doc = parse("$$a$$ $$b$$\n");
+        assert_eq!(para_inlines(&doc.blocks[0]), &vec![math("a", true), t(" "), math("b", true)]);
+        // 行内の数式だけの段落もブロックにしない
+        let doc = parse("$a$\n");
+        assert_eq!(para_inlines(&doc.blocks[0]), &vec![math("a", false)]);
+    }
+
+    #[test]
+    fn math_in_heading_list_and_table() {
+        let doc = parse("# 式 $a$\n");
+        assert_eq!(doc.blocks[0].kind, BlockKind::Heading { level: 1, inlines: vec![t("式 "), math("a", false)] });
+        let doc = parse("- 項 $b$\n- $$c$$\n");
+        let BlockKind::List { items, .. } = &doc.blocks[0].kind else { panic!() };
+        assert_eq!(para_inlines(&items[0].blocks[0]), &vec![t("項 "), math("b", false)]);
+        // tight なリストの項目の中の `$$...$$` だけの段落もブロックの数式
+        assert_eq!(items[1].blocks[0].kind, BlockKind::Math { tex: "c".into() });
+        let doc = parse("| a | b |\n|---|---|\n| $x$ | y |\n");
+        let BlockKind::Table { rows, .. } = &doc.blocks[0].kind else { panic!() };
+        assert_eq!(rows[0][0], vec![math("x", false)]);
+    }
+
+    #[test]
+    fn math_not_in_code_or_escaped() {
+        // コードスパン・コードブロックの中は数式にしない
+        let doc = parse("`$x$` と ``$y$``\n\n```\n$$z$$\n```\n");
+        let inl = para_inlines(&doc.blocks[0]);
+        assert!(!inl.iter().any(|i| matches!(i, Inline::Math { .. })));
+        assert_eq!(doc.blocks[1].kind, BlockKind::Code { lang: String::new(), text: "$$z$$\n".into() });
+        // `\$` は $ そのもの。金額の `$5 と $10` も数式にしない
+        let doc = parse("\\$a\\$ と $5 と $10 です\n");
+        let inl = para_inlines(&doc.blocks[0]);
+        assert!(!inl.iter().any(|i| matches!(i, Inline::Math { .. })), "{inl:?}");
+        let joined: String = inl.iter().filter_map(|i| if let Inline::Text { text, .. } = i { Some(text.as_str()) } else { None }).collect();
+        assert_eq!(joined, "$a$ と $5 と $10 です");
+    }
+
+    #[test]
+    fn math_in_image_alt_is_text() {
+        let doc = parse("![式 $x$](a.png)\n");
+        assert_eq!(
+            para_inlines(&doc.blocks[0]),
+            &vec![Inline::Image { url: "a.png".into(), alt: "式 x".into(), style: st() }]
+        );
     }
 }

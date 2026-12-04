@@ -172,6 +172,7 @@ pub fn layout_math(src: &str, mode: MathMode, color: egui::Color32) -> Result<Di
 // ---------------------------------------------------------------- 画像にする
 
 /// 数式を画像にする。`em_px` は 1em の物理ピクセル数（本文の文字の大きさ × 拡大率）。
+#[allow(dead_code)] // 本体では使わない (examples/math_demo.rs とテストが使う)
 pub fn render_math(
     src: &str,
     mode: MathMode,
@@ -322,6 +323,7 @@ fn find_glyph<'f>(
 }
 
 /// 画像の大きさ（物理ピクセル）。大きすぎて画像にできなければ Err。
+#[allow(dead_code)] // 本体では使わない (examples/math_demo.rs とテストが使う)
 fn raster_size(list: &DisplayList, em_px: f32, max_side: u32) -> Result<(u32, u32), String> {
     if !(em_px.is_finite() && em_px > 0.0) {
         return Err("文字の大きさが不正です".into());
@@ -349,6 +351,7 @@ fn checked_size(m: &Metrics, max_side: u32) -> Result<(u32, u32), String> {
     Ok((w, h))
 }
 
+#[allow(dead_code)] // 本体では使わない (examples/math_demo.rs とテストが使う)
 pub fn rasterize(list: &DisplayList, em_px: f32) -> Result<MathRaster, String> {
     if !(em_px.is_finite() && em_px > 0.0) {
         return Err("文字の大きさが不正です".into());
@@ -1190,11 +1193,13 @@ impl MathCache {
     }
 
     /// キャッシュにある数式の数
+    #[allow(dead_code)] // 本体では使わない (examples/math_demo.rs とテストが使う)
     pub fn len(&self) -> usize {
         self.map.len()
     }
 
     /// 別のスレッドで組版・描画している途中の数
+    #[allow(dead_code)] // 本体では使わない (examples/math_demo.rs とテストが使う)
     pub fn pending(&self) -> usize {
         self.map
             .values()
@@ -1207,6 +1212,7 @@ impl MathCache {
     }
 
     /// 数式の画像ができているか
+    #[allow(dead_code)] // 本体では使わない (examples/math_demo.rs とテストが使う)
     pub fn is_ready(&self, m: &MathBox) -> bool {
         matches!(
             self.map.get(&m.key),
@@ -1444,7 +1450,7 @@ fn upload(ctx: &egui::Context, src: &str, r: &MathRaster) -> Result<Image, Strin
 }
 
 /// 選ばれている数式の背景を塗る
-fn paint_selection(ui: &egui::Ui, rect: egui::Rect) {
+pub(crate) fn paint_selection(ui: &egui::Ui, rect: egui::Rect) {
     let v = ui.visuals();
     ui.painter()
         .rect_filled(rect.expand(1.0), 2.0, v.selection.bg_fill.gamma_multiply(0.6));
@@ -1539,7 +1545,7 @@ fn menu_source_key() -> egui::Id {
 }
 
 /// 右クリックしたときの数式を記録する（None なら数式の外なのでメニューを出さない）
-fn set_menu_source(ui: &egui::Ui, id: egui::Id, v: Option<(String, String)>) {
+pub(crate) fn set_menu_source(ui: &egui::Ui, id: egui::Id, v: Option<(String, String)>) {
     ui.data_mut(|d| match v {
         Some(v) => {
             d.insert_temp(menu_owner_key(), id);
@@ -1555,7 +1561,7 @@ fn set_menu_source(ui: &egui::Ui, id: egui::Id, v: Option<(String, String)>) {
 }
 
 /// 右クリックで開くメニュー。右クリックしたときの数式をコピーできる。
-fn copy_menu(ui: &egui::Ui, resp: &egui::Response) {
+pub(crate) fn copy_menu(ui: &egui::Ui, resp: &egui::Response) {
     // メニューを開いている部品でなければ何もしない（文字列は複製しない）
     if ui.data(|d| d.get_temp::<egui::Id>(menu_owner_key())) != Some(resp.id) {
         return;
@@ -1580,6 +1586,7 @@ fn copy_menu(ui: &egui::Ui, resp: &egui::Response) {
 }
 
 /// 行内の文字列の一部分
+#[allow(dead_code)] // 本体では使わない (examples/math_demo.rs とテストが使う)
 #[derive(Debug, PartialEq, Eq)]
 pub enum Segment<'a> {
     Text(std::borrow::Cow<'a, str>),
@@ -1594,6 +1601,7 @@ pub enum Segment<'a> {
 ///
 /// 閉じの見つからない `$` が多くても、同じところ（同じ行の空白を含む）を何度も調べないので、
 /// ほぼ長さに比例する時間で終わる（改行ごとの表は二分探索で引く）。
+#[allow(dead_code)] // 本体では使わない (examples/math_demo.rs とテストが使う)
 pub fn split_inline_math(text: &str) -> Vec<Segment<'_>> {
     let mut out = Vec::new();
     let b = text.as_bytes();
@@ -1632,6 +1640,7 @@ pub fn split_inline_math(text: &str) -> Vec<Segment<'_>> {
 }
 
 /// 行内の数式の閉じの `$` を探す。調べた結果を覚えて、同じところを二度調べない。
+#[allow(dead_code)] // 本体では使わない (examples/math_demo.rs とテストが使う)
 struct MathScan<'a> {
     text: &'a str,
     b: &'a [u8],
@@ -1646,6 +1655,7 @@ struct MathScan<'a> {
 }
 
 /// 行内の文字を、行を折り返してよい単位に分ける（英数字・記号の続きは 1 つにまとめる）
+#[allow(dead_code)] // 本体では使わない (examples/math_demo.rs とテストが使う)
 fn text_pieces(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0;
@@ -1669,8 +1679,10 @@ fn text_pieces(s: &str) -> Vec<&str> {
     out
 }
 
+#[allow(dead_code)] // 本体では使わない (examples/math_demo.rs とテストが使う)
 const UNCLOSED: usize = usize::MAX;
 
+#[allow(dead_code)] // 本体では使わない (examples/math_demo.rs とテストが使う)
 impl<'a> MathScan<'a> {
     fn new(text: &'a str) -> Self {
         let newlines: Vec<usize> = text.match_indices('\n').map(|(i, _)| i).collect();
@@ -1823,6 +1835,7 @@ impl<'a> MathScan<'a> {
 /// 文字と行内の数式（`$...$`）が混ざった段落を、ベースラインをそろえて折り返して描く。
 /// 本体のプレビューでの行内の組み方の参考実装。
 /// 幅に収まらない数式があるときは、段落ごと横にスクロールさせる。
+#[allow(dead_code)] // 本体では使わない (examples/math_demo.rs とテストが使う)
 pub fn inline_paragraph(
     ui: &mut egui::Ui,
     cache: &mut MathCache,
@@ -2013,6 +2026,7 @@ pub fn inline_paragraph(
 
 /// 前の文字と組み合わせて 1 字になる文字（結合文字・異体字セレクタ・肌の色の修飾など）か。
 /// 主な範囲だけを見る簡易な判定
+#[allow(dead_code)] // 本体では使わない (examples/math_demo.rs とテストが使う)
 fn is_extend(c: char) -> bool {
     matches!(c as u32,
         0x0300..=0x036F   // ダイアクリティカルマーク

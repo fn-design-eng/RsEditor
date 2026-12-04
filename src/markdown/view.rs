@@ -4,6 +4,7 @@ use super::link::{image_uri, resolve_image, AnchorSlugger};
 use super::highlight::Highlighter;
 use super::sync::BlockPos;
 use super::{Align, Block, BlockKind, Inline, Item, MdDoc};
+use crate::math::{self, MathBox, MathCache, MathMode};
 use eframe::egui::{
     self, text::LayoutJob, Color32, FontFamily, FontId, Galley, Label, RichText, Stroke, TextFormat, TextWrapMode,
 };
@@ -60,6 +61,8 @@ struct Theme {
     weak: Color32,
     link: Color32,
     code_bg: Color32,
+    /// 解析できない数式を出す色
+    err: Color32,
 }
 
 /// 行内の要素を並べるときの基準
@@ -81,6 +84,69 @@ struct Cx<'a> {
     content_top: f32,
     /// `scroll_to` の見出しの、内容の上端からの距離 (描き終えてからスクロール量にする)
     scroll_target_y: Option<f32>,
+    /// 数式の組版・画像のキャッシュ (フレームをまたいで持つ。`math_cache` を見ること)
+    math: &'a mut MathCache,
+}
+
+/// 数式の場所を取る文字 (幅の細い英字。透明で描く)。同じ文字を `MATH_PH_COUNT` 個並べ、
+/// 文字の間隔 (`extra_letter_spacing`) で、数式の幅にそろえる
+const MATH_PH_CHAR: char = 'i';
+const MATH_PH_COUNT: usize = 2;
+
+/// 行の高さ (文字の大きさに対する倍率)。数式の入った行は、これを基準に高さを広げる
+fn text_line_h(size: f32) -> f32 {
+    size * 1.45
+}
+
+/// 数式の場所取りの文字か (文字を透明にしてあるので、それで見分ける)
+fn is_math_ph(fmt: &TextFormat) -> bool {
+    fmt.color == Color32::TRANSPARENT
+}
+
+/// 行内の数式 1 つぶん。`job` の文字 (文字数) の位置 `idx` から `MATH_PH_COUNT` 文字が、数式の場所取り
+#[derive(Clone)]
+struct MathPh {
+    idx: usize,
+    tex: String,
+    display: bool,
+    /// 場所取りの文字の大きさ (行の高さの基準を求める)
+    size: f32,
+    mbox: MathBox,
+}
+
+impl MathPh {
+    fn mode(&self) -> MathMode {
+        if self.display {
+            MathMode::Display
+        } else {
+            MathMode::Inline
+        }
+    }
+}
+
+/// 数式を組むための道具 (文字の組みに使う `Context` とキャッシュ)
+struct MathEnv<'a> {
+    ctx: &'a egui::Context,
+    cache: &'a mut MathCache,
+}
+
+/// 数式のキャッシュの入れ物。`egui::Context` の一時データに持たせ、フレームをまたいで使う
+struct MathHolder {
+    cache: MathCache,
+    /// `begin_frame` を呼んだ最後の (ビューポート, パスの番号)。同じフレームで 2 回呼ばないため
+    last: Option<(egui::ViewportId, u64)>,
+}
+
+type SharedMath = std::sync::Arc<std::sync::Mutex<MathHolder>>;
+
+fn math_cache(ctx: &egui::Context) -> SharedMath {
+    // `ctx.data_mut` のロックの中で別のロックを取らないよう、先に取り出す
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_insert_with::<SharedMath>(egui::Id::new("md_math_cache"), || {
+            std::sync::Arc::new(std::sync::Mutex::new(MathHolder { cache: MathCache::default(), last: None }))
+        })
+        .clone()
+    })
 }
 
 /// 行内の文字 (`LayoutJob` の文字の位置。文字数) の範囲とリンクの行き先
@@ -134,6 +200,16 @@ struct Seg {
     height: f32,
 }
 
+/// 場所取りの文字の基準線を、同じ行の周りの文字 (上下の中央に置いてある) に合わせるための下への移動量。
+/// 場所取りの文字の行の高さは、行を広げるために高くしてあるので、その分だけ上に置かれてしまう。
+/// 場所取りでない文字は 0
+fn math_ph_shift(g: &Galley, gl: &egui::epaint::text::Glyph, row: &egui::epaint::text::Row) -> f32 {
+    match g.job.sections.get(gl.section_index as usize) {
+        Some(sec) if is_math_ph(&sec.format) => (row.rect.height() - text_line_h(sec.format.font_id.size)) / 2.0,
+        _ => 0.0,
+    }
+}
+
 /// ガリーの各行の (行の先頭の文字の位置, 文字ごとの位置)。改行の文字も 1 文字として数える
 fn galley_glyph_rows(g: &Galley) -> Vec<(usize, Vec<GlyphBox>)> {
     let mut idx = 0;
@@ -145,7 +221,7 @@ fn galley_glyph_rows(g: &Galley) -> Vec<(usize, Vec<GlyphBox>)> {
             .map(|gl| GlyphBox {
                 x0: gl.pos.x,
                 x1: gl.pos.x + gl.advance_width,
-                base: gl.pos.y,
+                base: gl.pos.y + math_ph_shift(g, gl, row),
                 ascent: gl.font_ascent,
                 height: gl.font_height,
             })
@@ -231,6 +307,7 @@ fn plain_text(inlines: &[Inline]) -> String {
             Inline::Text { text, .. } => s.push_str(text),
             Inline::Image { alt, .. } => s.push_str(alt),
             Inline::SoftBreak | Inline::HardBreak => s.push(' '),
+            Inline::Math { tex, .. } => s.push_str(tex),
             Inline::Html(_) => {}
         }
     }
@@ -286,11 +363,55 @@ fn edge_char(inl: Option<&Inline>, last: bool) -> Option<char> {
     }
 }
 
-/// 行内の要素を 1 つの `LayoutJob` にする
+/// 数式の場所取りを作る: (場所取りの文字列, 書式)。
+/// 場所取りは同じ文字を並べ、文字の間隔で数式の幅にそろえる。行は、数式が収まるまで広げる
+/// (文字を行の上下の中央に置く `valign` を使い、数式の上下に必要なだけ両側へ広げる)。
+/// 数式のベースラインは、組んだあとに場所取りの文字の位置から求める (`math_anchors`)
+fn math_placeholder(ctx: &egui::Context, m: &MathBox, font_id: FontId) -> (String, TextFormat) {
+    let size = font_id.size;
+    let (adv, ascent) = ctx.fonts(|f| {
+        let adv = f.glyph_width(&font_id, MATH_PH_CHAR);
+        let g = f.layout_no_wrap("x".to_string(), font_id.clone(), Color32::WHITE);
+        let a = g.rows.first().and_then(|r| r.glyphs.first()).map_or(size * 0.8, |gl| gl.pos.y);
+        (adv, a)
+    });
+    let lt = text_line_h(size);
+    let descent = lt - ascent;
+    let grow = (m.ascent - ascent).max(m.descent - descent).max(0.0);
+    let text: String = std::iter::repeat(MATH_PH_CHAR).take(MATH_PH_COUNT).collect();
+    let fmt = TextFormat {
+        font_id,
+        color: Color32::TRANSPARENT,
+        line_height: Some((lt + 2.0 * grow).ceil()),
+        extra_letter_spacing: m.width - adv * MATH_PH_COUNT as f32,
+        // 行の上端に寄せる (既定は下端。同じ行に高さの違う数式が複数あっても、基準線の位置を同じ式で求めるため)
+        valign: egui::Align::Min,
+        ..Default::default()
+    };
+    (text, fmt)
+}
+
+/// 行内の要素を 1 つの `LayoutJob` にする (数式は文字のまま)
+#[cfg(test)]
 fn build_job(inlines: &[Inline], base: Base, th: &Theme) -> (LayoutJob, Vec<LinkSpan>, Vec<Mark>) {
+    let (job, links, marks, _) = build_job_math(inlines, base, th, None);
+    (job, links, marks)
+}
+
+/// 行内の要素を 1 つの `LayoutJob` にする。`env` があれば数式を組み、数式の場所に場所取りの文字を置く
+/// (その位置を返す)。`env` がなければ (または数式を解析できなければ) 元の書き方を文字で出す
+fn build_job_math(
+    inlines: &[Inline],
+    base: Base,
+    th: &Theme,
+    mut env: Option<&mut MathEnv>,
+) -> (LayoutJob, Vec<LinkSpan>, Vec<Mark>, Vec<MathPh>) {
     let mut job = LayoutJob::default();
     let mut links: Vec<LinkSpan> = Vec::new();
     let mut marks: Vec<Mark> = Vec::new();
+    let mut maths: Vec<MathPh> = Vec::new();
+    // 場所取りの区間 (`job.sections` の番号)
+    let mut ph_sections: Vec<usize> = Vec::new();
     // リンクと装飾の範囲を、追加した文字の範囲で記録する
     let mut add = |job: &mut LayoutJob, text: &str, fmt: TextFormat, link: Option<&String>, decos: &[(MarkKind, Color32)]| {
         let start = job.text.chars().count();
@@ -387,9 +508,46 @@ fn build_job(inlines: &[Inline], base: Base, th: &Theme) -> (LayoutJob, Vec<Link
                 };
                 add(&mut job, raw, fmt, None, &[]);
             }
+            Inline::Math { tex, display } => {
+                let mode = if *display { MathMode::Display } else { MathMode::Inline };
+                // 行内には、`$$` の書き方でも行内の形で組む
+                let built = env
+                    .as_deref_mut()
+                    .map(|e| e.cache.get(e.ctx, tex, MathMode::Inline, base.size, base.color).map(|m| (e.ctx, m)));
+                match built {
+                    Some(Ok((ctx, m))) => {
+                        let family = if base.bold && th.bold_font { bold_family.clone() } else { FontFamily::Proportional };
+                        let (text, fmt) = math_placeholder(ctx, &m, FontId::new(base.size, family));
+                        let idx = job.text.chars().count();
+                        ph_sections.push(job.sections.len());
+                        add(&mut job, &text, fmt, None, &[]);
+                        maths.push(MathPh { idx, tex: tex.clone(), display: *display, size: base.size, mbox: m });
+                    }
+                    other => {
+                        // 数式を使わないとき・解析できないときは、元の書き方を (解析できないなら赤で) 出す
+                        let color = if matches!(other, Some(Err(_))) { th.err } else { base.color };
+                        let fmt = TextFormat {
+                            font_id: FontId::new(base.size, FontFamily::Proportional),
+                            color,
+                            line_height: line_h,
+                            ..Default::default()
+                        };
+                        add(&mut job, &math::markdown_source(tex, mode), fmt, None, &[]);
+                    }
+                }
+            }
         }
     }
-    (job, links, marks)
+    // 数式の入った行を広げるため、場所取り以外の文字は行の上下の中央に置く
+    // (行が広がっていないときは、置く位置は変わらない)
+    if !ph_sections.is_empty() {
+        for (i, sec) in job.sections.iter_mut().enumerate() {
+            if !ph_sections.contains(&i) {
+                sec.format.valign = egui::Align::Center;
+            }
+        }
+    }
+    (job, links, marks, maths)
 }
 
 /// プレビューを描く。縦スクロールは呼び出し側ではなく、ここで持つ (`id_salt` でスクロール位置を分ける)
@@ -405,8 +563,26 @@ pub fn show(ui: &mut egui::Ui, doc: &MdDoc, opts: &ViewOpts, id_salt: egui::Id) 
         weak: v.weak_text_color(),
         link: v.hyperlink_color,
         code_bg: v.code_bg_color,
+        err: v.error_fg_color,
     };
-    let mut cx = Cx { th, out: &mut out, opts, slugger: AnchorSlugger::default(), content_top: 0.0, scroll_target_y: None };
+    // 数式のキャッシュは、フレームをまたいで持つ。フレームの初めの処理 (別スレッドの結果の受け取りなど) は
+    // 同じフレームで 1 回だけ行う
+    let shared = math_cache(ui.ctx());
+    let mut holder = shared.lock().unwrap_or_else(|e| e.into_inner());
+    let frame = (ui.ctx().viewport_id(), ui.ctx().cumulative_pass_nr());
+    if holder.last != Some(frame) {
+        holder.last = Some(frame);
+        holder.cache.begin_frame(ui.ctx());
+    }
+    let mut cx = Cx {
+        th,
+        out: &mut out,
+        opts,
+        slugger: AnchorSlugger::default(),
+        content_top: 0.0,
+        scroll_target_y: None,
+        math: &mut holder.cache,
+    };
     let mut area = egui::ScrollArea::vertical().id_salt(id_salt).auto_shrink([false, false]);
     if let (Some(y), None) = (opts.set_scroll_y, opts.scroll_to.as_ref()) {
         area = area.vertical_scroll_offset(y.max(0.0));
@@ -472,7 +648,14 @@ fn link_response(cx: &mut Cx, ui: &egui::Ui, r: &egui::Response, url: &str) {
 
 /// 文字の塊 (`LayoutJob`) を 1 つのラベルとして置く。リンクの範囲があれば、ポインターの位置から
 /// リンクを判定する。折り返しは呼び出し側が `job.wrap` で決める
-fn add_job(cx: &mut Cx, ui: &mut egui::Ui, job: LayoutJob, links: &[LinkSpan], marks: &[Mark]) -> egui::Response {
+fn add_job(
+    cx: &mut Cx,
+    ui: &mut egui::Ui,
+    job: LayoutJob,
+    links: &[LinkSpan],
+    marks: &[Mark],
+    maths: &[MathPh],
+) -> egui::Response {
     let galley = ui.fonts(|f| f.layout_job(job));
     // インラインコードの背景は文字の下に敷く (場所だけ先に取っておく)
     let bg_idx = marks.iter().any(|m| m.kind == MarkKind::Code).then(|| ui.painter().add(egui::Shape::Noop));
@@ -484,6 +667,7 @@ fn add_job(cx: &mut Cx, ui: &mut egui::Ui, job: LayoutJob, links: &[LinkSpan], m
         }
         ui.painter().extend(lines);
     }
+    paint_maths(&mut *cx.math, ui, r.id, &galley, r.rect.min, maths);
     if !links.is_empty() && r.hovered() {
         if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
             if let Some(i) = char_at(&galley, p - r.rect.min) {
@@ -498,9 +682,68 @@ fn add_job(cx: &mut Cx, ui: &mut egui::Ui, job: LayoutJob, links: &[LinkSpan], m
 
 /// 行内の要素を、欄の幅で折り返すラベルとして置く
 fn text_label(cx: &mut Cx, ui: &mut egui::Ui, inlines: &[Inline], base: Base) -> egui::Response {
-    let (mut job, links, marks) = build_job(inlines, base, &cx.th);
+    let ctx = ui.ctx().clone();
+    let (mut job, links, marks, maths) = {
+        let mut env = MathEnv { ctx: &ctx, cache: &mut *cx.math };
+        build_job_math(inlines, base, &cx.th, Some(&mut env))
+    };
     job.wrap.max_width = ui.available_width();
-    add_job(cx, ui, job, &links, &marks)
+    add_job(cx, ui, job, &links, &marks, &maths)
+}
+
+/// 組んだガリーの中の、各数式の場所取りの位置 (数式の左端・ベースライン。ガリーの左上からの距離)。
+/// `maths` は文字の位置 (`idx`) の昇順。場所取りの文字そのものは行の上端に寄せて置かれているので、
+/// 同じ行の周りの文字のベースラインに合わせて、行が広がったぶんの半分だけ下げる
+fn math_anchors(galley: &Galley, maths: &[MathPh], ppp: f32) -> Vec<Option<egui::Pos2>> {
+    let mut out = vec![None; maths.len()];
+    let (mut k, mut idx) = (0, 0);
+    for row in &galley.rows {
+        while k < maths.len() {
+            let i = maths[k].idx;
+            if i < idx {
+                k += 1; // 行の外 (起こらないはず)
+                continue;
+            }
+            let Some(gl) = row.glyphs.get(i - idx) else { break };
+            let shift = (row.rect.height() - text_line_h(maths[k].size)) / 2.0;
+            let y = ((gl.pos.y + shift) * ppp).round() / ppp;
+            out[k] = Some(egui::pos2(gl.pos.x, y));
+            k += 1;
+        }
+        idx += row.glyphs.len() + usize::from(row.ends_with_newline);
+    }
+    out
+}
+
+/// ガリーの中の数式を描く。マウスを重ねると元の LaTeX、クリックで選択 (Ctrl+C でコピー)、
+/// 右クリックでコピーのメニュー (ブロックの数式と同じ動き)。`origin` はガリーの左上の画面上の位置
+fn paint_maths(cache: &mut MathCache, ui: &egui::Ui, id: egui::Id, galley: &Galley, origin: egui::Pos2, maths: &[MathPh]) {
+    if maths.is_empty() {
+        return;
+    }
+    let anchors = math_anchors(galley, maths, ui.ctx().pixels_per_point());
+    for (ph, anchor) in maths.iter().zip(anchors) {
+        let Some(a) = anchor else { continue };
+        let left_baseline = origin + a.to_vec2();
+        let hit = ph.mbox.hit_rect(left_baseline);
+        if !ui.is_rect_visible(hit) {
+            continue;
+        }
+        let md = math::markdown_source(&ph.tex, ph.mode());
+        let resp = ui.interact(hit, id.with(("md_math", ph.idx)), egui::Sense::click());
+        if resp.clicked() {
+            cache.select(resp.id, md.clone());
+        }
+        if cache.is_selected(resp.id, &md) {
+            math::paint_selection(ui, hit);
+        }
+        cache.paint(ui.painter(), &ph.mbox, left_baseline);
+        if resp.secondary_clicked() {
+            math::set_menu_source(ui, resp.id, Some((ph.tex.clone(), md.clone())));
+        }
+        math::copy_menu(ui, &resp);
+        let _ = resp.on_hover_text(md);
+    }
 }
 
 /// SVG か (拡張子で判定)
@@ -784,6 +1027,10 @@ fn render_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, id: egui::Id) {
         BlockKind::Table { aligns, head, rows } => {
             render_table(cx, ui, aligns, head, rows, id, b.src.start);
         }
+        BlockKind::Math { tex } => {
+            let r = math::display_math(ui, &mut *cx.math, tex, size);
+            check_dblclick(cx, ui, r.rect, b.src.start);
+        }
         BlockKind::Rule => {
             ui.add_space(size * 0.4);
             let top = ui.cursor().top();
@@ -893,17 +1140,84 @@ fn table_grid(sizes: &[Vec<egui::Vec2>], pad: egui::Vec2, min_h: f32) -> (Vec<f3
     (xs, ys)
 }
 
-/// セルの中の文字の左上の位置。左右は列の寄せ、上下は中央
-fn cell_text_pos(cell: egui::Rect, size: egui::Vec2, align: Align, pad_x: f32) -> egui::Pos2 {
+/// 全角の文字 (日本語・全角記号など)。見た目の高さの基準に「国」を使う文字
+fn is_wide_char(c: char) -> bool {
+    let u = c as u32;
+    u >= 0x2E80 && !(0xFF61..=0xFF9F).contains(&u)
+}
+
+/// 基準の文字 (全角は「国」、それ以外は「H」) の、字の上端・下端の位置 (グリフの基準位置 `pos.y` からの差)
+fn measure_ref_ink(fonts: &egui::epaint::text::Fonts, font_id: &FontId, wide: bool) -> (f32, f32) {
+    let ch = if wide { "国" } else { "H" };
+    let g = fonts.layout_no_wrap(ch.to_string(), font_id.clone(), Color32::WHITE);
+    match g.rows.first().and_then(|r| r.glyphs.first()) {
+        Some(gl) => (gl.uv_rect.offset.y, gl.uv_rect.offset.y + gl.uv_rect.size.y),
+        None => (0.0, 0.0),
+    }
+}
+
+/// セルの文字の「見た目の中心」の y (ガリー上端からの距離)。
+/// 文字ごとの実際の字形ではなく、フォントごとの基準文字の高さで決めるので、内容によって揺れない。
+/// `measure(フォント, 全角か)` は基準文字の (上端, 下端)。文字がなければ `None`
+fn ink_center_y(galley: &Galley, extra: &[(f32, f32)], measure: impl Fn(&FontId, bool) -> (f32, f32)) -> Option<f32> {
+    // 数式の上端・下端 (ガリー上端からの距離) も範囲に入れる
+    let mut range: Option<(f32, f32)> = extra.iter().copied().reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
+    for row in &galley.rows {
+        for gl in &row.glyphs {
+            if gl.chr.is_whitespace() || gl.chr.is_control() {
+                continue;
+            }
+            let Some(sec) = galley.job.sections.get(gl.section_index as usize) else { continue };
+            if is_math_ph(&sec.format) {
+                continue;
+            }
+            let (top, bottom) = measure(&sec.format.font_id, is_wide_char(gl.chr));
+            let (t, b) = (gl.pos.y + top, gl.pos.y + bottom);
+            range = Some(match range {
+                Some((lo, hi)) => (lo.min(t), hi.max(b)),
+                None => (t, b),
+            });
+        }
+    }
+    range.map(|(t, b)| (t + b) / 2.0)
+}
+
+/// セルの中の文字の左上の位置。左右は列の寄せ、上下は見た目の中心 (`ink_center`) をセルの中央に合わせる。
+/// `ink_center` が `None` のときは、ガリーの箱の中央。セルからはみ出さないようにする
+fn cell_text_pos(cell: egui::Rect, size: egui::Vec2, ink_center: Option<f32>, align: Align, pad_x: f32) -> egui::Pos2 {
     let x = match align {
         Align::Center => cell.center().x - size.x / 2.0,
         Align::Right => cell.right() - pad_x - size.x,
         _ => cell.left() + pad_x,
     };
-    egui::pos2(x, cell.center().y - size.y / 2.0)
+    let mut y = cell.center().y - ink_center.unwrap_or(size.y / 2.0);
+    if size.y <= cell.height() {
+        y = y.clamp(cell.top(), cell.bottom() - size.y);
+    }
+    egui::pos2(x, y)
 }
 
-type Cell = (std::sync::Arc<Galley>, Vec<LinkSpan>, Vec<Mark>);
+/// `ink_center_y` を、基準文字の測定結果をキャッシュして求める
+fn cell_ink_center(ctx: &egui::Context, galley: &Galley, maths: &[MathPh]) -> Option<f32> {
+    let extra: Vec<(f32, f32)> = math_anchors(galley, maths, ctx.pixels_per_point())
+        .into_iter()
+        .zip(maths)
+        .filter_map(|(a, ph)| a.map(|a| (a.y - ph.mbox.ascent, a.y + ph.mbox.descent)))
+        .collect();
+    type Cache = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<egui::Id, (f32, f32)>>>;
+    let ppp = ctx.pixels_per_point().to_bits();
+    // ctx のロックの中から別のロックを取ると固まるので、キャッシュは先に取り出しておく
+    let cache: Cache = ctx.data_mut(|d| d.get_temp_mut_or_default::<Cache>(egui::Id::new("md_ref_ink_cache")).clone());
+    ctx.fonts(|fonts| {
+        ink_center_y(galley, &extra, |font_id, wide| {
+            let key = egui::Id::new((font_id, wide, ppp));
+            let mut map = cache.lock().unwrap();
+            *map.entry(key).or_insert_with(|| measure_ref_ink(fonts, font_id, wide))
+        })
+    })
+}
+
+type Cell = (std::sync::Arc<Galley>, Vec<LinkSpan>, Vec<Mark>, Vec<MathPh>);
 
 /// 表を描く。`egui::Grid` は行の背景を前のフレームの高さで描き、罫線とずれるため使わない。
 /// セルの文字を先に配置して列の幅・行の高さを決め、背景・罫線・文字を同じ座標から描く
@@ -921,18 +1235,21 @@ fn render_table(
     if ncol == 0 {
         return;
     }
-    let mk = |cells: &[Vec<Inline>], bold: bool, th: &Theme, ui: &egui::Ui| -> Vec<Cell> {
+    let ctx = ui.ctx().clone();
+    let mk = |cells: &[Vec<Inline>], bold: bool, th: &Theme, cache: &mut MathCache| -> Vec<Cell> {
         (0..ncol)
             .map(|c| {
                 let inl: &[Inline] = cells.get(c).map(|v| v.as_slice()).unwrap_or(&[]);
-                let (mut j, links, marks) = build_job(inl, Base { size, color: th.text, bold }, th);
+                let mut env = MathEnv { ctx: &ctx, cache: &mut *cache };
+                let (mut j, links, marks, maths) =
+                    build_job_math(inl, Base { size, color: th.text, bold }, th, Some(&mut env));
                 j.wrap.max_width = f32::INFINITY;
-                (ui.fonts(|f| f.layout_job(j)), links, marks)
+                (ctx.fonts(|f| f.layout_job(j)), links, marks, maths)
             })
             .collect()
     };
-    let mut table: Vec<Vec<Cell>> = vec![mk(head, true, &cx.th, ui)];
-    table.extend(rows.iter().map(|r| mk(r, false, &cx.th, ui)));
+    let mut table: Vec<Vec<Cell>> = vec![mk(head, true, &cx.th, &mut *cx.math)];
+    table.extend(rows.iter().map(|r| mk(r, false, &cx.th, &mut *cx.math)));
     let sizes: Vec<Vec<egui::Vec2>> = table.iter().map(|r| r.iter().map(|c| c.0.size()).collect()).collect();
     let (xs, ys) = table_grid(&sizes, TABLE_PAD, size * 1.45);
     let total = egui::vec2(xs[xs.len() - 1], ys[ys.len() - 1]);
@@ -969,17 +1286,18 @@ fn render_table(
         // セルの文字
         let hover = ui.input(|i| i.pointer.hover_pos());
         for (r, line) in table.iter().enumerate() {
-            for (c, (galley, links, marks)) in line.iter().enumerate() {
+            for (c, (galley, links, marks, maths)) in line.iter().enumerate() {
                 let cell = egui::Rect::from_min_max(at(xs[c], ys[r]), at(xs[c + 1], ys[r + 1]));
                 let a = aligns.get(c).copied().unwrap_or(Align::None);
-                let pos = cell_text_pos(cell, galley.size(), a, TABLE_PAD.x);
                 if !ui.is_rect_visible(cell) {
                     continue;
                 }
+                let pos = cell_text_pos(cell, galley.size(), cell_ink_center(ui.ctx(), galley, maths), a, TABLE_PAD.x);
                 let (bg, lines) = mark_shapes(pos, galley, marks);
                 p.extend(bg);
                 p.galley(pos, galley.clone(), text);
                 p.extend(lines);
+                paint_maths(&mut *cx.math, ui, id.with(("table_math", r, c)), galley, pos, maths);
                 if !links.is_empty() {
                     let resp = ui.interact(cell, id.with(("table_cell", r, c)), egui::Sense::click());
                     if resp.hovered() {
@@ -1144,6 +1462,7 @@ mod tests {
             weak: Color32::GRAY,
             link: Color32::BLUE,
             code_bg: Color32::BLACK,
+            err: Color32::RED,
         };
         let base = Base { size: 14.0, color: Color32::WHITE, bold: false };
         let (j, _, _) = build_job(&[t("こんにちは"), Inline::SoftBreak, t("世界")], base, &th);
@@ -1163,6 +1482,7 @@ mod tests {
             weak: Color32::GRAY,
             link: Color32::BLUE,
             code_bg: Color32::BLACK,
+            err: Color32::RED,
         }
     }
 
@@ -1412,13 +1732,80 @@ mod tests {
     fn cell_text_is_aligned_and_vertically_centered() {
         let cell = egui::Rect::from_min_max(egui::pos2(100.0, 50.0), egui::pos2(200.0, 90.0));
         let sz = egui::vec2(30.0, 16.0);
-        let l = cell_text_pos(cell, sz, Align::Left, 10.0);
-        let n = cell_text_pos(cell, sz, Align::None, 10.0);
-        let c = cell_text_pos(cell, sz, Align::Center, 10.0);
-        let r = cell_text_pos(cell, sz, Align::Right, 10.0);
+        let l = cell_text_pos(cell, sz, None, Align::Left, 10.0);
+        let n = cell_text_pos(cell, sz, None, Align::None, 10.0);
+        let c = cell_text_pos(cell, sz, None, Align::Center, 10.0);
+        let r = cell_text_pos(cell, sz, None, Align::Right, 10.0);
         assert_eq!((l.x, n.x, c.x, r.x), (110.0, 110.0, 135.0, 160.0));
         for p in [l, n, c, r] {
             assert_eq!(p.y, 62.0);
+        }
+        // 見た目の中心がガリーの中央より 1.5 上なら、その分だけ下へずらす。はみ出す場合はセルの中に収める
+        assert_eq!(cell_text_pos(cell, sz, Some(6.5), Align::Left, 10.0).y, 63.5);
+        assert_eq!(cell_text_pos(cell, sz, Some(-30.0), Align::Left, 10.0).y, 74.0);
+        assert_eq!(cell_text_pos(cell, sz, Some(40.0), Align::Left, 10.0).y, 50.0);
+    }
+
+    #[test]
+    fn wide_char_predicate() {
+        assert!(is_wide_char('東') && is_wide_char('あ') && is_wide_char('ア') && is_wide_char('，'));
+        assert!(!is_wide_char('A') && !is_wide_char('1') && !is_wide_char('ｱ'));
+    }
+
+    #[test]
+    fn ink_center_uses_reference_glyph_per_class() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::build_font_definitions());
+        let _ = ctx.run(Default::default(), |_| {});
+        let g = ctx.fonts(|f| f.layout_no_wrap("a国".into(), FontId::new(14.0, FontFamily::Proportional), Color32::WHITE));
+        // 基準は半角が (1, 3)、全角が (0, 10) の疑似測定。文字の中身には依存しない
+        let c = ink_center_y(&g, &[], |_, wide| if wide { (0.0, 10.0) } else { (1.0, 3.0) }).unwrap();
+        let y = g.rows[0].glyphs[0].pos.y;
+        let y2 = g.rows[0].glyphs[1].pos.y;
+        let (lo, hi) = ((y + 1.0).min(y2), (y + 3.0).max(y2 + 10.0));
+        assert!((c - (lo + hi) / 2.0).abs() < 1e-4);
+        // 文字のないガリーは None
+        let e = ctx.fonts(|f| f.layout_no_wrap(" ".into(), FontId::new(14.0, FontFamily::Proportional), Color32::WHITE));
+        assert!(ink_center_y(&e, &[], |_, _| (0.0, 1.0)).is_none());
+    }
+
+    /// 実際のフォントで、日本語・英字・混在・見出し (太字) の文字がセルの上下中央に来る
+    #[test]
+    fn real_fonts_center_cell_text_vertically() {
+        let ctx = egui::Context::default();
+        for ppp in [1.0f32, 1.5] {
+            ctx.set_pixels_per_point(ppp);
+            ctx.set_fonts(crate::build_font_definitions());
+            let _ = ctx.run(Default::default(), |_| {});
+            let _ = ctx.run(Default::default(), |_| {});
+            let tol = 1.0 / ppp + 0.01;
+            let cases = [("東京都", false), ("ABC", false), ("項目 Item", false), ("項目", true), ("Name", true)];
+            let mut centers: Vec<(&str, f32)> = Vec::new();
+            for (text, bold) in cases {
+                let mut th = test_theme();
+                th.bold_font = true;
+                let (mut job, _, _) = build_job(&[t(text)], Base { size: 14.0, color: Color32::WHITE, bold }, &th);
+                job.wrap.max_width = f32::INFINITY;
+                let galley = ctx.fonts(|f| f.layout_job(job));
+                let cell = egui::Rect::from_min_max(egui::pos2(0.0, 100.0), egui::pos2(80.0, 100.0 + galley.size().y + 12.0));
+                let ic = cell_ink_center(&ctx, &galley, &[]);
+                let pos = cell_text_pos(cell, galley.size(), ic, Align::Left, 6.0);
+                // 実際の字形の上端・下端 (全文字の和)
+                let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+                for gl in galley.rows.iter().flat_map(|r| r.glyphs.iter()).filter(|g| !g.chr.is_whitespace()) {
+                    lo = lo.min(pos.y + gl.pos.y + gl.uv_rect.offset.y);
+                    hi = hi.max(pos.y + gl.pos.y + gl.uv_rect.offset.y + gl.uv_rect.size.y);
+                }
+                let center = (lo + hi) / 2.0;
+                assert!((center - cell.center().y).abs() <= tol, "ppp {ppp} {text}: ink {center} vs cell {}", cell.center().y);
+                assert!(pos.y >= cell.top() && pos.y + galley.size().y <= cell.bottom() + 1e-3);
+                if !bold {
+                    centers.push((text, center - cell.center().y));
+                }
+            }
+            // 同じ行の日本語と英字の中心の差は 1 物理ピクセル以内
+            let d = |a: &str| centers.iter().find(|c| c.0 == a).unwrap().1;
+            assert!((d("東京都") - d("ABC")).abs() <= tol);
         }
     }
 
@@ -1558,5 +1945,342 @@ mod tests {
         let r = o.image_rects[0];
         assert!(r.width() > 10.0 && r.height() > 5.0, "image rect = {r:?}");
         assert!(r.top() > 800.0, "画像はビューの下にあるはず: {r:?}");
+    }
+
+    // ---- 行内の数式 (場所取りの文字) ----
+
+    fn math_inl(tex: &str) -> Inline {
+        Inline::Math { tex: tex.into(), display: false }
+    }
+
+    /// 1 フレームの中で `f` を実行する (数式の組版は、フレームの中の入力 (テクスチャの上限など) を使う)
+    fn in_frame(ctx: &egui::Context, f: impl FnOnce(&egui::Context)) {
+        let mut f = Some(f);
+        let _ = ctx.run(Default::default(), |ctx| (f.take().unwrap())(ctx));
+    }
+
+    /// 数式つきの行内の要素を組む: (ガリー, 数式の場所取り)
+    fn math_galley(
+        ctx: &egui::Context,
+        cache: &mut MathCache,
+        inl: &[Inline],
+        size: f32,
+        bold: bool,
+        max_w: f32,
+    ) -> (std::sync::Arc<Galley>, Vec<MathPh>, LayoutJob) {
+        // 毎回新しいフレームとして扱う (組版の持ち時間を使い切って、別のスレッドの仮の大きさにならないように)
+        cache.begin_frame(ctx);
+        let mut th = test_theme();
+        th.bold_font = ctx.fonts(|f| f.families().contains(&FontFamily::Name(BOLD_FAMILY.into())));
+        let mut env = MathEnv { ctx, cache };
+        let (mut job, _, _, maths) =
+            build_job_math(inl, Base { size, color: Color32::WHITE, bold }, &th, Some(&mut env));
+        job.wrap.max_width = max_w;
+        let galley = ctx.fonts(|f| f.layout_job(job.clone()));
+        (galley, maths, job)
+    }
+
+    /// 場所取りは、数式の幅を取り、行の高さは数式が収まるまで広がり、
+    /// ベースラインは周りの文字 (半角・全角・太字) とそろう
+    #[test]
+    fn math_placeholder_width_height_and_baseline() {
+        let ctx = egui::Context::default();
+        let mut cache = MathCache::default();
+        let formulas = [
+            "x",
+            r"x^2",
+            r"\frac{a}{b}",
+            r"\sum_{i=1}^n i",
+            r"\int_0^1 \frac{x^2}{\sqrt{1+x}}\,dx",
+            r"\begin{pmatrix} a & b \ c & d \end{pmatrix}",
+            r"\ce{H2O}",
+        ];
+        for ppp in [1.0f32, 1.5] {
+            ctx.set_pixels_per_point(ppp);
+            ctx.set_fonts(crate::build_font_definitions());
+            let _ = ctx.run(Default::default(), |_| {});
+            let tol = 1.0 / ppp + 0.01;
+            for (size, bold) in [(14.0f32, false), (14.0, true), (28.0, true)] {
+                let normal_h = text_line_h(size);
+                for tex in formulas {
+                    // 前後が半角・全角の文字
+                    for (pre, post) in [("x", "x"), ("あ", "い")] {
+                        let inl = vec![t(pre), math_inl(tex), t(post)];
+                        in_frame(&ctx, |ctx| {
+                            let (g, maths, _) = math_galley(ctx, &mut cache, &inl, size, bold, f32::INFINITY);
+                            assert_eq!(maths.len(), 1, "{tex}");
+                            let ph = &maths[0];
+                            assert_eq!(ph.idx, 1);
+                            let row = &g.rows[0];
+                            let a = math_anchors(&g, &maths, ppp)[0].expect("位置が見つかる");
+                            // 幅: 次の文字の位置までが数式の幅
+                            let next = row.glyphs[1 + MATH_PH_COUNT].pos.x;
+                            assert!((next - a.x - ph.mbox.width).abs() <= 1.5, "{tex} 幅 {} vs {}", next - a.x, ph.mbox.width);
+                            // 高さ: 数式 (ベースラインの上下) が行の中に収まる
+                            assert!(a.y - ph.mbox.ascent >= row.rect.min.y - tol, "{tex} 上 {}", a.y - ph.mbox.ascent);
+                            assert!(a.y + ph.mbox.descent <= row.rect.max.y + tol, "{tex} 下");
+                            // 数式がなければ広がらない・ある程度高いなら広がる
+                            assert!(row.rect.height() >= normal_h - tol);
+                            if ph.mbox.ascent + ph.mbox.descent > normal_h * 1.2 {
+                                assert!(row.rect.height() > normal_h, "{tex}: 高い数式で行が広がらない");
+                            }
+                            // ベースライン: 前の文字 (半角なら 'x'、全角なら 'あ' が同じ行の基準線) とそろう
+                            let text_base = row.glyphs[0].pos.y;
+                            let diff = (a.y - text_base).abs();
+                            let lim = if pre == "x" { tol } else { tol + 1.5 };
+                            assert!(diff <= lim, "{tex} size {size} bold {bold} ppp {ppp} pre {pre}: 数式 {} vs 文字 {}", a.y, text_base);
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// 折り返しても、場所取りの文字は落ちず、途中で分かれない (数式が行より広いときを除く)。数式が行の幅を超えても壊れない
+    #[test]
+    fn math_placeholder_survives_wrapping() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::build_font_definitions());
+        let _ = ctx.run(Default::default(), |_| {});
+        let mut cache = MathCache::default();
+        let inl = vec![
+            t("これは長い文章の途中に数式 "),
+            math_inl(r"\frac{a+b}{c}"),
+            t(" を入れる例で、続けて English words and "),
+            math_inl(r"\sum_{k=1}^{n} k^2"),
+            t(" と、さらに "),
+            math_inl(r"x_i"),
+            t("、"),
+            math_inl(r"\int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}"),
+            t("で終わる。"),
+        ];
+        for max_w in [400.0f32, 200.0, 120.0, 60.0, 20.0] {
+            in_frame(&ctx, |ctx| {
+                let (g, maths, job) = math_galley(ctx, &mut cache, &inl, 14.0, false, max_w);
+                assert_eq!(maths.len(), 4);
+                // 文字は 1 つも落ちない
+                let n: usize = g.rows.iter().map(|r| r.glyphs.len()).sum();
+                assert_eq!(n, job.text.chars().count(), "max_w {max_w}");
+                // 場所取りの文字は同じ行に並ぶ
+                let mut starts = vec![0usize];
+                for r in &g.rows {
+                    starts.push(starts.last().unwrap() + r.glyphs.len());
+                }
+                for ph in &maths {
+                    let row = starts.iter().rposition(|&s| s <= ph.idx).unwrap();
+                    // 行をまたぐのは、数式が行より広いときだけ (egui は、これ以上詰められない行を文字の間で折る)
+                    assert!(
+                        ph.idx + MATH_PH_COUNT <= starts[row + 1] || ph.mbox.width > max_w,
+                        "max_w {max_w}: 場所取りが行をまたぐ idx {}",
+                        ph.idx
+                    );
+                }
+                // どの数式の場所も見つかり、行の高さに収まる
+                let anchors = math_anchors(&g, &maths, 1.0);
+                assert!(anchors.iter().all(|a| a.is_some()), "max_w {max_w}");
+                // 幅が十分なら、行は幅に収まる (数式 1 つが行より広いときは、はみ出す)
+                if max_w >= 400.0 {
+                    for r in &g.rows {
+                        assert!(r.rect.width() <= max_w + 1.0, "max_w {max_w}: 行の幅 {}", r.rect.width());
+                    }
+                }
+            });
+        }
+    }
+
+    /// 数式のない行内は、これまでどおり (文字を上下の中央にそろえる指定も入れない)
+    #[test]
+    fn job_without_math_is_unchanged() {
+        let inl = vec![t("abc")];
+        let (job, _, _, maths) = build_job_math(&inl, Base { size: 14.0, color: Color32::WHITE, bold: false }, &test_theme(), None);
+        assert!(maths.is_empty());
+        assert!(job.sections.iter().all(|s| s.format.valign == TextFormat::default().valign));
+        // 数式を組まないとき (env なし) は、元の書き方のまま文字で出す
+        let inl = vec![t("a "), math_inl("x^2"), t(" "), Inline::Math { tex: "y".into(), display: true }];
+        let (job, _, _, maths) = build_job_math(&inl, Base { size: 14.0, color: Color32::WHITE, bold: false }, &test_theme(), None);
+        assert!(maths.is_empty());
+        assert_eq!(job.text, "a $x^2$ $$y$$");
+    }
+
+    /// 解析できない数式は、元の書き方を赤い文字で出す。正しい数式の前後の文字のリンクの範囲はずれない
+    #[test]
+    fn invalid_math_is_red_text_and_links_keep_positions() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::build_font_definitions());
+        let _ = ctx.run(Default::default(), |_| {});
+        let mut cache = MathCache::default();
+        let inl = vec![
+            t("あ"),
+            math_inl("x^2"),
+            Inline::Text { text: "リンク".into(), style: link_style("u1") },
+            math_inl(r"\frac{a}"),
+            t("い"),
+        ];
+        in_frame(&ctx, |ctx| {
+            let mut th = test_theme();
+            th.err = Color32::RED;
+            cache.begin_frame(ctx);
+            let mut env = MathEnv { ctx, cache: &mut cache };
+            let (job, links, _, maths) =
+                build_job_math(&inl, Base { size: 14.0, color: Color32::WHITE, bold: false }, &th, Some(&mut env));
+            // 場所取り (2 文字) + リンク + 赤い文字
+            assert_eq!(maths.len(), 1);
+            assert_eq!(job.text, format!("あ{}リンク{}い", "i".repeat(MATH_PH_COUNT), r"$\frac{a}$"));
+            assert_eq!(links, vec![LinkSpan { start: 1 + MATH_PH_COUNT, end: 4 + MATH_PH_COUNT, url: "u1".into() }]);
+            let err_sec = job.sections.iter().find(|s| s.format.color == Color32::RED).expect("赤い文字");
+            assert_eq!(&job.text[err_sec.byte_range.clone()], r"$\frac{a}$");
+        });
+    }
+
+    fn math_doc_text() -> &'static str {
+        "# 式 $a$\n\n文 $x^2$ と $\\frac{a}{b}$ と $\\frac{a}$ です。\n\n$$\\int_0^1 x\\,dx$$\n\n\
+         | a | $b$ |\n|---|---|\n| $c$ | d |\n\n- 項 $e$\n\n$$\\frac{a}$$\n\n$$\\ce{H2O}$$\n"
+    }
+
+    fn math_frame(ctx: &egui::Context, doc: &MdDoc, events: Vec<egui::Event>) -> PreviewOutput {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 800.0))),
+            events,
+            ..Default::default()
+        };
+        let opts = ViewOpts { font_size: 14.0, base_dir: None, scroll_to: None, set_scroll_y: None };
+        let mut out = None;
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| out = Some(show(ui, doc, &opts, egui::Id::new("t"))));
+        });
+        out.unwrap()
+    }
+
+    /// 見出し・段落・表・リスト・ブロックの数式 (解析できないものも) が描け、
+    /// ブロックの数式は他のブロックと同じく位置が報告される
+    #[test]
+    fn math_blocks_and_inlines_render_and_report_positions() {
+        let text = math_doc_text();
+        let doc = crate::markdown::parse(text);
+        let maths: Vec<&Block> = doc.blocks.iter().filter(|b| matches!(b.kind, BlockKind::Math { .. })).collect();
+        assert_eq!(maths.len(), 3);
+        for dark in [true, false] {
+            let ctx = egui::Context::default();
+            ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+            ctx.set_fonts(crate::build_font_definitions());
+            let mut last = None;
+            for _ in 0..8 {
+                last = Some(math_frame(&ctx, &doc, vec![]));
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let o = last.unwrap();
+            for m in &maths {
+                let p = o.block_pos.iter().find(|p| p.0 == m.src).unwrap_or_else(|| panic!("位置がない: {:?}", m.src));
+                assert!(p.2 > p.1, "高さがある: {p:?}");
+            }
+            assert_eq!(o.block_pos.len(), doc.blocks.iter().filter(|b| !matches!(b.kind, BlockKind::List { .. })).count() + 1);
+            // 数式はキャッシュに入り、フレームをまたいで持つ
+            let shared = math_cache(&ctx);
+            let n = shared.lock().unwrap().cache.len();
+            assert!(n >= 8, "キャッシュの数 {n}");
+            let again = math_frame(&ctx, &doc, vec![]);
+            assert_eq!(again.block_pos.len(), o.block_pos.len());
+            assert_eq!(shared.lock().unwrap().cache.len(), n, "同じ数式を毎フレーム組み直さない");
+        }
+    }
+
+    /// ブロックの数式をダブルクリックすると、その原文の位置が報告される
+    #[test]
+    fn double_click_on_math_block_reports_source() {
+        let text = "前の段落\n\n$$\\frac{a}{b}$$\n\n後の段落\n";
+        let doc = crate::markdown::parse(text);
+        let math_block = doc.blocks.iter().find(|b| matches!(b.kind, BlockKind::Math { .. })).unwrap().clone();
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::build_font_definitions());
+        let mut o = None;
+        for _ in 0..4 {
+            o = Some(math_frame(&ctx, &doc, vec![]));
+        }
+        let o = o.unwrap();
+        let (_, top, bottom) = o.block_pos.iter().find(|p| p.0 == math_block.src).unwrap().clone();
+        // スクロールの内容の上端は、パネルの余白のあと (画面の上端から 8 点)
+        let pos = egui::pos2(300.0, 8.0 + (top + bottom) / 2.0);
+        let btn = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let mut found = None;
+        for events in [vec![egui::Event::PointerMoved(pos)], vec![btn(true)], vec![btn(false)], vec![btn(true)], vec![btn(false)], vec![]] {
+            let o = math_frame(&ctx, &doc, events);
+            if o.dblclick_src.is_some() {
+                found = o.dblclick_src;
+            }
+        }
+        assert_eq!(found, Some(math_block.src.start));
+    }
+
+    /// 見本の「数式」の節: ブロック・行内・表・見出し・リストの数式がそろい、
+    /// 解析できないのは、わざと書いた 1 つだけ
+    #[test]
+    fn markdown_sample_math_section() {
+        let sample = include_str!("../../samples/markdown_sample.md");
+        let doc = crate::markdown::parse(sample);
+        // 数式を集める: (tex, ブロックの数式か)
+        fn walk_inl(inl: &[Inline], out: &mut Vec<(String, bool)>) {
+            for i in inl {
+                if let Inline::Math { tex, .. } = i {
+                    out.push((tex.clone(), false));
+                }
+            }
+        }
+        fn walk(blocks: &[Block], out: &mut Vec<(String, bool)>, kinds: &mut Vec<&'static str>) {
+            for b in blocks {
+                match &b.kind {
+                    BlockKind::Math { tex } => out.push((tex.clone(), true)),
+                    BlockKind::Paragraph { inlines } => walk_inl(inlines, out),
+                    BlockKind::Heading { inlines, .. } => {
+                        if inlines.iter().any(|i| matches!(i, Inline::Math { .. })) {
+                            kinds.push("heading");
+                        }
+                        walk_inl(inlines, out)
+                    }
+                    BlockKind::Table { head, rows, .. } => {
+                        let cells = head.iter().chain(rows.iter().flatten());
+                        for c in cells {
+                            if c.iter().any(|i| matches!(i, Inline::Math { .. })) {
+                                kinds.push("table");
+                            }
+                            walk_inl(c, out);
+                        }
+                    }
+                    BlockKind::List { items, .. } => {
+                        for it in items {
+                            let before = out.len();
+                            walk(&it.blocks, out, kinds);
+                            if out.len() > before {
+                                kinds.push("list");
+                            }
+                        }
+                    }
+                    BlockKind::Quote { blocks } => walk(blocks, out, kinds),
+                    _ => {}
+                }
+            }
+        }
+        let (mut maths, mut kinds) = (Vec::new(), Vec::new());
+        walk(&doc.blocks, &mut maths, &mut kinds);
+        assert!(maths.iter().filter(|m| m.1).count() >= 7, "ブロックの数式が足りない");
+        assert!(maths.iter().filter(|m| !m.1).count() >= 15, "行内の数式が足りない");
+        for k in ["heading", "table", "list"] {
+            assert!(kinds.contains(&k), "{k} の中の数式がない");
+        }
+        // 金額は数式にならない
+        assert!(!maths.iter().any(|m| m.0.contains("10")), "金額が数式になっている");
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::build_font_definitions());
+        let _ = ctx.run(Default::default(), |_| {});
+        let bad: Vec<&str> = maths
+            .iter()
+            .filter(|(tex, block)| {
+                let mode = if *block { MathMode::Display } else { MathMode::Inline };
+                math::layout_math(tex, mode, Color32::WHITE).is_err()
+            })
+            .map(|m| m.0.as_str())
+            .collect();
+        assert_eq!(bad, vec![r"\frac{a}"], "解析できないのは、わざと書いた式だけのはず");
+        // 数式の節の見出しがあり、リンク (#数式) から飛べる
+        assert!(sample.contains("## 数式") && sample.contains("](#数式)"));
     }
 }

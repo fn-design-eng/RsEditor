@@ -106,6 +106,8 @@ pub enum BlockKind {
     List { ordered: bool, start: u64, items: Vec<Item> },
     Table { aligns: Vec<Align>, head: Vec<Vec<Inline>>, rows: Vec<Vec<Vec<Inline>>> },
     Rule,
+    /// ブロックの数式 (`$$...$$` だけの段落)。`tex` は `$$` の中の LaTeX
+    Math { tex: String },
     /// 埋め込み HTML のブロック (描画せず、原文を薄く出す)
     Html { raw: String },
 }
@@ -136,6 +138,9 @@ pub enum Inline {
     /// 強制改行 (行末の 2 つの空白・バックスラッシュ)
     HardBreak,
     Image { url: String, alt: String, style: Style },
+    /// 数式 (`$...$` / `$$...$$`)。`tex` は区切りの中の LaTeX。`display` は `$$` の書き方
+    /// (段落が `$$...$$` だけならブロックの数式になり、ここには来ない)
+    Math { tex: String, display: bool },
     /// 行内の HTML (描画せず、原文を薄く出す)
     Html(String),
 }

@@ -6,6 +6,7 @@ mod encoding;
 mod fileio;
 mod ime;
 mod markdown;
+mod math;
 #[cfg(windows)]
 mod instance;
 mod search;
@@ -7961,16 +7962,28 @@ fn bold_baseline_tweak(defs: &mut egui::FontDefinitions) {
     }
 }
 
+/// 日本語の本文のフォント (メイリオなど) のバイト列。数 MB あり起動中ずっと使うので、1 回だけ読み込んで
+/// 共有する (`Vec::leak`。プログラムの終わりまで使うので漏れではない)。
+/// 数式の `\text{日本語}` が同じフォントで描けるよう、読み込んだときに `math` にも渡す
+fn jp_ui_bytes(load: &dyn Fn(&[&str]) -> Option<Vec<u8>>) -> Option<&'static [u8]> {
+    static BYTES: std::sync::OnceLock<Option<&'static [u8]>> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let b: &'static [u8] = load(&["meiryo.ttc", "YuGothM.ttc", "msgothic.ttc"])?.leak();
+        math::set_fallback_font(b, 0);
+        Some(b)
+    })
+}
+
 fn build_font_definitions() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     let dir = PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()))
         .join("Fonts");
     let load = |names: &[&str]| names.iter().find_map(|n| std::fs::read(dir.join(n)).ok());
 
-    if let Some(b) = load(&["meiryo.ttc", "YuGothM.ttc", "msgothic.ttc"]) {
+    if let Some(b) = jp_ui_bytes(&load) {
         fonts
             .font_data
-            .insert("jp_ui".into(), egui::FontData::from_owned(b));
+            .insert("jp_ui".into(), egui::FontData::from_static(b));
         fonts
             .families
             .entry(egui::FontFamily::Proportional)

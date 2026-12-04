@@ -35,6 +35,8 @@ pub enum Kind {
     LinkText,
     LinkUrl,
     InlineCode,
+    /// 数式 (`$...$`・`$$...$$`。区切りの `$` も含む。中身は LaTeX のまま)
+    Math,
     /// ``` の行
     CodeFence,
     /// コードブロックの中身
@@ -120,7 +122,10 @@ pub fn analyze(text: &str) -> Analysis {
     if text.is_empty() || text.len() > MAX_BYTES {
         return Analysis::default();
     }
-    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let opts = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_MATH;
     let events: Vec<(Event, Range<usize>)> = Parser::new_ext(text, opts).into_offset_iter().collect();
     let mut kinds = vec![Kind::Plain; text.len()];
     let mut code_blocks = Vec::new();
@@ -207,6 +212,8 @@ pub fn analyze(text: &str) -> Analysis {
                     paint(&mut kinds, range.end - n..range.end, Kind::Marker);
                 }
             }
+            // 数式は、区切りの `$` も含めて 1 色 (コードブロック・コードスパンの中では、パーサーが数式にしない)
+            Event::InlineMath(_) | Event::DisplayMath(_) => paint(&mut kinds, range, Kind::Math),
             Event::Html(_) | Event::InlineHtml(_) => {
                 paint(&mut kinds, trim_end_ws(text, range), Kind::Html);
             }
@@ -394,6 +401,8 @@ impl Palette {
             Kind::LinkText => self.hyperlink,
             Kind::LinkUrl => self.hyperlink.gamma_multiply(0.65),
             Kind::InlineCode => self.pick((230, 150, 110), (170, 60, 20)),
+            // コードと同じ系統の色 (少し黄色寄り)
+            Kind::Math => self.pick((235, 175, 105), (160, 85, 10)),
             Kind::CodeFence => self.pick((110, 150, 120), (90, 130, 100)),
             Kind::CodeBlock => self.code_block(),
             Kind::Quote => self.pick((160, 175, 190), (90, 100, 115)),
@@ -592,6 +601,38 @@ mod tests {
     }
 
     #[test]
+    fn 数式() {
+        let t = "a $x^2$ b と $$\\frac{a}{b}$$ c\n";
+        assert!(has(t, "$x^2$", Kind::Math));
+        assert!(has(t, "$$\\frac{a}{b}$$", Kind::Math));
+        assert_eq!(kind_at(t, 0), Kind::Plain);
+        assert_eq!(kind_at(t, t.find(" b ").unwrap() + 1), Kind::Plain);
+        assert_valid(t);
+        // 複数行のブロックの数式
+        let b = "前\n\n$$\n\\sum_{i=1}^n i\n$$\n\n後\n";
+        assert!(has(b, "$$\n\\sum_{i=1}^n i\n$$", Kind::Math));
+        assert_valid(b);
+        // 見出し・リストの中でも数式
+        let h = "# 式 $a+b$\n- 項 $c$\n";
+        assert!(has(h, "$a+b$", Kind::Math));
+        assert!(has(h, "$c$", Kind::Math));
+        assert_valid(h);
+    }
+
+    #[test]
+    fn コードの中と数式にならない書き方は数式の色にしない() {
+        // コードスパン・コードブロックの中の $ は数式ではない
+        let t = "`$x$` と ``a $y$ b``\n\n```\n$$z$$\n```\n";
+        assert!(!analyze(t).spans.iter().any(|s| s.kind == Kind::Math));
+        assert!(has(t, "$x$", Kind::InlineCode));
+        // `\$` は $ そのもの、金額は数式にしない
+        let u = "\\$a\\$ と $5 と $10 です\n";
+        assert!(!analyze(u).spans.iter().any(|s| s.kind == Kind::Math), "{:?}", analyze(u).spans);
+        assert_valid(t);
+        assert_valid(u);
+    }
+
+    #[test]
     fn 囲い付きコードブロック() {
         let t = "```rust\nlet x = 1;\n```\n\n後";
         assert!(has(t, "```rust", Kind::CodeFence));
@@ -725,7 +766,7 @@ mod tests {
     fn 色はダークとライトで違う() {
         let d = Palette { dark: true, hyperlink: Color32::BLUE, weak: Color32::GRAY, strong: Color32::WHITE, text: Color32::LIGHT_GRAY };
         let l = Palette { dark: false, ..d };
-        for k in [Kind::HeadingText, Kind::Emph, Kind::InlineCode, Kind::Quote] {
+        for k in [Kind::HeadingText, Kind::Emph, Kind::InlineCode, Kind::Math, Kind::Quote] {
             assert_ne!(d.color(k), l.color(k));
         }
         assert_eq!(d.color(Kind::Plain), None);
