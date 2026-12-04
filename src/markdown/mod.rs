@@ -12,6 +12,7 @@ use std::path::Path;
 pub mod highlight;
 pub mod link;
 pub mod parse;
+pub mod source_hl;
 pub mod sync;
 pub mod view;
 
