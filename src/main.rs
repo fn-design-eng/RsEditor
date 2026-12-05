@@ -3618,6 +3618,19 @@ impl Core {
         let mut os_cancelled = false;
         match s.phase {
             tabdrag::Phase::Carrying { win } => {
+                // 移動ループをまだ観測していない間 (運び始めの補間の間と、移動ループを始めるまで)
+                // は、OS の取り消しが届かない: Esc はドラッグ側で受け取り、結合せずにドラッグを終える。
+                // 補間の完了・結合の判定・移動ループの開始のどれよりも先に調べる
+                // (補間が終わる直前の Esc を取りこぼさない)
+                if down
+                    && !s.native_seen
+                    && !self.sh.sys.in_move_size()
+                    && self.sh.sys.escape_down()
+                    && self.window(win).is_some()
+                {
+                    os_cancelled = true;
+                    self.sh.trace("drag: cancelled by Esc before the move loop");
+                }
                 // 運び始めの補間: つかんだ位置を、最終の位置へ近づける
                 if let Some(g) = self.window(win).and_then(|w| w.ui.glide) {
                     let (grab, done) = tabdrag::glide_grab(g.from, g.to, now - g.start);
@@ -3662,18 +3675,6 @@ impl Core {
                 if s.native_seen && down && !self.sh.sys.in_move_size() && self.window(win).is_some() {
                     os_cancelled = true;
                     self.sh.trace("drag: native move loop cancelled by the OS (button still down)");
-                }
-                // 運び始めの補間の間は、まだ移動ループが無い (OS の取り消しは届かない):
-                // Esc はドラッグ側で受け取り、同じように (結合せず) ドラッグを終える
-                if !os_cancelled
-                    && gliding
-                    && down
-                    && !self.sh.sys.in_move_size()
-                    && self.sh.sys.escape_down()
-                    && self.window(win).is_some()
-                {
-                    os_cancelled = true;
-                    self.sh.trace("drag: cancelled by Esc during the glide");
                 }
                 // 結合できなかった (別のウィンドウに確認の画面が出ているなど) ときは、結合しなかったのと
                 // 同じに、通常の追従へ進む (補間も追従も止めない)
@@ -12233,8 +12234,10 @@ x");
             s.cursor = Some(egui::pos2(60.0, 120.0));
             s.down = true;
         }
+        core.sh.fake_clock = Some(10.0);
         core.with_window(w1, |c| c.run(&ctx, Action::TearOff(a)));
         core.pump(&ctx);
+        core.sh.fake_clock = Some(10.05); // 補間の途中
         assert!(win(&core, w1).ui.glide.is_some());
         {
             let mut s = sys.0.lock().unwrap();
@@ -12288,6 +12291,46 @@ x");
         assert_eq!(tabs_of(&core, w1), vec![a]);
         assert_eq!(tabs_of(&core, w2), vec![d], "結合しない");
         assert!(win(&core, w1).ui.chrome_hidden.is_none() && win(&core, w1).ui.deco_sent);
+        assert!(sys.0.lock().unwrap().starts.is_empty());
+    }
+
+    /// 補間が終わる直前に押した Esc も取りこぼさない: 最後の pump (95ms) の後、次の pump (103ms =
+    /// 補間の完了) の時点で Esc が押されていれば、補間の完了・結合の判定より先に取り消す
+    #[test]
+    fn esc_just_before_the_glide_ends_still_cancels_without_attaching() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        let d = win(&core, w2).tabs[0];
+        publish(&mut core, w1, 0.0, 0.0);
+        publish(&mut core, w2, 1000.0, 500.0);
+        core.window_mut(w1).unwrap().ui.hwnd = 55;
+        core.window_mut(w2).unwrap().ui.hwnd = 20;
+        core.sh.fake_clock = Some(10.0);
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(60.0, 120.0));
+            s.down = true;
+        }
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(a)));
+        core.pump(&ctx);
+        core.sh.fake_clock = Some(10.095);
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_some() && win(&core, w1).ui.glide.is_some());
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.esc = true;
+            s.cursor = Some(egui::pos2(1100.0, 540.0)); // w2 のタブの列の上
+            s.window_rects =
+                vec![(55, egui::Rect::from_min_size(egui::pos2(100.0, 200.0), egui::vec2(800.0, 572.0)))];
+        }
+        core.sh.fake_clock = Some(10.103);
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_none());
+        assert_eq!(tabs_of(&core, w1), vec![a]);
+        assert_eq!(tabs_of(&core, w2), vec![d], "結合しない");
+        assert!(win(&core, w1).ui.chrome_hidden.is_none());
         assert!(sys.0.lock().unwrap().starts.is_empty());
     }
 
