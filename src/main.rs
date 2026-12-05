@@ -6250,14 +6250,22 @@ impl Ctl<'_> {
                                     });
                                 });
                             });
-                            if r.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down()) {
+                            // 左ボタンで押したタブ: 押した瞬間にポインタがそのタブの上にあったもの。
+                            // 押している間は続く (中ボタンでドラッグ中に、別のタブの上で左ボタンを
+                            // 押しても、ドラッグ中のタブを左ボタンで押したことにはしない)
+                            let (p_down, p_pressed) =
+                                ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_pressed()));
+                            let started = p_pressed && r.contains_pointer();
+                            let held = prev_press.is_some_and(|(p, _)| p == d.id);
+                            if r.is_pointer_button_down_on() && p_down && (started || held) {
                                 press = Some((d.id, i));
                             }
-                            // 並べ替え・切り離しは左ボタンのドラッグだけ (中・右ボタンでは動かさない)
-                            if r.dragged_by(egui::PointerButton::Primary) {
+                            let left_pressed_here = press.is_some_and(|(p, _)| p == d.id) || held;
+                            // 並べ替え・切り離しは、左ボタンで押したタブの左ボタンのドラッグだけ
+                            if r.dragged_by(egui::PointerButton::Primary) && left_pressed_here {
                                 dragging = Some((d.id, i));
                             }
-                            if r.drag_stopped_by(egui::PointerButton::Primary) {
+                            if r.drag_stopped_by(egui::PointerButton::Primary) && held {
                                 dragging = Some((d.id, i));
                                 dropped = true;
                             }
@@ -14907,6 +14915,41 @@ x");
         let q = egui::pos2(cc.x + 10.0, cc.y);
         for k in 0..4 {
             prod_frame(&ctx, &shared, w1, vec![reorder_ptr(q + egui::vec2(k as f32, 0.0))], Modifiers::NONE, true, &mut t);
+        }
+        let g = shared.lock().unwrap();
+        assert_eq!(tabs_of(&g, w1), vec![a, b, c]);
+        assert_eq!(win(&g, w1).ui.tab_reorder, None);
+    }
+
+    /// 中ボタンでタブ A をドラッグ中に、別のタブ B の上で左ボタンを押しても、A を並べ替えない
+    #[test]
+    fn left_press_during_a_middle_drag_does_not_reorder() {
+        let (mut core, _sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        let b = add_tab(&mut core, w1);
+        let c = add_tab(&mut core, w1);
+        let shared = Mutex::new(core);
+        let mut t = 0.0;
+        for _ in 0..3 {
+            prod_frame(&ctx, &shared, w1, vec![], Modifiers::NONE, true, &mut t);
+        }
+        let p = tab_center(&shared, w1, a);
+        let mid = egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Middle,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        };
+        prod_frame(&ctx, &shared, w1, vec![reorder_ptr(p), mid], Modifiers::NONE, true, &mut t);
+        let bc = tab_center(&shared, w1, b);
+        let q = egui::pos2(bc.x + 10.0, bc.y);
+        prod_frame(&ctx, &shared, w1, vec![reorder_ptr(q)], Modifiers::NONE, true, &mut t);
+        prod_frame(&ctx, &shared, w1, vec![reorder_press(q, true)], Modifiers::NONE, true, &mut t);
+        let cc = tab_center(&shared, w1, c);
+        for k in 0..4 {
+            let r = egui::pos2(cc.x + 10.0 + k as f32, cc.y);
+            prod_frame(&ctx, &shared, w1, vec![reorder_ptr(r)], Modifiers::NONE, true, &mut t);
         }
         let g = shared.lock().unwrap();
         assert_eq!(tabs_of(&g, w1), vec![a, b, c]);
