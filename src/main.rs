@@ -5814,7 +5814,8 @@ impl Ctl<'_> {
             }
             Action::MoveTab { doc, order } => self.move_tab(doc, &order),
             Action::SelectDoc(id) => {
-                if let Some(i) = self.index_of(id) {
+                // 確認の画面が出ている間は選択を変えない (並べ替えも断っている)
+                if let Some(i) = self.index_of(id).filter(|_| self.w.modals.is_empty()) {
                     self.w.active = i;
                     self.w.focus_editor = true;
                 }
@@ -6252,10 +6253,11 @@ impl Ctl<'_> {
                             if r.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down()) {
                                 press = Some((d.id, i));
                             }
-                            if r.dragged() {
+                            // 並べ替え・切り離しは左ボタンのドラッグだけ (中・右ボタンでは動かさない)
+                            if r.dragged_by(egui::PointerButton::Primary) {
                                 dragging = Some((d.id, i));
                             }
-                            if r.drag_stopped() {
+                            if r.drag_stopped_by(egui::PointerButton::Primary) {
                                 dragging = Some((d.id, i));
                                 dropped = true;
                             }
@@ -6343,7 +6345,9 @@ impl Ctl<'_> {
                         if reorder_esc {
                             // egui がまだドラッグとみなす前 (押しただけ) の Esc: このタブのドラッグを
                             // 取り消したことにする (この後で動かしても並べ替えない)
-                            if let Some((id, _)) = press.or(prev_press) {
+                            // (同じ入力でボタンも離されたときは、そのクリックを止めるだけで、状態は残さない:
+                            // `cancelled_press`)
+                            if let Some((id, _)) = press {
                                 reorder = Some(TabReorder { doc: id, orig_order: present.clone(), cancelled: true });
                             }
                         } else if press.map_or(true, |(p, _)| reorder.as_ref().map_or(true, |r| r.doc != p)) {
@@ -14876,6 +14880,77 @@ x");
         prod_frame(&ctx, &shared, w1, vec![esc_key(true), esc_key(false)], Modifiers::NONE, true, &mut t);
         prod_frame(&ctx, &shared, w1, vec![], Modifiers::NONE, true, &mut t);
         assert!(!win(&shared.lock().unwrap(), w1).ui.find.open);
+    }
+
+    /// 中ボタンでタブをドラッグしても、並べ替えない (左ボタンだけ)
+    #[test]
+    fn middle_drag_does_not_reorder() {
+        let (mut core, _sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        let b = add_tab(&mut core, w1);
+        let c = add_tab(&mut core, w1);
+        let shared = Mutex::new(core);
+        let mut t = 0.0;
+        for _ in 0..3 {
+            prod_frame(&ctx, &shared, w1, vec![], Modifiers::NONE, true, &mut t);
+        }
+        let p = tab_center(&shared, w1, a);
+        let mid = |p: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Middle,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        prod_frame(&ctx, &shared, w1, vec![reorder_ptr(p), mid(p, true)], Modifiers::NONE, true, &mut t);
+        let cc = tab_center(&shared, w1, c);
+        let q = egui::pos2(cc.x + 10.0, cc.y);
+        for k in 0..4 {
+            prod_frame(&ctx, &shared, w1, vec![reorder_ptr(q + egui::vec2(k as f32, 0.0))], Modifiers::NONE, true, &mut t);
+        }
+        let g = shared.lock().unwrap();
+        assert_eq!(tabs_of(&g, w1), vec![a, b, c]);
+        assert_eq!(win(&g, w1).ui.tab_reorder, None);
+    }
+
+    /// 確認の画面が出ている間は、離したときの選択も変えない (並べ替えと同じ)
+    #[test]
+    fn select_doc_refused_while_modal_pending() {
+        let ctx = egui::Context::default();
+        let mut app = TestApp::blank(ctx.clone());
+        app.new_doc();
+        let ids = tab_ids(&app);
+        app.active = 0;
+        app.push_modal(Modal::Info("x".into()));
+        app.run(&ctx, Action::SelectDoc(ids[1]));
+        assert_eq!(app.active, 0);
+    }
+
+    /// 押しただけのタブで Esc とボタンの解放が同じ入力に届いた: そのクリックは止めるが、取り消しの
+    /// 状態は残さない (続けて同じタブを押すと、普通にクリックで選択できる)
+    #[test]
+    fn esc_and_release_in_one_input_do_not_leave_a_cancelled_state() {
+        let (shared, _sys, ctx, w1, ids, mut t) = reorder_pressed(3, 0);
+        let p = tab_center(&shared, w1, ids[0]);
+        prod_frame(
+            &ctx,
+            &shared,
+            w1,
+            vec![esc_key(true), esc_key(false), reorder_press(p, false)],
+            Modifiers::NONE,
+            true,
+            &mut t,
+        );
+        {
+            let g = shared.lock().unwrap();
+            assert_eq!(win(&g, w1).ui.active, 2, "このクリックは止める");
+            assert!(win(&g, w1).ui.find.open);
+            assert_eq!(win(&g, w1).ui.tab_reorder, None, "取り消しの状態は残さない");
+        }
+        prod_frame(&ctx, &shared, w1, vec![reorder_press(p, true)], Modifiers::NONE, true, &mut t);
+        prod_frame(&ctx, &shared, w1, vec![reorder_press(p, false)], Modifiers::NONE, true, &mut t);
+        prod_frame(&ctx, &shared, w1, vec![], Modifiers::NONE, true, &mut t);
+        assert_eq!(win(&shared.lock().unwrap(), w1).ui.active, 0, "次のクリックは選択する");
     }
 
     /// 離したときの選択は文書の id で指す: 同じフレームの先の操作でタブが閉じられても取り違えない
