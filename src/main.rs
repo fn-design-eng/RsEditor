@@ -6987,8 +6987,10 @@ impl Ctl<'_> {
         let now = ui.input(|i| i.time);
         let win = self.w.id;
         let scroll_to = self.w.md_scroll_to.take();
-        // 書式の帯 (プレビューの上)
+        // 書式の帯 (プレビューの上)。帯がどうなっても、本文は見えている列の幅で組む
+        let col_w = ui.available_width();
         self.format_bar(ui);
+        ui.set_max_width(col_w);
         let composing = self.w.ime_guard.composing;
         let segs = self.w.ime_guard.segs.clone();
         let format_cmd = self.w.format_cmd.take();
@@ -7140,47 +7142,104 @@ impl Ctl<'_> {
         ctx.request_repaint();
     }
 
-    /// プレビューの上の書式の帯 (太字・斜体・取り消し線・コード・リンク・段落の種類)
+    /// プレビューの上の書式の帯 (太字・斜体・取り消し線・コード・リンク・段落の種類)。
+    /// 列の幅に応じて 3 段階: 全部入る → 文字を外して記号だけ → 入る分だけ並べて残りは「…」の一覧へ
     fn format_bar(&mut self, ui: &mut egui::Ui) {
         let doc_id = self.docs[self.w.active].id;
         let info = self.w.md_edit_info.filter(|(id, _)| *id == doc_id).map(|(_, i)| i);
         let mut pick: Option<u8> = None;
         let mut cmd = None;
+        let i = info.unwrap_or_default();
+        let cur = i.level.unwrap_or(0);
+        // 帯の各項目の幅を測り、どの段階にするかを決める
+        let pad_x = ui.spacing().button_padding.x;
+        let spacing_x = ui.spacing().item_spacing.x;
+        let sep_w = ui.spacing().item_spacing.x * 2.0 + 1.0;
+        let measure = |ui: &egui::Ui, idx: usize, t: &str| -> f32 {
+            let font = if idx == 3 {
+                egui::TextStyle::Monospace.resolve(ui.style())
+            } else {
+                egui::TextStyle::Button.resolve(ui.style())
+            };
+            ui.fonts(|f| f.layout_no_wrap(t.to_owned(), font, egui::Color32::WHITE).size().x) + 2.0 * pad_x + 2.0
+        };
+        let mut full = [0.0f32; BAR_ITEMS];
+        let mut compact = [0.0f32; BAR_ITEMS];
+        for idx in 0..BAR_ITEMS {
+            if idx == BAR_HEADING {
+                // コンボは指定の幅に、左右の余白と ▼ の分が足される
+                let extra = 2.0 * pad_x + ui.spacing().icon_width + ui.spacing().icon_spacing;
+                full[idx] = BAR_COMBO_W_FULL + extra + sep_w;
+                compact[idx] = BAR_COMBO_W_COMPACT + extra + sep_w;
+            } else {
+                let sep = if idx == BAR_HEADING + 1 { sep_w } else { 0.0 };
+                full[idx] = measure(ui, idx, bar_label(idx, false)) + sep;
+                compact[idx] = measure(ui, idx, bar_label(idx, true)) + sep;
+            }
+        }
+        let more_w = measure(ui, usize::MAX, "…");
+        let avail = ui.available_width();
+        let (compact_mode, visible) = format_bar_layout(avail, &full, &compact, more_w, spacing_x);
         ui.horizontal(|ui| {
             ui.add_enabled_ui(info.is_some(), |ui| {
-                let i = info.unwrap_or_default();
                 let mut btn = |ui: &mut egui::Ui, label: egui::RichText, on: bool, tip: &str, c: view::FormatCmd| {
                     if ui.add(egui::SelectableLabel::new(on, label)).on_hover_text(tip).clicked() {
                         cmd = Some(c);
                     }
                 };
-                // コードブロックの編集中は、文字の書式は使えない
-                ui.add_enabled_ui(!i.code_block, |ui| {
-                    btn(ui, egui::RichText::new("B").strong(), i.strong, "太字 (Ctrl+B)", view::FormatCmd::Bold);
-                    btn(ui, egui::RichText::new("I").italics(), i.emph, "斜体 (Ctrl+I)", view::FormatCmd::Italic);
-                    btn(ui, egui::RichText::new("S").strikethrough(), i.strike, "取り消し線 (Ctrl+Shift+X)", view::FormatCmd::Strike);
-                    btn(ui, egui::RichText::new("<>").monospace(), i.code, "コード (Ctrl+Shift+C)", view::FormatCmd::Code);
-                    btn(ui, egui::RichText::new("リンク"), i.link, "リンク (Ctrl+K)", view::FormatCmd::Link);
-                });
-                ui.separator();
-                let cur = i.level.unwrap_or(0);
-                egui::ComboBox::from_id_salt("md_block_kind")
-                    .selected_text(heading_label(cur))
-                    .width(80.0)
-                    .show_ui(ui, |ui| {
-                        for n in 0..=6u8 {
-                            if ui.selectable_label(cur == n, heading_label(n)).clicked() {
-                                pick = Some(n);
+                for idx in 0..visible {
+                    if idx == BAR_HEADING {
+                        ui.separator();
+                        egui::ComboBox::from_id_salt("md_block_kind")
+                            .selected_text(if compact_mode { heading_short(cur) } else { heading_label(cur) })
+                            .width(if compact_mode { BAR_COMBO_W_COMPACT } else { BAR_COMBO_W_FULL })
+                            .show_ui(ui, |ui| {
+                                for n in 0..=6u8 {
+                                    if ui.selectable_label(cur == n, heading_label(n)).clicked() {
+                                        pick = Some(n);
+                                    }
+                                }
+                            });
+                        continue;
+                    }
+                    if idx == BAR_HEADING + 1 {
+                        ui.separator();
+                    }
+                    let label = bar_rich(idx, bar_label(idx, compact_mode));
+                    let (on, tip, c) = bar_item(idx, &i);
+                    if idx < BAR_HEADING {
+                        // コードブロックの編集中は、文字の書式は使えない
+                        ui.add_enabled_ui(!i.code_block, |ui| btn(ui, label, on, tip, c));
+                    } else {
+                        btn(ui, label, on, tip, c);
+                    }
+                }
+                if visible < BAR_ITEMS {
+                    ui.menu_button("…", |ui| {
+                        for idx in visible..BAR_ITEMS {
+                            if idx == BAR_HEADING {
+                                ui.menu_button(format!("見出し ({})", heading_label(cur)), |ui| {
+                                    for n in 0..=6u8 {
+                                        if ui.selectable_label(cur == n, heading_label(n)).clicked() {
+                                            pick = Some(n);
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                                continue;
+                            }
+                            let (on, tip, c) = bar_item(idx, &i);
+                            let enabled = idx >= BAR_HEADING || !i.code_block;
+                            let r = ui
+                                .add_enabled(enabled, egui::SelectableLabel::new(on, bar_label(idx, false)))
+                                .on_hover_text(tip);
+                            if r.clicked() {
+                                cmd = Some(c);
+                                ui.close_menu();
                             }
                         }
                     });
-                ui.separator();
-                btn(ui, egui::RichText::new("• 箇条書き"), i.list == Some(false) && !i.task, "箇条書き (もう一度押すと本文に戻る)", view::FormatCmd::Bullet);
-                btn(ui, egui::RichText::new("1. 番号付き"), i.list == Some(true), "番号付きリスト (もう一度押すと本文に戻る)", view::FormatCmd::Numbered);
-                btn(ui, egui::RichText::new("☑ タスク"), i.task, "タスク (チェックボックスつきの項目)", view::FormatCmd::Task);
-                btn(ui, egui::RichText::new("❝ 引用"), i.quote, "引用 (もう一度押すと本文に戻る)", view::FormatCmd::Quote);
-                btn(ui, egui::RichText::new("{ } コード"), i.code_block, "コードブロック (もう一度押すと本文に戻る)", view::FormatCmd::CodeBlock);
-                btn(ui, egui::RichText::new("― 水平線"), false, "水平線を挿入", view::FormatCmd::Rule);
+                }
             });
         });
         if let Some(n) = pick {
@@ -7515,6 +7574,82 @@ impl Ctl<'_> {
             }
             ui.ctx().request_repaint();
         }
+    }
+}
+
+/// 書式の帯の項目の数。0..=4 が文字の書式 (B / I / S / <> / リンク)、5 が見出しのコンボ、6.. がブロックのボタン
+const BAR_ITEMS: usize = 12;
+const BAR_HEADING: usize = 5;
+const BAR_COMBO_W_FULL: f32 = 80.0;
+const BAR_COMBO_W_COMPACT: f32 = 56.0;
+
+/// 書式の帯の項目の表記。`compact` は記号だけの表記
+fn bar_label(idx: usize, compact: bool) -> &'static str {
+    const FULL: [&str; BAR_ITEMS] =
+        ["B", "I", "S", "<>", "リンク", "", "• 箇条書き", "1. 番号付き", "☑ タスク", "❝ 引用", "{ } コード", "― 水平線"];
+    const SHORT: [&str; BAR_ITEMS] = ["B", "I", "S", "<>", "リンク", "", "•", "1.", "☑", "❝", "{ }", "―"];
+    if compact { SHORT[idx] } else { FULL[idx] }
+}
+
+fn bar_rich(idx: usize, t: &str) -> egui::RichText {
+    let r = egui::RichText::new(t);
+    match idx {
+        0 => r.strong(),
+        1 => r.italics(),
+        2 => r.strikethrough(),
+        3 => r.monospace(),
+        _ => r,
+    }
+}
+
+/// 書式の帯の項目の (選択中か, ホバーの説明, 出す指示)
+fn bar_item(idx: usize, i: &view::EditInfo) -> (bool, &'static str, view::FormatCmd) {
+    use view::FormatCmd as C;
+    match idx {
+        0 => (i.strong, "太字 (Ctrl+B)", C::Bold),
+        1 => (i.emph, "斜体 (Ctrl+I)", C::Italic),
+        2 => (i.strike, "取り消し線 (Ctrl+Shift+X)", C::Strike),
+        3 => (i.code, "コード (Ctrl+Shift+C)", C::Code),
+        4 => (i.link, "リンク (Ctrl+K)", C::Link),
+        6 => (i.list == Some(false) && !i.task, "箇条書き (もう一度押すと本文に戻る)", C::Bullet),
+        7 => (i.list == Some(true), "番号付きリスト (もう一度押すと本文に戻る)", C::Numbered),
+        8 => (i.task, "タスク (チェックボックスつきの項目)", C::Task),
+        9 => (i.quote, "引用 (もう一度押すと本文に戻る)", C::Quote),
+        10 => (i.code_block, "コードブロック (もう一度押すと本文に戻る)", C::CodeBlock),
+        _ => (false, "水平線を挿入", C::Rule),
+    }
+}
+
+/// 書式の帯の段階を決める。戻り値は (記号だけにするか, 並べる項目の数)。
+/// `full` / `compact` は各項目 (区切り線の分を含む) の幅、`more_w` は「…」ボタンの幅、`spacing` は項目の間隔。
+/// 全部入るなら (false, 全部)、記号だけなら入るなら (true, 全部)、入らなければ (true, 入る分)
+/// で、残りは「…」の一覧に回す (右の項目から順に)
+fn format_bar_layout(avail: f32, full: &[f32], compact: &[f32], more_w: f32, spacing: f32) -> (bool, usize) {
+    let total = |w: &[f32]| w.iter().map(|x| x + spacing).sum::<f32>();
+    if total(full) <= avail {
+        return (false, full.len());
+    }
+    if total(compact) <= avail {
+        return (true, compact.len());
+    }
+    let mut used = more_w + spacing;
+    let mut n = 0;
+    for w in compact {
+        if used + w + spacing > avail {
+            break;
+        }
+        used += w + spacing;
+        n += 1;
+    }
+    (true, n)
+}
+
+/// 見出しの種類の短い表記 (コンボの幅が狭いとき)
+fn heading_short(level: u8) -> String {
+    if level == 0 {
+        "本文".to_string()
+    } else {
+        format!("H{level}")
     }
 }
 
@@ -9834,6 +9969,84 @@ body
         assert_eq!(app[0].view_mode, ViewMode::Source, ".md でなくなったらソース");
         app[0].view_mode = ViewMode::Split; // (あり得ない状態でも .md 以外ならソースとして扱う)
         assert!(!app[0].shows_preview() && app[0].shows_source());
+    }
+
+    // ---- 書式の帯の段階 (dev14) ----
+
+    #[test]
+    fn format_bar_layout_stages() {
+        let full = [50.0, 30.0, 30.0, 40.0, 40.0, 100.0, 40.0, 40.0];
+        let compact = [20.0, 20.0, 20.0, 20.0, 20.0, 70.0, 20.0, 20.0];
+        let sp = 4.0;
+        let tot = |w: &[f32]| w.iter().map(|x| x + sp).sum::<f32>();
+        // 広い: 全部・文字つき
+        assert_eq!(format_bar_layout(tot(&full), &full, &compact, 20.0, sp), (false, 8));
+        assert_eq!(format_bar_layout(2000.0, &full, &compact, 20.0, sp), (false, 8));
+        // 中くらい: 全部・記号だけ
+        let mid = tot(&full) - 1.0;
+        assert_eq!(format_bar_layout(mid, &full, &compact, 20.0, sp), (true, 8));
+        assert_eq!(format_bar_layout(tot(&compact), &full, &compact, 20.0, sp), (true, 8));
+        // 狭い: 入る分だけ (右から順に「…」へ)
+        let narrow = tot(&compact) - 1.0;
+        let (c, n) = format_bar_layout(narrow, &full, &compact, 20.0, sp);
+        assert!(c && n < 8);
+        let (_, n2) = format_bar_layout(100.0, &full, &compact, 20.0, sp);
+        assert!(n2 < n);
+        // 並べた分と「…」が幅に収まる
+        let used: f32 = compact[..n2].iter().map(|x| x + sp).sum::<f32>() + 20.0 + sp;
+        assert!(used <= 100.0);
+        // 極端に狭くても落ちない
+        for a in [0.0, -5.0, 1.0, f32::NAN] {
+            let (_, n) = format_bar_layout(a, &full, &compact, 20.0, sp);
+            assert!(n <= 8);
+        }
+        assert_eq!(format_bar_layout(10.0, &[], &[], 20.0, sp).1, 0);
+    }
+
+    #[test]
+    fn format_bar_labels_match() {
+        for idx in 0..BAR_ITEMS {
+            if idx == BAR_HEADING {
+                continue;
+            }
+            assert!(!bar_label(idx, false).is_empty() && !bar_label(idx, true).is_empty());
+            let _ = bar_item(idx, &Default::default());
+        }
+        assert_eq!(heading_short(0), "本文");
+        assert_eq!(heading_short(2), "H2");
+    }
+
+    /// 狭い列でも、書式の帯とプレビュー本文が列の幅をはみ出さない
+    #[test]
+    fn md_preview_stays_within_narrow_column() {
+        let t = Tmp::new();
+        let long = "Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau
+";
+        let md = t.file("a.md", format!("# Title
+
+{long}
+- item
+").as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        let mut time = 0.0;
+        for w in [800.0f32, 400.0, 260.0, 150.0, 80.0] {
+            let mut last = 0.0;
+            for _ in 0..4 {
+                time += 0.05;
+                let raw = egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, 600.0))),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| app.update_ui(ctx, 0));
+                last = ctx.used_rect().max.x;
+            }
+            // 画面の幅が約 263 より狭いときは、他の部品 (タブの列など) の最小幅で決まる
+            assert!(last <= w.max(264.0) + 1.0, "幅 {w} の画面で {last} まで使っている");
+        }
     }
 
     // ---- プレビューでの段落・見出しの直接編集 (dev8) ----
