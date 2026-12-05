@@ -95,6 +95,57 @@ fn file_id(_f: &std::fs::File) -> Option<FileId> {
 }
 
 impl Fingerprint {
+    /// 自動退避のファイルに書く形 (空白区切りの 1 行)。分からない値は `-`
+    pub fn to_record(&self) -> String {
+        let opt = |v: Option<String>| v.unwrap_or_else(|| "-".into());
+        let modified = self
+            .modified
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|d| format!("{}.{}", d.as_secs(), d.subsec_nanos()));
+        format!(
+            "{} {} {} {}",
+            self.len,
+            opt(modified),
+            opt(self.digest.map(|d| d.to_string())),
+            opt(self.id.map(|(v, i)| format!("{v}:{i}")))
+        )
+    }
+
+    /// `to_record` の形から読み戻す。形が違えば `None`
+    pub fn from_record(s: &str) -> Option<Self> {
+        let mut it = s.split(' ');
+        let len = it.next()?.parse().ok()?;
+        let field = |v: &str| (v != "-").then(|| v.to_owned());
+        let modified = match field(it.next()?) {
+            None => None,
+            Some(v) => {
+                let (secs, nanos) = v.split_once('.')?;
+                let d = std::time::Duration::new(secs.parse().ok()?, nanos.parse().ok()?);
+                Some(SystemTime::UNIX_EPOCH.checked_add(d)?)
+            }
+        };
+        let digest = match field(it.next()?) {
+            None => None,
+            Some(v) => Some(v.parse().ok()?),
+        };
+        let id = match field(it.next()?) {
+            None => None,
+            Some(v) => {
+                let (vol, idx) = v.split_once(':')?;
+                Some((vol.parse().ok()?, idx.parse().ok()?))
+            }
+        };
+        if it.next().is_some() {
+            return None;
+        }
+        Some(Fingerprint {
+            len,
+            modified,
+            digest,
+            id,
+        })
+    }
+
     /// 開いているファイルから取る (読み込み中のファイルと指紋が確実に同じ実体になる)
     fn from_file(f: &std::fs::File) -> Option<Self> {
         let m = f.metadata().ok()?;
