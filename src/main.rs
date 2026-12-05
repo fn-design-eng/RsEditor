@@ -6080,16 +6080,6 @@ impl Ctl<'_> {
         let reorder_esc = std::mem::take(&mut self.w.reorder_esc);
         let mut reorder = self.w.tab_reorder.clone();
         let prev_press = self.w.tab_press;
-        // このフレームの入力で、最後に左ボタンを押した位置 (押した瞬間の位置。同じ入力の中で
-        // ポインタがその後に動いても、押したタブを取り違えない)
-        let primary_press_pos = ui.input(|i| {
-            i.events.iter().rev().find_map(|e| match e {
-                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => {
-                    Some(*pos)
-                }
-                _ => None,
-            })
-        });
         // Esc で取り消した (またはこのフレームで取り消す) 押下のタブ
         let cancelled_press = self
             .w
@@ -6260,22 +6250,17 @@ impl Ctl<'_> {
                                     });
                                 });
                             });
-                            // 左ボタンで押したタブ: 左ボタンを押した入力の位置 (`primary_press_pos`) が
-                            // そのタブの上にあったもの。押している間は続く (中ボタンでドラッグ中に、
-                            // 別のタブの上で左ボタンを押しても、ドラッグ中のタブを押したことにはしない。
-                            // 前の解放と次の押下が同じ入力に届いても、押したタブを取りこぼさない)
-                            let p_down = ui.input(|i| i.pointer.primary_down());
-                            let started = primary_press_pos.is_some_and(|pos| r.rect.contains(pos));
-                            let held = prev_press.is_some_and(|(p, _)| p == d.id);
-                            if p_down && (started || held) {
+                            // 左ボタンで押しているタブ (egui の判定。重なったメニューなどの下のタブは
+                            // 押していることにならない)。ドラッグとみなす前の Esc の取り消しに使う
+                            if r.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down()) {
                                 press = Some((d.id, i));
                             }
-                            let left_pressed_here = press.is_some_and(|(p, _)| p == d.id) || held;
-                            // 並べ替え・切り離しは、左ボタンで押したタブの左ボタンのドラッグだけ
-                            if r.dragged_by(egui::PointerButton::Primary) && left_pressed_here {
+                            // 並べ替え・切り離しは左ボタンのドラッグだけ (中・右ボタンでは動かさない)。
+                            // どのタブをドラッグしているかは egui の判定に任せる
+                            if r.dragged_by(egui::PointerButton::Primary) {
                                 dragging = Some((d.id, i));
                             }
-                            if r.drag_stopped_by(egui::PointerButton::Primary) && held {
+                            if r.drag_stopped_by(egui::PointerButton::Primary) {
                                 dragging = Some((d.id, i));
                                 dropped = true;
                             }
@@ -14931,41 +14916,6 @@ x");
         assert_eq!(win(&g, w1).ui.tab_reorder, None);
     }
 
-    /// 中ボタンでタブ A をドラッグ中に、別のタブ B の上で左ボタンを押しても、A を並べ替えない
-    #[test]
-    fn left_press_during_a_middle_drag_does_not_reorder() {
-        let (mut core, _sys, ctx) = core_with_sys();
-        let w1 = core.add_window();
-        let a = win(&core, w1).tabs[0];
-        let b = add_tab(&mut core, w1);
-        let c = add_tab(&mut core, w1);
-        let shared = Mutex::new(core);
-        let mut t = 0.0;
-        for _ in 0..3 {
-            prod_frame(&ctx, &shared, w1, vec![], Modifiers::NONE, true, &mut t);
-        }
-        let p = tab_center(&shared, w1, a);
-        let mid = egui::Event::PointerButton {
-            pos: p,
-            button: egui::PointerButton::Middle,
-            pressed: true,
-            modifiers: Modifiers::NONE,
-        };
-        prod_frame(&ctx, &shared, w1, vec![reorder_ptr(p), mid], Modifiers::NONE, true, &mut t);
-        let bc = tab_center(&shared, w1, b);
-        let q = egui::pos2(bc.x + 10.0, bc.y);
-        prod_frame(&ctx, &shared, w1, vec![reorder_ptr(q)], Modifiers::NONE, true, &mut t);
-        prod_frame(&ctx, &shared, w1, vec![reorder_press(q, true)], Modifiers::NONE, true, &mut t);
-        let cc = tab_center(&shared, w1, c);
-        for k in 0..4 {
-            let r = egui::pos2(cc.x + 10.0 + k as f32, cc.y);
-            prod_frame(&ctx, &shared, w1, vec![reorder_ptr(r)], Modifiers::NONE, true, &mut t);
-        }
-        let g = shared.lock().unwrap();
-        assert_eq!(tabs_of(&g, w1), vec![a, b, c]);
-        assert_eq!(win(&g, w1).ui.tab_reorder, None);
-    }
-
     /// 前のクリックの解放と、次のタブの左ボタンの押下が同じ入力に届いても、そのタブをドラッグで
     /// 並べ替えられる
     #[test]
@@ -15001,10 +14951,9 @@ x");
         assert_eq!(tabs_of(&shared.lock().unwrap(), w1), vec![a, c, b]);
     }
 
-    /// 中ボタンで A をドラッグ中に B の上で左ボタンを押し、同じ入力の中でポインタが A へ戻っても、
-    /// A を左ボタンで押したことにはしない (押した瞬間の位置で決める)
+    /// 逆の順番 (右のタブを離して、同じ入力で左のタブを押す) でも、押したタブをドラッグできる
     #[test]
-    fn left_press_position_is_taken_from_the_press_event() {
+    fn drag_reorder_after_release_right_and_press_left_in_one_input() {
         let (mut core, _sys, ctx) = core_with_sys();
         let w1 = core.add_window();
         let a = win(&core, w1).tabs[0];
@@ -15017,19 +14966,12 @@ x");
         }
         let pa = tab_center(&shared, w1, a);
         let pb = tab_center(&shared, w1, b);
-        let mid = egui::Event::PointerButton {
-            pos: pa,
-            button: egui::PointerButton::Middle,
-            pressed: true,
-            modifiers: Modifiers::NONE,
-        };
-        prod_frame(&ctx, &shared, w1, vec![reorder_ptr(pa), mid], Modifiers::NONE, true, &mut t);
-        prod_frame(&ctx, &shared, w1, vec![reorder_ptr(pb)], Modifiers::NONE, true, &mut t);
+        prod_frame(&ctx, &shared, w1, vec![reorder_ptr(pb), reorder_press(pb, true)], Modifiers::NONE, true, &mut t);
         prod_frame(
             &ctx,
             &shared,
             w1,
-            vec![reorder_press(pb, true), reorder_ptr(pa)],
+            vec![reorder_press(pb, false), reorder_ptr(pa), reorder_press(pa, true)],
             Modifiers::NONE,
             true,
             &mut t,
@@ -15039,7 +14981,7 @@ x");
             let r = egui::pos2(cc.x + 10.0 + k as f32, cc.y);
             prod_frame(&ctx, &shared, w1, vec![reorder_ptr(r)], Modifiers::NONE, true, &mut t);
         }
-        assert_eq!(tabs_of(&shared.lock().unwrap(), w1), vec![a, b, c]);
+        assert_eq!(tabs_of(&shared.lock().unwrap(), w1), vec![b, c, a]);
     }
 
     /// 確認の画面が出ている間は、離したときの選択も変えない (並べ替えと同じ)
