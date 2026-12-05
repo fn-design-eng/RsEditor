@@ -1948,6 +1948,10 @@ struct Shared {
     /// `drag_tick` が一度だけ消費する。`escape_down()` は瞬間の状態しか見ないので、
     /// pump の間に押して離された Esc を取りこぼさないための記録。ドラッグの開始・終了で消す
     esc_seen: bool,
+    /// ポーリング (`escape_down`) でドラッグを取り消した Esc が、まだ押されたまま
+    /// (離されるまで)。同じ Esc の押下イベントが、エディタに届いて検索バーを閉じないよう、
+    /// フックで取り除く (`Ctl::raw_input_hook`)
+    esc_consumed: bool,
     /// 描画のフレーム (ホストの更新・エディタのウィンドウの描画) の通し番号。各フレームの最初に進める。
     /// 命令は、それを送ったフレームが終わった後 (= 次のフレームの最初以降) に winit へ渡るので、
     /// 枠を外す命令を送ったのと同じフレームの中の表示は、まだ反映前
@@ -2244,6 +2248,7 @@ impl Core {
                 dying: Vec::new(),
                 chrome_restore: Vec::new(),
                 esc_seen: false,
+                esc_consumed: false,
                 pass_epoch: 0,
                 root_close_sent: false,
                 spare: None,
@@ -3638,6 +3643,10 @@ impl Core {
                     && self.window(win).is_some()
                 {
                     os_cancelled = true;
+                    if !esc_event {
+                        // ポーリングで取り消した: 同じ Esc の押下イベントは、あとからエディタへ届いても渡さない
+                        self.sh.esc_consumed = true;
+                    }
                     self.sh.trace("drag: cancelled by Esc before the move loop");
                 }
                 // 運び始めの補間: つかんだ位置を、最終の位置へ近づける
@@ -6697,22 +6706,48 @@ impl Ctl<'_> {
         // ドラッグの取り消しとして使う Esc (移動ループがまだ無い間のもの) は、通常のショートカット
         // (検索バーを閉じるなど) には渡さない。移動ループが動いている間の Esc は OS が取り消すので、
         // 従来どおり
+        let is_esc_press = |e: &egui::Event| matches!(e, egui::Event::Key { key: Key::Escape, pressed: true, .. });
+        let is_esc_release = |e: &egui::Event| matches!(e, egui::Event::Key { key: Key::Escape, pressed: false, .. });
+        // ポーリングで取り消した Esc の、離されるまでの押下イベントは渡さない (次の独立した Esc は通す)
+        if self.sh.esc_consumed {
+            let mut dropped = false;
+            let mut consumed = true;
+            raw_input.events.retain(|e| {
+                if is_esc_press(e) {
+                    if consumed {
+                        dropped = true;
+                        return false;
+                    }
+                } else if is_esc_release(e) {
+                    consumed = false;
+                }
+                true
+            });
+            // 離された (イベントを見た・押下の無い入力で、キーがもう押されていない)
+            if !consumed || (!dropped && !self.sh.sys.escape_down()) {
+                self.sh.esc_consumed = false;
+            }
+        }
+        // ドラッグを取り消す Esc: ボタンの解放より前に届いた Esc 押下だけ (解放が先なら、
+        // ドロップが先に確定したので、その後の Esc は取り消しではない)
+        let release_at = raw_input.events.iter().position(|e| {
+            matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. })
+        });
+        let cancel_esc = |k: usize, e: &egui::Event| is_esc_press(e) && release_at.map_or(true, |r| k < r);
+        let has_cancel_esc = raw_input.events.iter().enumerate().any(|(k, e)| cancel_esc(k, e));
         let carrying = matches!(self.sh.drag.as_ref().map(|d| d.phase), Some(tabdrag::Phase::Carrying { .. }))
             && !self.sh.drag.as_ref().is_some_and(|d| d.native_seen)
             && !self.sh.sys.in_move_size();
-        if carrying {
-            let is_esc = |e: &egui::Event| matches!(e, egui::Event::Key { key: Key::Escape, pressed: true, .. });
-            if raw_input.events.iter().any(is_esc) {
-                self.sh.esc_seen = true;
-                raw_input.events.retain(|e| !is_esc(e));
-            }
-        } else if self.sh.drag.is_some()
-            && raw_input
-                .events
-                .iter()
-                .any(|e| matches!(e, egui::Event::Key { key: Key::Escape, pressed: true, .. }))
-        {
+        if has_cancel_esc && self.sh.drag.is_some() {
             self.sh.esc_seen = true;
+            if carrying {
+                let mut k = 0;
+                raw_input.events.retain(|e| {
+                    let keep = !cancel_esc(k, e);
+                    k += 1;
+                    keep
+                });
+            }
         }
         let time = raw_input.time.unwrap_or(0.0);
         self.w.ime_guard.filter(time, &mut raw_input.events);
@@ -12477,6 +12512,86 @@ x");
         assert!(core.sh.drag.is_none());
         assert_eq!(sys.0.lock().unwrap().cancels, vec![55], "開始 → 取り消しの順に投函する");
         assert!(win(&core, w1).ui.chrome_hidden.is_none());
+    }
+
+    fn primary_release_event() -> egui::Event {
+        egui::Event::PointerButton {
+            pos: egui::Pos2::ZERO,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    /// 同じ入力に「ボタンの解放 → Esc」の順で届いたら、ドロップが先に確定する (Esc は取り消しでない)。
+    /// 「Esc → 解放」なら取り消し
+    #[test]
+    fn esc_after_the_release_in_the_same_input_does_not_cancel_the_drop() {
+        let (mut core, sys, ctx, w1, w2, a, _d) = carrying_whole_window();
+        let mut raw = esc_event_input();
+        raw.events.insert(0, primary_release_event());
+        core.with_window(w2, |c| c.raw_input_hook(&ctx, &mut raw));
+        assert!(!core.sh.esc_seen, "解放が先: 取り消しとして記録しない");
+        assert_eq!(raw.events.len(), 2, "Esc は通常どおり渡す");
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.down = false;
+            s.cursor = Some(egui::pos2(1100.0, 540.0)); // w2 のタブの列の上
+        }
+        core.sh.fake_clock = Some(10.2);
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_none());
+        // 入力の反映待ち (in_flight) で断られた結合は、反映が済んでから実行される
+        core.window_mut(w2).unwrap().ui.in_flight = false;
+        core.pump(&ctx);
+        assert_eq!(tabs_of(&core, w2).len(), 2, "ドロップは成立する: {a}");
+        assert!(tabs_of(&core, w1).is_empty());
+        // Esc → 解放 は、取り消し
+        let (mut core, _sys, ctx, _w1, w2, _a, _d) = carrying_whole_window();
+        let mut raw = esc_event_input();
+        raw.events.push(primary_release_event());
+        core.with_window(w2, |c| c.raw_input_hook(&ctx, &mut raw));
+        assert!(core.sh.esc_seen);
+        assert_eq!(raw.events.len(), 1, "取り消しに使った Esc は渡さない");
+    }
+
+    /// ポーリングで取り消した Esc の押下イベントが、あとからエディタに届いても渡さない。
+    /// Esc が離されたら、次の独立した Esc は通常どおり渡す
+    #[test]
+    fn polled_cancel_consumes_the_same_esc_press() {
+        let (mut core, sys, ctx, _w1, w2, _a, _d) = carrying_whole_window();
+        core.sh.fake_clock = Some(10.2);
+        sys.0.lock().unwrap().esc = true;
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_none() && core.sh.esc_consumed);
+        // 同じ Esc (押しっぱなしの繰り返しも) は渡さない
+        let mut raw = esc_event_input();
+        raw.events.push(raw.events[0].clone());
+        core.with_window(w2, |c| c.raw_input_hook(&ctx, &mut raw));
+        assert!(raw.events.is_empty());
+        assert!(core.sh.esc_consumed, "まだ押されている");
+        // 離された: 解放を見て消費済みを解く。その後の Esc は渡す
+        sys.0.lock().unwrap().esc = false;
+        let mut raw = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        core.with_window(w2, |c| c.raw_input_hook(&ctx, &mut raw));
+        assert!(!core.sh.esc_consumed);
+        let mut raw = esc_event_input();
+        core.with_window(w2, |c| c.raw_input_hook(&ctx, &mut raw));
+        assert_eq!(raw.events.len(), 1, "独立した Esc は通す");
+        // 解放のイベントが来なくても、押されていない入力で解ける
+        core.sh.esc_consumed = true;
+        let mut raw = egui::RawInput::default();
+        core.with_window(w2, |c| c.raw_input_hook(&ctx, &mut raw));
+        assert!(!core.sh.esc_consumed);
     }
 
     /// 再試行 (偶数回目) も、直接の `start_move_loop` を投函する (egui の `StartDrag` は使わない)。
