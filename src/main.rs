@@ -1239,6 +1239,34 @@ enum Action {
     SelectDoc(u64),
 }
 
+/// タブの内側の、左の余白 (右は 6)
+const TAB_MARGIN_LEFT: f32 = 10.0;
+
+/// 変更ありの印 (●) の色。暗い配色と明るい配色で、背景に合わせて濃さを変える
+fn modified_mark_color(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_rgb(255, 150, 40)
+    } else {
+        egui::Color32::from_rgb(230, 110, 0)
+    }
+}
+
+/// タブの題名。変更ありなら、先頭にオレンジ色の「●」を付ける。題名の文字の色は
+/// `PLACEHOLDER` にして、ボタンの状態 (選択・ホバー) の色で描かせる
+fn tab_title_job(ui: &egui::Ui, modified: bool, title: &str) -> egui::text::LayoutJob {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::default();
+    if modified {
+        job.append(
+            "● ",
+            0.0,
+            egui::TextFormat::simple(font.clone(), modified_mark_color(ui.visuals().dark_mode)),
+        );
+    }
+    job.append(title, 0.0, egui::TextFormat::simple(font, egui::Color32::PLACEHOLDER));
+    job
+}
+
 /// 同じウィンドウの中のタブの並べ替え (ドラッグの途中)
 #[derive(Clone, Debug, PartialEq)]
 struct TabReorder {
@@ -6389,11 +6417,7 @@ impl Ctl<'_> {
                 let mut tab_rects: Vec<(u64, egui::Rect)> = Vec::new();
                 for (i, d) in self.docs.iter().enumerate() {
                     let selected = i == self.w.active;
-                    let title = if d.has_unsaved() {
-                        format!("● {}", d.title())
-                    } else {
-                        d.title()
-                    };
+                    let title = tab_title_job(ui, d.has_unsaved(), &d.title());
                     let stroke = if inserted_doc == Some(d.id) || reorder_doc == Some(d.id) {
                         egui::Stroke::new(2.0, ui.visuals().selection.bg_fill)
                     } else if selected {
@@ -6401,9 +6425,15 @@ impl Ctl<'_> {
                     } else {
                         egui::Stroke::NONE
                     };
-                    let margin_x = 6.0;
+                    // 左の余白は、右 (「×」の側) より少し広くとる (題名が枠に詰まって見えないよう)
+                    let (margin_l, margin_r) = (TAB_MARGIN_LEFT, 6.0);
                     let frame = egui::Frame::none()
-                        .inner_margin(egui::Margin::symmetric(margin_x, 3.0))
+                        .inner_margin(egui::Margin {
+                            left: margin_l,
+                            right: margin_r,
+                            top: 3.0,
+                            bottom: 3.0,
+                        })
                         .rounding(egui::Rounding {
                             nw: 6.0,
                             ne: 6.0,
@@ -6417,7 +6447,7 @@ impl Ctl<'_> {
                         })
                         .stroke(stroke);
                     // egui の `Frame` は枠の線の太さを外側の幅に入れないので、余白だけを引く
-                    let inner_w = (tab_w - 2.0 * margin_x).max(1.0);
+                    let inner_w = (tab_w - margin_l - margin_r).max(1.0);
                     // 幅が狭いときは、「×」を選択中のタブとポインタの下のタブだけに出す
                     let show_close =
                         tab_w >= TAB_CLOSE_ALWAYS_WIDTH || selected || hovered_tab == Some(d.id);
@@ -10499,6 +10529,25 @@ mod app_tests {
     }
 
     /// 多数のタブでも、描画してタブの幅がそろい、上限・下限の中に収まる
+    /// 変更ありの印だけがオレンジ色で、題名はボタンの状態の色 (PLACEHOLDER) で描く
+    #[test]
+    fn tab_title_marks_modified_in_orange() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let job = tab_title_job(ui, true, "a.txt");
+                assert_eq!(job.text, "● a.txt");
+                assert_eq!(job.sections.len(), 2);
+                assert_eq!(job.sections[0].format.color, modified_mark_color(ui.visuals().dark_mode));
+                assert_eq!(job.sections[1].format.color, egui::Color32::PLACEHOLDER);
+                let job = tab_title_job(ui, false, "a.txt");
+                assert_eq!(job.text, "a.txt");
+                assert_eq!(job.sections.len(), 1);
+                assert_eq!(job.sections[0].format.color, egui::Color32::PLACEHOLDER);
+            });
+        });
+    }
+
     #[test]
     fn tab_bar_tabs_share_one_width() {
         let ctx = egui::Context::default();
