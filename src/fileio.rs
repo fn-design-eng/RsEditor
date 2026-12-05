@@ -120,7 +120,12 @@ impl Fingerprint {
             None => None,
             Some(v) => {
                 let (secs, nanos) = v.split_once('.')?;
-                let d = std::time::Duration::new(secs.parse().ok()?, nanos.parse().ok()?);
+                let nanos: u32 = nanos.parse().ok()?;
+                // 10 億以上のナノ秒は、`Duration::new` の桁上がりであふれる (パニック) ので受け付けない
+                if nanos >= 1_000_000_000 {
+                    return None;
+                }
+                let d = std::time::Duration::new(secs.parse().ok()?, nanos);
                 Some(SystemTime::UNIX_EPOCH.checked_add(d)?)
             }
         };
@@ -1077,6 +1082,32 @@ pub fn load_with(
 
 #[cfg(test)]
 mod tests {
+
+    /// 自動退避に書く指紋の形: 読み戻すと同じ。壊れた値は `None` (パニックしない)
+    #[test]
+    fn fingerprint_record_roundtrip_and_rejects_garbage() {
+        let d = std::env::temp_dir().join(format!("rs_editor_fp_{}", std::process::id()));
+        std::fs::write(&d, b"abc").unwrap();
+        let fp = fingerprint_digested(&d).unwrap();
+        let back = Fingerprint::from_record(&fp.to_record()).unwrap();
+        assert_eq!(back, fp);
+        assert_eq!(back.digest, fp.digest);
+        let _ = std::fs::remove_file(&d);
+        assert!(Fingerprint::from_record("3 - - -").is_some());
+        for bad in [
+            "",
+            "x - - -",
+            "3 - - - extra",
+            "3 18446744073709551615.1000000000 - -",
+            "3 1.99999999999 - -",
+            "3 1 - -",
+            "3 - x -",
+            "3 - - 1",
+            "3 - - a:b",
+        ] {
+            assert!(Fingerprint::from_record(bad).is_none(), "{bad}");
+        }
+    }
     use super::*;
 
     /// テストごとの作業フォルダ (終わると削除)

@@ -2120,6 +2120,8 @@ struct Shared {
     recovery_offer: Option<RecoveryOffer>,
     /// 「すべて復元」で、新しいウィンドウに開く文書のグループ (`Request::OpenRestored` が開く)
     restore_groups: Vec<Vec<Doc>>,
+    /// 起動時に別のスレッドで探している、復元できる文書の一覧の受け口
+    offer_rx: Option<mpsc::Receiver<(Vec<recovery::Claimed>, Vec<PathBuf>)>>,
 }
 
 /// 離した位置で開く予約 (`Shared::pending_open`)
@@ -2324,7 +2326,7 @@ impl Shared {
 }
 
 /// 自動退避の、文書ごとの進み具合
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 struct RecTrack {
     /// 最後に見た変更の世代 (`Doc::generation`)
     seen_gen: u64,
@@ -2332,9 +2334,23 @@ struct RecTrack {
     changed_at: f64,
     /// 退避していない変更が始まった時刻 (秒)。退避済みなら `None`
     pending_since: Option<f64>,
-    /// 退避のファイルに書いた世代 (書いていない・消したなら `None`)
+    /// 書き込みのスレッドへ渡して、結果を待っている世代。待っている間は次を渡さない
+    /// (書き込みが遅くても、文書ごとに本文の複製が 1 つまでしか溜まらない)
+    in_flight: Option<u64>,
+    /// 書けたと知らされた世代
     written_gen: Option<u64>,
+    /// 退避のファイルがある (かもしれない)。消すときの判定に使う
+    has_file: bool,
+    /// 書けなかったとき、次に試してよい時刻 (秒)
+    retry_at: Option<f64>,
+    /// 復元した文書なら、元の退避のファイルとその名前 (`recovery::file_key`)。書くたびに
+    /// 元を消すよう頼み、記録に `restored_from` を書く (移しに失敗して書き直す場合も、
+    /// 次の起動で元を見分けられるように)
+    migrate: Option<(PathBuf, String)>,
 }
+
+/// 退避の書き込みに失敗したとき、次に試すまでの秒数
+const RECOVERY_RETRY_SECS: f64 = 5.0;
 
 /// 起動時に見つかった、復元できる文書の一覧 (確認の画面 `Modal::Recovery` の中身)
 struct RecoveryOffer {
@@ -2356,12 +2372,16 @@ impl RecoveryOffer {
         self.sessions.iter_mut().find_map(|c| c.take(file))
     }
 
-    fn discard(&mut self, file: &Path) {
+    /// 文書を破棄する。消せなかったら `false` (一覧に残る)
+    fn discard(&mut self, file: &Path) -> bool {
         for c in &mut self.sessions {
-            if c.discard(file) {
-                return;
+            match c.discard(file) {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(_) => return false,
             }
         }
+        true
     }
 }
 
@@ -2385,6 +2405,8 @@ impl Doc {
             mixed_eol: self.mixed_eol,
             fingerprint: self.fingerprint.clone(),
             plain_digest: self.plain_digest,
+            disk_unverified: self.disk_unverified,
+            restored_from: None,
             cursor: self.cursor_idx,
             saved_at: recovery::now_secs(),
             text: self.text.clone(),
@@ -2404,6 +2426,10 @@ impl Doc {
         d.mixed_eol = r.mixed_eol;
         d.fingerprint = r.fingerprint;
         d.plain_digest = r.plain_digest;
+        // 保存の直後に保存先を確かめられなかった文書は、復元しても次の保存の前に確認する
+        d.disk_unverified = r.disk_unverified;
+        d.cursor_idx = r.cursor.min(d.text.chars().count());
+        d.line_col = line_col(&d.text, d.cursor_idx);
         // 保存済みの内容は分からない: どの内容とも一致しない要約にして、変更ありのままにする
         d.saved = Snapshot {
             len: usize::MAX,
@@ -2491,6 +2517,7 @@ impl Core {
                 rec_layout: Vec::new(),
                 recovery_offer: None,
                 restore_groups: Vec::new(),
+                offer_rx: None,
             },
         };
         core.sh.saved_settings = core.sh.current_settings();
@@ -4411,13 +4438,35 @@ impl Core {
         let now = self.sh.clock();
         let docs = &self.docs;
         let track = &mut self.sh.rec_docs;
+        // 済んだ書き込みの結果。書けなかった世代は、時間を置いて書き直す
+        for (id, gen, ok) in sess.poll_results() {
+            if let Some(t) = track.get_mut(&id) {
+                if t.in_flight == Some(gen) {
+                    t.in_flight = None;
+                    // 書いた後に消すよう頼んだ (退避の対象から外れた) 文書は、書けても記録しない
+                    if !t.has_file {
+                        continue;
+                    }
+                    if ok {
+                        t.written_gen = Some(gen);
+                        t.retry_at = None;
+                    } else {
+                        t.retry_at = Some(now + RECOVERY_RETRY_SECS);
+                    }
+                }
+            }
+        }
         // 無くなった (閉じた) 文書
         track.retain(|id, t| {
             if docs.contains_key(id) {
                 return true;
             }
-            if t.written_gen.is_some() {
+            if t.has_file {
                 sess.remove_doc(*id);
+            }
+            // 復元した文書を閉じた (保存しないで閉じたも含む): まだ移せていない元も片付ける
+            if let Some((old, _)) = t.migrate.take() {
+                sess.retire_origin(old);
             }
             false
         });
@@ -4425,28 +4474,62 @@ impl Core {
             let t = track.entry(*id).or_insert(RecTrack {
                 seen_gen: d.generation,
                 changed_at: now,
-                pending_since: None,
-                written_gen: None,
+                ..RecTrack::default()
             });
             if t.seen_gen != d.generation {
                 t.seen_gen = d.generation;
                 t.changed_at = now;
             }
             if !recoverable(d) {
-                if t.written_gen.take().is_some() {
+                if t.has_file {
                     sess.remove_doc(*id);
                 }
-                t.pending_since = None;
+                // 復元した文書を保存した: まだ移せていない元も片付ける (大きすぎて退避を
+                // やめただけなら、元は残す: 落ちたときに、古くても取り戻せるように)
+                if !d.has_unsaved() {
+                    if let Some((old, _)) = t.migrate.take() {
+                        sess.retire_origin(old);
+                    }
+                }
+                // 消す仕事は、書いている途中の仕事の後に並ぶ。書いている途中 (`in_flight`) は
+                // 覚えておき、その結果が届くまで次を渡さない (文書ごとに 1 件まで)
+                *t = RecTrack {
+                    seen_gen: t.seen_gen,
+                    changed_at: t.changed_at,
+                    in_flight: t.in_flight,
+                    migrate: t.migrate.take(),
+                    ..RecTrack::default()
+                };
                 continue;
             }
             if t.written_gen == Some(d.generation) {
                 t.pending_since = None;
                 continue;
             }
-            let since = *t.pending_since.get_or_insert(t.changed_at);
+            // 退避していない変更が始まった時刻は、書いている途中でも記録する (待った分も上限に数える)
+            if t.in_flight != Some(d.generation) {
+                t.pending_since.get_or_insert(t.changed_at);
+            }
+            if t.in_flight.is_some() || t.retry_at.is_some_and(|r| now < r) {
+                continue;
+            }
+            let since = t.pending_since.unwrap_or(t.changed_at);
             if now - t.changed_at >= recovery::IDLE_SECS || now - since >= recovery::MAX_DELAY_SECS {
-                sess.write_doc(d.recovery_record());
-                t.written_gen = Some(d.generation);
+                let rec = d.recovery_record();
+                match &t.migrate {
+                    Some((old, key)) => sess.write_restored(
+                        recovery::Record {
+                            restored_from: Some(key.clone()),
+                            ..rec
+                        },
+                        d.generation,
+                        old.clone(),
+                    ),
+                    None => sess.write_doc(rec, d.generation),
+                }
+                t.in_flight = Some(d.generation);
+                t.has_file = true;
+                t.retry_at = None;
                 t.pending_since = None;
             }
         }
@@ -4458,7 +4541,7 @@ impl Core {
                 w.tabs
                     .iter()
                     .copied()
-                    .filter(|id| track.get(id).is_some_and(|t| t.written_gen.is_some()))
+                    .filter(|id| track.get(id).is_some_and(|t| t.has_file))
                     .collect::<Vec<u64>>()
             })
             .filter(|g| !g.is_empty())
@@ -4469,18 +4552,73 @@ impl Core {
         }
     }
 
+    /// 起動時に別のスレッドで探した、復元できる文書の一覧を受け取る (ホストの更新ごとに呼ぶ)。
+    /// あれば、本物のウィンドウに復元の一覧を出す
+    fn poll_recovery_offer(&mut self) {
+        let Some(rx) = &self.sh.offer_rx else {
+            return;
+        };
+        let (claimed, unresolved) = match rx.try_recv() {
+            Ok(c) => c,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => (Vec::new(), Vec::new()),
+        };
+        self.sh.offer_rx = None;
+        // 移し終えたのに片付けられなかった元を、自分のフォルダに記録してもらう
+        // (一覧の文書を復元して移す仕事より先に並ぶ)
+        if let Some(s) = &self.sh.recovery {
+            s.supersede(unresolved);
+        }
+        if claimed.is_empty() {
+            return;
+        }
+        let target = self
+            .sh
+            .last_focused
+            .filter(|id| self.window(*id).is_some_and(|w| !w.ui.spare && !w.ui.closing))
+            .or_else(|| {
+                self.windows
+                    .iter()
+                    .find(|w| !w.ui.spare && !w.ui.closing && !w.tabs.is_empty())
+                    .map(|w| w.ui.id)
+            });
+        let Some(target) = target else {
+            // 出す先が無い: 握りを放す (次の起動でまた出す)
+            for c in claimed {
+                self.close_claimed(c);
+            }
+            return;
+        };
+        self.sh.recovery_offer = Some(RecoveryOffer {
+            sessions: claimed,
+            confirm_discard_all: false,
+        });
+        self.with_window(target, |c| c.push_modal(Modal::Recovery));
+        if let Some(w) = self.window(target) {
+            self.sh.ctx.request_repaint_of(w.ui.viewport);
+        }
+    }
+
+    /// 握った退避のフォルダを、書き込みのスレッドの仕事の後で片付ける
+    fn close_claimed(&self, c: recovery::Claimed) {
+        match &self.sh.recovery {
+            Some(s) => s.close_claimed(c),
+            None => c.close(),
+        }
+    }
+
     /// 普通に終わるとき (ウィンドウが無くなったとき) に、自動退避を終える。頼んだ書き込みを
     /// 済ませてから、自分の退避のフォルダを消す。保存していない文書が残ったまま終わる場合は消さない
     /// (次の起動で復元の一覧に出す)。復元の一覧に答えていない退避分は、握りを放すだけ
     fn end_recovery(&mut self) {
+        // 閉じた文書の片付け (退避分を消す・復元した文書の元を片付ける) を、終える前に頼む
+        self.recovery_tick();
         if let Some(offer) = self.sh.recovery_offer.take() {
-            if let Some(s) = &self.sh.recovery {
-                s.flush();
-            }
             for c in offer.sessions {
-                c.close();
+                self.close_claimed(c);
             }
         }
+        self.sh.offer_rx = None;
         if let Some(sess) = self.sh.recovery.take() {
             let keep = self.docs.values().any(recoverable);
             sess.finish(!keep);
@@ -4790,6 +4928,7 @@ fn host_frame(core: &mut Core, ctx: &egui::Context) -> bool {
     core.pump(ctx);
     // 保存していない編集の自動退避 (打つ手が止まってから書く。書くのは別のスレッド)
     core.recovery_tick();
+    core.poll_recovery_offer();
     // このフレームで閉じることになったウィンドウ (「すべて終了」など) は、eframe が壊す前に隠す
     core.hide_closing_windows();
     // 読み込みの完了は ROOT へ知らされる (読み込みの途中でウィンドウの間を動いた文書の
@@ -7822,14 +7961,22 @@ impl Ctl<'_> {
         let doc = Doc::from_recovered(id, untitled_no, found.rec);
         let now = self.sh.clock();
         if let Some(sess) = &self.sh.recovery {
-            sess.write_restored(doc.recovery_record(), found.file);
+            // 元のファイルを書いておく: 移した後、元を消す前に落ちても、次の起動で見分けて消す
+            let key = recovery::file_key(&found.file);
+            let rec = recovery::Record {
+                restored_from: Some(key.clone()),
+                ..doc.recovery_record()
+            };
+            sess.write_restored(rec, doc.generation, found.file.clone());
             self.sh.rec_docs.insert(
                 id,
                 RecTrack {
                     seen_gen: doc.generation,
                     changed_at: now,
-                    pending_since: None,
-                    written_gen: Some(doc.generation),
+                    in_flight: Some(doc.generation),
+                    has_file: true,
+                    migrate: Some((found.file, key)),
+                    ..RecTrack::default()
                 },
             );
         }
@@ -7840,6 +7987,9 @@ impl Ctl<'_> {
     /// だけなら、それと置き換える
     fn place_restored(&mut self, ctx: &egui::Context, doc: Doc) {
         reset_editor_state(ctx, editor_id(doc.id), doc.text.len());
+        // 退避したときのカーソルの位置へ (見えるようにスクロールする)
+        set_editor_sel(ctx, editor_id(doc.id), doc.cursor_idx, doc.cursor_idx);
+        self.w.scroll_req = Some((doc.id, doc.cursor_idx));
         let id = doc.id;
         let replace = self.docs.len() == 1
             && self.docs[0].path.is_none()
@@ -7869,6 +8019,9 @@ impl Ctl<'_> {
             self.place_restored(ctx, doc);
         }
         self.w.active = 0;
+        if let Some(d) = self.docs.get(0) {
+            self.w.scroll_req = Some((d.id, d.cursor_idx));
+        }
     }
 
     /// 復元の一覧が空になったら、片付けて画面を閉じる
@@ -7882,11 +8035,12 @@ impl Ctl<'_> {
     /// 待ってから、握った退避のフォルダを放す (文書が残っていないフォルダは消す)
     fn close_offer(&mut self) {
         if let Some(offer) = self.sh.recovery_offer.take() {
-            if let Some(s) = &self.sh.recovery {
-                s.flush();
-            }
             for c in offer.sessions {
-                c.close();
+                // 復元した文書の移し (書き込みのスレッドの仕事) が済んでから片付ける。UI は待たない
+                match &self.sh.recovery {
+                    Some(s) => s.close_claimed(c),
+                    None => c.close(),
+                }
             }
         }
         if matches!(self.w.modals.front(), Some(Modal::Recovery)) {
@@ -7909,7 +8063,9 @@ impl Ctl<'_> {
             }
             Action::DiscardRecovered(file) => {
                 if let Some(o) = self.sh.recovery_offer.as_mut() {
-                    o.discard(&file);
+                    if !o.discard(&file) {
+                        self.w.status = "退避のファイルを消せませんでした (一覧に残しました)".into();
+                    }
                 }
                 self.finish_offer_if_empty();
             }
@@ -7920,7 +8076,8 @@ impl Ctl<'_> {
                 // 退避した時のウィンドウごとのグループ (並びに無い文書は、そのプロセスの最後のグループへ)
                 let mut groups: Vec<Vec<recovery::Found>> = Vec::new();
                 for c in &mut offer.sessions {
-                    let docs = std::mem::take(&mut c.docs);
+                    // 移しが済むまで握るよう、取り出したことを覚えさせる
+                    let docs = c.take_all();
                     let mut gs: Vec<Vec<recovery::Found>> = c.layout.iter().map(|_| Vec::new()).collect();
                     let mut rest = Vec::new();
                     for f in docs {
@@ -7950,6 +8107,9 @@ impl Ctl<'_> {
                     }
                     if let Some(i) = sel.and_then(|id| self.index_of(id)) {
                         self.w.active = i;
+                        // 選んだタブを、カーソルの位置までスクロールする
+                        let d = &self.docs[i];
+                        self.w.scroll_req = Some((d.id, d.cursor_idx));
                     }
                 }
                 let rest: Vec<Vec<Doc>> = groups
@@ -7972,10 +8132,19 @@ impl Ctl<'_> {
                     return;
                 }
                 let files: Vec<PathBuf> = o.entries().map(|f| f.file.clone()).collect();
+                let mut failed = 0;
                 for f in files {
-                    o.discard(&f);
+                    if !o.discard(&f) {
+                        failed += 1;
+                    }
                 }
-                self.close_offer();
+                if failed > 0 {
+                    // 消せなかったものは一覧に残す
+                    o.confirm_discard_all = false;
+                    self.w.status = format!("{} 個の退避のファイルを消せませんでした (一覧に残しました)", failed);
+                } else {
+                    self.close_offer();
+                }
             }
             Action::RecoverLater => self.close_offer(),
             Action::CancelDiscardAll => {
@@ -8017,7 +8186,7 @@ impl Ctl<'_> {
                                 }
                                 ui.weak(format!(
                                     "{} 文字・{} に退避",
-                                    with_commas(f.rec.text.chars().count()),
+                                    with_commas(f.chars),
                                     ago(now, f.rec.saved_at)
                                 ));
                                 let warn = match f.disk {
@@ -8197,16 +8366,21 @@ fn main() -> eframe::Result<()> {
             let first = core.add_window();
             // 保存していない編集の自動退避を始める。前回までに正しく終わらなかったプロセスの
             // 退避分 (動いているプロセスの分は除く) があれば、復元の一覧を出す
+            // (探すのは別のスレッド。本文を読むので、起動を待たせない)
             if let Some(root) = recovery::default_root() {
                 if let Ok(sess) = recovery::Session::create(&root) {
-                    let claimed = recovery::claim_orphans(&root, sess.dir());
+                    let own = sess.dir().to_path_buf();
                     core.sh.recovery = Some(sess);
-                    if !claimed.is_empty() {
-                        core.sh.recovery_offer = Some(RecoveryOffer {
-                            sessions: claimed,
-                            confirm_discard_all: false,
+                    let (tx, rx) = mpsc::channel();
+                    let ctx = cc.egui_ctx.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("recovery-scan".into())
+                        .spawn(move || {
+                            let _ = tx.send(recovery::claim_orphans_full(&root, &own));
+                            ctx.request_repaint_of(egui::ViewportId::ROOT);
                         });
-                        core.with_window(first, |c| c.push_modal(Modal::Recovery));
+                    if spawned.is_ok() {
+                        core.sh.offer_rx = Some(rx);
                     }
                 }
             }
@@ -17449,10 +17623,12 @@ x");
                     // 読み込んだ文書と同じく、内容の要約つきの指紋
                     fingerprint: path.and_then(fileio::fingerprint_digested),
                     plain_digest: None,
+                    disk_unverified: false,
+                    restored_from: None,
                     cursor: 0,
                     saved_at: recovery::now_secs(),
                     text: (*text).into(),
-                });
+                }, 0);
                 ids.push(id);
             }
             layout.push(ids);
@@ -17650,5 +17826,271 @@ x");
         rec_tick(&mut app, 5.0);
         assert_eq!(rec_files(&app).len(), 1);
         assert!(recovery::claim_orphans(&root, other.dir()).is_empty());
+    }
+
+    /// 退避の書き込みに失敗しても、編集し直さなくても、時間を置いて書き直す
+    #[test]
+    fn recovery_retries_failed_write_without_new_edit() {
+        let t = Tmp::new();
+        let mut app = rec_app(&t);
+        let id = app[0].id;
+        edit(&mut app, 0, |s| s.push_str("keep me"));
+        rec_tick(&mut app, 1.0);
+        // 書く先をふさぐ
+        let blocker = rec_dir(&app).join(format!("doc-{id}.rsr"));
+        std::fs::create_dir(&blocker).unwrap();
+        rec_tick(&mut app, 4.0);
+        rec_tick(&mut app, 4.5);
+        let tr = app.core.sh.rec_docs[&id].clone();
+        assert_eq!(tr.written_gen, None);
+        assert!(tr.retry_at.is_some(), "書けなかったので、書き直す時刻を決める");
+        std::fs::remove_dir(&blocker).unwrap();
+        rec_tick(&mut app, 5.0);
+        assert!(rec_files(&app).is_empty(), "すぐには書き直さない");
+        rec_tick(&mut app, 4.5 + RECOVERY_RETRY_SECS);
+        assert_eq!(rec_files(&app), vec![(id, "keep me".into())]);
+        rec_tick(&mut app, 20.0);
+        assert_eq!(app.core.sh.rec_docs[&id].written_gen, Some(app[0].generation));
+    }
+
+    /// 書いている途中 (結果を待っている間) は、次の版を渡さない
+    #[test]
+    fn recovery_does_not_queue_while_write_is_pending() {
+        let t = Tmp::new();
+        let mut app = rec_app(&t);
+        let id = app[0].id;
+        edit(&mut app, 0, |s| s.push_str("a"));
+        rec_tick(&mut app, 1.0);
+        // まだ結果が届いていない書き込みがある
+        app.core.sh.rec_docs.get_mut(&id).unwrap().in_flight = Some(999);
+        rec_tick(&mut app, 10.0);
+        assert!(rec_files(&app).is_empty());
+        // 結果が届いたら (ここでは別の世代の結果を捨てる形で) 最新の版を書く
+        app.core.sh.rec_docs.get_mut(&id).unwrap().in_flight = None;
+        rec_tick(&mut app, 11.0);
+        assert_eq!(rec_files(&app), vec![(id, "a".into())]);
+    }
+
+    /// 保存の直後に保存先を確かめられなかった文書は、復元しても、保存の前に確認する
+    #[test]
+    fn restored_unverified_document_asks_before_saving() {
+        let t = Tmp::new();
+        let root = t.0.join("recovery");
+        let p = t.file("orig.txt", b"someone else wrote this");
+        let s = recovery::Session::create_sync(&root).unwrap();
+        s.write_doc(
+            recovery::Record {
+                doc_id: 1,
+                title: "orig.txt".into(),
+                path: Some(p.clone()),
+                untitled_no: 0,
+                enc: Enc::Utf8,
+                eol: Eol::Lf,
+                lossy_load: false,
+                mixed_eol: false,
+                fingerprint: None,
+                plain_digest: None,
+                disk_unverified: true,
+                restored_from: None,
+                cursor: 4,
+                saved_at: recovery::now_secs(),
+                text: "mine\nsecond".into(),
+            },
+            0,
+        );
+        s.finish(false);
+        let mut app = rec_app(&t);
+        offer(&mut app, &root);
+        let ctx = app.core.sh.ctx.clone();
+        app.run(&ctx, Action::RecoverAll);
+        assert!(app[0].disk_unverified);
+        // カーソルの位置も戻る
+        assert_eq!(app[0].cursor_idx, 4);
+        assert_eq!(app[0].line_col, (1, 5), "行と列も合わせる");
+        assert_eq!(app.scroll_req, Some((app[0].id, 4)));
+        assert_eq!(editor_sel(&ctx, editor_id(app[0].id)), Some((4, 4)));
+        app.write_doc(&ctx, 0, p.clone(), Then::None, Confirmed::default());
+        assert!(matches!(app.modal(), Some(Modal::Conflict { .. })));
+        assert_eq!(std::fs::read(&p).unwrap(), b"someone else wrote this");
+    }
+
+    /// 起動時に別のスレッドで探した一覧が届いたら、本物のウィンドウに出す
+    #[test]
+    fn recovery_offer_from_scan_thread_is_shown() {
+        let t = Tmp::new();
+        let root = t.0.join("recovery");
+        dead_session(&root, &[&["x"]], None);
+        let mut app = rec_app(&t);
+        let own = rec_dir(&app);
+        let (tx, rx) = mpsc::channel();
+        app.core.sh.offer_rx = Some(rx);
+        app.core.poll_recovery_offer();
+        assert!(app.modal().is_none(), "まだ届いていない");
+        assert!(app.core.sh.offer_rx.is_some());
+        tx.send(recovery::claim_orphans_full(&root, &own)).unwrap();
+        app.core.poll_recovery_offer();
+        assert!(matches!(app.modal(), Some(Modal::Recovery)));
+        assert_eq!(offer_files(&app).len(), 1);
+        assert!(app.core.sh.offer_rx.is_none());
+        // 見つからなかったときは何も出さない
+        let mut app2 = rec_app(&t);
+        let (tx, rx) = mpsc::channel();
+        app2.core.sh.offer_rx = Some(rx);
+        tx.send((Vec::new(), Vec::new())).unwrap();
+        app2.core.poll_recovery_offer();
+        assert!(app2.modal().is_none());
+    }
+
+    /// 書いている途中に続けた編集も、退避していない時間に数える (書き終わったらすぐ書く)
+    #[test]
+    fn recovery_counts_time_spent_waiting_for_a_write() {
+        let t = Tmp::new();
+        let mut app = rec_app(&t);
+        let id = app[0].id;
+        app.core.recovery_tick();
+        app.core.sh.rec_docs.get_mut(&id).unwrap().in_flight = Some(999);
+        let mut now = 0.0;
+        while now < recovery::MAX_DELAY_SECS + 1.0 {
+            edit(&mut app, 0, |s| s.push('x'));
+            rec_tick(&mut app, now);
+            now += 0.5;
+        }
+        assert!(rec_files(&app).is_empty());
+        app.core.sh.rec_docs.get_mut(&id).unwrap().in_flight = None;
+        edit(&mut app, 0, |s| s.push('x'));
+        rec_tick(&mut app, now);
+        assert_eq!(rec_files(&app).len(), 1, "上限を過ぎているので、打っている途中でも書く");
+    }
+
+    /// 復元した文書の移しに失敗しても、書き直すときに元を消し、記録に元の名前を残す
+    #[test]
+    fn restore_migration_is_retried_with_origin() {
+        let t = Tmp::new();
+        let root = t.0.join("recovery");
+        let dead = dead_session(&root, &[&["text"]], None);
+        let mut app = rec_app(&t);
+        offer(&mut app, &root);
+        let ctx = app.core.sh.ctx.clone();
+        let file = offer_files(&app)[0].clone();
+        // 自分のフォルダの書く先をふさぐ (次に振られる id の名前)
+        let next_id = app.core.sh.next_id + 1;
+        let blocker = rec_dir(&app).join(format!("doc-{next_id}.rsr"));
+        std::fs::create_dir(&blocker).unwrap();
+        app.run(&ctx, Action::RecoverDoc(file.clone()));
+        assert_eq!(app[0].id, next_id);
+        assert!(file.exists(), "移せなかったので元は残す");
+        assert!(dead.exists(), "移しが済むまで、元のフォルダは握ったまま");
+        // 握っている間は、ほかのプロセスには出ない
+        let other = recovery::Session::create_sync(&root).unwrap();
+        assert!(recovery::claim_orphans(&root, other.dir()).is_empty());
+        rec_tick(&mut app, 1.0);
+        std::fs::remove_dir(&blocker).unwrap();
+        rec_tick(&mut app, 1.0 + RECOVERY_RETRY_SECS);
+        assert!(!file.exists(), "書き直せたら元を消す");
+        let rec = recovery::decode(&std::fs::read(&blocker).unwrap()).unwrap();
+        assert_eq!(rec.restored_from, Some(recovery::file_key(&file)));
+        assert!(!dead.exists(), "移しが済んだので、元のフォルダを片付ける");
+    }
+
+    /// 「すべて復元」でも、移しに失敗している間は元のフォルダを握ったまま
+    #[test]
+    fn recover_all_holds_claim_until_migrated() {
+        let t = Tmp::new();
+        let root = t.0.join("recovery");
+        let dead = dead_session(&root, &[&["a"]], None);
+        let mut app = rec_app(&t);
+        offer(&mut app, &root);
+        let ctx = app.core.sh.ctx.clone();
+        let file = offer_files(&app)[0].clone();
+        let next_id = app.core.sh.next_id + 1;
+        let blocker = rec_dir(&app).join(format!("doc-{next_id}.rsr"));
+        std::fs::create_dir(&blocker).unwrap();
+        app.run(&ctx, Action::RecoverAll);
+        assert!(app.modal().is_none());
+        assert!(file.exists());
+        let other = recovery::Session::create_sync(&root).unwrap();
+        assert!(recovery::claim_orphans(&root, other.dir()).is_empty(), "握ったまま");
+        rec_tick(&mut app, 1.0);
+        std::fs::remove_dir(&blocker).unwrap();
+        rec_tick(&mut app, 1.0 + RECOVERY_RETRY_SECS);
+        assert!(!file.exists());
+        assert!(!dead.exists());
+    }
+
+    /// 復元した文書の移しに失敗した直後に「保存せずに閉じる」で閉じて終わっても、
+    /// 次の起動で古い版を出さない
+    #[test]
+    fn closing_restored_doc_before_migration_retires_original() {
+        let t = Tmp::new();
+        let root = t.0.join("recovery");
+        let dead = dead_session(&root, &[&["old"]], None);
+        let mut app = rec_app(&t);
+        app.new_doc();
+        offer(&mut app, &root);
+        let ctx = app.core.sh.ctx.clone();
+        let file = offer_files(&app)[0].clone();
+        let next_id = app.core.sh.next_id + 1;
+        let blocker = rec_dir(&app).join(format!("doc-{next_id}.rsr"));
+        std::fs::create_dir(&blocker).unwrap();
+        app.run(&ctx, Action::RecoverDoc(file.clone()));
+        assert!(file.exists());
+        rec_tick(&mut app, 1.0);
+        app.run(&ctx, Action::DiscardAndClose(next_id));
+        rec_tick(&mut app, 2.0);
+        assert!(!file.exists(), "利用者が捨てたので、元も片付ける");
+        std::fs::remove_dir(&blocker).unwrap();
+        app.core.end_recovery();
+        let other = recovery::Session::create_sync(&root).unwrap();
+        assert!(recovery::claim_orphans(&root, other.dir()).is_empty());
+        assert!(!dead.exists());
+    }
+
+    /// 復元した文書の移しに失敗したまま、最後のウィンドウを「保存せずに終了」で閉じても
+    /// (その後に退避の見回りが来なくても)、元を片付ける
+    #[test]
+    fn exiting_last_window_before_migration_retires_original() {
+        let t = Tmp::new();
+        let root = t.0.join("recovery");
+        let dead = dead_session(&root, &[&["old"]], None);
+        let mut app = rec_app(&t);
+        offer(&mut app, &root);
+        let ctx = app.core.sh.ctx.clone();
+        let file = offer_files(&app)[0].clone();
+        let next_id = app.core.sh.next_id + 1;
+        let blocker = rec_dir(&app).join(format!("doc-{next_id}.rsr"));
+        std::fs::create_dir(&blocker).unwrap();
+        app.run(&ctx, Action::RecoverDoc(file.clone()));
+        rec_tick(&mut app, 1.0);
+        assert!(file.exists());
+        std::fs::remove_dir(&blocker).unwrap();
+        app.run(&ctx, Action::ExitNow);
+        app.core.reap_closed(&ctx);
+        assert!(app.core.windows.is_empty());
+        app.core.end_recovery();
+        assert!(!file.exists());
+        let other = recovery::Session::create_sync(&root).unwrap();
+        assert!(recovery::claim_orphans(&root, other.dir()).is_empty());
+        assert!(!dead.exists());
+    }
+
+    /// 復元した文書を保存したときも、まだ移せていない元を片付ける
+    #[test]
+    fn saving_restored_doc_before_migration_retires_original() {
+        let t = Tmp::new();
+        let root = t.0.join("recovery");
+        let p = t.file("orig.txt", b"old");
+        dead_session(&root, &[&["new"]], Some(&p));
+        let mut app = rec_app(&t);
+        offer(&mut app, &root);
+        let ctx = app.core.sh.ctx.clone();
+        let file = offer_files(&app)[0].clone();
+        let next_id = app.core.sh.next_id + 1;
+        std::fs::create_dir(rec_dir(&app).join(format!("doc-{next_id}.rsr"))).unwrap();
+        app.run(&ctx, Action::RecoverDoc(file.clone()));
+        rec_tick(&mut app, 1.0);
+        app[0].enc = Enc::Utf8;
+        assert!(app.write_doc(&ctx, 0, p.clone(), Then::None, Confirmed::default()));
+        rec_tick(&mut app, 2.0);
+        assert!(!file.exists());
     }
 }
