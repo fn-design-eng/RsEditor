@@ -1371,6 +1371,8 @@ enum Action {
     FindPrev,
     ReplaceOne,
     ReplaceAll,
+    /// プレビューで編集中のブロックへ書式を付ける (ツールバー・「書式」メニュー)
+    Format(view::FormatCmd),
     /// Markdown のタブの表示モードを選ぶ (ボタン・「表示」メニュー)
     SetView(ViewMode),
     /// Markdown のタブの表示モードを ソース → 分割 → プレビュー の順に切り替える (Ctrl+E)
@@ -1763,6 +1765,12 @@ struct WinUi {
     scroll_req: Option<(u64, usize)>,
     /// プレビューで見せる見出しの名前 (`#名前` のリンクを開いたとき。見せたら空にする)
     md_scroll_to: Option<String>,
+    /// プレビューの編集へ渡す書式の指示 (ツールバー・書式メニュー)。次の描画で渡す
+    format_cmd: Option<view::FormatCmd>,
+    /// プレビューで編集中のブロックの書式の状態 (文書の id, 状態。ツールバーの表示用)
+    md_edit_info: Option<(u64, view::EditInfo)>,
+    /// プレビューで続けて打った文字を履歴で 1 つにまとめるための記録 (文書の id, 打った後の版, 時刻)
+    md_typing: Option<(u64, u64, f64)>,
     /// 分割表示のスクロール位置の同期の状態
     md_sync: markdown::sync::MdSync,
     /// Markdown のソースの色分けの結果の使い回し (本文の版が変わるまで)
@@ -1976,6 +1984,9 @@ impl WinUi {
             find_pos: FindPos::default(),
             scroll_req: None,
             md_scroll_to: None,
+            format_cmd: None,
+            md_edit_info: None,
+            md_typing: None,
             md_sync: Default::default(),
             md_src_color: None,
             tab_shown: None,
@@ -5936,6 +5947,10 @@ impl Ctl<'_> {
             Action::FindPrev => self.find_jump(ctx, false),
             Action::ReplaceOne => self.replace_one(ctx),
             Action::ReplaceAll => self.replace_all_matches(ctx),
+            Action::Format(c) => {
+                self.w.format_cmd = Some(c);
+                ctx.request_repaint();
+            }
             Action::SetView(m) => self.set_view_mode(m),
             Action::CycleView => {
                 let d = &self.docs[self.w.active];
@@ -6237,6 +6252,37 @@ impl Ctl<'_> {
                 });
                 // ソースの色分けは全タブ共通の設定 (すぐ反映される)
                 ui.checkbox(&mut self.sh.markdown_source_color, "Markdown のソースを色分け");
+            });
+            self.format_menu(ui, acts);
+        });
+    }
+
+    /// 「書式」メニュー (プレビューで段落・見出しを編集しているときだけ使える)
+    fn format_menu(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
+        let doc_id = self.docs[self.w.active].id;
+        let enabled = self.w.md_edit_info.is_some_and(|(id, _)| id == doc_id);
+        ui.menu_button("書式", |ui| {
+            ui.add_enabled_ui(enabled, |ui| {
+                let items: [(&str, &str, view::FormatCmd); 5] = [
+                    ("太字", "Ctrl+B", view::FormatCmd::Bold),
+                    ("斜体", "Ctrl+I", view::FormatCmd::Italic),
+                    ("取り消し線", "Ctrl+Shift+X", view::FormatCmd::Strike),
+                    ("コード", "Ctrl+Shift+C", view::FormatCmd::Code),
+                    ("リンク...", "Ctrl+K", view::FormatCmd::Link),
+                ];
+                for (label, key, c) in items {
+                    if ui.add(egui::Button::new(label).shortcut_text(key)).clicked() {
+                        acts.push(Action::Format(c));
+                        ui.close_menu();
+                    }
+                }
+                ui.separator();
+                for n in 0..=6u8 {
+                    if ui.add(egui::Button::new(heading_label(n)).shortcut_text(format!("Ctrl+{n}"))).clicked() {
+                        acts.push(Action::Format(view::FormatCmd::Heading(n)));
+                        ui.close_menu();
+                    }
+                }
             });
         });
     }
@@ -6759,6 +6805,11 @@ impl Ctl<'_> {
         let now = ui.input(|i| i.time);
         let win = self.w.id;
         let scroll_to = self.w.md_scroll_to.take();
+        // 書式の帯 (プレビューの上)
+        self.format_bar(ui);
+        let composing = self.w.ime_guard.composing;
+        let segs = self.w.ime_guard.segs.clone();
+        let format_cmd = self.w.format_cmd.take();
         let d = &mut self.docs[self.w.active];
         let opts = view::ViewOpts {
             font_size: self.sh.font_size,
@@ -6773,7 +6824,15 @@ impl Ctl<'_> {
         }
         let salt = egui::Id::new(("md_preview", win, d.id));
         let md = d.md.as_ref()?;
-        let out = view::show(ui, &md.doc, &opts, salt);
+        // 本文と解析結果が食い違っている間 (ソースを編集した直後) は、プレビューでは編集しない
+        let edit_in = view::EditIn {
+            text: &d.text,
+            editable: md.rev == d.rev,
+            composing,
+            segs: &segs,
+            format_cmd,
+        };
+        let out = view::show_edit(ui, &md.doc, &opts, &edit_in, salt);
         self.w.md_sync.note_prev(
             d.id,
             markdown::sync::PrevSnap {
@@ -6785,6 +6844,20 @@ impl Ctl<'_> {
             },
             opts.set_scroll_y.is_some() && scroll_to.is_none(),
         );
+        let doc_id = d.id;
+        self.w.md_edit_info = out.edit_info.map(|i| (doc_id, i));
+        if let Some(line) = out.active_src_line {
+            let d = &mut self.docs[self.w.active];
+            if d.line_col.0 != line {
+                d.line_col = (line, 1);
+            }
+        }
+        if let Some(commit) = out.edit {
+            self.apply_preview_edit(ui.ctx(), now, commit);
+        }
+        if let Some(req) = out.undo_req {
+            self.apply_preview_undo(ui.ctx(), now, req);
+        }
         if scroll_to.is_some() && !out.scrolled {
             self.w.status = "リンク先の見出しが見つかりません".into();
         }
@@ -6792,6 +6865,135 @@ impl Ctl<'_> {
             self.open_md_link(ui.ctx(), &dest);
         }
         out.dblclick_src
+    }
+
+    /// プレビューの編集 (段落・見出しの書き換え) を本文へ反映する。
+    /// ソースの編集欄の履歴 (Undo) に入れる: 続けて打った文字は 1 つにまとめ、それ以外は区切りにする
+    fn apply_preview_edit(&mut self, ctx: &egui::Context, now: f64, commit: view::EditCommit) {
+        let d = &mut self.docs[self.w.active];
+        if commit.text == d.text {
+            return;
+        }
+        let id = editor_id(d.id);
+        let at = commit.at.min(commit.text.len());
+        let caret = search::byte_to_char(&commit.text, at);
+        let new_range = CCursorRange::one(CCursor::new(caret));
+        match commit.kind {
+            view::CommitKind::Point => {
+                if !replace_text_with_undo(ctx, id, &mut d.text, commit.text, (caret, caret)) {
+                    return;
+                }
+                self.w.md_typing = None;
+            }
+            view::CommitKind::Typing => {
+                let continuing = matches!(self.w.md_typing,
+                    Some((doc, rev, t)) if doc == d.id && rev == d.rev && now - t < 1.0);
+                let mut state = TextEditState::load(ctx, id).unwrap_or_default();
+                if !continuing {
+                    // 打ち始めの前の状態を履歴の区切りにする (履歴の中に既にあれば何も足さない)
+                    let Some(old) = try_clone(&d.text) else { return };
+                    let old_range = state.cursor.char_range().unwrap_or_else(|| CCursorRange::one(CCursor::new(0)));
+                    let mut undoer = state.undoer();
+                    undoer.add_undo(&(old_range, old));
+                    // 新しい編集なので、Undo の後に残っている Redo を捨てる
+                    let _ = undoer.redo(&(new_range, String::new()));
+                    state.set_undoer(undoer);
+                }
+                state.cursor.set_char_range(Some(new_range));
+                state.store(ctx, id);
+                d.text = commit.text;
+                let limit = undo_limit(d.text.len());
+                ctx.data_mut(|m| {
+                    if m.get_temp::<UndoLimit>(id).is_none() {
+                        m.insert_temp(id, UndoLimit(limit));
+                    }
+                });
+            }
+        }
+        self.after_preview_change(ctx, now, caret);
+        let d = &self.docs[self.w.active];
+        if commit.kind == view::CommitKind::Typing {
+            self.w.md_typing = Some((d.id, d.rev, now));
+        }
+    }
+
+    /// プレビューの Ctrl+Z / Ctrl+Y: ソースの編集欄と同じ履歴で戻す・進める
+    fn apply_preview_undo(&mut self, ctx: &egui::Context, now: f64, req: view::UndoReq) {
+        let d = &mut self.docs[self.w.active];
+        let id = editor_id(d.id);
+        let mut state = TextEditState::load(ctx, id).unwrap_or_default();
+        let range = state.cursor.char_range().unwrap_or_else(|| CCursorRange::one(CCursor::new(0)));
+        let Some(copy) = try_clone(&d.text) else { return };
+        let mut undoer = state.undoer();
+        let cur = (range, copy);
+        let res = match req {
+            view::UndoReq::Undo => undoer.undo(&cur).cloned(),
+            view::UndoReq::Redo => undoer.redo(&cur).cloned(),
+        };
+        let Some((r, text)) = res else { return };
+        let caret = r.primary.index;
+        d.text = text;
+        state.set_undoer(undoer);
+        state.cursor.set_char_range(Some(r));
+        state.store(ctx, id);
+        self.w.md_typing = None;
+        self.after_preview_change(ctx, now, caret);
+    }
+
+    /// プレビューの操作で本文が変わった後の処理 (ソースの編集欄で変わったときと同じ)。
+    /// 次のフレームで解析結果が本文に合っているよう、解析し直しを待たずにここで解析する
+    fn after_preview_change(&mut self, ctx: &egui::Context, now: f64, caret: usize) {
+        let d = &mut self.docs[self.w.active];
+        d.edited();
+        d.last_edit_at = Some(now);
+        d.update_dirty();
+        d.cursor_idx = caret;
+        d.line_col = line_col(&d.text, caret);
+        let id = editor_id(d.id);
+        let want = undo_limit(d.text.len());
+        if want < recorded_undo_limit(ctx, id) {
+            shrink_undo_history(ctx, id, &d.text, want);
+        }
+        d.md = Some(MdCache { rev: d.rev, doc: markdown::parse(&d.text) });
+        ctx.request_repaint();
+    }
+
+    /// プレビューの上の書式の帯 (太字・斜体・取り消し線・コード・リンク・段落の種類)
+    fn format_bar(&mut self, ui: &mut egui::Ui) {
+        let doc_id = self.docs[self.w.active].id;
+        let info = self.w.md_edit_info.filter(|(id, _)| *id == doc_id).map(|(_, i)| i);
+        let mut cmd = None;
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(info.is_some(), |ui| {
+                let i = info.unwrap_or_default();
+                let mut btn = |ui: &mut egui::Ui, label: egui::RichText, on: bool, tip: &str, c: view::FormatCmd| {
+                    if ui.add(egui::SelectableLabel::new(on, label)).on_hover_text(tip).clicked() {
+                        cmd = Some(c);
+                    }
+                };
+                btn(ui, egui::RichText::new("B").strong(), i.strong, "太字 (Ctrl+B)", view::FormatCmd::Bold);
+                btn(ui, egui::RichText::new("I").italics(), i.emph, "斜体 (Ctrl+I)", view::FormatCmd::Italic);
+                btn(ui, egui::RichText::new("S").strikethrough(), i.strike, "取り消し線 (Ctrl+Shift+X)", view::FormatCmd::Strike);
+                btn(ui, egui::RichText::new("<>").monospace(), i.code, "コード (Ctrl+Shift+C)", view::FormatCmd::Code);
+                btn(ui, egui::RichText::new("リンク"), i.link, "リンク (Ctrl+K)", view::FormatCmd::Link);
+                ui.separator();
+                let cur = i.level.unwrap_or(0);
+                egui::ComboBox::from_id_salt("md_block_kind")
+                    .selected_text(heading_label(cur))
+                    .width(80.0)
+                    .show_ui(ui, |ui| {
+                        for n in 0..=6u8 {
+                            if ui.selectable_label(cur == n, heading_label(n)).clicked() {
+                                cmd = Some(view::FormatCmd::Heading(n));
+                            }
+                        }
+                    });
+            });
+        });
+        if let Some(c) = cmd {
+            self.w.format_cmd = Some(c);
+            ui.ctx().request_repaint();
+        }
     }
 
     /// プレビューのリンクを Ctrl+クリックで開く。行き先の種類ごとの扱いは `markdown::link::classify`
@@ -7117,6 +7319,15 @@ impl Ctl<'_> {
             }
             ui.ctx().request_repaint();
         }
+    }
+}
+
+/// 段落の種類の表示名 (0 は本文)
+fn heading_label(level: u8) -> String {
+    if level == 0 {
+        "本文".to_string()
+    } else {
+        format!("見出し {level}")
     }
 }
 
@@ -9413,6 +9624,131 @@ body
         assert_eq!(app[0].view_mode, ViewMode::Source, ".md でなくなったらソース");
         app[0].view_mode = ViewMode::Split; // (あり得ない状態でも .md 以外ならソースとして扱う)
         assert!(!app[0].shows_preview() && app[0].shows_source());
+    }
+
+    // ---- プレビューでの段落・見出しの直接編集 (dev8) ----
+
+    /// プレビューだけのタブで、段落 (見出しでない) をクリックして編集に入る。
+    /// 画面の位置は決め打ちせず、上から順にクリックして探す
+    fn enter_paragraph_edit(ctx: &egui::Context, app: &mut TestApp, t: &mut f64) {
+        let ptr = |y: f32, p: Option<bool>| {
+            let pos = egui::pos2(30.0, y);
+            let mut v = vec![egui::Event::PointerMoved(pos)];
+            if let Some(pressed) = p {
+                v.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            v
+        };
+        let mut y = 60.0;
+        while y < 400.0 {
+            for ev in [ptr(y, None), ptr(y, Some(true)), ptr(y, Some(false)), vec![], vec![]] {
+                frame(ctx, app, t, ev, false);
+            }
+            if app.md_edit_info.is_some_and(|(_, i)| i.level.is_none()) {
+                return;
+            }
+            y += 8.0;
+        }
+        panic!("段落をクリックできなかった");
+    }
+
+    fn key_ev(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    const CTRL_MOD: Modifiers = Modifiers { alt: false, ctrl: true, shift: false, mac_cmd: false, command: true };
+
+    /// プレビューでの編集が本文に入り、ソースの履歴で Undo / Redo できる (続けて打った文字は 1 つにまとまる)
+    #[test]
+    fn md_preview_edit_goes_through_source_history() {
+        let t = Tmp::new();
+        let src = "# 見出し\n\nAlpha beta\n\nGamma\n";
+        let md = t.file("a.md", src.as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        let mut time = 0.0;
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        enter_paragraph_edit(&ctx, &mut app, &mut time);
+        assert!(!app[0].dirty);
+        // 続けて打った 2 文字
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::End, Modifiers::NONE)], false);
+        frame(&ctx, &mut app, &mut time, vec![egui::Event::Text("!".into())], false);
+        frame(&ctx, &mut app, &mut time, vec![egui::Event::Text("?".into())], false);
+        assert_eq!(app[0].text, "# 見出し\n\nAlpha beta!?\n\nGamma\n");
+        assert!(app[0].dirty);
+        assert_eq!(app[0].md.as_ref().map(|m| m.rev), Some(app[0].rev), "すぐ解析し直す");
+        // 太字 (区切り)
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::A, CTRL_MOD)], false);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::B, CTRL_MOD)], false);
+        assert_eq!(app[0].text, "# 見出し\n\n**Alpha beta!?**\n\nGamma\n");
+        // Undo: 太字 → 打った文字 → 元
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Z, CTRL_MOD)], false);
+        assert_eq!(app[0].text, "# 見出し\n\nAlpha beta!?\n\nGamma\n");
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Z, CTRL_MOD)], false);
+        assert_eq!(app[0].text, src);
+        assert!(!app[0].dirty, "元に戻れば変更なし");
+        // 編集は続けられる (編集中のブロックは作り直される)
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        // Redo
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Y, CTRL_MOD)], false);
+        assert_eq!(app[0].text, "# 見出し\n\nAlpha beta!?\n\nGamma\n");
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Z, Modifiers { shift: true, ..CTRL_MOD })], false);
+        assert_eq!(app[0].text, "# 見出し\n\n**Alpha beta!?**\n\nGamma\n");
+    }
+
+    /// 書式メニュー・ツールバーの指示 (`Action::Format`) が編集中のブロックに届く。編集中でなければ何も起きない
+    #[test]
+    fn md_preview_format_action_applies() {
+        let t = Tmp::new();
+        let md = t.file("a.md", "Alpha beta\n".as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        let mut time = 0.0;
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        app.run(&ctx, Action::Format(view::FormatCmd::Heading(2)));
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert_eq!(app[0].text, "Alpha beta\n", "編集中でなければ何もしない");
+        enter_paragraph_edit(&ctx, &mut app, &mut time);
+        app.run(&ctx, Action::Format(view::FormatCmd::Heading(2)));
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert_eq!(app[0].text, "## Alpha beta\n");
+        assert_eq!(app.md_edit_info.map(|(_, i)| i.level), Some(Some(2)));
+        assert!(app[0].dirty);
+    }
+
+    /// 分割表示で、ソースを編集した直後 (解析結果が古い間) は、プレビューから書き換えない
+    #[test]
+    fn md_preview_does_not_edit_with_stale_parse() {
+        let t = Tmp::new();
+        let md = t.file("a.md", "Alpha beta\n".as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        let mut time = 0.0;
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        enter_paragraph_edit(&ctx, &mut app, &mut time);
+        // 本文だけ変えて版を上げる (解析結果は古いまま)
+        app[0].text.push_str("\nZ\n");
+        app[0].edited();
+        app[0].last_edit_at = Some(time);
+        frame(&ctx, &mut app, &mut time, vec![egui::Event::Text("x".into())], false);
+        assert_eq!(app[0].text, "Alpha beta\n\nZ\n");
     }
 
     /// プレビューだけのタブで検索・置換すると分割に切り替わる。描画しても本文は変わらない

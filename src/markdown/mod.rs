@@ -2,6 +2,7 @@
 //!
 //! - `parse`: pulldown-cmark で解析し、原文のバイト範囲つきのブロックの一覧 (`MdDoc`) を作る
 //! - `view`: `MdDoc` を egui で描く (dev1 は読み取り専用)
+//! - `rich`: プレビューでの Word 風の編集のための、書式つきテキストと Markdown との変換
 //!
 //! ブロックに原文の範囲を持たせるのは、スクロール位置の同期 (dev2) とプレビューでの編集 (dev3) で、
 //! 表示したブロックと原文を対応づけるため。
@@ -12,6 +13,7 @@ use std::path::Path;
 pub mod highlight;
 pub mod link;
 pub mod parse;
+pub mod rich;
 pub mod source_hl;
 pub mod sync;
 pub mod view;
