@@ -1944,6 +1944,10 @@ struct Shared {
     dying: Vec<Dying>,
     /// 運び終わったウィンドウの、タイトル行とメニューを戻す待ち (`Core::serve_chrome_restore`)
     chrome_restore: Vec<ChromeRestore>,
+    /// 運搬中に、いずれかのエディタのウィンドウが Esc の押下を受け取った (`Ctl::raw_input_hook`)。
+    /// `drag_tick` が一度だけ消費する。`escape_down()` は瞬間の状態しか見ないので、
+    /// pump の間に押して離された Esc を取りこぼさないための記録。ドラッグの開始・終了で消す
+    esc_seen: bool,
     /// 描画のフレーム (ホストの更新・エディタのウィンドウの描画) の通し番号。各フレームの最初に進める。
     /// 命令は、それを送ったフレームが終わった後 (= 次のフレームの最初以降) に winit へ渡るので、
     /// 枠を外す命令を送ったのと同じフレームの中の表示は、まだ反映前
@@ -2239,6 +2243,7 @@ impl Core {
                 pending_attach: None,
                 dying: Vec::new(),
                 chrome_restore: Vec::new(),
+                esc_seen: false,
                 pass_epoch: 0,
                 root_close_sent: false,
                 spare: None,
@@ -3359,6 +3364,7 @@ impl Core {
                 w.ui.synth_release = true;
             }
         }
+        self.sh.esc_seen = false; // 前のドラッグの Esc を持ち越さない
         self.sh.drag = Some(tabdrag::DragSession {
             doc,
             phase: tabdrag::Phase::Carrying { win },
@@ -3622,10 +3628,12 @@ impl Core {
                 // は、OS の取り消しが届かない: Esc はドラッグ側で受け取り、結合せずにドラッグを終える。
                 // 補間の完了・結合の判定・移動ループの開始のどれよりも先に調べる
                 // (補間が終わる直前の Esc を取りこぼさない)
+                // 記録された Esc (pump の間に押して離されたもの) は、条件にかかわらず一度で消費する
+                let esc_event = std::mem::take(&mut self.sh.esc_seen);
                 if down
                     && !s.native_seen
                     && !self.sh.sys.in_move_size()
-                    && self.sh.sys.escape_down()
+                    && (esc_event || self.sh.sys.escape_down())
                     && self.window(win).is_some()
                 {
                     os_cancelled = true;
@@ -3691,6 +3699,7 @@ impl Core {
                         .and_then(|w| w.ui.geom.as_ref())
                         .map_or(0, |g| tabdrag::insertion_index(cursor.x, &g.other_tabs(s.doc)));
                     if self.move_doc(s.doc, target, idx) {
+                        self.cancel_pending_start(&s, win);
                         self.park_carried(win, ctx);
                         s.phase = tabdrag::Phase::Inserted { target };
                     } else if !down && self.move_must_wait(s.doc, target) {
@@ -3815,6 +3824,8 @@ impl Core {
         }
         if keep {
             self.sh.drag = Some(s);
+        } else {
+            self.sh.esc_seen = false;
         }
     }
 
@@ -3847,6 +3858,22 @@ impl Core {
         }
     }
 
+    /// OS の移動ループの開始要求 (`start_move_loop`) を投函したが、まだ処理されていない
+    /// (`in_move_size` が偽のまま = ループを観測していない) 可能性があるとき、同じウィンドウへ
+    /// 取り消し (`WM_CANCELMODE`) を投函する。同じスレッドのメッセージキューは投函順に処理される
+    /// ので、開始 → 取り消しの順に届き、開始されたループは直ちに終わる (取り消さないと、ドラッグを
+    /// 終えた後で、OS の移動だけが始まってしまう)。ループが動いていて観測済みなら、呼び出し側が
+    /// 取り消す。ループが観測済みで終わっている (`native_seen`) ときは、開始要求は残っていない。
+    /// 取り消しを重ねて投函しても害はない (ループの外では何も起きない)
+    fn cancel_pending_start(&self, s: &tabdrag::DragSession, win: WindowId) {
+        if s.native_attempts == 0 || s.native_seen || self.sh.sys.in_move_size() {
+            return;
+        }
+        if let Some(w) = self.window(win).filter(|w| w.ui.hwnd != 0) {
+            self.sh.sys.cancel_move_loop(w.ui.hwnd);
+        }
+    }
+
     /// ボタンが離された。`Inserted` なら、文書を入れたウィンドウで選択して前面へ出す。
     /// OS の移動ループがまだ残っていたら終わらせる
     fn finish_drag(&mut self, s: &tabdrag::DragSession, ctx: &egui::Context) {
@@ -3867,6 +3894,8 @@ impl Core {
                     if let Some(w) = self.window(win).filter(|w| w.ui.hwnd != 0) {
                         self.sh.sys.cancel_move_loop(w.ui.hwnd);
                     }
+                } else {
+                    self.cancel_pending_start(s, win);
                 }
                 // 何もない場所で放した: 隠していたタイトル行とメニューを、タブの列をその場に残して戻す
                 self.end_carry(win);
@@ -3881,10 +3910,14 @@ impl Core {
             return;
         }
         // 運んでいる途中の終了: 終了を取り消されても、ウィンドウが隠れたまま残らないようにする
-        if let Some(tabdrag::Phase::Carrying { win }) = self.sh.drag.as_ref().map(|s| s.phase) {
-            self.end_carry(win);
+        if let Some(s) = self.sh.drag.clone() {
+            if let tabdrag::Phase::Carrying { win } = s.phase {
+                self.cancel_pending_start(&s, win);
+                self.end_carry(win);
+            }
         }
         self.sh.drag = None;
+        self.sh.esc_seen = false;
         self.sh.tear_wait = None;
         self.sh.pending_open = None;
         self.discard_spare();
@@ -6660,6 +6693,16 @@ fn line_col(text: &str, char_idx: usize) -> (usize, usize) {
 impl Ctl<'_> {
     /// このウィンドウの入力 (`raw_input`) をフレームの前に整える (`Host::raw_input_hook` から)
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // 運搬中の Esc の押下を、ドラッグ単位で記録する (運搬ウィンドウがフォーカスを持たなくても、
+        // フォーカスのあるどのウィンドウが受け取ってもよい)
+        if self.sh.drag.is_some()
+            && raw_input
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Key { key: Key::Escape, pressed: true, .. }))
+        {
+            self.sh.esc_seen = true;
+        }
         let time = raw_input.time.unwrap_or(0.0);
         self.w.ime_guard.filter(time, &mut raw_input.events);
         // タブを切り離すと、このウィンドウはマウスの取り込みを失い、ボタンを離した通知が
@@ -12332,6 +12375,131 @@ x");
         assert_eq!(tabs_of(&core, w2), vec![d], "結合しない");
         assert!(win(&core, w1).ui.chrome_hidden.is_none());
         assert!(sys.0.lock().unwrap().starts.is_empty());
+    }
+
+    /// 運搬ウィンドウを 1 枚つかんで、補間が終わるまで進めた状態 (移動ループは始まる前)。
+    /// `w2` のタブの列は y = 528..556 (x = 1000 から)
+    fn carrying_whole_window() -> (Core, FakeSys, egui::Context, WindowId, WindowId, u64, u64) {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        let d = win(&core, w2).tabs[0];
+        publish(&mut core, w1, 0.0, 0.0);
+        publish(&mut core, w2, 1000.0, 500.0);
+        core.window_mut(w1).unwrap().ui.hwnd = 55;
+        core.window_mut(w2).unwrap().ui.hwnd = 20;
+        core.sh.fake_clock = Some(10.0);
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(60.0, 120.0));
+            s.down = true;
+            s.window_rects =
+                vec![(55, egui::Rect::from_min_size(egui::pos2(100.0, 200.0), egui::vec2(800.0, 572.0)))];
+        }
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(a)));
+        core.pump(&ctx);
+        (core, sys, ctx, w1, w2, a, d)
+    }
+
+    fn esc_event_input() -> egui::RawInput {
+        egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// pump の間に押して離された Esc (`escape_down` は偽) も、入力イベントとして記録され、
+    /// 次の tick で一度だけ消費されて、結合せずに取り消す。前のドラッグの Esc は持ち越さない
+    #[test]
+    fn esc_event_between_pumps_cancels_without_attaching() {
+        let (mut core, sys, ctx, w1, w2, a, d) = carrying_whole_window();
+        // w2 (運搬ウィンドウ以外) が Esc を受け取った
+        core.with_window(w2, |c| c.raw_input_hook(&ctx, &mut esc_event_input()));
+        assert!(core.sh.esc_seen);
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.esc = false;
+            s.cursor = Some(egui::pos2(1100.0, 540.0)); // w2 のタブの列の上
+        }
+        core.sh.fake_clock = Some(10.2); // 補間は終わっている
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_none() && !core.sh.esc_seen);
+        assert_eq!(tabs_of(&core, w1), vec![a]);
+        assert_eq!(tabs_of(&core, w2), vec![d], "結合しない");
+        assert!(win(&core, w1).ui.chrome_hidden.is_none());
+        // ドラッグが無いときの Esc は記録しない。新しいドラッグの開始でも消える
+        core.with_window(w2, |c| c.raw_input_hook(&ctx, &mut esc_event_input()));
+        assert!(!core.sh.esc_seen);
+        core.sh.esc_seen = true;
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(60.0, 120.0));
+            s.down = true;
+        }
+        let a2 = win(&core, w1).tabs[0];
+        core.pump(&ctx); // 復元を済ませる
+        publish(&mut core, w1, 0.0, 0.0);
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(a2)));
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_some(), "前の Esc は持ち越さない");
+    }
+
+    /// 移動ループの開始を投函した直後 (まだ観測していない) に Esc で取り消すと、同じウィンドウへ
+    /// 取り消しを投函して、後から OS の移動だけが始まらないようにする
+    #[test]
+    fn esc_after_posting_the_move_loop_start_cancels_it() {
+        let (mut core, sys, ctx, w1, _w2, _a, _d) = carrying_whole_window();
+        core.sh.fake_clock = Some(10.2);
+        core.pump(&ctx); // 補間が終わり、移動ループの開始を投函する
+        assert_eq!(sys.0.lock().unwrap().starts, vec![55]);
+        assert!(!core.sh.drag.as_ref().unwrap().native_seen);
+        assert!(sys.0.lock().unwrap().cancels.is_empty());
+        sys.0.lock().unwrap().esc = true;
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_none());
+        assert_eq!(sys.0.lock().unwrap().cancels, vec![55], "開始 → 取り消しの順に投函する");
+        assert!(win(&core, w1).ui.chrome_hidden.is_none());
+    }
+
+    /// 開始を投函した直後に別のウィンドウへ結合したときも、取り消しを投函する。
+    /// 放したときも同じ。開始が観測済みで終わっているときは投函しない
+    #[test]
+    fn pending_move_loop_start_is_cancelled_on_attach_and_release() {
+        let (mut core, sys, ctx, _w1, w2, a, _d) = carrying_whole_window();
+        core.sh.fake_clock = Some(10.2);
+        core.pump(&ctx);
+        assert_eq!(sys.0.lock().unwrap().starts, vec![55]);
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(1100.0, 540.0));
+        core.pump(&ctx);
+        assert_eq!(tabs_of(&core, w2).len(), 2, "結合した: {:?}", a);
+        assert_eq!(sys.0.lock().unwrap().cancels, vec![55]);
+        // 放したとき (別のドラッグ)
+        let (mut core, sys, ctx, _w1, _w2, _a, _d) = carrying_whole_window();
+        core.sh.fake_clock = Some(10.2);
+        core.pump(&ctx);
+        sys.0.lock().unwrap().down = false;
+        core.pump(&ctx);
+        assert_eq!(sys.0.lock().unwrap().cancels, vec![55]);
+        // 開始が観測され、ループが終わってから放した: 投函しない
+        let (mut core, sys, ctx, _w1, _w2, _a, _d) = carrying_whole_window();
+        core.sh.fake_clock = Some(10.2);
+        core.pump(&ctx);
+        sys.0.lock().unwrap().in_move = true;
+        core.pump(&ctx);
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.in_move = false;
+            s.down = false;
+        }
+        core.pump(&ctx);
+        assert!(sys.0.lock().unwrap().cancels.is_empty());
     }
 
     /// 結合できないタブの列 (別のウィンドウに確認の画面が出ている) の上でも、補間中のウィンドウは
