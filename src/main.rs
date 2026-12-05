@@ -6438,11 +6438,14 @@ impl Ctl<'_> {
                             // 幅いっぱいにする。入りきらない題名は「…」で切る (折り返さない)。
                             // ドラッグで並べ替えるため、クリックとドラッグの両方を受ける
                             // (`selectable_label` はクリックだけ)。egui は少し動かしてから
-                            // ドラッグとみなすので、ただのクリックは並べ替えにならない
+                            // ドラッグとみなすので、ただのクリックは並べ替えにならない。
+                            // 題名は左寄せ (ボタンは文字を囲みの配置 (左右の既定は中央) で置くので、
+                            // 左右の配置を左にする)
                             let r = ui
                                 .allocate_ui_with_layout(
                                     egui::vec2(title_w, ui.spacing().interact_size.y),
-                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    egui::Layout::left_to_right(egui::Align::Center)
+                                        .with_main_align(egui::Align::Min),
                                     |ui| {
                                         ui.add(
                                             egui::Button::new(title)
