@@ -248,6 +248,21 @@ pub fn follow_target(cursor: Pos2, grab: Vec2) -> (i32, i32) {
     (p.x.round() as i32, p.y.round() as i32)
 }
 
+/// ウィンドウごと運び始めたとき、つかんだタブをカーソルの下へ持ってくるのにかける秒数
+pub const GLIDE_SECS: f64 = 0.1;
+
+/// 運び始めてから `elapsed` 秒たったときの、カーソルと外枠の距離 (`grab`)。`from` (隠した瞬間の、
+/// タブの列が画面上で動かない位置) から `to` (つかんだタブがカーソルの下に来る最終の位置) へ、
+/// イーズアウト (初めは速く、だんだん遅く) でなめらかに近づく。戻り値の bool は、補間が終わった (`to` に着いた) か
+pub fn glide_grab(from: Vec2, to: Vec2, elapsed: f64) -> (Vec2, bool) {
+    let t = (elapsed / GLIDE_SECS).clamp(0.0, 1.0) as f32;
+    if t >= 1.0 {
+        return (to, true);
+    }
+    let e = 1.0 - (1.0 - t).powi(3);
+    (from + (to - from) * e, false)
+}
+
 /// ドラッグの段階
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Phase {
@@ -1251,5 +1266,25 @@ mod tests {
         // タブの外 (右) で引き出したら、タブの右端
         let far = whole_window_placement_hidden(&g, pos2(700.0, 260.0), 2, 28.0).unwrap();
         assert_eq!(700.0 - far.outer_min.x, (312.0 - g.inner.left()));
+    }
+
+    #[test]
+    fn glide_grab_eases_out_from_start_to_final() {
+        let (from, to) = (vec2(60.0, 92.0), vec2(60.0, 14.0));
+        assert_eq!(glide_grab(from, to, 0.0), (from, false));
+        assert_eq!(glide_grab(from, to, -1.0), (from, false));
+        let (mid, done) = glide_grab(from, to, GLIDE_SECS / 2.0);
+        assert!(!done);
+        // イーズアウト: 半分の時間で、半分より先まで進む
+        assert!(mid.y < 53.0 && mid.y > 14.0, "{mid:?}");
+        assert_eq!(glide_grab(from, to, GLIDE_SECS), (to, true));
+        assert_eq!(glide_grab(from, to, 5.0), (to, true));
+        // 単調に近づく
+        let mut prev = from.y;
+        for k in 0..=20 {
+            let (g, _) = glide_grab(from, to, GLIDE_SECS * k as f64 / 20.0);
+            assert!(g.y <= prev);
+            prev = g.y;
+        }
     }
 }
