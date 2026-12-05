@@ -122,6 +122,9 @@ struct Active {
     /// 前のフレームで編集欄にフォーカスがあったか (Esc は egui がフォーカスを外すので、その前の状態を見る)
     had_focus: bool,
     link_popup: Option<LinkPopup>,
+    /// 読み取りの表示の上でボタンを押して編集に入ったとき、押した位置 (文字)。
+    /// ボタンを離すまで、押した位置からポインターの位置までを選択する (押したままのドラッグで選べるように)
+    drag_anchor: Option<usize>,
 }
 
 /// カーソルの置き場所
@@ -135,6 +138,8 @@ enum Caret {
 /// フレームの最後に行う状態の切り替え
 enum Trans {
     Activate { idx: usize, caret: Caret },
+    /// 読み取りの表示の上でボタンを押した: その位置で編集に入り、離すまでドラッグで選択する
+    Press { idx: usize, at: usize },
     Deactivate,
     /// 文書の最後 (バイト位置) に空の段落を作って編集する
     Phantom(usize),
@@ -223,6 +228,7 @@ impl Active {
             galley: None,
             had_focus: false,
             link_popup: None,
+            drag_anchor: None,
         })
     }
 
@@ -242,6 +248,7 @@ impl Active {
             galley: None,
             had_focus: false,
             link_popup: None,
+            drag_anchor: None,
         }
     }
 
@@ -658,6 +665,13 @@ impl<'a> EdRt<'a> {
                 self.st = self.blocks.get(idx).and_then(|b| Active::from_block(b, self.input.text, caret));
                 ctx.request_repaint();
             }
+            Some(Trans::Press { idx, at }) => {
+                self.st = self.blocks.get(idx).and_then(|b| Active::from_block(b, self.input.text, Caret::Index(at)));
+                if let Some(a) = self.st.as_mut() {
+                    a.drag_anchor = Some(at.min(a.rich.char_len()));
+                }
+                ctx.request_repaint();
+            }
             Some(Trans::Deactivate) => {
                 self.st = None;
                 ctx.request_repaint();
@@ -1042,11 +1056,13 @@ fn passive_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, idx: usize, base: Ba
             }
         }
     }
-    if r.clicked() && !ctrl {
+    // ボタンを押した時点で編集に入る (押したままドラッグすれば、そのまま選択できる)
+    let pressed = ui.input(|i| i.pointer.primary_pressed());
+    if pressed && !ctrl && r.contains_pointer() {
         if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
             let i = buf_to_rich_idx(&to_buf(&rich), galley.cursor_from_pos(p - label.rect.min).ccursor.index);
             if let Some(ed) = cx.ed.as_mut() {
-                ed.trans = Some(Trans::Activate { idx, caret: Caret::Index(i) });
+                ed.trans = Some(Trans::Press { idx, at: i });
             }
         }
     }
@@ -1267,6 +1283,19 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, b: Option<&Block>, idx: usize, b
     }
     st.galley = Some(out.galley.clone());
     st.had_focus = out.response.has_focus();
+    // 押したまま動かしている間は、押した位置からポインターの位置までを選択する
+    if let Some(anchor) = st.drag_anchor {
+        let (down, pos) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.interact_pos()));
+        match pos.filter(|_| down) {
+            Some(p) => {
+                let a = rich_to_buf_idx(&st.rich.text, anchor.min(st.rich.char_len()));
+                let b = snap_mid(&st.buf, out.galley.cursor_from_pos(p - out.galley_pos).ccursor.index, true);
+                set_cursor(&ctx, te_id, CCursorRange::two(CCursor::new(a), CCursor::new(b)));
+                ctx.request_repaint();
+            }
+            None => st.drag_anchor = None,
+        }
+    }
 
     // 入力された文字を書式つきテキストに反映し、原文へ書き戻す
     if !composing && st.buf != to_buf(&st.rich) {
@@ -1557,6 +1586,28 @@ mod tests {
     }
 
     const DOC: &str = "# 見出し\n\nAlpha beta\n\nGamma\n";
+
+    #[test]
+    fn press_and_drag_on_other_block_selects() {
+        let mut h = H::new(DOC);
+        // 先に別のブロック (見出し) を編集しておく
+        h.click_block(0);
+        assert_eq!(h.info.unwrap().level, Some(1));
+        // 段落の左端で押し、押したまま右へ動かしてから離す
+        let (_, y0, y1) = h.blocks[1].clone();
+        let y = h.top + (y0 + y1) / 2.0;
+        h.frame(h.ptr(21.0, y, None), None);
+        h.frame(h.ptr(21.0, y, Some(true)), None);
+        for x in [40.0, 70.0, 200.0] {
+            h.frame(h.ptr(x, y, None), None);
+        }
+        h.frame(h.ptr(200.0, y, Some(false)), None);
+        h.settle();
+        assert_eq!(h.info.unwrap().level, None, "段落の編集に入る");
+        // 選んだ範囲 (全体) を太字にする
+        h.key(Key::B, CTRL);
+        assert_eq!(h.text, "# 見出し\n\n**Alpha beta**\n\nGamma\n");
+    }
 
     #[test]
     fn typing_changes_only_that_block() {
