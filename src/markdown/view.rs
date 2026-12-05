@@ -10,6 +10,10 @@ use eframe::egui::{
 };
 use std::path::PathBuf;
 
+mod edit;
+pub use edit::{CommitKind, EditCommit, EditIn, EditInfo, FormatCmd, UndoReq};
+use egui::text_edit::TextEditState;
+
 /// 太字に使うフォントの家族名。`setup_fonts` が Windows の太字フォント (meiryob.ttc など) を
 /// 見つけたときだけ登録する。登録されていなければ、太字は強調色で代用する
 pub const BOLD_FAMILY: &str = "md_bold";
@@ -40,6 +44,14 @@ pub struct PreviewOutput {
     /// 描いた葉のブロックの (原文のバイト範囲, 上端, 下端)。縦位置はスクロールの内容の上端からの距離
     /// (スクロール量と同じ座標)。原文の順
     pub block_pos: Vec<BlockPos>,
+    /// 編集で書き換えた全文 (`EditIn::editable` のとき)
+    pub edit: Option<EditCommit>,
+    /// Ctrl+Z / Ctrl+Y が押された (ソース側の履歴で戻す・進める)
+    pub undo_req: Option<UndoReq>,
+    /// 編集中のブロックの書式の状態 (ツールバーの表示用)。編集中でなければ `None`
+    pub edit_info: Option<EditInfo>,
+    /// 編集中のブロックの原文の行番号 (1 始まり)
+    pub active_src_line: Option<usize>,
     /// 縦のスクロール量 (このフレームの描画の後)
     pub scroll_y: f32,
     /// スクロールの内容の高さ
@@ -93,6 +105,12 @@ struct Cx<'a> {
     capture_first_line: bool,
     /// 数式の組版・画像のキャッシュ (フレームをまたいで持つ。`math_cache` を見ること)
     math: &'a mut MathCache,
+    /// 入れ子の深さ (`render_blocks` の中。最上位のブロックを描いているときは 1)
+    depth: usize,
+    /// 最上位のブロックのうち、いま描いているものの番号
+    top_idx: usize,
+    /// 段落・見出しの編集の状態 (編集できるときだけ)
+    ed: Option<edit::EdRt<'a>>,
 }
 
 /// 数式の場所を取る文字 (幅の細い英字。透明で描く)。同じ文字を `MATH_PH_COUNT` 個並べ、
@@ -114,6 +132,8 @@ fn is_math_ph(fmt: &TextFormat) -> bool {
 #[derive(Clone)]
 struct MathPh {
     idx: usize,
+    /// 場所取りの文字数 (行内の数式の解析結果では `MATH_PH_COUNT`、リッチテキストでは 1)
+    count: usize,
     tex: String,
     display: bool,
     /// 場所取りの文字の大きさ (行の高さの基準を求める)
@@ -413,6 +433,11 @@ fn mono_format(base_size: f32, color: Color32, th: &Theme) -> TextFormat {
 /// (文字を行の上下の中央に置く `valign` を使い、数式の上下に必要なだけ両側へ広げる)。
 /// 数式のベースラインは、組んだあとに場所取りの文字の位置から求める (`math_anchors`)
 fn math_placeholder(ctx: &egui::Context, m: &MathBox, font_id: FontId) -> (String, TextFormat) {
+    math_placeholder_n(ctx, m, font_id, MATH_PH_COUNT)
+}
+
+/// `math_placeholder` の、場所取りの文字数を決められる版 (リッチテキストでは 1 文字)
+fn math_placeholder_n(ctx: &egui::Context, m: &MathBox, font_id: FontId, count: usize) -> (String, TextFormat) {
     let size = font_id.size;
     let (adv, ascent) = ctx.fonts(|f| {
         let adv = f.glyph_width(&font_id, MATH_PH_CHAR);
@@ -423,17 +448,55 @@ fn math_placeholder(ctx: &egui::Context, m: &MathBox, font_id: FontId) -> (Strin
     let lt = text_line_h(size);
     let descent = lt - ascent;
     let grow = (m.ascent - ascent).max(m.descent - descent).max(0.0);
-    let text: String = std::iter::repeat(MATH_PH_CHAR).take(MATH_PH_COUNT).collect();
+    let text: String = std::iter::repeat(MATH_PH_CHAR).take(count).collect();
     let fmt = TextFormat {
         font_id,
         color: Color32::TRANSPARENT,
         line_height: Some((lt + 2.0 * grow).ceil()),
-        extra_letter_spacing: m.width - adv * MATH_PH_COUNT as f32,
+        extra_letter_spacing: m.width - adv * count as f32,
         // 行の上端に寄せる (既定は下端。同じ行に高さの違う数式が複数あっても、基準線の位置を同じ式で求めるため)
         valign: egui::Align::Min,
         ..Default::default()
     };
     (text, fmt)
+}
+
+/// 文字の書式 (太字・斜体・コード・リンク・取り消し線) から、`TextFormat` と、自分で引く装飾を決める
+fn inline_format(
+    base: Base,
+    th: &Theme,
+    strong: bool,
+    emph: bool,
+    code: bool,
+    link: bool,
+    strike: bool,
+) -> (TextFormat, Vec<(MarkKind, Color32)>) {
+    let strong = strong || base.bold;
+    let mut fmt = TextFormat {
+        font_id: FontId::new(base.size, FontFamily::Proportional),
+        color: base.color,
+        line_height: Some(base.size * 1.45),
+        italics: emph,
+        ..Default::default()
+    };
+    let mut decos: Vec<(MarkKind, Color32)> = Vec::new();
+    if code {
+        fmt = TextFormat { italics: emph, ..mono_format(base.size, base.color, th) };
+        decos.push((MarkKind::Code, th.code_bg));
+    } else if strong && th.bold_font {
+        fmt.font_id = FontId::new(base.size, FontFamily::Name(BOLD_FAMILY.into()));
+    }
+    if strong && !th.bold_font && !code {
+        fmt.color = th.strong;
+    }
+    if link {
+        fmt.color = th.link;
+        decos.push((MarkKind::Underline, th.link));
+    }
+    if strike {
+        decos.push((MarkKind::Strike, fmt.color));
+    }
+    (fmt, decos)
 }
 
 /// 行内の要素を 1 つの `LayoutJob` にする (数式は文字のまま)
@@ -483,31 +546,7 @@ fn build_job_math(
     for (i, inl) in inlines.iter().enumerate() {
         match inl {
             Inline::Text { text, style } => {
-                let strong = style.strong || base.bold;
-                let mut fmt = TextFormat {
-                    font_id: FontId::new(base.size, FontFamily::Proportional),
-                    color: base.color,
-                    line_height: line_h,
-                    italics: style.emph,
-                    ..Default::default()
-                };
-                let mut decos: Vec<(MarkKind, Color32)> = Vec::new();
-                if style.code {
-                    fmt = TextFormat { italics: style.emph, ..mono_format(base.size, base.color, th) };
-                    decos.push((MarkKind::Code, th.code_bg));
-                } else if strong && th.bold_font {
-                    fmt.font_id = FontId::new(base.size, bold_family.clone());
-                }
-                if strong && !th.bold_font && !style.code {
-                    fmt.color = th.strong;
-                }
-                if style.link.is_some() {
-                    fmt.color = th.link;
-                    decos.push((MarkKind::Underline, th.link));
-                }
-                if style.strike {
-                    decos.push((MarkKind::Strike, fmt.color));
-                }
+                let (fmt, decos) = inline_format(base, th, style.strong, style.emph, style.code, style.link.is_some(), style.strike);
                 add(&mut job, text, fmt, style.link.as_ref(), &decos);
             }
             Inline::SoftBreak => {
@@ -561,7 +600,7 @@ fn build_job_math(
                         let idx = job.text.chars().count();
                         ph_sections.push(job.sections.len());
                         add(&mut job, &text, fmt, None, &[]);
-                        maths.push(MathPh { idx, tex: tex.clone(), display: *display, size: base.size, mbox: m });
+                        maths.push(MathPh { idx, count: MATH_PH_COUNT, tex: tex.clone(), display: *display, size: base.size, mbox: m });
                     }
                     other => {
                         // 数式を使わないとき・解析できないときは、元の書き方を (解析できないなら赤で) 出す
@@ -591,7 +630,13 @@ fn build_job_math(
 }
 
 /// プレビューを描く。縦スクロールは呼び出し側ではなく、ここで持つ (`id_salt` でスクロール位置を分ける)
+#[cfg(test)]
 pub fn show(ui: &mut egui::Ui, doc: &MdDoc, opts: &ViewOpts, id_salt: egui::Id) -> PreviewOutput {
+    show_edit(ui, doc, opts, &EditIn::default(), id_salt)
+}
+
+/// `show` の、段落・見出しの直接編集つきの版
+pub fn show_edit(ui: &mut egui::Ui, doc: &MdDoc, opts: &ViewOpts, edit: &EditIn, id_salt: egui::Id) -> PreviewOutput {
     let mut out = PreviewOutput::default();
     let bold_font = ui.fonts(|f| f.families().contains(&FontFamily::Name(BOLD_FAMILY.into())));
     let v = ui.visuals();
@@ -625,6 +670,9 @@ pub fn show(ui: &mut egui::Ui, doc: &MdDoc, opts: &ViewOpts, id_salt: egui::Id) 
         first_line_center: None,
         capture_first_line: false,
         math: &mut holder.cache,
+        depth: 0,
+        top_idx: 0,
+        ed: edit.editable.then(|| edit::EdRt::begin(ui.ctx(), doc, opts, edit, id_salt)),
     };
     let mut area = egui::ScrollArea::vertical().id_salt(id_salt).auto_shrink([false, false]);
     if let (Some(y), None) = (opts.set_scroll_y, opts.scroll_to.as_ref()) {
@@ -646,6 +694,9 @@ pub fn show(ui: &mut egui::Ui, doc: &MdDoc, opts: &ViewOpts, id_salt: egui::Id) 
         shown.state.offset.y = (y - 8.0).clamp(0.0, max);
         shown.state.store(ui.ctx(), shown.id);
         ui.ctx().request_repaint();
+    }
+    if let Some(ed) = cx.ed.take() {
+        ed.finish(ui.ctx(), cx.out, shown.inner_rect);
     }
     out.scroll_y = shown.state.offset.y;
     out.content_h = shown.content_size.y;
@@ -775,7 +826,7 @@ fn math_anchors(galley: &Galley, maths: &[MathPh], ppp: f32) -> Vec<Option<egui:
                 .iter()
                 .rev()
                 .find(|g| is_text(g))
-                .or_else(|| row.glyphs.iter().skip(pos + MATH_PH_COUNT).find(|g| is_text(g)));
+                .or_else(|| row.glyphs.iter().skip(pos + maths[k].count).find(|g| is_text(g)));
             let y = match neighbour {
                 Some(n) => n.pos.y,
                 None => {
@@ -801,6 +852,12 @@ thread_local! {
 /// ガリーの中の数式を描く。マウスを重ねると元の LaTeX、クリックで選択 (Ctrl+C でコピー)、
 /// 右クリックでコピーのメニュー (ブロックの数式と同じ動き)。`origin` はガリーの左上の画面上の位置
 fn paint_maths(cache: &mut MathCache, ui: &egui::Ui, id: egui::Id, galley: &Galley, origin: egui::Pos2, maths: &[MathPh]) {
+    paint_maths_mode(cache, ui, id, galley, origin, maths, false);
+}
+
+/// `paint_maths` の、編集中の段落用の版。`passive` なら数式にマウスの反応をつけず、描くだけにする
+/// (クリックは編集欄・ラベルが受け取り、カーソルの位置になる)
+fn paint_maths_mode(cache: &mut MathCache, ui: &egui::Ui, id: egui::Id, galley: &Galley, origin: egui::Pos2, maths: &[MathPh], passive: bool) {
     if maths.is_empty() {
         return;
     }
@@ -815,6 +872,10 @@ fn paint_maths(cache: &mut MathCache, ui: &egui::Ui, id: egui::Id, galley: &Gall
         MATH_PAINTS.with(|v| v.borrow_mut().push((left_baseline, ph.mbox.painted_baseline_y(left_baseline.y, ui.ctx().pixels_per_point()))));
         let hit = ph.mbox.hit_rect(left_baseline);
         if !ui.is_rect_visible(hit) {
+            continue;
+        }
+        if passive {
+            cache.paint(ui.painter(), &ph.mbox, left_baseline);
             continue;
         }
         let md = math::markdown_source(&ph.tex, ph.mode());
@@ -1024,8 +1085,20 @@ fn hline(ui: &mut egui::Ui) {
 }
 
 fn render_blocks(cx: &mut Cx, ui: &mut egui::Ui, blocks: &[Block], id: egui::Id, tight: bool) {
+    cx.depth += 1;
+    let top = cx.depth == 1;
+    let mut drawn = false;
+    // まだ原文にない空の段落 (編集中) を、この番号のブロックの前に描く
+    let phantom = if top { cx.ed.as_ref().and_then(|e| e.phantom_idx()) } else { None };
     for (i, b) in blocks.iter().enumerate() {
-        if i > 0 {
+        if phantom == Some(i) {
+            if drawn {
+                ui.add_space(cx.th.size * 0.7);
+            }
+            edit::render_phantom(cx, ui);
+            drawn = true;
+        }
+        if drawn {
             let s = cx.th.size;
             let gap = match &b.kind {
                 BlockKind::Heading { level, .. } => s * (0.6 + 0.4 * heading_scale(*level)),
@@ -1034,17 +1107,56 @@ fn render_blocks(cx: &mut Cx, ui: &mut egui::Ui, blocks: &[Block], id: egui::Id,
             };
             ui.add_space(gap);
         }
+        drawn = true;
         let leaf = !matches!(b.kind, BlockKind::Quote { .. } | BlockKind::List { .. });
-        let top = ui.cursor().top();
+        let top_y = ui.cursor().top();
+        if top {
+            cx.top_idx = i;
+        }
         render_block(cx, ui, b, id.with(i));
         if leaf {
-            let bottom = ui.min_rect().bottom().max(top);
-            cx.out.block_pos.push((b.src.clone(), top - cx.content_top, bottom - cx.content_top));
+            let bottom = ui.min_rect().bottom().max(top_y);
+            cx.out.block_pos.push((b.src.clone(), top_y - cx.content_top, bottom - cx.content_top));
+        }
+        if top {
+            let bottom = ui.min_rect().bottom();
+            if let Some(ed) = cx.ed.as_mut() {
+                ed.note_bottom(bottom);
+            }
         }
     }
+    if top && phantom == Some(blocks.len()) {
+        if drawn {
+            ui.add_space(cx.th.size * 0.7);
+        }
+        edit::render_phantom(cx, ui);
+        if let Some(ed) = cx.ed.as_mut() {
+            ed.note_bottom(ui.min_rect().bottom());
+        }
+    }
+    cx.depth -= 1;
+}
+
+/// 見出しの後ろ: `#名前` のリンクの行き先の記録と、下線・余白
+fn heading_tail(cx: &mut Cx, ui: &mut egui::Ui, level: u8, inlines: &[Inline], top: f32) {
+    let size = cx.th.size;
+    let slug = cx.slugger.next(&plain_text(inlines));
+    if !cx.out.scrolled && cx.opts.scroll_to.as_deref() == Some(slug.as_str()) {
+        cx.scroll_target_y = Some(top - cx.content_top);
+        cx.out.scrolled = true;
+    }
+    if level <= 2 {
+        ui.add_space(size * 0.3);
+        hline(ui);
+    }
+    ui.add_space(size * 0.2);
 }
 
 fn render_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, id: egui::Id) {
+    // 最上位の段落・見出しは、編集できる形で描く
+    if cx.depth == 1 && cx.ed.is_some() && edit::render_editable(cx, ui, b) {
+        return;
+    }
     let size = cx.th.size;
     match &b.kind {
         BlockKind::Heading { level, inlines } => {
@@ -2689,5 +2801,40 @@ $E = mc^2$ 見出しHx
         assert_eq!(bad, vec![r"\frac{a}"], "解析できないのは、わざと書いた式だけのはず");
         // 数式の節の見出しがあり、リンク (#数式) から飛べる
         assert!(sample.contains("## 数式") && sample.contains("](#数式)"));
+    }
+
+    /// 編集できる段落・見出し (書式つきテキストから組む。数式の場所取りは 1 文字) の数式は、
+    /// 読み取りだけの描き方 (場所取り 2 文字) と、同じ位置 (隣の文字と同じベースライン) に描かれる
+    #[test]
+    fn rich_paragraph_math_matches_read_only() {
+        let src = ["Hx $E = mc^2$ 見出し", r"見出し $\frac{a}{b}$ Hx **太 $x^2$ 字**", "## 見出し $a$ Hx", "$y$ だけ"].join("\n\n") + "\n";
+        let src = src.as_str();
+        let doc = crate::markdown::parse(src);
+        for ppp in PPPS {
+            let paints = |editable: bool| {
+                let ctx = real_ctx(ppp);
+                let opts = ViewOpts { font_size: 14.0, base_dir: None, scroll_to: None, set_scroll_y: None };
+                let ein = EditIn { text: src, editable, ..Default::default() };
+                for _ in 0..4 {
+                    MATH_PAINTS.with(|v| v.borrow_mut().clear());
+                    let _ = ctx.run(
+                        egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 3000.0))), ..Default::default() },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                let _ = show_edit(ui, &doc, &opts, &ein, egui::Id::new("t"));
+                            });
+                        },
+                    );
+                }
+                MATH_PAINTS.with(|v| v.borrow().clone())
+            };
+            let (old, new) = (paints(false), paints(true));
+            assert_eq!(old.len(), 5, "数式の数 (ppp {ppp})");
+            assert_eq!(old.len(), new.len(), "ppp {ppp}");
+            for (o, n) in old.iter().zip(&new) {
+                assert!((o.0.x - n.0.x).abs() < 0.01 && (o.0.y - n.0.y).abs() < 0.01, "ppp {ppp}: {o:?} と {n:?}");
+                assert!((o.1 - n.1).abs() < 0.01, "ppp {ppp}: 描くベースライン {o:?} と {n:?}");
+            }
+        }
     }
 }

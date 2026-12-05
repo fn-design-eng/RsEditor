@@ -75,6 +75,9 @@ struct Builder {
     strong: usize,
     emph: usize,
     strike: usize,
+    /// 行内の HTML のタグ (`<b>`・`<i>`・`<s>` など) で付けた書式の深さ (太字, 斜体, 取り消し線)。
+    /// 閉じ忘れが次の段落へ漏れないように、段落・見出し・セルの終わりで 0 に戻す
+    html_style: [usize; 3],
     links: Vec<String>,
     /// 画像の中 (url, alt)。中の文字は alt に集める
     images: Vec<(String, String)>,
@@ -87,6 +90,7 @@ impl Builder {
             strong: 0,
             emph: 0,
             strike: 0,
+            html_style: [0; 3],
             links: Vec::new(),
             images: Vec::new(),
         }
@@ -106,9 +110,9 @@ impl Builder {
 
     fn style(&self) -> Style {
         Style {
-            strong: self.strong > 0,
-            emph: self.emph > 0,
-            strike: self.strike > 0,
+            strong: self.strong + self.html_style[0] > 0,
+            emph: self.emph + self.html_style[1] > 0,
+            strike: self.strike + self.html_style[2] > 0,
             code: false,
             link: self.links.last().cloned(),
         }
@@ -224,7 +228,10 @@ impl Builder {
                 }
             }
             Event::InlineHtml(s) => {
-                if self.images.is_empty() {
+                if let Some((k, open)) = html_style_tag(&s) {
+                    let d = &mut self.html_style[k];
+                    *d = if open { *d + 1 } else { d.saturating_sub(1) };
+                } else if self.images.is_empty() {
                     self.add_inline(Inline::Html(s.into_string()), &range);
                 }
             }
@@ -359,6 +366,7 @@ impl Builder {
     fn end(&mut self, end: TagEnd) {
         match end {
             TagEnd::Paragraph | TagEnd::Heading(_) => {
+                self.html_style = [0; 3];
                 if let Some(Frame::Inl { src, kind, inlines }) = self.pop_if(|f| matches!(f, Frame::Inl { .. })) {
                     let inlines = linkify(inlines);
                     let kind = match kind {
@@ -401,6 +409,7 @@ impl Builder {
                 }
             }
             TagEnd::TableCell => {
+                self.html_style = [0; 3];
                 if let Some(Frame::Inl { inlines, .. }) = self.pop_if(|f| matches!(f, Frame::Inl { .. })) {
                     let cell = linkify(inlines);
                     if let Some(Frame::Table { head, cur_row, in_head, .. }) = self.stack.last_mut() {
@@ -486,6 +495,24 @@ fn linkify(inlines: Vec<Inline>) -> Vec<Inline> {
         }
     }
     out
+}
+
+/// 書式として読む行内の HTML のタグなら (書式の番号 (0 太字・1 斜体・2 取り消し線), 開くタグか)。
+/// 属性のない `<b>`・`<strong>`・`<i>`・`<em>`・`<s>`・`<del>`・`<strike>` だけ (大文字小文字は区別しない)
+fn html_style_tag(s: &str) -> Option<(usize, bool)> {
+    let t = s.trim();
+    let inner = t.strip_prefix('<')?.strip_suffix('>')?;
+    let (open, name) = match inner.strip_prefix('/') {
+        Some(n) => (false, n),
+        None => (true, inner),
+    };
+    let k = match name.trim().to_ascii_lowercase().as_str() {
+        "b" | "strong" => 0,
+        "i" | "em" => 1,
+        "s" | "del" | "strike" => 2,
+        _ => return None,
+    };
+    Some((k, open))
 }
 
 fn split_urls(text: String, style: Style, out: &mut Vec<Inline>) {
@@ -699,11 +726,12 @@ mod tests {
 
     #[test]
     fn inline_html() {
-        let doc = parse("a <b>x</b> c");
+        // 書式のタグ (`<b>` など) は書式として読み、それ以外は HTML のまま
+        let doc = parse("a <span>x</span> c");
         let inl = para_inlines(&doc.blocks[0]);
         assert_eq!(
             inl,
-            &vec![t("a "), Inline::Html("<b>".into()), t("x"), Inline::Html("</b>".into()), t(" c")]
+            &vec![t("a "), Inline::Html("<span>".into()), t("x"), Inline::Html("</span>".into()), t(" c")]
         );
     }
 
@@ -1136,5 +1164,28 @@ mod tests {
 ");
         let BlockKind::List { items, .. } = &doc.blocks[0].kind else { panic!() };
         assert_eq!(items.iter().map(|i| i.task).collect::<Vec<_>>(), vec![Some(true), Some(false)]);
+    }
+
+    #[test]
+    fn html_style_tags_become_styles() {
+        let doc = parse("の<b>「文字」</b>と<I>斜</I><del>消</del><span>x</span>
+
+<b>閉じ忘れ
+
+次
+");
+        let BlockKind::Paragraph { inlines } = &doc.blocks[0].kind else { panic!() };
+        let bold = Style { strong: true, ..st() };
+        let emph = Style { emph: true, ..st() };
+        let strike = Style { strike: true, ..st() };
+        assert_eq!(inlines[0], t("の"));
+        assert_eq!(inlines[1], ts("「文字」", bold));
+        assert_eq!(inlines[2], t("と"));
+        assert_eq!(inlines[3], ts("斜", emph));
+        assert_eq!(inlines[4], ts("消", strike));
+        assert_eq!(inlines[5], Inline::Html("<span>".into()));
+        // 閉じ忘れは次の段落へ漏れない
+        let BlockKind::Paragraph { inlines } = &doc.blocks[2].kind else { panic!() };
+        assert_eq!(inlines, &vec![t("次")]);
     }
 }
