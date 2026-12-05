@@ -168,16 +168,71 @@ pub fn tear_placement_hidden(g: &WinGeom, cursor: Pos2, doc: u64, menu_px: f32) 
     })
 }
 
-/// 隠していたタイトル行とメニューを戻すときの、外枠の新しい位置と大きさ。
-/// タブの列を画面上のその場に残す: 外枠の上端を、メニューの高さ `menu_px` とタイトル行
-/// (`offset.y`) のぶん上へずらし、下端は変えない (上へ広げる)。左右は枠 (`offset.x`) ぶん広げ、
-/// 下にも枠のぶんを足す。`work` (ウィンドウのある画面の作業領域) の上端からはみ出すときは、
-/// 大きさを変えずに、はみ出したぶんだけ下へずらして画面内に収める
-pub fn restore_rect(hidden: Rect, menu_px: f32, offset: Vec2, work: Option<Rect>) -> Rect {
-    let mut r = Rect::from_min_max(
-        Pos2::new(hidden.left() - offset.x, hidden.top() - menu_px.max(0.0) - offset.y),
-        Pos2::new(hidden.right() + offset.x, hidden.bottom() + offset.x),
+/// タイトル行と枠の太さ (物理ピクセル)。外枠の左上から内側の左上まで (`left` `top`)、
+/// 内側の右下から外枠の右下まで (`right` `bottom`)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Insets {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl Insets {
+    /// 外枠の左上から内側の左上までの距離 `offset` から (右・下の枠は左の枠と同じ太さとみなす)
+    pub fn from_offset(offset: Vec2) -> Self {
+        Insets {
+            left: offset.x,
+            top: offset.y,
+            right: offset.x,
+            bottom: offset.x,
+        }
+    }
+
+    pub fn scaled(self, k: f32) -> Self {
+        Insets {
+            left: self.left * k,
+            top: self.top * k,
+            right: self.right * k,
+            bottom: self.bottom * k,
+        }
+    }
+}
+
+/// ウィンドウごと動かすとき (タブが 1 つだけのとき) の、タイトル行とメニューを隠した置き場所。
+/// 運び始めたときにカーソルはタブの列から離れているので、そのまま付けるとタブがカーソルの下に
+/// 来ない。つかんでいたタブ `doc` が、つかんだ位置のままカーソルの下に来る (横は、タブの中の
+/// 位置を保つ。縦は、タブの列の中央にカーソル) ように置く。外枠 = 内側
+pub fn whole_window_placement_hidden(g: &WinGeom, cursor: Pos2, doc: u64, menu_px: f32) -> Option<Placement> {
+    let (_, x0, x1) = *g.tabs.iter().find(|(id, _, _)| *id == doc)?;
+    let grab_x = (cursor.x - x0).clamp(0.0, (x1 - x0).max(0.0));
+    let outer_min = Pos2::new(
+        cursor.x - grab_x - (x0 - g.inner.left()),
+        cursor.y - (g.bar.center().y - g.inner.top() - menu_px.max(0.0)),
     );
+    Some(Placement {
+        outer_min,
+        grab: cursor - outer_min,
+    })
+}
+
+/// 隠していたタイトル行とメニューを戻すときの、外枠の新しい位置と大きさ。
+/// `hidden` は隠していたウィンドウの外枠 (= 内側)、`inner_size` は戻した後の内側の大きさ
+/// (隠す前の大きさを、戻す先の DPI で物理ピクセルにしたもの。最小サイズで縮められなかった
+/// 実測値は使わない)、`menu_px` と `insets` は戻す先の DPI のメニューの高さと枠の太さ。
+/// タブの列を画面上のその場に残す: 内側の上端を、隠していた上端からメニューの高さぶん上へ置く。
+/// `work` (ウィンドウのある画面の作業領域) の上端からはみ出すときは、大きさを変えずに、
+/// はみ出したぶんだけ下へずらして画面内に収める
+pub fn restore_rect(hidden: Rect, inner_size: Vec2, menu_px: f32, insets: Insets, work: Option<Rect>) -> Rect {
+    let min = Pos2::new(
+        hidden.left() - insets.left,
+        hidden.top() - menu_px.max(0.0) - insets.top,
+    );
+    let size = Vec2::new(
+        insets.left + inner_size.x + insets.right,
+        insets.top + inner_size.y + insets.bottom,
+    );
+    let mut r = Rect::from_min_size(min, size);
     if let Some(w) = work {
         let over = w.top() - r.top();
         if over > 0.0 {
@@ -288,6 +343,11 @@ pub trait Sys: Send {
     fn set_window_outer(&self, hwnd: isize, r: Rect);
     /// 画面の点 `p` があるモニターの作業領域 (タスクバーを除く。物理ピクセル)。取得できなければ None
     fn work_area(&self, p: Pos2) -> Option<Rect>;
+    /// ウィンドウ (`hwnd`) の、いまの DPI の倍率 (96 dpi = 1.0)。取得できなければ None
+    fn window_scale(&self, hwnd: isize) -> Option<f32>;
+    /// ウィンドウ (`hwnd`) の、枠のあるときのタイトル行・枠の太さを、いまの DPI で
+    /// (`AdjustWindowRectExForDpi`)。取得できなければ None
+    fn frame_insets(&self, hwnd: isize) -> Option<Insets>;
 }
 
 /// タブの列の当たり (`topmost_bar_hit`) が決まった後の最終確認: カーソルの真上を実際に覆っている
@@ -454,6 +514,41 @@ impl Sys for WinSys {
                     return;
                 }
             }
+        }
+    }
+
+    fn window_scale(&self, hwnd: isize) -> Option<f32> {
+        use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+        // SAFETY: ハンドルを読むだけ (無効なハンドルなら 0)
+        let dpi = if hwnd == 0 { 0 } else { unsafe { GetDpiForWindow(hwnd) } };
+        (dpi != 0).then(|| dpi as f32 / 96.0)
+    }
+
+    fn frame_insets(&self, hwnd: isize) -> Option<Insets> {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_EXSTYLE, GWL_STYLE};
+        if hwnd == 0 {
+            return None;
+        }
+        // SAFETY: ハンドルを読み、有効な RECT へ書き込ませるだけ
+        unsafe {
+            let dpi = GetDpiForWindow(hwnd);
+            if dpi == 0 {
+                return None;
+            }
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            if AdjustWindowRectExForDpi(&mut r, style, 0, ex, dpi) == 0 {
+                return None;
+            }
+            Some(Insets {
+                left: -r.left as f32,
+                top: -r.top as f32,
+                right: r.right as f32,
+                bottom: r.bottom as f32,
+            })
         }
     }
 
@@ -720,6 +815,12 @@ impl Sys for WinSys {
     fn work_area(&self, _: Pos2) -> Option<Rect> {
         None
     }
+    fn window_scale(&self, _: isize) -> Option<f32> {
+        None
+    }
+    fn frame_insets(&self, _: isize) -> Option<Insets> {
+        None
+    }
 }
 
 /// テスト用の偽物。状態は共有されていて、テストの側から書き換えられる
@@ -771,6 +872,10 @@ pub mod fake {
         pub window_rects: Vec<(isize, Rect)>,
         /// `work_area` が返す作業領域 (None なら取得できない)
         pub work: Option<Rect>,
+        /// `window_scale` が返す倍率 (ハンドルごと。無ければ None)
+        pub scales: Vec<(isize, f32)>,
+        /// `frame_insets` が返す枠の太さ (ハンドルごと。無ければ None)
+        pub insets: Vec<(isize, Insets)>,
     }
 
     #[derive(Clone, Debug, PartialEq)]
@@ -829,6 +934,12 @@ pub mod fake {
         }
         fn work_area(&self, _: Pos2) -> Option<Rect> {
             self.0.lock().unwrap().work
+        }
+        fn window_scale(&self, hwnd: isize) -> Option<f32> {
+            self.0.lock().unwrap().scales.iter().find(|(h, _)| *h == hwnd).map(|(_, k)| *k)
+        }
+        fn frame_insets(&self, hwnd: isize) -> Option<Insets> {
+            self.0.lock().unwrap().insets.iter().find(|(h, _)| *h == hwnd).map(|(_, i)| *i)
         }
         fn cancel_move_loop(&self, hwnd: isize) {
             let mut s = self.0.lock().unwrap();
@@ -1071,18 +1182,31 @@ mod tests {
         assert_eq!(p0.outer_min.y, p.outer_min.y - 28.0);
     }
 
-    /// 戻す: 外枠の上端がタイトル行とメニューのぶん上へ、下端は動かない。タブの列は元の位置
+    /// 戻す: 内側の上端がメニューのぶん上、外枠の上端はタイトル行のぶんさらに上。タブの列は元の位置
     #[test]
     fn restore_rect_expands_upward_and_keeps_the_bar() {
         let g = geom_with_menu();
         let hidden = hidden_chrome_rect(&g, 28.0);
-        let back = restore_rect(hidden, 28.0, g.outer_offset, None);
+        let ins = Insets::from_offset(g.outer_offset);
+        let back = restore_rect(hidden, g.inner.size(), 28.0, ins, None);
         // 元の外枠 (100, 100)-(916, 739) に戻る (下の枠は 8)
         assert_eq!(back, r(100.0, 100.0, 916.0, 739.0));
-        // 戻した後のタブの列の上端 = 外枠の上端 + タイトル行 + メニュー = 隠していたときの上端
-        assert_eq!(back.top() + 31.0 + 28.0, hidden.top());
-        // 内側の下端は動かない
-        assert_eq!(back.bottom() - 8.0, hidden.bottom());
+        assert_eq!(back.top() + 31.0 + 28.0, hidden.top(), "タブの列は動かない");
+    }
+
+    /// 大きさは、隠していたときの実測ではなく、渡した内側の大きさ (最小サイズで縮められなくても、
+    /// 元より大きくならない)。DPI が変われば、その枠の太さ・メニューの高さで
+    #[test]
+    fn restore_rect_uses_the_given_inner_size_and_insets() {
+        // 最小サイズで、隠した高さ 560 が 572 に広げられていた: 内側は 600 のまま
+        let hidden = r(100.0, 200.0, 900.0, 772.0);
+        let ins = Insets::from_offset(vec2(8.0, 31.0));
+        assert_eq!(restore_rect(hidden, vec2(800.0, 600.0), 28.0, ins, None).height(), 31.0 + 600.0 + 8.0);
+        // 150% のモニターで戻す: 内側 1200x900、メニュー 42、枠 12 / タイトル行 46
+        let big = Insets { left: 12.0, top: 46.0, right: 12.0, bottom: 12.0 };
+        let b = restore_rect(hidden, vec2(1200.0, 900.0), 42.0, big, None);
+        assert_eq!(b, r(88.0, 200.0 - 42.0 - 46.0, 88.0 + 1224.0, 200.0 - 42.0 - 46.0 + 958.0));
+        assert_eq!(b.top() + 46.0 + 42.0, hidden.top());
     }
 
     /// 戻したとき画面の上端からはみ出すなら、大きさはそのままで下へずらして収める
@@ -1090,17 +1214,42 @@ mod tests {
     fn restore_rect_stays_inside_the_work_area() {
         let hidden = r(500.0, 20.0, 1300.0, 620.0);
         let work = Some(r(0.0, 0.0, 1920.0, 1040.0));
-        let back = restore_rect(hidden, 28.0, vec2(8.0, 31.0), work);
+        let ins = Insets::from_offset(vec2(8.0, 31.0));
+        let sz = vec2(800.0, 600.0);
+        let back = restore_rect(hidden, sz, 28.0, ins, work);
         assert_eq!(back.top(), 0.0, "上端が画面の上端に収まる");
-        assert_eq!(back.size(), vec2(816.0, 620.0 + 8.0 - 20.0 + 28.0 + 31.0));
+        assert_eq!(back.size(), vec2(816.0, 639.0));
         // はみ出さないなら、ずらさない
-        let ok = restore_rect(r(500.0, 200.0, 1300.0, 700.0), 28.0, vec2(8.0, 31.0), work);
+        let ok = restore_rect(r(500.0, 200.0, 1300.0, 700.0), sz, 28.0, ins, work);
         assert_eq!(ok.top(), 200.0 - 28.0 - 31.0);
         // 作業領域が分からなければ、そのまま
-        let none = restore_rect(hidden, 28.0, vec2(8.0, 31.0), None);
-        assert_eq!(none.top(), 20.0 - 28.0 - 31.0);
+        assert_eq!(restore_rect(hidden, sz, 28.0, ins, None).top(), 20.0 - 28.0 - 31.0);
         // 作業領域の上端が 0 でなくても (上にタスクバー)、その上端まで
         let bar_top = Some(r(0.0, 48.0, 1920.0, 1080.0));
-        assert_eq!(restore_rect(hidden, 28.0, vec2(8.0, 31.0), bar_top).top(), 48.0);
+        assert_eq!(restore_rect(hidden, sz, 28.0, ins, bar_top).top(), 48.0);
+    }
+
+    /// ウィンドウごと動かすとき: つかんだタブが、つかんだ位置のままカーソルの下に来る
+    #[test]
+    fn whole_window_placement_hidden_puts_the_grabbed_tab_under_the_cursor() {
+        let g = geom_with_menu();
+        // タブ 2 (212..312) の左端から 30px の所をつかんだまま、下へ引き出した
+        let cursor = pos2(242.0, 260.0);
+        let p = whole_window_placement_hidden(&g, cursor, 2, 28.0).unwrap();
+        let size = hidden_chrome_rect(&g, 28.0).size();
+        let moved = Rect::from_min_size(p.outer_min, size);
+        // 運んだ後のタブの矩形 (列は一番上、高さ 28、タブはもとの内側の左からの距離のまま)
+        let tab = Rect::from_min_max(
+            pos2(moved.left() + (212.0 - g.inner.left()), moved.top()),
+            pos2(moved.left() + (312.0 - g.inner.left()), moved.top() + g.bar.height()),
+        );
+        assert!(tab.contains(cursor), "{tab:?} {cursor:?}");
+        assert_eq!(cursor.x - tab.left(), 30.0);
+        assert_eq!(cursor.y, tab.center().y);
+        assert_eq!(p.grab, cursor - p.outer_min);
+        assert_eq!(whole_window_placement_hidden(&g, cursor, 99, 28.0), None);
+        // タブの外 (右) で引き出したら、タブの右端
+        let far = whole_window_placement_hidden(&g, pos2(700.0, 260.0), 2, 28.0).unwrap();
+        assert_eq!(700.0 - far.outer_min.x, (312.0 - g.inner.left()));
     }
 }
