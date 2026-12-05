@@ -1239,8 +1239,9 @@ enum Action {
     SelectDoc(u64),
 }
 
-/// タブの内側の、左の余白 (右は 6)
-const TAB_MARGIN_LEFT: f32 = 10.0;
+/// タブの題名のボタンの、左右の内側の余白。選択中のタブの題名は、選択の背景 (青) の左端から
+/// この幅だけ離して書く (egui の既定は 4)
+const TAB_TITLE_PAD_X: f32 = 8.0;
 
 /// 変更ありの印 (●) の色。暗い配色と明るい配色で、背景に合わせて濃さを変える
 fn modified_mark_color(dark: bool) -> egui::Color32 {
@@ -6425,15 +6426,9 @@ impl Ctl<'_> {
                     } else {
                         egui::Stroke::NONE
                     };
-                    // 左の余白は、右 (「×」の側) より少し広くとる (題名が枠に詰まって見えないよう)
-                    let (margin_l, margin_r) = (TAB_MARGIN_LEFT, 6.0);
+                    let margin_x = 6.0;
                     let frame = egui::Frame::none()
-                        .inner_margin(egui::Margin {
-                            left: margin_l,
-                            right: margin_r,
-                            top: 3.0,
-                            bottom: 3.0,
-                        })
+                        .inner_margin(egui::Margin::symmetric(margin_x, 3.0))
                         .rounding(egui::Rounding {
                             nw: 6.0,
                             ne: 6.0,
@@ -6447,7 +6442,7 @@ impl Ctl<'_> {
                         })
                         .stroke(stroke);
                     // egui の `Frame` は枠の線の太さを外側の幅に入れないので、余白だけを引く
-                    let inner_w = (tab_w - margin_l - margin_r).max(1.0);
+                    let inner_w = (tab_w - 2.0 * margin_x).max(1.0);
                     // 幅が狭いときは、「×」を選択中のタブとポインタの下のタブだけに出す
                     let show_close =
                         tab_w >= TAB_CLOSE_ALWAYS_WIDTH || selected || hovered_tab == Some(d.id);
@@ -6477,6 +6472,8 @@ impl Ctl<'_> {
                                     egui::Layout::left_to_right(egui::Align::Center)
                                         .with_main_align(egui::Align::Min),
                                     |ui| {
+                                        // 選択の背景の端と題名の間をあける
+                                        ui.spacing_mut().button_padding.x = TAB_TITLE_PAD_X;
                                         ui.add(
                                             egui::Button::new(title)
                                                 .selected(selected)
