@@ -6283,6 +6283,21 @@ impl Ctl<'_> {
                         ui.close_menu();
                     }
                 }
+                ui.separator();
+                let blocks: [(&str, view::FormatCmd); 6] = [
+                    ("箇条書き", view::FormatCmd::Bullet),
+                    ("番号付きリスト", view::FormatCmd::Numbered),
+                    ("タスク", view::FormatCmd::Task),
+                    ("引用", view::FormatCmd::Quote),
+                    ("コードブロック", view::FormatCmd::CodeBlock),
+                    ("水平線を挿入", view::FormatCmd::Rule),
+                ];
+                for (label, c) in blocks {
+                    if ui.button(label).clicked() {
+                        acts.push(Action::Format(c));
+                        ui.close_menu();
+                    }
+                }
             });
         });
     }
@@ -6962,6 +6977,7 @@ impl Ctl<'_> {
     fn format_bar(&mut self, ui: &mut egui::Ui) {
         let doc_id = self.docs[self.w.active].id;
         let info = self.w.md_edit_info.filter(|(id, _)| *id == doc_id).map(|(_, i)| i);
+        let mut pick: Option<u8> = None;
         let mut cmd = None;
         ui.horizontal(|ui| {
             ui.add_enabled_ui(info.is_some(), |ui| {
@@ -6971,11 +6987,14 @@ impl Ctl<'_> {
                         cmd = Some(c);
                     }
                 };
-                btn(ui, egui::RichText::new("B").strong(), i.strong, "太字 (Ctrl+B)", view::FormatCmd::Bold);
-                btn(ui, egui::RichText::new("I").italics(), i.emph, "斜体 (Ctrl+I)", view::FormatCmd::Italic);
-                btn(ui, egui::RichText::new("S").strikethrough(), i.strike, "取り消し線 (Ctrl+Shift+X)", view::FormatCmd::Strike);
-                btn(ui, egui::RichText::new("<>").monospace(), i.code, "コード (Ctrl+Shift+C)", view::FormatCmd::Code);
-                btn(ui, egui::RichText::new("リンク"), i.link, "リンク (Ctrl+K)", view::FormatCmd::Link);
+                // コードブロックの編集中は、文字の書式は使えない
+                ui.add_enabled_ui(!i.code_block, |ui| {
+                    btn(ui, egui::RichText::new("B").strong(), i.strong, "太字 (Ctrl+B)", view::FormatCmd::Bold);
+                    btn(ui, egui::RichText::new("I").italics(), i.emph, "斜体 (Ctrl+I)", view::FormatCmd::Italic);
+                    btn(ui, egui::RichText::new("S").strikethrough(), i.strike, "取り消し線 (Ctrl+Shift+X)", view::FormatCmd::Strike);
+                    btn(ui, egui::RichText::new("<>").monospace(), i.code, "コード (Ctrl+Shift+C)", view::FormatCmd::Code);
+                    btn(ui, egui::RichText::new("リンク"), i.link, "リンク (Ctrl+K)", view::FormatCmd::Link);
+                });
                 ui.separator();
                 let cur = i.level.unwrap_or(0);
                 egui::ComboBox::from_id_salt("md_block_kind")
@@ -6984,12 +7003,22 @@ impl Ctl<'_> {
                     .show_ui(ui, |ui| {
                         for n in 0..=6u8 {
                             if ui.selectable_label(cur == n, heading_label(n)).clicked() {
-                                cmd = Some(view::FormatCmd::Heading(n));
+                                pick = Some(n);
                             }
                         }
                     });
+                ui.separator();
+                btn(ui, egui::RichText::new("• 箇条書き"), i.list == Some(false) && !i.task, "箇条書き (もう一度押すと本文に戻る)", view::FormatCmd::Bullet);
+                btn(ui, egui::RichText::new("1. 番号付き"), i.list == Some(true), "番号付きリスト (もう一度押すと本文に戻る)", view::FormatCmd::Numbered);
+                btn(ui, egui::RichText::new("☑ タスク"), i.task, "タスク (チェックボックスつきの項目)", view::FormatCmd::Task);
+                btn(ui, egui::RichText::new("❝ 引用"), i.quote, "引用 (もう一度押すと本文に戻る)", view::FormatCmd::Quote);
+                btn(ui, egui::RichText::new("{ } コード"), i.code_block, "コードブロック (もう一度押すと本文に戻る)", view::FormatCmd::CodeBlock);
+                btn(ui, egui::RichText::new("― 水平線"), false, "水平線を挿入", view::FormatCmd::Rule);
             });
         });
+        if let Some(n) = pick {
+            cmd = Some(view::FormatCmd::Heading(n));
+        }
         if let Some(c) = cmd {
             self.w.format_cmd = Some(c);
             ui.ctx().request_repaint();

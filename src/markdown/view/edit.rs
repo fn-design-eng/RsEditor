@@ -1,17 +1,22 @@
-//! プレビューでの段落・見出しの Word 風の直接編集 (dev8)。
+//! プレビューでの段落・見出し・リスト・引用・コードブロックの Word 風の直接編集 (dev8〜)。
 //!
 //! - 段落・見出しは `RichText` から `LayoutJob` を作って描く (`rich_job`)。読み取りの表示と編集欄 (`TextEdit`) で
 //!   同じ関数を使うので、編集に切り替えても文字の位置は動かない
 //! - 編集中のブロックは `Active` (ctx の一時データ) に持つ。ブロックは原文の開始位置で覚える
 //! - 編集した結果は、そのブロックの原文だけを書き直した全文 (`EditCommit`) として返す。反映・Undo は呼び出し側 (main.rs)
 //! - Markdown では空の段落を持てないので、まだ原文にない空の段落は `Anchor::New` (挿入位置) で覚える
+//! - dev11: 引用・リストの項目の中の段落、コードブロックも編集できる。編集できるブロック (葉) は、
+//!   文書の順に平らに並べて持つ (`blockops::collect_leaves`)。リストの項目・引用の構造を変える操作は、
+//!   その時点の原文を解析し直して `blockops` の関数で書き換え、書き換えた原文から編集の状態を作り直す
 
 use super::*;
+use crate::markdown::blockops::{self as ops, Caret, Landing, Leaf, LeafKind};
 use crate::markdown::rich::{
     self, Atom, Attr, Conventions, RichStyle, RichText, ATOM_CHAR,
 };
 use egui::text::CCursor;
 use egui::text_selection::CCursorRange;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -26,6 +31,18 @@ pub enum FormatCmd {
     Link,
     /// 見出しの段階 (1〜6)。0 は本文 (段落)
     Heading(u8),
+    /// 箇条書きの項目にする (すでに箇条書きなら普通の段落に戻す。番号付き・タスクなら箇条書きに替える)
+    Bullet,
+    /// 番号付きリストの項目にする (同上)
+    Numbered,
+    /// タスク (チェックボックスつきの項目) にする・外す
+    Task,
+    /// 引用にする (引用の中なら普通の段落に戻す)
+    Quote,
+    /// コードブロックにする (コードブロックなら普通の段落に戻す)
+    CodeBlock,
+    /// 水平線 (`---`) を、いまのブロックの後ろに入れる
+    Rule,
 }
 
 /// 本文を書き換える操作の種類 (Undo の履歴のまとめ方)
@@ -64,6 +81,14 @@ pub struct EditInfo {
     pub strike: bool,
     pub code: bool,
     pub link: bool,
+    /// リストの項目のとき、番号付きか (`Some(true)`)・箇条書きか (`Some(false)`)
+    pub list: Option<bool>,
+    /// タスク (チェックボックスつきの項目) か
+    pub task: bool,
+    /// 引用の中か
+    pub quote: bool,
+    /// コードブロックを編集中か (このとき書式の指示は使えない)
+    pub code_block: bool,
 }
 
 /// `show_edit` への入力 (編集のための情報)
@@ -82,10 +107,14 @@ pub struct EditIn<'a> {
 /// 編集中のブロックの場所
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Anchor {
-    /// 原文にあるブロック (開始位置。バイト)
+    /// 原文にある葉 (段落・見出し・コードブロック。開始位置。バイト)
     Block(usize),
-    /// まだ原文にない空の段落 (挿入する位置。バイト)
+    /// 本文のない項目 (項目の開始位置。バイト)
+    Empty(usize),
+    /// まだ原文にない最上位の空の段落 (挿入する位置。バイト)
     New(usize),
+    /// まだ原文にない、入れ物 (引用・項目) の中の空の段落。`pos` は挿入する位置、`after` は直前のブロックの開始位置
+    NewIn { pos: usize, after: usize },
 }
 
 /// リンクの URL を入れる小窓の状態
@@ -97,6 +126,28 @@ struct LinkPopup {
     first: bool,
 }
 
+/// 原文から外した空の項目 (行頭から印・チェックボックスまでの文字列と、印の種類)
+#[derive(Clone)]
+struct Ghost {
+    head: String,
+    /// 外した行に改行があったか (最後の行を外したとき、戻すときに改行を付けるか)
+    eol: bool,
+    ordered: bool,
+    num: u64,
+    task: bool,
+}
+
+/// コードブロックを編集しているときの状態
+#[derive(Clone)]
+struct CodeAct {
+    /// 言語の欄の内容 (開きのフェンスの情報文字列)
+    lang: String,
+    /// 原文に書いた (読んだ) 情報文字列
+    lang_synced: String,
+    /// 原文に書いた (読んだ) 中身
+    synced: String,
+}
+
 /// 編集中の状態 (`Context` の一時データに持つ)
 #[derive(Clone)]
 struct Active {
@@ -104,9 +155,15 @@ struct Active {
     /// 見出しの段階 (段落なら `None`)
     level: Option<u8>,
     rich: RichText,
-    /// `TextEdit` の中身。変換中は `rich.text` と食い違う (未確定文字列が入る)
+    /// `TextEdit` の中身。変換中は `rich.text` と食い違う (未確定文字列が入る)。コードブロックでは中身そのもの
     buf: String,
     conv: Conventions,
+    /// 入れ物 (引用・項目) の 2 行目以降の行頭に付ける接頭辞 (最上位は空)
+    prefix: String,
+    /// コードブロックのとき
+    code: Option<CodeAct>,
+    /// 原文から外した空の項目 (空の項目の行が前の段落の続きとして読まれてしまうとき、行を外して覚えておく)
+    ghost: Option<Ghost>,
     /// 次に打つ文字の書式 (選択がないときの書式ボタン)。`typing_at` の位置でだけ有効
     typing_style: Option<RichStyle>,
     typing_at: usize,
@@ -127,16 +184,9 @@ struct Active {
     drag_anchor: Option<usize>,
 }
 
-/// カーソルの置き場所
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Caret {
-    Index(usize),
-    Start,
-    End,
-}
-
 /// フレームの最後に行う状態の切り替え
 enum Trans {
+    /// 葉 (`idx` は葉の番号) の編集に入る。コードブロックでは `Caret::Index` は中身の文字の位置
     Activate { idx: usize, caret: Caret },
     /// 読み取りの表示の上でボタンを押した: その位置で編集に入り、離すまでドラッグで選択する
     Press { idx: usize, at: usize },
@@ -145,22 +195,26 @@ enum Trans {
     Phantom(usize),
 }
 
-/// 最上位のブロックの情報
-pub(super) struct TopInfo {
-    pub src: Range<usize>,
-    pub editable: bool,
-}
-
 /// 描画中の編集の状態 (`Cx` が持つ)
 pub(super) struct EdRt<'a> {
     input: &'a EditIn<'a>,
     blocks: &'a [Block],
-    infos: Vec<TopInfo>,
+    base_dir: Option<std::path::PathBuf>,
+    /// 編集できる葉 (文書の順)
+    leaves: Vec<Leaf>,
+    /// 開始位置 → 編集できる葉の番号
+    by_start: HashMap<usize, usize>,
     key: egui::Id,
     te_id: egui::Id,
     st: Option<Active>,
-    active_idx: Option<usize>,
+    /// 編集中の葉の番号 (原文にある葉のとき)
+    active_leaf: Option<usize>,
+    /// 最上位の、まだ原文にない空の段落を、この番号の最上位ブロックの前に描く
     phantom_idx: Option<usize>,
+    /// リストの項目の境目に空の段落を描く: (最上位のリストの番号, 項目の番号)
+    phantom_split: Option<(usize, usize)>,
+    /// 入れ物の中の空の段落を、この開始位置のブロックの後ろに描く
+    phantom_in: Option<usize>,
     /// このフレームで書き換えた全文 (複数回書き換えても、続きから)
     work_text: Option<String>,
     commit_kind: Option<CommitKind>,
@@ -179,7 +233,7 @@ pub(super) struct EdRt<'a> {
 // ---------------------------------------------------------------------------
 
 /// 段落・見出しで、プレビューの編集の対象にできるか。
-/// 読み込める画像を含む段落は、画像を表示するため dev8 では編集の対象にしない (dev11 で対応する)
+/// 読み込める画像を含む段落は、画像を表示するため編集の対象にしない (dev13 で対応する)
 fn eligible(b: &Block, base_dir: Option<&std::path::Path>) -> bool {
     match &b.kind {
         BlockKind::Paragraph { inlines } | BlockKind::Heading { inlines, .. } => !inlines
@@ -204,41 +258,32 @@ fn slice<'t>(text: &'t str, r: &Range<usize>) -> &'t str {
     text.get(start..end).unwrap_or("")
 }
 
-impl Active {
-    fn from_block(b: &Block, text: &str, caret: Caret) -> Option<Active> {
-        let (level, rich) = block_rich(b)?;
-        let src = slice(text, &b.src).to_string();
-        let n = rich.char_len();
-        Some(Active {
-            anchor: Anchor::Block(b.src.start),
-            level,
-            buf: to_buf(&rich),
-            conv: Conventions::detect(&src),
-            rich,
-            typing_style: None,
-            typing_at: 0,
-            focus_req: true,
-            caret: Some(match caret {
-                Caret::Index(i) => i.min(n),
-                Caret::Start => 0,
-                Caret::End => n,
-            }),
-            sel_restore: None,
-            last_src: src,
-            galley: None,
-            had_focus: false,
-            link_popup: None,
-            drag_anchor: None,
-        })
-    }
+/// コードブロックの中身 (解析結果) を、編集欄の文字列にする (改行は LF、最後の改行は除く)
+fn code_buf(t: &str) -> String {
+    let t = t.replace("\r\n", "\n");
+    t.strip_suffix('\n').unwrap_or(&t).to_string()
+}
 
-    fn phantom(pos: usize, level: Option<u8>) -> Active {
+fn resolve_caret(caret: Caret, n: usize) -> usize {
+    match caret {
+        Caret::Index(i) => i.min(n),
+        Caret::Start => 0,
+        Caret::End => n,
+    }
+}
+
+impl Active {
+    /// 何も入っていない状態 (書き換える項目だけ設定して使う)
+    fn blank(anchor: Anchor) -> Active {
         Active {
-            anchor: Anchor::New(pos),
-            level,
+            anchor,
+            level: None,
             rich: RichText::default(),
             buf: String::new(),
             conv: Conventions::default(),
+            prefix: String::new(),
+            code: None,
+            ghost: None,
             typing_style: None,
             typing_at: 0,
             focus_req: true,
@@ -252,6 +297,47 @@ impl Active {
         }
     }
 
+    fn from_block(b: &Block, text: &str, caret: Caret) -> Option<Active> {
+        let src = slice(text, &b.src).to_string();
+        let prefix = ops::prefix_for(text, b.src.start.min(text.len()));
+        let mut a = Active::blank(Anchor::Block(b.src.start));
+        a.prefix = prefix;
+        if let BlockKind::Code { text: t, .. } = &b.kind {
+            let content = code_buf(t);
+            let lang = ops::code_info(text, &b.src);
+            a.caret = Some(resolve_caret(caret, content.chars().count()));
+            a.code = Some(CodeAct { lang: lang.clone(), lang_synced: lang, synced: content.clone() });
+            a.buf = content;
+            a.last_src = src;
+            return Some(a);
+        }
+        let (level, rich) = block_rich(b)?;
+        a.caret = Some(resolve_caret(caret, rich.char_len()));
+        a.level = level;
+        a.buf = to_buf(&rich);
+        a.conv = Conventions::detect(&src);
+        a.rich = rich;
+        a.last_src = src;
+        Some(a)
+    }
+
+    /// 本文のない項目の編集
+    fn empty_item(start: usize) -> Active {
+        Active::blank(Anchor::Empty(start))
+    }
+
+    fn phantom(pos: usize, level: Option<u8>) -> Active {
+        let mut a = Active::blank(Anchor::New(pos));
+        a.level = level;
+        a
+    }
+
+    fn phantom_in(pos: usize, after: usize, prefix: String) -> Active {
+        let mut a = Active::blank(Anchor::NewIn { pos, after });
+        a.prefix = prefix;
+        a
+    }
+
     /// ブロックの原文 (本文が空なら `None`)
     fn body(&self) -> Option<String> {
         if self.rich.text.trim().is_empty() && self.rich.atoms.is_empty() {
@@ -259,7 +345,33 @@ impl Active {
         }
         Some(body_of(self.level, &self.rich, &self.conv))
     }
+
+    /// 原文が他から書き換わったとき、ブロック `b` の内容で作り直す (カーソルの位置は保つ)
+    fn reload(&mut self, b: &Block, text: &str, old_caret: usize) {
+        let now = slice(text, &b.src);
+        self.prefix = ops::prefix_for(text, b.src.start.min(text.len()));
+        if let BlockKind::Code { text: t, .. } = &b.kind {
+            let content = code_buf(t);
+            self.caret = Some(old_caret.min(content.chars().count()));
+            let lang = ops::code_info(text, &b.src);
+            self.code = Some(CodeAct { lang: lang.clone(), lang_synced: lang, synced: content.clone() });
+            self.buf = content;
+            self.last_src = now.to_string();
+            return;
+        }
+        if let Some((level, rich)) = block_rich(b) {
+            self.caret = Some(old_caret.min(rich.char_len()));
+            self.buf = to_buf(&rich);
+            self.rich = rich;
+            self.level = level;
+            self.conv = Conventions::detect(now);
+            self.last_src = now.to_string();
+            self.typing_style = None;
+            self.link_popup = None;
+        }
+    }
 }
+
 
 /// `TextEdit` に渡す文字列。数式・画像の 1 文字を 2 文字にする
 /// (組版の場所取りが 2 文字なので、編集欄の文字数をそろえる。間にカーソルは置かせない)
@@ -542,59 +654,91 @@ impl<'a> EdRt<'a> {
         let key = id_salt.with("md_edit_state");
         let te_id = id_salt.with("md_edit_te");
         let mut st: Option<Active> = ctx.data(|d| d.get_temp::<Option<Active>>(key)).flatten();
-        let base_dir = opts.base_dir.as_deref();
-        let infos: Vec<TopInfo> = doc
-            .blocks
-            .iter()
-            .map(|b| TopInfo { src: b.src.clone(), editable: eligible(b, base_dir) })
-            .collect();
+        let base_dir = opts.base_dir.clone();
+        let leaves = ops::collect_leaves(&doc.blocks, &|b| eligible(b, base_dir.as_deref()));
+        let by_start: HashMap<usize, usize> =
+            leaves.iter().enumerate().filter(|(_, l)| l.editable).map(|(i, l)| (l.src.start, i)).collect();
         let text = input.text;
-        let (mut active_idx, mut phantom_idx) = (None, None);
+        let mut active_leaf = None;
+        let (mut phantom_idx, mut phantom_split, mut phantom_in) = (None, None, None);
         if let Some(a) = st.as_mut() {
             match a.anchor {
-                Anchor::Block(start) => match infos.iter().position(|t| t.src.start == start && t.editable) {
-                    Some(i) => {
-                        active_idx = Some(i);
-                        let b = &doc.blocks[i];
-                        let now = slice(text, &b.src);
-                        if now.trim_end() != a.last_src.trim_end() {
-                            // 別の所 (ソースの編集・Undo) で書き換わった: 作り直す
-                            let old_caret = TextEditState::load(ctx, te_id)
-                                .and_then(|s| s.cursor.char_range())
-                                .map_or(0, |c| c.primary.index);
-                            if let Some((level, rich)) = block_rich(b) {
-                                a.caret = Some(old_caret.min(rich.char_len()));
-                                a.buf = to_buf(&rich);
-                                a.rich = rich;
-                                a.level = level;
-                                a.conv = Conventions::detect(now);
-                                a.last_src = now.to_string();
-                                a.typing_style = None;
-                                a.link_popup = None;
+                Anchor::Block(start) => {
+                    let found = by_start
+                        .get(&start)
+                        .copied()
+                        .filter(|&i| leaves[i].kind != LeafKind::EmptyItem)
+                        .and_then(|i| ops::find_block(&doc.blocks, start).map(|b| (i, b)));
+                    match found {
+                        Some((i, b)) => {
+                            active_leaf = Some(i);
+                            let is_code = matches!(b.kind, BlockKind::Code { .. });
+                            if is_code != a.code.is_some() {
+                                // 種類が変わった (段落 ⇔ コードブロック): 作り直す
+                                if let Some(n) = Active::from_block(b, text, Caret::End) {
+                                    *a = n;
+                                }
+                            } else if slice(text, &b.src).trim_end() != a.last_src.trim_end() {
+                                // 別の所 (ソースの編集・Undo) で書き換わった: 作り直す
+                                let old_caret = TextEditState::load(ctx, te_id)
+                                    .and_then(|s| s.cursor.char_range())
+                                    .map_or(0, |c| c.primary.index);
+                                a.reload(b, text, old_caret);
                             }
                         }
+                        None => st = None,
                     }
-                    None => st = None,
-                },
+                }
+                Anchor::Empty(start) => {
+                    match by_start.get(&start).copied().filter(|&i| leaves[i].kind == LeafKind::EmptyItem) {
+                        Some(i) => active_leaf = Some(i),
+                        None => st = None,
+                    }
+                }
                 Anchor::New(pos) => {
                     let mut pos = pos.min(text.len());
                     while !text.is_char_boundary(pos) {
                         pos -= 1;
                     }
                     a.anchor = Anchor::New(pos);
-                    phantom_idx = Some(infos.iter().filter(|t| t.src.end <= pos).count());
+                    // リストの項目の境目なら、リストを 2 つに分けて描く
+                    phantom_split = doc.blocks.iter().enumerate().find_map(|(i, b)| match &b.kind {
+                        BlockKind::List { items, .. } if b.src.start < pos && pos < b.src.end => {
+                            items.iter().position(|it| it.src.start == pos).filter(|&k| k > 0).map(|k| (i, k))
+                        }
+                        _ => None,
+                    });
+                    if phantom_split.is_none() {
+                        phantom_idx = Some(doc.blocks.iter().filter(|b| b.src.end <= pos).count());
+                    }
+                }
+                Anchor::NewIn { pos, after } => {
+                    if leaves.iter().any(|l| l.src.start == after && l.kind != LeafKind::EmptyItem) {
+                        let mut pos = pos.min(text.len());
+                        while !text.is_char_boundary(pos) {
+                            pos -= 1;
+                        }
+                        a.anchor = Anchor::NewIn { pos, after };
+                        phantom_in = Some(after);
+                    } else {
+                        st = None;
+                    }
                 }
             }
         }
         EdRt {
             input,
             blocks: &doc.blocks,
-            infos,
+            base_dir,
+            leaves,
+            by_start,
             key,
             te_id,
             st,
-            active_idx,
+            active_leaf,
             phantom_idx,
+            phantom_split,
+            phantom_in,
             work_text: None,
             commit_kind: None,
             commit_at: 0,
@@ -608,6 +752,14 @@ impl<'a> EdRt<'a> {
 
     pub(super) fn phantom_idx(&self) -> Option<usize> {
         self.phantom_idx
+    }
+
+    pub(super) fn phantom_split(&self) -> Option<(usize, usize)> {
+        self.phantom_split
+    }
+
+    pub(super) fn phantom_in(&self) -> Option<usize> {
+        self.phantom_in
     }
 
     pub(super) fn note_bottom(&mut self, y: f32) {
@@ -627,16 +779,26 @@ impl<'a> EdRt<'a> {
         self.commit_at = at;
     }
 
-    /// 編集できるブロックを、`from` から前 (`step` が負) か後ろ (正) へ探す
+    /// 編集できる葉を、`from` から前 (`step` が負) か後ろ (正) へ探す
     fn find_editable(&self, from: Option<usize>, step: i32) -> Option<usize> {
         let mut i = from? as i64;
-        while i >= 0 && (i as usize) < self.infos.len() {
-            if self.infos[i as usize].editable {
+        while i >= 0 && (i as usize) < self.leaves.len() {
+            if self.leaves[i as usize].editable {
                 return Some(i as usize);
             }
             i += step as i64;
         }
         None
+    }
+
+    /// 葉 `idx` の編集を始める状態を作る
+    fn make_active(&self, idx: usize, caret: Caret) -> Option<Active> {
+        let l = self.leaves.get(idx)?;
+        if l.kind == LeafKind::EmptyItem {
+            return Some(Active::empty_item(l.src.start));
+        }
+        let b = ops::find_block(self.blocks, l.src.start)?;
+        Active::from_block(b, self.input.text, caret)
     }
 
     /// フレームの最後: クリックによる切り替えを行い、結果を `out` に入れ、状態を保存する。
@@ -648,11 +810,18 @@ impl<'a> EdRt<'a> {
             if let Some(p) = pos.filter(|p| pane.contains(*p)) {
                 if !self.rects.iter().any(|r| r.contains(p)) {
                     if p.y > self.content_bottom + 4.0 {
-                        // 内容より下の空きをクリック: 最後の編集できるブロックの末尾 (なければ最後に空の段落)
-                        let last = self.infos.len().checked_sub(1);
+                        // 内容より下の空きをクリック: 最後が段落・見出しならその末尾 (なければ最後に空の段落)
+                        let last = self
+                            .blocks
+                            .last()
+                            .and_then(|b| self.by_start.get(&b.src.start).copied())
+                            .filter(|&i| {
+                                let l = &self.leaves[i];
+                                l.is_top() && matches!(l.kind, LeafKind::Para | LeafKind::Heading(_))
+                            });
                         self.trans = Some(match last {
-                            Some(l) if self.infos[l].editable => Trans::Activate { idx: l, caret: Caret::End },
-                            _ => Trans::Phantom(self.input.text.len()),
+                            Some(l) => Trans::Activate { idx: l, caret: Caret::End },
+                            None => Trans::Phantom(self.input.text.len()),
                         });
                     } else {
                         self.trans = Some(Trans::Deactivate);
@@ -662,13 +831,14 @@ impl<'a> EdRt<'a> {
         }
         match self.trans.take() {
             Some(Trans::Activate { idx, caret }) => {
-                self.st = self.blocks.get(idx).and_then(|b| Active::from_block(b, self.input.text, caret));
+                self.st = self.make_active(idx, caret);
                 ctx.request_repaint();
             }
             Some(Trans::Press { idx, at }) => {
-                self.st = self.blocks.get(idx).and_then(|b| Active::from_block(b, self.input.text, Caret::Index(at)));
+                self.st = self.make_active(idx, Caret::Index(at));
                 if let Some(a) = self.st.as_mut() {
-                    a.drag_anchor = Some(at.min(a.rich.char_len()));
+                    let n = if a.code.is_some() { a.buf.chars().count() } else { a.rich.char_len() };
+                    a.drag_anchor = Some(at.min(n));
                 }
                 ctx.request_repaint();
             }
@@ -691,7 +861,7 @@ impl<'a> EdRt<'a> {
         out.undo_req = self.undo_req;
         out.edit_info = self.info;
         out.active_src_line = self.st.as_ref().and_then(|a| match a.anchor {
-            Anchor::Block(p) | Anchor::New(p) => {
+            Anchor::Block(p) | Anchor::Empty(p) | Anchor::New(p) | Anchor::NewIn { pos: p, .. } => {
                 // 書き換えた後の全文で数える (このフレームの描画の結果)
                 let t = out.edit.as_ref().map_or(self.input.text, |e| e.text.as_str());
                 let p = p.min(t.len());
@@ -736,13 +906,39 @@ enum Act {
     Undo,
     Redo,
     Format(FormatCmd),
+    /// Tab: リストの項目を字下げする
+    Tab,
+    /// Shift+Tab: リストの項目を字上げする
+    BackTab,
+    /// コードブロックでの Tab (空白 4 つを入れる)
+    CodeTab,
 }
 
-fn classify(key: egui::Key, m: egui::Modifiers, c: &Ctl) -> Option<Act> {
+/// キーを調べる対象の編集欄の種類
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Rich,
+    Code,
+}
+
+fn classify(key: egui::Key, m: egui::Modifiers, c: &Ctl, mode: Mode) -> Option<Act> {
     use egui::Key;
     let plain = !m.alt && !m.command && !m.shift;
     let ctrl = m.command && !m.alt && !m.shift;
     let ctrl_shift = m.command && !m.alt && m.shift;
+    if mode == Mode::Code {
+        // コードブロック: Enter・矢印・文字はそのまま編集欄に任せる。先頭・末尾の行からの上下・Esc・Tab・Undo だけ
+        return Some(match key {
+            Key::Escape if plain => Act::Escape,
+            Key::ArrowUp if plain && c.first_row => Act::Up,
+            Key::ArrowDown if plain && c.last_row => Act::Down,
+            Key::Tab if plain => Act::CodeTab,
+            Key::Z if ctrl => Act::Undo,
+            Key::Z if ctrl_shift => Act::Redo,
+            Key::Y if ctrl => Act::Redo,
+            _ => return None,
+        });
+    }
     Some(match key {
         Key::Enter if plain => Act::Enter,
         Key::Backspace if plain && c.sel_empty() && c.caret == 0 => Act::BackspaceAtStart,
@@ -752,6 +948,8 @@ fn classify(key: egui::Key, m: egui::Modifiers, c: &Ctl) -> Option<Act> {
         Key::ArrowLeft if plain && c.sel_empty() && c.caret == 0 => Act::Left,
         Key::ArrowRight if plain && c.sel_empty() && c.caret == c.len => Act::Right,
         Key::Escape if plain => Act::Escape,
+        Key::Tab if plain => Act::Tab,
+        Key::Tab if m.shift && !m.alt && !m.command => Act::BackTab,
         Key::Z if ctrl => Act::Undo,
         Key::Z if ctrl_shift => Act::Redo,
         Key::Y if ctrl => Act::Redo,
@@ -772,11 +970,11 @@ fn classify(key: egui::Key, m: egui::Modifiers, c: &Ctl) -> Option<Act> {
 }
 
 /// 編集欄が処理する前に、このフレームの最初の対象のキーを取り除いて返す
-fn take_act(i: &mut egui::InputState, c: &Ctl, escape_only: bool) -> Option<Act> {
+fn take_act(i: &mut egui::InputState, c: &Ctl, escape_only: bool, mode: Mode) -> Option<Act> {
     let mut found = None;
     for (n, e) in i.events.iter().enumerate() {
         if let egui::Event::Key { key, pressed: true, modifiers, .. } = e {
-            if let Some(a) = classify(*key, *modifiers, c).filter(|a| !escape_only || *a == Act::Escape) {
+            if let Some(a) = classify(*key, *modifiers, c, mode).filter(|a| !escape_only || *a == Act::Escape) {
                 found = Some((n, a));
                 break;
             }
@@ -788,12 +986,13 @@ fn take_act(i: &mut egui::InputState, c: &Ctl, escape_only: bool) -> Option<Act>
 }
 
 fn cursor_ctl(ctx: &egui::Context, te_id: egui::Id, st: &Active) -> Ctl {
-    let len = st.rich.char_len();
+    let is_code = st.code.is_some();
+    let len = if is_code { st.buf.chars().count() } else { st.rich.char_len() };
     let range = TextEditState::load(ctx, te_id).and_then(|s| s.cursor.char_range());
     let (sel, caret) = match range {
         Some(r) => {
             let [a, b] = r.sorted();
-            let f = |i: usize| buf_to_rich_idx(&st.buf, i).min(len);
+            let f = |i: usize| if is_code { i.min(len) } else { buf_to_rich_idx(&st.buf, i).min(len) };
             ((f(a.index), f(b.index)), f(r.primary.index))
         }
         None => ((0, 0), 0),
@@ -818,46 +1017,305 @@ fn set_cursor(ctx: &egui::Context, te_id: egui::Id, range: CCursorRange) {
 // 原文への書き戻し
 // ---------------------------------------------------------------------------
 
-/// 編集中のブロックの内容を原文へ書き戻す。空なら原文のブロックを取り除いて `Anchor::New` にする。
+/// 編集中のブロックの内容を原文へ書き戻す。空なら (種類に応じて) 原文のブロックを取り除く。
 /// `range` は原文でのブロックの範囲 (まだ原文にない段落なら `None`)。書き換えた後の範囲に更新する
 fn sync_to_source(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, kind: CommitKind) {
-    let body = st.body();
-    match (body, range.clone()) {
-        (None, Some(rg)) => {
-            let (new, pos) = rich::remove_block_source(ed.cur_text(), rg);
-            ed.set_text(new, CommitKind::Point, pos);
-            st.anchor = Anchor::New(pos);
-            st.last_src.clear();
-            *range = None;
-        }
-        (None, None) => {}
-        (Some(body), Some(rg)) => {
+    if st.code.is_some() {
+        sync_code(ed, st, range, kind);
+        return;
+    }
+    let raw = st.body();
+    let pref = raw.as_ref().map(|b| ops::with_prefix(b, &st.prefix));
+    match (raw, pref, range.clone()) {
+        (None, _, Some(rg)) => emptied(ed, st, range, rg),
+        (None, _, None) => {}
+        (Some(_), Some(body), Some(rg)) => {
             let (new, r) = rich::replace_block_source(ed.cur_text(), rg, &body);
             if new != ed.cur_text() {
+                // 書き換えで、ほかのブロックの構造が変わってしまうなら、書かない
+                if shape_of(&new) != shape_of(ed.cur_text()) {
+                    return;
+                }
                 ed.set_text(new, kind, r.start);
             }
             st.last_src = slice(ed.cur_text(), &r).to_string();
             *range = Some(r);
         }
-        (Some(body), None) => {
-            let Anchor::New(pos) = st.anchor else { return };
-            let (new, r) = rich::insert_block_source(ed.cur_text(), pos, &body);
-            ed.set_text(new, CommitKind::Point, r.start);
-            st.anchor = Anchor::Block(r.start);
-            st.last_src = slice(ed.cur_text(), &r).to_string();
-            *range = Some(r);
+        (Some(raw), Some(_), None) => match st.anchor {
+            Anchor::New(pos) => {
+                let (new, r) = rich::insert_block_source(ed.cur_text(), pos, &raw);
+                ed.set_text(new, CommitKind::Point, r.start);
+                st.anchor = Anchor::Block(r.start);
+                st.last_src = slice(ed.cur_text(), &r).to_string();
+                *range = Some(r);
+            }
+            Anchor::Empty(start) => {
+                // 本文のない項目に、最初の文字を入れる
+                let text = ed.cur_text();
+                let crlf = text.contains("\r\n");
+                let (ins, need_space) = ops::empty_item_slot(text, start);
+                let mut prefix = ops::prefix_for(text, ins);
+                if need_space {
+                    prefix.push(' ');
+                }
+                let body = ops::with_prefix(&raw, &prefix);
+                let body = if crlf { body.replace('\n', "\r\n") } else { body };
+                let para_start = ins + usize::from(need_space);
+                let mut new = String::with_capacity(text.len() + body.len() + 1);
+                new.push_str(&text[..ins]);
+                if need_space {
+                    new.push(' ');
+                }
+                new.push_str(&body);
+                new.push_str(&text[ins..]);
+                let r = para_start..para_start + body.len();
+                ed.set_text(new, CommitKind::Point, para_start);
+                st.prefix = prefix;
+                st.anchor = Anchor::Block(para_start);
+                st.last_src = slice(ed.cur_text(), &r).to_string();
+                *range = Some(r);
+            }
+            Anchor::NewIn { pos, .. } if st.ghost.is_some() => {
+                // 原文から外していた空の項目に、最初の文字を入れる (項目の行を書き戻す)
+                let g = st.ghost.clone().expect("ghost");
+                let text = ed.cur_text();
+                let crlf = text.contains("\r\n");
+                let eol = if crlf { "\r\n" } else { "\n" };
+                let pos = pos.min(text.len());
+                let mut body = ops::with_prefix(&raw, &st.prefix);
+                if crlf {
+                    body = body.replace('\n', "\r\n");
+                }
+                let mut new = String::with_capacity(text.len() + body.len() + g.head.len() + 2);
+                new.push_str(&text[..pos]);
+                if pos > 0 && !new.ends_with('\n') {
+                    new.push_str(eol);
+                }
+                new.push_str(&g.head);
+                let para_start = new.len();
+                new.push_str(&body);
+                if pos < text.len() || g.eol {
+                    new.push_str(eol);
+                }
+                new.push_str(&text[pos..]);
+                if ops::find_block(&crate::markdown::parse(&new).blocks, para_start).is_none() {
+                    return;
+                }
+                let r = para_start..para_start + body.len();
+                ed.set_text(new, CommitKind::Point, para_start);
+                st.ghost = None;
+                st.anchor = Anchor::Block(para_start);
+                st.last_src = slice(ed.cur_text(), &r).to_string();
+                *range = Some(r);
+            }
+            Anchor::NewIn { pos, .. } => {
+                let (new, r) = ops::insert_in_container(ed.cur_text(), pos, &st.prefix, &raw);
+                ed.set_text(new, CommitKind::Point, r.start);
+                st.anchor = Anchor::Block(r.start);
+                st.last_src = slice(ed.cur_text(), &r).to_string();
+                *range = Some(r);
+            }
+            Anchor::Block(_) => {}
+        },
+        _ => {}
+    }
+}
+
+/// 段落の本文が空になったとき: 最上位ならブロックを取り除き (続きの空の段落は原文にまだない)、
+/// 項目の最初の段落なら本文のない項目にし、それ以外 (引用の中など) は段落の行を取り除いて前の葉へ戻る
+fn emptied(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, rg: Range<usize>) {
+    let leaf = fresh(ed, st).map(|f| f.leaf().clone());
+    let text = ed.cur_text().to_string();
+    match leaf {
+        Some(l) if l.first_in_item() && l.item.is_some() => {
+            let (new, _) = rich::replace_block_source(&text, rg, "");
+            // 前の段落の続きとして読まれてしまうときは、land が項目の行を外して覚える
+            let start = l.item.as_ref().map_or(0, |c| c.item.start);
+            land(ed, st, range, new, Landing::EmptyItem { start });
+        }
+        Some(l) if !l.is_top() => {
+            let (new, pos) = ops::remove_container_para(&text, &rg);
+            ed.set_text(new, CommitKind::Point, pos);
+            *range = None;
+            // 前の葉があればその末尾へ。なければ、最上位に空の段落を置く
+            let prev = ed.leaves.iter().position(|x| x.src.start == l.src.start).and_then(|i| i.checked_sub(1));
+            match prev.filter(|&p| ed.leaves[p].editable) {
+                Some(p) => {
+                    ed.trans = Some(Trans::Activate { idx: p, caret: Caret::End });
+                    st.last_src.clear();
+                }
+                None => {
+                    st.anchor = Anchor::New(pos);
+                    st.prefix.clear();
+                    st.last_src.clear();
+                }
+            }
+        }
+        _ => {
+            let (new, pos) = rich::remove_block_source(&text, rg);
+            ed.set_text(new, CommitKind::Point, pos);
+            st.anchor = Anchor::New(pos);
+            st.last_src.clear();
+            *range = None;
         }
     }
 }
 
-/// 段落・見出しの隣のブロックを、結合のために読む: (見出しの段階, 書式つきテキスト, 流儀)
-fn neighbour(ed: &EdRt, idx: usize) -> Option<(Option<u8>, RichText, Conventions)> {
-    if !ed.infos.get(idx)?.editable {
-        return None;
+/// コードブロックの中身・言語の欄を原文へ書き戻す
+fn sync_code(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, kind: CommitKind) {
+    let Some(rg) = range.clone() else { return };
+    let Some(code) = st.code.as_mut() else { return };
+    let info = (code.lang != code.lang_synced).then(|| code.lang.clone());
+    let (new, r) = ops::write_code(ed.cur_text(), &rg, &st.prefix, &st.buf, info.as_deref());
+    if new != ed.cur_text() {
+        ed.set_text(new, kind, r.start);
     }
-    let b = &ed.blocks[idx];
-    let (level, rich) = block_rich(b)?;
-    Some((level, rich, Conventions::detect(slice(ed.input.text, &b.src))))
+    code.synced = st.buf.clone();
+    code.lang_synced = code.lang.clone();
+    st.last_src = slice(ed.cur_text(), &r).to_string();
+    *range = Some(r);
+}
+
+/// 編集中の葉を、いまの原文を解析し直して調べた結果
+struct Fresh {
+    doc: MdDoc,
+    leaves: Vec<Leaf>,
+    i: usize,
+}
+
+impl Fresh {
+    fn leaf(&self) -> &Leaf {
+        &self.leaves[self.i]
+    }
+}
+
+fn fresh(ed: &EdRt, st: &Active) -> Option<Fresh> {
+    let start = match st.anchor {
+        Anchor::Block(s) | Anchor::Empty(s) => s,
+        _ => return None,
+    };
+    fresh_at(ed, start)
+}
+
+fn fresh_at(ed: &EdRt, start: usize) -> Option<Fresh> {
+    let doc = crate::markdown::parse(ed.cur_text());
+    let base = ed.base_dir.as_deref();
+    let leaves = ops::collect_leaves(&doc.blocks, &|b| eligible(b, base));
+    let i = leaves.iter().position(|l| l.src.start == start)?;
+    Some(Fresh { doc, leaves, i })
+}
+
+/// 文書全体のブロックの構造 (種類と入れ子だけ。段落と見出しは同じ扱い)。
+/// 書き換えのあとで、編集したブロック以外の構造が変わっていないかの確かめに使う
+fn shape_of(text: &str) -> Vec<u8> {
+    fn walk(blocks: &[Block], out: &mut Vec<u8>) {
+        for b in blocks {
+            match &b.kind {
+                BlockKind::Heading { .. } | BlockKind::Paragraph { .. } => out.push(b'p'),
+                BlockKind::Code { .. } => out.push(b'c'),
+                BlockKind::Quote { blocks } => {
+                    out.push(b'q');
+                    walk(blocks, out);
+                    out.push(b')');
+                }
+                BlockKind::List { ordered, items, .. } => {
+                    out.push(if *ordered { b'o' } else { b'l' });
+                    for it in items {
+                        out.push(b'i');
+                        walk(&it.blocks, out);
+                        out.push(b')');
+                    }
+                    out.push(b')');
+                }
+                BlockKind::Table { .. } => out.push(b't'),
+                BlockKind::Rule => out.push(b'r'),
+                BlockKind::Math { .. } => out.push(b'm'),
+                BlockKind::Html { .. } => out.push(b'h'),
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&crate::markdown::parse(text).blocks, &mut out);
+    out
+}
+
+/// 空の項目の行 (`start` が印の位置) を書いたままだと、前の段落の続きや見出しの下線として読まれてしまうとき:
+/// その行を原文から外し、行があった位置の「まだ原文にない項目」として編集を続ける
+/// (最初の文字を打つと、項目の行を書き戻す)。子がある項目は外せないので false
+fn ghost_land(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, text: &str, start: usize) -> bool {
+    let Some(m) = ops::parse_marker(text, start) else { return false };
+    let ls = ops::line_start(text, start);
+    let le = ops::line_end(text, start);
+    let col = start - ls;
+    // 次の行がもっと深く字下げされていれば、子がある
+    if le < text.len() {
+        let next = &text[le + 1..];
+        let nl = next.find('\n').map_or(next.len(), |i| i);
+        let line = &next[..nl];
+        let lead = line.bytes().take_while(|&b| matches!(b, b' ' | b'>')).count();
+        if !line.trim().is_empty() && lead > col {
+            return false;
+        }
+    }
+    // 先頭の項目になるので、番号付きは 1 にそろえる (1 以外は、段落に割り込めない)
+    let marker = if m.ordered { format!("1{}", m.delim) } else { text[start..start + m.marker_len].to_string() };
+    let rest = text[start + m.marker_len..start + m.eol_at].to_string();
+    let mut head = format!("{}{}{}", &text[ls..start], marker, rest);
+    if !head.ends_with([' ', '\t']) {
+        head.push(' ');
+    }
+    let cut_end = (le + 1).min(text.len());
+    let new = format!("{}{}", &text[..ls], &text[cut_end..]);
+    // 前の葉 (この行の前にある、編集できる段落) の後ろに置く
+    let doc = crate::markdown::parse(&new);
+    let base = ed.base_dir.as_deref();
+    let leaves = ops::collect_leaves(&doc.blocks, &|b| eligible(b, base));
+    let Some(after) = leaves
+        .iter()
+        .filter(|l| l.src.start < ls && l.editable && l.kind != LeafKind::EmptyItem && !l.is_top())
+        .max_by_key(|l| l.src.start)
+        .map(|l| l.src.start)
+    else {
+        return false;
+    };
+    let prefix = ops::prefix_for(&head, head.len());
+    let mut a = Active::phantom_in(ls, after, prefix);
+    a.ghost = Some(Ghost { head, eol: le < text.len(), ordered: m.ordered, num: 1, task: m.box_at.is_some() });
+    ed.set_text(new, CommitKind::Point, ls);
+    *st = a;
+    *range = None;
+    true
+}
+
+/// 書き換えた全文 `new_text` を、`landing` の場所の編集の状態にして反映する。
+/// 着地点が見つからない (書き換えが期待どおりに解析されない) ときは何もしないで false
+fn land(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, new_text: String, landing: Landing) -> bool {
+    let doc = crate::markdown::parse(&new_text);
+    let (next, rg, at): (Option<Active>, Option<Range<usize>>, usize) = match landing {
+        Landing::Block { start, caret } => match ops::find_block(&doc.blocks, start) {
+            Some(b) => (Active::from_block(b, &new_text, caret), Some(b.src.clone()), start),
+            None => (None, None, start),
+        },
+        Landing::EmptyItem { start } => {
+            let ok = ops::collect_leaves(&doc.blocks, &|_| true)
+                .iter()
+                .any(|l| l.kind == LeafKind::EmptyItem && l.src.start == start);
+            if !ok {
+                return ghost_land(ed, st, range, &new_text, start);
+            }
+            (Some(Active::empty_item(start)), None, start)
+        }
+        Landing::Phantom { pos } => (Some(Active::phantom(pos, None)), None, pos),
+        Landing::PhantomIn { pos, after } => match ops::find_block(&doc.blocks, after) {
+            Some(_) => (Some(Active::phantom_in(pos, after, ops::prefix_for(&new_text, after))), None, pos),
+            None => (None, None, pos),
+        },
+    };
+    let Some(next) = next else { return false };
+    ed.set_text(new_text, CommitKind::Point, at);
+    *st = next;
+    *range = rg;
+    true
 }
 
 /// 書式の指示を適用する。原文を書き換えるなら true
@@ -928,15 +1386,6 @@ fn link_run_at(r: &RichText, pos: usize) -> Option<(usize, usize)> {
     (s < e).then_some((s, e))
 }
 
-fn edit_info(st: &Active, ctl: &Ctl) -> EditInfo {
-    let (a, b) = ctl.sel;
-    let style = match &st.typing_style {
-        Some(t) if a == b && st.typing_at == ctl.caret => t.clone(),
-        _ => st.rich.style_at(a..b),
-    };
-    EditInfo { level: st.level, strong: style.strong, emph: style.emph, strike: style.strike, code: style.code, link: style.link.is_some() }
-}
-
 /// リンクの URL の入力の小窓。確定したら `Some(Some(url))`、取り消しなら `Some(None)`
 fn link_window(ctx: &egui::Context, id: egui::Id, p: &mut LinkPopup) -> Option<Option<String>> {
     let mut result = None;
@@ -972,37 +1421,96 @@ fn link_window(ctx: &egui::Context, id: egui::Id, p: &mut LinkPopup) -> Option<O
 // 描画
 // ---------------------------------------------------------------------------
 
-/// 最上位の段落・見出しを編集できる形で描く。編集の対象でなければ false (呼び出し側が通常どおり描く)
-pub(super) fn render_editable(cx: &mut Cx, ui: &mut egui::Ui, b: &Block) -> bool {
-    let idx = cx.top_idx;
-    let Some(ed) = cx.ed.as_ref() else { return false };
-    if !ed.infos.get(idx).is_some_and(|t| t.editable) {
-        return false;
-    }
+/// 見出しの段階 (段落なら `None`) に応じた文字の基準
+fn base_for(cx: &Cx, level: Option<u8>) -> Base {
     let size = cx.th.size;
-    let (level, inlines) = match &b.kind {
-        BlockKind::Heading { level, inlines } => (Some(*level), inlines),
-        BlockKind::Paragraph { inlines } => (None, inlines),
-        _ => return false,
-    };
-    let base = match level {
-        Some(l) => Base {
-            size: size * heading_scale(l),
-            color: if l >= 6 { cx.th.weak } else { cx.th.strong },
-            bold: true,
-        },
+    match level {
+        Some(l) => Base { size: size * heading_scale(l), color: if l >= 6 { cx.th.weak } else { cx.th.strong }, bold: true },
         None => Base { size, color: cx.th.text, bold: false },
-    };
-    let top = ui.cursor().top();
-    if ed.active_idx == Some(idx) {
-        active_block(cx, ui, Some(b), idx, base, level);
+    }
+}
+
+/// 編集中の描画の場所
+enum At<'b> {
+    /// 原文にある段落・見出し
+    Leaf { li: usize, block: &'b Block },
+    /// 本文のない項目
+    Empty { li: usize },
+    /// まだ原文にない空の段落
+    Slot,
+}
+
+/// 編集できる葉 (段落・見出し・コードブロック) を、編集できる形で描く。編集の対象でなければ false (呼び出し側が通常どおり描く)
+pub(super) fn render_editable(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, id: egui::Id) -> bool {
+    let Some(ed) = cx.ed.as_ref() else { return false };
+    let Some(&li) = ed.by_start.get(&b.src.start) else { return false };
+    let leaf_kind = ed.leaves[li].kind;
+    let is_active = ed.active_leaf == Some(li);
+    match (&b.kind, leaf_kind) {
+        (BlockKind::Code { .. }, LeafKind::Code) => {
+            if is_active {
+                active_code(cx, ui, b, li);
+            } else {
+                passive_code(cx, ui, b, li, id);
+            }
+            true
+        }
+        (BlockKind::Paragraph { inlines }, LeafKind::Para) | (BlockKind::Heading { inlines, .. }, LeafKind::Heading(_)) => {
+            let level = match &b.kind {
+                BlockKind::Heading { level, .. } => Some(*level),
+                _ => None,
+            };
+            let base = base_for(cx, level);
+            let top = ui.cursor().top();
+            if is_active {
+                active_block(cx, ui, At::Leaf { li, block: b }, base, level);
+            } else {
+                passive_block(cx, ui, b, li, base);
+            }
+            if let Some(l) = level {
+                heading_tail(cx, ui, l, inlines, top);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// 原文から外した空の項目を、印 (箇条書きの点・番号・チェックボックス) つきで描く
+fn render_ghost(cx: &mut Cx, ui: &mut egui::Ui, g: &Ghost) {
+    let size = cx.th.size;
+    let font = FontId::new(size, FontFamily::Proportional);
+    let label = format!("{}.", g.num);
+    let marker_w = if g.ordered {
+        ui.fonts(|f| f.layout_no_wrap(label.clone(), font.clone(), Color32::WHITE).size().x)
     } else {
-        passive_block(cx, ui, b, idx, base);
+        0.0
+    };
+    let margin = (size * 1.5).max(marker_w + size * 0.7);
+    let ppp = ui.ctx().pixels_per_point();
+    let depth: usize = ui.data(|d| d.get_temp(egui::Id::new("md_list_depth"))).unwrap_or(0);
+    let shape = [MarkerShape::Disc, MarkerShape::Ring, MarkerShape::Square][depth % 3];
+    let top = ui.cursor().top();
+    let right = ui.cursor().left() + margin - size * 0.4;
+    let outer = (cx.first_line_center.take(), cx.capture_first_line);
+    cx.capture_first_line = true;
+    let base = base_for(cx, None);
+    egui::Frame::none().inner_margin(egui::Margin { left: margin, ..Default::default() }).show(ui, |ui| {
+        active_block(cx, ui, At::Slot, base, None);
+    });
+    let center_y = cx.first_line_center.take().unwrap_or(snap_pos(egui::pos2(0.0, top), ppp).y + default_first_line_center(ui.ctx(), size));
+    (cx.first_line_center, cx.capture_first_line) = outer;
+    if g.task {
+        paint_checkbox(ui, checkbox_rect(right, center_y, size, ppp), false, &cx.th);
+    } else if g.ordered {
+        let galley = ui.fonts(|f| f.layout_no_wrap(label, font, cx.th.text));
+        let c = ref_ink_center(ui.ctx(), &galley, &[], 1).unwrap_or(galley.size().y / 2.0);
+        let pos = snap_pos(egui::pos2(right - galley.size().x, center_y - c), ppp);
+        ui.painter().galley(pos, galley, cx.th.text);
+    } else {
+        let center = egui::pos2(right - size * 0.2, center_y);
+        ui.painter().add(marker_shape(shape, center, size, cx.th.text));
     }
-    if let Some(l) = level {
-        heading_tail(cx, ui, l, inlines, top);
-    }
-    true
 }
 
 /// 空の段落 (まだ原文にない) を、挿入位置に描く
@@ -1010,22 +1518,68 @@ pub(super) fn render_phantom(cx: &mut Cx, ui: &mut egui::Ui) {
     let size = cx.th.size;
     let Some(ed) = cx.ed.as_ref() else { return };
     let level = ed.st.as_ref().and_then(|a| a.level);
-    let base = match level {
-        Some(l) => Base {
-            size: size * heading_scale(l),
-            color: if l >= 6 { cx.th.weak } else { cx.th.strong },
-            bold: true,
-        },
-        None => Base { size, color: cx.th.text, bold: false },
-    };
-    let idx = ed.phantom_idx.unwrap_or(0);
-    active_block(cx, ui, None, idx, base, level);
+    if let Some(g) = ed.st.as_ref().and_then(|a| a.ghost.clone()) {
+        return render_ghost(cx, ui, &g);
+    }
+    let base = base_for(cx, level);
+    active_block(cx, ui, At::Slot, base, level);
     if let Some(l) = level {
         if l <= 2 {
             ui.add_space(size * 0.3);
             hline(ui);
         }
         ui.add_space(size * 0.2);
+    }
+}
+
+/// 本文のない項目を描く (読み取りの表示は、クリックして編集に入れる 1 行ぶんの場所)
+pub(super) fn render_empty_item(cx: &mut Cx, ui: &mut egui::Ui, item_start: usize) {
+    let Some(ed) = cx.ed.as_ref() else { return };
+    let Some(&li) = ed.by_start.get(&item_start) else { return };
+    let active = ed.active_leaf == Some(li);
+    let base = base_for(cx, None);
+    if active {
+        active_block(cx, ui, At::Empty { li }, base, None);
+        return;
+    }
+    let h = text_line_h(base.size);
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::click());
+    if r.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+    }
+    let pressed = ui.input(|i| i.pointer.primary_pressed());
+    let hit = pressed && r.contains_pointer();
+    if let Some(ed) = cx.ed.as_mut() {
+        if hit {
+            ed.trans = Some(Trans::Activate { idx: li, caret: Caret::Start });
+        }
+        ed.rects.push(rect);
+        ed.content_bottom = ed.content_bottom.max(rect.bottom());
+    }
+}
+
+/// タスクのチェックボックスのクリック: 原文の `[ ]` ⇔ `[x]` を切り替える (編集中かどうかに関わらず)
+pub(super) fn checkbox_click(cx: &mut Cx, ui: &mut egui::Ui, rect: egui::Rect, item_start: usize) {
+    let Some(ed) = cx.ed.as_mut() else { return };
+    let r = ui.interact(rect.expand(3.0), ui.id().with(("md_task", item_start)), egui::Sense::click());
+    if r.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if r.clicked() {
+        if let Some(t) = ops::toggle_checkbox(ed.cur_text(), item_start) {
+            ed.set_text(t, CommitKind::Point, item_start);
+        }
+    }
+    ed.rects.push(r.rect);
+}
+
+/// 行の中央の位置を、リストの印を置くために記録する (項目の最初の段落のとき)
+fn capture_center(cx: &mut Cx, ui: &egui::Ui, galley: &Galley, origin: egui::Pos2) {
+    if cx.capture_first_line {
+        cx.capture_first_line = false;
+        if let Some(c) = ref_ink_center(ui.ctx(), galley, &[], 1) {
+            cx.first_line_center = Some(snap_pos(origin, ui.ctx().pixels_per_point()).y + c);
+        }
     }
 }
 
@@ -1039,6 +1593,7 @@ fn passive_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, idx: usize, base: Ba
     let bg_idx = rj.marks.iter().any(|m| m.kind == MarkKind::Code).then(|| ui.painter().add(egui::Shape::Noop));
     let width = ui.available_width();
     let label = ui.add(Label::new(galley.clone()).selectable(false));
+    capture_center(cx, ui, &galley, label.rect.min);
     // 文字のない右側のクリックも受け取る (行の末尾にカーソルを置く)
     let full = egui::Rect::from_min_size(label.rect.min, egui::vec2(width.max(label.rect.width()), label.rect.height()));
     let r = ui.interact(full, ui.id().with(("md_passive", idx)), egui::Sense::click());
@@ -1086,20 +1641,41 @@ fn paint_decorations(cx: &mut Cx, ui: &egui::Ui, galley: &Galley, origin: egui::
     paint_labels(ui, galley, origin, &rj.labels);
 }
 
-/// 編集中のブロック (`b` が `None` なら、まだ原文にない空の段落)
-fn active_block(cx: &mut Cx, ui: &mut egui::Ui, b: Option<&Block>, idx: usize, base: Base, level: Option<u8>) {
+/// 編集中のブロック
+fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Option<u8>) {
     let ctx = ui.ctx().clone();
     let Some(mut st) = cx.ed.as_mut().and_then(|e| e.st.take()) else { return };
     let (te_id, input) = {
         let ed = cx.ed.as_ref().expect("ed");
         (ed.te_id, ed.input)
     };
-    if b.is_some() {
+    if matches!(at, At::Leaf { .. }) {
         st.level = level;
     }
     let composing = input.composing;
-    let mut range: Option<Range<usize>> = b.map(|b| b.src.clone());
-    let (prev_i, next_i) = if b.is_some() { (idx.checked_sub(1), Some(idx + 1)) } else { (idx.checked_sub(1), Some(idx)) };
+    let mut range: Option<Range<usize>> = match &at {
+        At::Leaf { block, .. } => Some(block.src.clone()),
+        _ => None,
+    };
+    // 隣の編集できる葉 (矢印キーの移動先)
+    let (prev_i, next_i, is_top, list, quote_leaf) = {
+        let ed = cx.ed.as_ref().expect("ed");
+        match &at {
+            At::Leaf { li, .. } | At::Empty { li } => {
+                let l = &ed.leaves[*li];
+                let list = l.item.as_ref().filter(|_| l.blk_idx == 0).map(|c| (c.ordered, c.task.is_some()));
+                (li.checked_sub(1), Some(li + 1), l.is_top() && !matches!(at, At::Empty { .. }), list, l.quote.is_some())
+            }
+            At::Slot => {
+                let pos = match st.anchor {
+                    Anchor::New(p) | Anchor::NewIn { pos: p, .. } => p,
+                    _ => 0,
+                };
+                let n = ed.leaves.iter().filter(|l| l.src.start < pos).count();
+                (n.checked_sub(1), Some(n), matches!(st.anchor, Anchor::New(_)), None, false)
+            }
+        }
+    };
     let has_focus = ui.memory(|m| m.has_focus(te_id));
 
     // 変換の途中は、書き戻しもキー操作もしない (IME に任せる)
@@ -1117,7 +1693,7 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, b: Option<&Block>, idx: usize, b
         }
         // 小窓が開いている間は、編集欄へのキーを奪わない
         if (has_focus || st.had_focus) && st.link_popup.is_none() {
-            if let Some(a) = ctx.input_mut(|i| take_act(i, &ctl, !has_focus)) {
+            if let Some(a) = ctx.input_mut(|i| take_act(i, &ctl, !has_focus, Mode::Rich)) {
                 acts.push(a);
             }
         }
@@ -1127,25 +1703,42 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, b: Option<&Block>, idx: usize, b
                 Act::Undo => ed.undo_req = Some(UndoReq::Undo),
                 Act::Redo => ed.undo_req = Some(UndoReq::Redo),
                 Act::Escape => ed.trans = Some(Trans::Deactivate),
-                Act::Format(cmd) => {
-                    if apply_format(&mut st, cmd, &ctl) {
-                        st.sel_restore = Some(ctl.sel);
-                        sync_to_source(ed, &mut st, &mut range, CommitKind::Point);
-                        st.buf = to_buf(&st.rich);
+                Act::Format(cmd) => match cmd {
+                    FormatCmd::Bullet
+                    | FormatCmd::Numbered
+                    | FormatCmd::Task
+                    | FormatCmd::Quote
+                    | FormatCmd::CodeBlock
+                    | FormatCmd::Rule => {
+                        structural |= block_cmd(ed, &mut st, &mut range, cmd, &ctl);
                     }
-                }
+                    // 見出しは最上位の段落・見出しだけ
+                    FormatCmd::Heading(_) if !is_top => {}
+                    _ => {
+                        if apply_format(&mut st, cmd, &ctl) {
+                            st.sel_restore = Some(ctl.sel);
+                            sync_to_source(ed, &mut st, &mut range, CommitKind::Point);
+                            st.buf = to_buf(&st.rich);
+                        }
+                    }
+                },
                 Act::Enter => {
                     structural = true;
                     do_enter(ed, &mut st, &mut range, &ctl);
                 }
                 Act::BackspaceAtStart => {
                     structural = true;
-                    do_backspace(ed, &mut st, &mut range, &ctl, idx, b.is_some());
+                    do_backspace(ed, &mut st, &mut range);
                 }
                 Act::DeleteAtEnd => {
                     structural = true;
-                    do_delete(ed, &mut st, &mut range, idx, b.is_some());
+                    do_delete(ed, &mut st, &mut range);
                 }
+                Act::Tab | Act::BackTab => {
+                    structural = true;
+                    do_tab(ed, &mut st, &mut range, &ctl, act == Act::BackTab);
+                }
+                Act::CodeTab => {}
                 Act::Up | Act::Left => {
                     if let Some(j) = ed.find_editable(prev_i, -1) {
                         ed.trans = Some(Trans::Activate { idx: j, caret: Caret::End });
@@ -1159,6 +1752,15 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, b: Option<&Block>, idx: usize, b
             }
             ctl = cursor_ctl(&ctx, te_id, &st);
         }
+    }
+
+    // 段落 → コードブロックに変わった: 次のフレームで描く
+    if st.code.is_some() {
+        let ed = cx.ed.as_mut().expect("ed");
+        ed.st = Some(st);
+        ui.allocate_space(egui::vec2(1.0, text_line_h(base.size)));
+        ctx.request_repaint();
+        return;
     }
 
     // 小窓
@@ -1206,8 +1808,6 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, b: Option<&Block>, idx: usize, b
     // 編集欄
     let typing_snapshot = st.typing_style.clone();
     let captured: std::cell::RefCell<Option<RichJob>> = std::cell::RefCell::new(None);
-    let ppp = ui.ctx().pixels_per_point();
-    let _ = ppp;
     let out = {
         let Active { buf, rich, .. } = &mut st;
         let th = &cx.th;
@@ -1248,6 +1848,7 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, b: Option<&Block>, idx: usize, b
         let fill_slot = crate::reserve_preedit_slot(ui);
         let out = egui::TextEdit::multiline(buf)
             .id(te_id)
+            .lock_focus(true)
             .frame(false)
             .margin(egui::Margin::ZERO)
             .font(egui::FontId::proportional(1.0))
@@ -1264,6 +1865,7 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, b: Option<&Block>, idx: usize, b
     if let Some(rj) = &rj {
         let g = out.galley.clone();
         paint_decorations(cx, ui, &g, out.galley_pos, rj, Some(bg_idx));
+        capture_center(cx, ui, &g, out.galley_pos);
         // Ctrl+クリックでリンクを開く
         let ctrl = ui.input(|i| i.modifiers.command);
         if !rj.links.is_empty() && out.response.hovered() {
@@ -1291,19 +1893,7 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, b: Option<&Block>, idx: usize, b
                 let a = rich_to_buf_idx(&st.rich.text, anchor.min(st.rich.char_len()));
                 let b = snap_mid(&st.buf, out.galley.cursor_from_pos(p - out.galley_pos).ccursor.index, true);
                 set_cursor(&ctx, te_id, CCursorRange::two(CCursor::new(a), CCursor::new(b)));
-                // 見えている範囲の上下の外まで動かしたら、その方向へスクロールする
-                let clip = ui.clip_rect();
-                let dy = if p.y < clip.top() {
-                    (clip.top() - p.y).min(30.0)
-                } else if p.y > clip.bottom() {
-                    -(p.y - clip.bottom()).min(30.0)
-                } else {
-                    0.0
-                };
-                if dy != 0.0 {
-                    ui.scroll_with_delta(egui::vec2(0.0, dy));
-                }
-                ctx.request_repaint();
+                drag_autoscroll(ui, &ctx, p);
             }
             None => st.drag_anchor = None,
         }
@@ -1343,7 +1933,10 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, b: Option<&Block>, idx: usize, b
 
     // ツールバーの表示
     let ctl = cursor_ctl(&ctx, te_id, &st);
-    let info = edit_info(&st, &ctl);
+    let mut info = edit_info(&st, &ctl);
+    info.list = list.map(|(ordered, _)| ordered);
+    info.task = list.is_some_and(|(_, task)| task);
+    info.quote = quote_leaf || st.prefix.contains('>');
     let ed = cx.ed.as_mut().expect("ed");
     ed.info = Some(info);
     ed.rects.push(out.response.rect);
@@ -1351,8 +1944,283 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, b: Option<&Block>, idx: usize, b
     ed.st = Some(st);
 }
 
+/// 押したまま動かしているとき、見えている範囲の上下の外まで動かしたら、その方向へスクロールする
+fn drag_autoscroll(ui: &mut egui::Ui, ctx: &egui::Context, p: egui::Pos2) {
+    let clip = ui.clip_rect();
+    let dy = if p.y < clip.top() {
+        (clip.top() - p.y).min(30.0)
+    } else if p.y > clip.bottom() {
+        -(p.y - clip.bottom()).min(30.0)
+    } else {
+        0.0
+    };
+    if dy != 0.0 {
+        ui.scroll_with_delta(egui::vec2(0.0, dy));
+    }
+    ctx.request_repaint();
+}
+
 // ---------------------------------------------------------------------------
-// Enter・BackSpace・Delete
+// コードブロック
+// ---------------------------------------------------------------------------
+
+/// コードブロックの読み取りの表示 (クリックで編集に入る)
+fn passive_code(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, li: usize, id: egui::Id) {
+    let BlockKind::Code { lang, text } = &b.kind else { return };
+    let size = cx.th.size;
+    // (中身の範囲, 組版)。押した位置を文字の位置にするため
+    let mut body: Option<(egui::Rect, Arc<Galley>)> = None;
+    let fr = egui::Frame::none().fill(cx.th.code_bg).rounding(4.0).inner_margin(8.0).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        if !lang.is_empty() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                ui.label(egui::RichText::new(lang).size(size * 0.75).color(cx.th.weak));
+            });
+        }
+        egui::ScrollArea::horizontal().id_salt(id.with("code")).auto_shrink([false, true]).drag_to_scroll(false).show(ui, |ui| {
+            // 表示は LF にそろえる (CRLF の文書で改行が文字として描かれないように)
+            let norm = text.replace("\r\n", "\n");
+            let t = norm.strip_suffix('\n').unwrap_or(&norm);
+            let font = FontId::new(size * 0.92, FontFamily::Monospace);
+            // 色分け (文法の読み込み中・言語が不明・大きすぎるときは色なし)
+            let dark = ui.visuals().dark_mode;
+            let job = Highlighter::global(ui.ctx()).and_then(|h| h.highlight(t, lang, dark, font.clone(), cx.th.text));
+            let mut job = match job {
+                Some(j) => (*j).clone(),
+                // 1 行用 (simple_singleline) では改行が文字として描かれるので、改行を扱える組み方にする
+                None => LayoutJob::simple(t.to_owned(), font, cx.th.text, f32::INFINITY),
+            };
+            job.wrap.max_width = f32::INFINITY;
+            let galley = ui.fonts(|f| f.layout_job(job));
+            let r = ui.add(Label::new(galley.clone()).wrap_mode(TextWrapMode::Extend).selectable(false));
+            body = Some((r.rect, galley));
+        });
+    });
+    let rect = fr.response.rect;
+    check_dblclick(cx, ui, rect, b.src.start);
+    if ui.rect_contains_pointer(rect) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+    }
+    let pressed = ui.input(|i| i.pointer.primary_pressed());
+    if pressed && ui.rect_contains_pointer(rect) {
+        if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+            let at = match &body {
+                Some((r, g)) if r.contains(p) => g.cursor_from_pos(p - r.min).ccursor.index,
+                _ => usize::MAX,
+            };
+            if let Some(ed) = cx.ed.as_mut() {
+                ed.trans = Some(if at == usize::MAX {
+                    Trans::Activate { idx: li, caret: Caret::End }
+                } else {
+                    Trans::Press { idx: li, at }
+                });
+            }
+        }
+    }
+    if let Some(ed) = cx.ed.as_mut() {
+        ed.rects.push(rect);
+        ed.content_bottom = ed.content_bottom.max(rect.bottom());
+    }
+}
+
+/// 編集中のコードブロック: 等幅の編集欄と、右上の言語の欄
+fn active_code(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, li: usize) {
+    let ctx = ui.ctx().clone();
+    let Some(mut st) = cx.ed.as_mut().and_then(|e| e.st.take()) else { return };
+    if st.code.is_none() {
+        cx.ed.as_mut().expect("ed").st = Some(st);
+        return;
+    }
+    let (te_id, input) = {
+        let ed = cx.ed.as_ref().expect("ed");
+        (ed.te_id, ed.input)
+    };
+    let composing = input.composing;
+    let mut range = Some(b.src.clone());
+    let (prev_i, next_i) = (li.checked_sub(1), Some(li + 1));
+    let has_focus = ui.memory(|m| m.has_focus(te_id));
+    let mut structural = false;
+    if !composing {
+        let ctl = cursor_ctl(&ctx, te_id, &st);
+        let mut acts: Vec<Act> = Vec::new();
+        if let Some(cmd) = input.format_cmd {
+            if matches!(cmd, FormatCmd::CodeBlock | FormatCmd::Rule) {
+                acts.push(Act::Format(cmd));
+            }
+            st.focus_req = true;
+        }
+        if has_focus || st.had_focus {
+            if let Some(a) = ctx.input_mut(|i| take_act(i, &ctl, !has_focus, Mode::Code)) {
+                acts.push(a);
+            }
+        }
+        for act in acts {
+            let ed = cx.ed.as_mut().expect("ed");
+            match act {
+                Act::Undo => ed.undo_req = Some(UndoReq::Undo),
+                Act::Redo => ed.undo_req = Some(UndoReq::Redo),
+                Act::Escape => ed.trans = Some(Trans::Deactivate),
+                Act::Up => {
+                    if let Some(j) = ed.find_editable(prev_i, -1) {
+                        ed.trans = Some(Trans::Activate { idx: j, caret: Caret::End });
+                    }
+                }
+                Act::Down => {
+                    if let Some(j) = ed.find_editable(next_i, 1) {
+                        ed.trans = Some(Trans::Activate { idx: j, caret: Caret::Start });
+                    } else if ed.leaves[li].is_top() && ed.blocks.last().is_some_and(|l| l.src.start == b.src.start) {
+                        // 文書の最後のコードブロックの下: 後ろに空の段落を作る
+                        ed.trans = Some(Trans::Phantom(ed.cur_text().len()));
+                    }
+                }
+                Act::CodeTab => {
+                    // 選択を空白 4 つに置き換える (Tab 文字は入れない)
+                    let r = TextEditState::load(&ctx, te_id).and_then(|s| s.cursor.char_range());
+                    let n = st.buf.chars().count();
+                    let (a, z) = r.map_or((n, n), |r| {
+                        let [x, y] = r.sorted();
+                        (x.index.min(n), y.index.min(n))
+                    });
+                    let chars: Vec<char> = st.buf.chars().collect();
+                    let mut s: String = chars[..a].iter().collect();
+                    s.push_str("    ");
+                    s.extend(chars[z..].iter());
+                    st.buf = s;
+                    set_cursor(&ctx, te_id, CCursorRange::one(CCursor::new(a + 4)));
+                    structural = true;
+                    sync_to_source(ed, &mut st, &mut range, CommitKind::Typing);
+                }
+                Act::Format(cmd) => {
+                    structural |= block_cmd(ed, &mut st, &mut range, cmd, &ctl);
+                }
+                _ => {}
+            }
+        }
+    }
+    // コードブロック → 段落に変わった: 次のフレームで描く
+    if st.code.is_none() {
+        let ed = cx.ed.as_mut().expect("ed");
+        ed.st = Some(st);
+        ui.allocate_space(egui::vec2(1.0, text_line_h(cx.th.size)));
+        ctx.request_repaint();
+        return;
+    }
+    if std::mem::take(&mut st.focus_req) {
+        ctx.memory_mut(|m| m.request_focus(te_id));
+    }
+    if let Some(c) = st.caret.take() {
+        set_cursor(&ctx, te_id, CCursorRange::one(CCursor::new(c.min(st.buf.chars().count()))));
+    }
+    if structural {
+        ctx.input_mut(|i| {
+            i.events.retain(|e| {
+                !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_))
+            })
+        });
+    }
+
+    let size = cx.th.size;
+    let text_color = cx.th.text;
+    let code_bg = cx.th.code_bg;
+    let font = FontId::new(size * 0.92, FontFamily::Monospace);
+    let dark = ui.visuals().dark_mode;
+    let lang_id = te_id.with("md_code_lang");
+    let mut galley_out = None;
+    let mut text_out = None;
+    let fr = egui::Frame::none().fill(code_bg).rounding(4.0).inner_margin(8.0).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        // 言語の欄 (右上)
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            if let Some(c) = st.code.as_mut() {
+                ui.add(
+                    egui::TextEdit::singleline(&mut c.lang)
+                        .id(lang_id)
+                        .desired_width(size * 7.0)
+                        .hint_text("言語")
+                        .font(FontId::proportional(size * 0.75)),
+                );
+            }
+        });
+        let lang_word = st.code.as_ref().and_then(|c| c.lang.split_whitespace().next().map(str::to_string)).unwrap_or_default();
+        let mut layouter = |ui: &egui::Ui, s: &str, wrap_width: f32| {
+            let hl = Highlighter::global(ui.ctx()).and_then(|h| h.highlight(s, &lang_word, dark, font.clone(), text_color));
+            let mut job = match hl {
+                Some(j) => (*j).clone(),
+                None => LayoutJob::simple(s.to_owned(), font.clone(), text_color, wrap_width),
+            };
+            job.wrap.max_width = wrap_width;
+            ui.fonts(|f| f.layout_job(job))
+        };
+        let old_fill = crate::hide_selection_fill(ui, composing);
+        let fill_slot = crate::reserve_preedit_slot(ui);
+        let out = egui::TextEdit::multiline(&mut st.buf)
+            .id(te_id)
+            .lock_focus(true)
+            .frame(false)
+            .margin(egui::Margin::ZERO)
+            .font(FontId::new(size * 0.92, FontFamily::Monospace))
+            .desired_rows(1)
+            .desired_width(ui.available_width())
+            .layouter(&mut layouter)
+            .show(ui);
+        ui.visuals_mut().selection.bg_fill = old_fill;
+        crate::paint_preedit_for(ui, &out, composing, input.segs, old_fill, fill_slot);
+        galley_out = Some((out.galley.clone(), out.galley_pos, out.response.has_focus()));
+        text_out = Some(out);
+    });
+    let Some(out) = text_out else { return };
+    if let Some((g, _, focus)) = &galley_out {
+        st.galley = Some(g.clone());
+        st.had_focus = *focus;
+    }
+    // 押したまま動かしている間は、押した位置からポインターの位置までを選択する
+    if let Some(anchor) = st.drag_anchor {
+        let (down, pos) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.interact_pos()));
+        match pos.filter(|_| down) {
+            Some(p) => {
+                let n = st.buf.chars().count();
+                let b2 = out.galley.cursor_from_pos(p - out.galley_pos).ccursor.index;
+                set_cursor(&ctx, te_id, CCursorRange::two(CCursor::new(anchor.min(n)), CCursor::new(b2.min(n))));
+                drag_autoscroll(ui, &ctx, p);
+            }
+            None => st.drag_anchor = None,
+        }
+    }
+    // 中身・言語の欄の変更を原文へ書き戻す
+    if !composing {
+        let changed = st.code.as_ref().is_some_and(|c| c.synced != st.buf || c.lang != c.lang_synced);
+        if changed {
+            let ed = cx.ed.as_mut().expect("ed");
+            sync_code(ed, &mut st, &mut range, CommitKind::Typing);
+            ctx.request_repaint();
+        }
+    }
+    let ed = cx.ed.as_mut().expect("ed");
+    ed.info = Some(EditInfo { code_block: true, quote: st.prefix.contains('>'), ..EditInfo::default() });
+    ed.rects.push(fr.response.rect);
+    ed.content_bottom = ed.content_bottom.max(fr.response.rect.bottom());
+    ed.st = Some(st);
+}
+
+fn edit_info(st: &Active, ctl: &Ctl) -> EditInfo {
+    let (a, b) = ctl.sel;
+    let style = match &st.typing_style {
+        Some(t) if a == b && st.typing_at == ctl.caret => t.clone(),
+        _ => st.rich.style_at(a..b),
+    };
+    EditInfo {
+        level: st.level,
+        strong: style.strong,
+        emph: style.emph,
+        strike: style.strike,
+        code: style.code,
+        link: style.link.is_some(),
+        ..EditInfo::default()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Enter・BackSpace・Delete・Tab、ブロックの種類の変更
 // ---------------------------------------------------------------------------
 
 /// 「見出しの段階 (段落なら None)」で書式つきテキストを原文にする
@@ -1360,8 +2228,51 @@ fn md_of(level: Option<u8>, r: &RichText, conv: &Conventions) -> String {
     body_of(level, r, conv)
 }
 
-/// Enter: カーソルの所で段落を分ける (選択があれば先に消す)
+/// 書式つきテキストの文字 (記号なし)。数式・画像は書いてあるとおりの記法にする。強制改行は `\n`
+fn rich_plain(r: &RichText) -> String {
+    let mut k = 0;
+    let mut s = String::new();
+    for c in r.text.chars() {
+        if c != ATOM_CHAR {
+            s.push(c);
+            continue;
+        }
+        match r.atoms.get(k) {
+            Some(Atom::Math { tex, display }) => {
+                let mode = if *display { MathMode::Display } else { MathMode::Inline };
+                s.push_str(&math::markdown_source(tex, mode));
+            }
+            Some(Atom::Image { url, alt }) => s.push_str(&format!("![{alt}]({url})")),
+            None => {}
+        }
+        k += 1;
+    }
+    s
+}
+
+/// 書き換えを反映する (`res` が `None`・着地点が見つからないときは何もしない)。反映したら true
+fn apply_res(
+    ed: &mut EdRt,
+    st: &mut Active,
+    range: &mut Option<Range<usize>>,
+    res: Option<(String, Landing)>,
+) -> bool {
+    match res {
+        Some((new, landing)) => land(ed, st, range, new, landing),
+        None => false,
+    }
+}
+
+/// Enter: カーソルの所で段落・項目を分ける (選択があれば先に消す)
 fn do_enter(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, ctl: &Ctl) {
+    match st.anchor {
+        Anchor::New(_) | Anchor::NewIn { .. } => return,
+        Anchor::Empty(_) => return enter_empty(ed, st, range),
+        Anchor::Block(_) => {}
+    }
+    if st.code.is_some() {
+        return;
+    }
     let (a, b) = ctl.sel;
     let left = st.rich.split_at(a).0;
     let right = st.rich.split_at(b).1;
@@ -1369,101 +2280,304 @@ fn do_enter(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, ct
     if left.text.trim().is_empty() && left.atoms.is_empty() {
         return;
     }
+    let Some(rg) = range.clone() else { return };
+    let Some(fr) = fresh(ed, st) else { return };
+    let leaf = fr.leaf().clone();
+    let text = ed.cur_text().to_string();
     let left_md = md_of(st.level, &left, &st.conv);
     let right_empty = right.text.trim().is_empty() && right.atoms.is_empty();
-    let Some(rg) = range.clone() else { return };
-    if right_empty {
-        let (new, r) = rich::replace_block_source(ed.cur_text(), rg, &left_md);
-        ed.set_text(new, CommitKind::Point, r.start);
-        // 続きの段落は、原文にはまだ作らない
-        st.rich = RichText::default();
-        st.buf.clear();
-        st.level = None;
-        st.anchor = Anchor::New(r.end);
-        st.last_src.clear();
-        st.typing_style = None;
-        st.caret = Some(0);
-        st.focus_req = true;
-        *range = None;
-        return;
-    }
     let right_md = right.to_markdown(&st.conv);
-    let crlf = rich::block_is_crlf(ed.cur_text(), &rg);
-    let body = format!("{left_md}\n\n{right_md}");
-    let (new, r) = rich::replace_block_source(ed.cur_text(), rg, &body);
-    // 後半の段落の開始位置: 前半 (改行の書き方に合わせた長さ) と空行のあと
-    let left_len = if crlf { left_md.replace('\n', "\r\n").len() } else { left_md.len() };
-    let eol = if crlf { 2 } else { 1 };
-    let right_start = r.start + left_len + 2 * eol;
-    ed.set_text(new, CommitKind::Point, r.start);
-    st.rich = right;
-    st.buf = to_buf(&st.rich);
-    st.level = None;
-    st.anchor = Anchor::Block(right_start);
-    st.last_src = slice(ed.cur_text(), &(right_start..r.end.max(right_start))).to_string();
-    st.conv = Conventions::detect(&st.last_src);
-    st.typing_style = None;
-    st.caret = Some(0);
-    st.focus_req = true;
-    *range = Some(right_start..r.end.max(right_start));
+    let res = if leaf.is_top() {
+        if right_empty {
+            // 続きの段落は、原文にはまだ作らない
+            let (new, r) = rich::replace_block_source(&text, rg, &left_md);
+            Some((new, Landing::Phantom { pos: r.end }))
+        } else {
+            let crlf = rich::block_is_crlf(&text, &rg);
+            let body = format!("{left_md}\n\n{right_md}");
+            let (new, r) = rich::replace_block_source(&text, rg, &body);
+            // 後半の段落の開始位置: 前半 (改行の書き方に合わせた長さ) と空行のあと
+            let left_len = if crlf { left_md.replace('\n', "\r\n").len() } else { left_md.len() };
+            let eol = if crlf { 2 } else { 1 };
+            Some((new, Landing::Block { start: r.start + left_len + 2 * eol, caret: Caret::Start }))
+        }
+    } else if let Some(c) = leaf.item.as_ref().filter(|_| leaf.blk_idx == 0) {
+        ops::split_item(&text, c, &rg, &left_md, &right_md)
+    } else {
+        Some(ops::split_in_container(&text, &rg, &left_md, &right_md))
+    };
+    apply_res(ed, st, range, res);
 }
 
-/// 行頭の BackSpace: 見出しなら段落にし、段落なら前の段落・見出しとつなぐ
-fn do_backspace(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, _ctl: &Ctl, idx: usize, real: bool) {
-    if !real {
-        // 空の段落: 前の編集できるブロックの末尾へ戻る (隣り合っているときだけ)
-        if let Some(j) = idx.checked_sub(1).filter(|&j| ed.infos[j].editable) {
-            ed.trans = Some(Trans::Activate { idx: j, caret: Caret::End });
+/// 本文のない項目での Enter: 入れ子なら字上げ、最上位ならリストから出て普通の段落になる
+fn enter_empty(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>) {
+    let Some(fr) = fresh(ed, st) else { return };
+    let Some(c) = fr.leaf().item.clone() else { return };
+    let text = ed.cur_text().to_string();
+    let res = if c.parent.is_some() {
+        ops::outdent_item(&text, &c, None, Caret::Start)
+    } else {
+        ops::leave_list(&text, &c, None)
+    };
+    apply_res(ed, st, range, res);
+}
+
+/// 直前の、同じ入れ物の中の隣のブロックが、つなげる段落・見出しなら、その葉を返す
+fn prev_sibling(fr: &Fresh) -> Option<&Leaf> {
+    let leaf = fr.leaf();
+    let pl = &fr.leaves[fr.i.checked_sub(1)?];
+    (pl.container == leaf.container
+        && pl.blk_idx + 1 == leaf.blk_idx
+        && pl.editable
+        && matches!(pl.kind, LeafKind::Para | LeafKind::Heading(_)))
+    .then_some(pl)
+}
+
+/// 行頭の BackSpace
+/// - 見出しなら段落にする
+/// - 最上位・入れ物の中の段落は、前の段落・見出しとつなぐ (引用の最初の段落は引用から出る)
+/// - リストの項目は、最初の項目ならリストから出る (入れ子なら字上げ)・それ以外は前の項目につなぐ
+fn do_backspace(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>) {
+    match st.anchor {
+        Anchor::New(pos) => {
+            // 空の段落: 前の最上位のブロックが編集できる葉なら、その末尾へ戻る (隣り合っているときだけ)
+            let n = ed.leaves.iter().filter(|l| l.src.start < pos).count();
+            let prev = n.checked_sub(1).filter(|&j| {
+                let l = &ed.leaves[j];
+                l.editable
+                    && l.is_top()
+                    && ed.phantom_idx.and_then(|p| p.checked_sub(1)).and_then(|p| ed.blocks.get(p)).is_some_and(|b| b.src.start == l.src.start)
+            });
+            if let Some(j) = prev {
+                ed.trans = Some(Trans::Activate { idx: j, caret: Caret::End });
+            }
+            return;
         }
+        Anchor::NewIn { after, .. } => {
+            if let Some(&j) = ed.by_start.get(&after) {
+                ed.trans = Some(Trans::Activate { idx: j, caret: Caret::End });
+            }
+            return;
+        }
+        _ => {}
+    }
+    if st.code.is_some() {
         return;
     }
-    if st.level.is_some() {
+    if matches!(st.anchor, Anchor::Block(_)) && st.level.is_some() {
         st.level = None;
         st.caret = Some(0);
         sync_to_source(ed, st, range, CommitKind::Point);
         return;
     }
-    let Some(pi) = idx.checked_sub(1) else { return };
-    let Some((plevel, prich, pconv)) = neighbour(ed, pi) else { return };
-    let Some(rg) = range.clone() else { return };
+    let Some(fr) = fresh(ed, st) else { return };
+    let leaf = fr.leaf().clone();
+    let text = ed.cur_text().to_string();
+    let is_empty_item = leaf.kind == LeafKind::EmptyItem;
+    let md_cur = body_of(None, &st.rich, &st.conv);
+    let res = if let Some(c) = leaf.item.clone().filter(|_| leaf.blk_idx == 0) {
+        let para_start = (!is_empty_item).then_some(leaf.src.start);
+        if c.idx == 0 {
+            if c.parent.is_some() {
+                ops::outdent_item(&text, &c, para_start, Caret::Start)
+            } else if is_empty_item {
+                ops::leave_list(&text, &c, None)
+            } else {
+                ops::leave_list(&text, &c, Some((&md_cur, Caret::Start)))
+            }
+        } else {
+            merge_into_prev_item(&fr, &text, &c, st)
+        }
+    } else if let (Some(q), Some(rg)) = (leaf.quote.clone().filter(|_| leaf.blk_idx == 0), range.clone()) {
+        // 引用の最初の段落: 引用から出る
+        Some(ops::leave_quote(&text, &q, &rg, &md_cur, Caret::Start))
+    } else {
+        range.clone().and_then(|rg| merge_prev_sibling(&fr, &text, &rg, st))
+    };
+    apply_res(ed, st, range, res);
+}
+
+/// 直前の兄弟のブロック (段落・見出し) の末尾に、いまの段落をつなぐ
+fn merge_prev_sibling(fr: &Fresh, text: &str, rg: &Range<usize>, st: &Active) -> Option<(String, Landing)> {
+    let pl = prev_sibling(fr)?;
+    let pb = ops::find_block(&fr.doc.blocks, pl.src.start)?;
+    let (plevel, prich) = block_rich(pb)?;
+    let pconv = Conventions::detect(slice(text, &pb.src));
     let join = prich.char_len();
     let merged = RichText::concat(&prich, &st.rich);
     let body = md_of(plevel, &merged, &pconv);
-    let start = ed.infos[pi].src.start;
-    let (new, r) = rich::replace_block_source(ed.cur_text(), start..rg.end, &body);
-    ed.set_text(new, CommitKind::Point, r.start);
-    st.rich = merged;
-    st.buf = to_buf(&st.rich);
-    st.level = plevel;
-    st.conv = pconv;
-    st.anchor = Anchor::Block(start);
-    st.last_src = slice(ed.cur_text(), &r).to_string();
-    st.typing_style = None;
-    st.caret = Some(join);
-    st.focus_req = true;
-    *range = Some(r);
+    let pref = ops::prefix_for(text, pl.src.start);
+    let (new, _) = rich::replace_block_source(text, pl.src.start..rg.end, &ops::with_prefix(&body, &pref));
+    Some((new, Landing::Block { start: pl.src.start, caret: Caret::Index(join) }))
 }
 
-/// 行末の Delete: 次の段落・見出しをつなぐ
-fn do_delete(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, idx: usize, real: bool) {
-    if !real {
+/// 項目の最初の段落を、直前の項目の最後の段落につなぐ (この項目の子は、直前の項目に移る)
+fn merge_into_prev_item(fr: &Fresh, text: &str, c: &ops::ItemCtx, st: &Active) -> Option<(String, Landing)> {
+    let leaf = fr.leaf();
+    let prev = c.items.get(c.idx.checked_sub(1)?)?;
+    let t = fr.leaves.iter().filter(|l| l.src.start >= prev.start && l.src.end <= prev.end).last()?;
+    if t.kind != LeafKind::Para || !t.editable {
+        return None;
+    }
+    let tb = ops::find_block(&fr.doc.blocks, t.src.start)?;
+    let (_, trich) = block_rich(tb)?;
+    let join = trich.char_len();
+    let tconv = Conventions::detect(slice(text, &tb.src));
+    let merged = RichText::concat(&trich, &st.rich);
+    let md = body_of(None, &merged, &tconv);
+    let cur_para = if leaf.kind == LeafKind::EmptyItem {
+        let e = ops::item_text_end(text, &c.item);
+        e..e
+    } else {
+        leaf.src.clone()
+    };
+    ops::merge_item(text, c, &t.src, &md, &cur_para, join)
+}
+
+/// 行末の Delete: 次の兄弟の段落・見出しをつなぐ
+fn do_delete(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>) {
+    if !matches!(st.anchor, Anchor::Block(_)) || st.code.is_some() {
         return;
     }
-    let Some((_, nrich, _)) = neighbour(ed, idx + 1) else { return };
     let Some(rg) = range.clone() else { return };
+    let Some(fr) = fresh(ed, st) else { return };
+    let leaf = fr.leaf().clone();
+    let Some(nl) = fr.leaves.get(fr.i + 1) else { return };
+    if nl.container != leaf.container
+        || nl.blk_idx != leaf.blk_idx + 1
+        || !nl.editable
+        || !matches!(nl.kind, LeafKind::Para | LeafKind::Heading(_))
+    {
+        return;
+    }
+    let Some(nb) = ops::find_block(&fr.doc.blocks, nl.src.start) else { return };
+    let Some((_, nrich)) = block_rich(nb) else { return };
+    let text = ed.cur_text().to_string();
     let join = st.rich.char_len();
     let merged = RichText::concat(&st.rich, &nrich);
     let body = md_of(st.level, &merged, &st.conv);
-    let nend = ed.infos[idx + 1].src.end;
-    let (new, r) = rich::replace_block_source(ed.cur_text(), rg.start..nend, &body);
-    ed.set_text(new, CommitKind::Point, r.start);
-    st.rich = merged;
-    st.buf = to_buf(&st.rich);
-    st.last_src = slice(ed.cur_text(), &r).to_string();
-    st.typing_style = None;
-    st.caret = Some(join);
-    st.focus_req = true;
-    *range = Some(r);
+    let pref = ops::prefix_for(&text, leaf.src.start);
+    let (new, _) = rich::replace_block_source(&text, rg.start..nl.src.end, &ops::with_prefix(&body, &pref));
+    land(ed, st, range, new, Landing::Block { start: rg.start, caret: Caret::Index(join) });
+}
+
+/// Tab / Shift+Tab: リストの項目の字下げ・字上げ (項目の最初の段落・本文のない項目のとき)。それ以外では何もしない
+fn do_tab(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, ctl: &Ctl, back: bool) {
+    if st.code.is_some() {
+        return;
+    }
+    let Some(fr) = fresh(ed, st) else { return };
+    let leaf = fr.leaf().clone();
+    let Some(c) = leaf.item.clone().filter(|_| leaf.blk_idx == 0) else { return };
+    let text = ed.cur_text().to_string();
+    let para_start = (leaf.kind != LeafKind::EmptyItem).then_some(leaf.src.start);
+    let caret = Caret::Index(ctl.caret);
+    let res = if back {
+        ops::outdent_item(&text, &c, para_start, caret)
+    } else {
+        ops::indent_item(&text, &c, para_start, caret)
+    };
+    apply_res(ed, st, range, res);
+}
+
+/// ブロックの種類を変える指示 (箇条書き・番号付き・タスク・引用・コードブロック・水平線)。構造を変えたら true
+fn block_cmd(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, cmd: FormatCmd, ctl: &Ctl) -> bool {
+    let text = ed.cur_text().to_string();
+    // まだ原文にない空の段落
+    match st.anchor {
+        Anchor::New(pos) => {
+            let res = match cmd {
+                FormatCmd::Bullet | FormatCmd::Numbered | FormatCmd::Task => {
+                    let head = match cmd {
+                        FormatCmd::Bullet => "- ",
+                        FormatCmd::Numbered => "1. ",
+                        _ => "- [ ] ",
+                    };
+                    let (new, r) = rich::insert_block_source(&text, pos, head);
+                    Some((new, Landing::EmptyItem { start: r.start }))
+                }
+                FormatCmd::Rule => Some(ops::insert_rule(&text, pos)),
+                _ => None,
+            };
+            return apply_res(ed, st, range, res);
+        }
+        Anchor::NewIn { after, .. } => {
+            let res = if cmd == FormatCmd::Rule {
+                fresh_at(ed, after).map(|fr| {
+                    let top_end = fr.doc.blocks[fr.leaf().top].src.end;
+                    ops::insert_rule(&text, top_end)
+                })
+            } else {
+                None
+            };
+            return apply_res(ed, st, range, res);
+        }
+        _ => {}
+    }
+    let Some(fr) = fresh(ed, st) else { return false };
+    let leaf = fr.leaf().clone();
+    let is_empty_item = leaf.kind == LeafKind::EmptyItem;
+    let is_code = st.code.is_some();
+    let caret = Caret::Index(ctl.caret);
+    let md = if is_empty_item || is_code { String::new() } else { body_of(None, &st.rich, &st.conv) };
+    let rg = range.clone();
+    let item = leaf.item.clone().filter(|_| leaf.blk_idx == 0);
+    let para_start = (!is_empty_item).then_some(leaf.src.start);
+    // 項目を、リストから出して普通の段落にする (入れ子の項目は、1 段字上げする)
+    let item_off = |c: &ops::ItemCtx| -> Option<(String, Landing)> {
+        if c.parent.is_some() {
+            return ops::outdent_item(&text, c, para_start, caret);
+        }
+        let m = (!is_empty_item).then_some((md.as_str(), caret));
+        ops::leave_list(&text, c, m)
+    };
+    let res: Option<(String, Landing)> = match cmd {
+        FormatCmd::Bullet | FormatCmd::Numbered | FormatCmd::Task => {
+            if is_code {
+                None
+            } else if let Some(c) = item.as_ref() {
+                match cmd {
+                    FormatCmd::Bullet if !c.ordered && c.task.is_none() => item_off(c),
+                    FormatCmd::Bullet if c.ordered => ops::convert_list(&text, c, false, para_start, caret),
+                    FormatCmd::Bullet => ops::set_task(&text, c, false, para_start, caret),
+                    FormatCmd::Numbered if c.ordered && c.task.is_none() => item_off(c),
+                    FormatCmd::Numbered if !c.ordered => ops::convert_list(&text, c, true, para_start, caret),
+                    FormatCmd::Numbered => ops::set_task(&text, c, false, para_start, caret),
+                    _ => ops::set_task(&text, c, c.task.is_none(), para_start, caret),
+                }
+            } else if leaf.is_top() && !is_empty_item {
+                let kind = match cmd {
+                    FormatCmd::Bullet => ops::NewMarker::Bullet,
+                    FormatCmd::Numbered => ops::NewMarker::Numbered,
+                    _ => ops::NewMarker::Task,
+                };
+                rg.as_ref().map(|rg| ops::para_to_item(&text, rg, &md, kind, caret))
+            } else {
+                None
+            }
+        }
+        FormatCmd::Quote => match (leaf.quote.as_ref(), rg.as_ref()) {
+            (Some(q), Some(rg)) if !is_code && item.is_none() => Some(ops::leave_quote(&text, q, rg, &md, caret)),
+            _ if leaf.is_top() && !is_empty_item && !is_code => rg.as_ref().map(|rg| ops::para_to_quote(&text, rg, &md, caret)),
+            _ => None,
+        },
+        FormatCmd::CodeBlock => match rg.as_ref() {
+            Some(rg) if is_code && leaf.is_top() => {
+                // コードブロック → 段落: 行は強制改行でつなぐ (空の行は除く)
+                let lines: Vec<&str> = st.buf.lines().filter(|l| !l.trim().is_empty()).collect();
+                let body = RichText::plain(&lines.join("\n")).to_markdown(&Conventions::default());
+                Some(ops::code_to_para(&text, rg, &body, Caret::Start))
+            }
+            Some(rg) if !is_code && leaf.is_top() && !is_empty_item => Some(ops::para_to_code(&text, rg, &rich_plain(&st.rich))),
+            _ => None,
+        },
+        FormatCmd::Rule => {
+            let top_end = fr.doc.blocks[leaf.top].src.end;
+            Some(ops::insert_rule(&text, top_end))
+        }
+        _ => None,
+    };
+    apply_res(ed, st, range, res)
 }
 
 #[cfg(test)]
@@ -1792,12 +2906,12 @@ mod tests {
 
     #[test]
     fn arrow_skips_non_editable_blocks() {
-        let mut h = H::new("First\n\n```\ncode\n```\n\nLast\n");
+        let mut h = H::new("First\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nLast\n");
         h.click_block(2);
         h.caret_at(0);
         h.key(Key::ArrowLeft, Modifiers::NONE);
         h.type_text("+");
-        assert_eq!(h.text, "First+\n\n```\ncode\n```\n\nLast\n");
+        assert_eq!(h.text, "First+\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nLast\n");
     }
 
     #[test]
@@ -1884,7 +2998,7 @@ mod tests {
 
     #[test]
     fn click_outside_deactivates_and_below_creates_paragraph() {
-        let mut h = H::new("# T\n\nText\n\n```\nc\n```\n");
+        let mut h = H::new("# T\n\nText\n\n| a | b |\n|---|---|\n| 1 | 2 |\n");
         h.click_block(1);
         assert!(h.info.is_some());
         // コードブロックをクリック: 編集をやめる
@@ -1895,7 +3009,7 @@ mod tests {
         h.frame(h.ptr(70.0, y, Some(false)), None);
         h.settle();
         assert!(h.info.is_none());
-        // 内容より下の空きをクリック: 最後がコードブロックなので、最後に空の段落を作って編集に入る
+        // 内容より下の空きをクリック: 最後が表なので、最後に空の段落を作って編集に入る
         let y = h.top + h.blocks.last().unwrap().2 + 60.0;
         h.frame(h.ptr(70.0, y, None), None);
         h.frame(h.ptr(70.0, y, Some(true)), None);
@@ -1903,7 +3017,7 @@ mod tests {
         h.settle();
         assert!(h.info.is_some());
         h.type_text("end");
-        assert_eq!(h.text, "# T\n\nText\n\n```\nc\n```\n\nend\n");
+        assert_eq!(h.text, "# T\n\nText\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nend\n");
     }
 
     #[test]
@@ -1971,5 +3085,352 @@ mod tests {
         assert_eq!(snap_mid(&two, 2, true), 3);
         assert_eq!(snap_mid(&two, 3, true), 3);
         assert_eq!(snap_mid(&two, 4, false), 3);
+    }
+
+    // ---- dev11: リスト・引用・コードブロック ----
+
+    #[test]
+    fn typing_in_nested_list_and_quote_changes_only_that_paragraph() {
+        let mut h = H::new("- a\n  - bb\n- c\n\n> q1\n");
+        // 葉: a, bb, c, q1
+        h.click_block(1);
+        assert!(h.info.is_some(), "入れ子の項目の編集に入る");
+        h.key(Key::End, Modifiers::NONE);
+        h.type_text("!");
+        assert_eq!(h.text, "- a\n  - bb!\n- c\n\n> q1\n");
+        h.click_block(3);
+        h.key(Key::End, Modifiers::NONE);
+        h.type_text("?");
+        assert_eq!(h.text, "- a\n  - bb!\n- c\n\n> q1?\n");
+        assert!(h.info.unwrap().quote);
+        // CRLF の文書でも、ほかの部分は変わらない
+        let mut h = H::new("- a\r\n  - bb\r\n- c\r\n\r\n> q1\r\n");
+        h.click_block(1);
+        h.key(Key::End, Modifiers::NONE);
+        h.type_text("!");
+        assert_eq!(h.text, "- a\r\n  - bb!\r\n- c\r\n\r\n> q1\r\n");
+    }
+
+    #[test]
+    fn hard_break_in_quote_and_list_keeps_container_prefix() {
+        let mut h = H::new("> q1\n");
+        h.click_block(0);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::Enter, SHIFT);
+        h.type_text("x");
+        assert!(h.text.starts_with("> q1"), "{:?}", h.text);
+        assert!(h.text.contains("\n> x") || h.text.contains("\n>x"), "継続の行にも > が付く: {:?}", h.text);
+        let mut h = H::new("- a\n");
+        h.click_block(0);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::Enter, SHIFT);
+        h.type_text("x");
+        assert!(h.text.contains("\n  x"), "継続の行は項目の内容に揃える: {:?}", h.text);
+    }
+
+    #[test]
+    fn enter_splits_list_items_for_each_kind() {
+        let mut h = H::new("- a\n- b\n");
+        h.click_block(0);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::Enter, Modifiers::NONE);
+        h.type_text("x");
+        assert_eq!(h.text, "- a\n- x\n- b\n");
+        let mut h = H::new("9. a\n10. b\n");
+        h.click_block(0);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::Enter, Modifiers::NONE);
+        h.type_text("x");
+        assert_eq!(h.text, "9. a\n10. x\n10. b\n");
+        let mut h = H::new("- [x] a\n");
+        h.click_block(0);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::Enter, Modifiers::NONE);
+        h.type_text("x");
+        assert_eq!(h.text, "- [x] a\n- [ ] x\n");
+        // 途中で割ると、後ろの文字が新しい項目になる。子はもとの項目に残る
+        let mut h = H::new("- ab\n  - c\n");
+        h.click_block(0);
+        h.caret_at(1);
+        h.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(h.text, "- a\n  - c\n- b\n");
+    }
+
+    #[test]
+    fn enter_on_empty_item_outdents_or_leaves_list() {
+        let mut h = H::new("- p\n- a\n  - b\n  - c\n- d\n");
+        h.click_block(3); // c
+        h.key(Key::A, CTRL);
+        h.key(Key::Backspace, Modifiers::NONE);
+        h.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(h.text, "- p\n- a\n  - b\n- \n- d\n", "入れ子は 1 段浅くなる");
+        h.key(Key::Enter, Modifiers::NONE);
+        h.type_text("z");
+        assert_eq!(h.text, "- p\n- a\n  - b\n\nz\n\n- d\n", "最上位は、リストを抜けて普通の段落になる");
+    }
+
+    #[test]
+    fn backspace_at_item_start_merges_or_leaves_list() {
+        let mut h = H::new("- a\n- b\n  - c\n");
+        h.click_block(1);
+        h.caret_at(0);
+        h.key(Key::Backspace, Modifiers::NONE);
+        assert_eq!(h.text, "- ab\n  - c\n", "前の項目の末尾に合わさる。子は前の項目の下へ");
+        let mut h = H::new("- a\n- b\n");
+        h.click_block(0);
+        h.caret_at(0);
+        h.key(Key::Backspace, Modifiers::NONE);
+        assert_eq!(h.text, "a\n\n- b\n", "最初の項目は、普通の段落になる");
+    }
+
+    #[test]
+    fn tab_and_shift_tab_indent_and_outdent_items() {
+        let mut h = H::new("- a\n- b\n");
+        h.click_block(1);
+        h.key(Key::Tab, Modifiers::NONE);
+        assert_eq!(h.text, "- a\n  - b\n");
+        h.key(Key::Tab, SHIFT);
+        assert_eq!(h.text, "- a\n- b\n");
+        let mut h = H::new("1. a\n2. b\n");
+        h.click_block(1);
+        h.key(Key::Tab, Modifiers::NONE);
+        assert!(h.text.starts_with("1. a\n   "), "番号付きの内容の幅だけ字下げ: {:?}", h.text);
+        // 先頭の項目は字下げできない
+        let mut h = H::new("- a\n- b\n");
+        h.click_block(0);
+        h.key(Key::Tab, Modifiers::NONE);
+        assert_eq!(h.text, "- a\n- b\n");
+    }
+
+    #[test]
+    fn clicking_task_checkbox_toggles_source() {
+        let mut h = H::new("- [ ] a\n- [x] b\n");
+        let (_, y0, y1) = h.blocks[0].clone();
+        let y = h.top + (y0 + y1) / 2.0;
+        h.frame(h.ptr(18.0, y, None), None);
+        h.frame(h.ptr(18.0, y, Some(true)), None);
+        h.frame(h.ptr(18.0, y, Some(false)), None);
+        h.settle();
+        assert_eq!(h.text, "- [x] a\n- [x] b\n");
+        assert!(h.info.is_none(), "編集には入らない");
+    }
+
+    #[test]
+    fn quote_enter_splits_and_backspace_leaves() {
+        let mut h = H::new("> ab\n");
+        h.click_block(0);
+        h.caret_at(1);
+        h.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(h.text, "> a\n>\n> b\n");
+        let mut h = H::new("> ab\n");
+        h.click_block(0);
+        h.caret_at(0);
+        h.key(Key::Backspace, Modifiers::NONE);
+        assert_eq!(h.text, "ab\n", "引用を抜けて普通の段落になる");
+    }
+
+    #[test]
+    fn code_block_edit_tab_leave_and_language() {
+        let mut h = H::new("a\n\n```rust\nfn x()\n```\n\nb\n");
+        h.click_block(1);
+        assert!(h.info.unwrap().code_block);
+        h.key(Key::End, Modifiers::NONE);
+        h.type_text("{");
+        assert_eq!(h.text, "a\n\n```rust\nfn x(){\n```\n\nb\n");
+        h.key(Key::Enter, Modifiers::NONE);
+        assert!(h.text.contains("{\n\n```") || h.text.contains("{\n```") == false, "{:?}", h.text);
+        h.key(Key::Tab, Modifiers::NONE);
+        assert!(h.text.contains("\n    \n```"), "Tab は空白 4 つ: {:?}", h.text);
+        // 最後の行で下へ: コードブロックを出て次のブロックへ
+        h.key(Key::ArrowDown, Modifiers::NONE);
+        assert!(!h.info.unwrap().code_block);
+        h.type_text("Z");
+        assert!(h.text.ends_with("Zb\n"), "{:?}", h.text);
+        assert!(h.text.starts_with("a\n\n```rust\n"), "{:?}", h.text);
+    }
+
+    #[test]
+    fn block_type_conversions_toggle_back() {
+        let cases = [
+            (FormatCmd::Bullet, "- hello\n"),
+            (FormatCmd::Numbered, "1. hello\n"),
+            (FormatCmd::Task, "- [ ] hello\n"),
+            (FormatCmd::Quote, "> hello\n"),
+        ];
+        for (cmd, want) in cases {
+            let mut h = H::new("hello\n");
+            h.click_block(0);
+            h.frame(vec![], Some(cmd));
+            h.settle();
+            assert_eq!(h.text, want, "{cmd:?}");
+            h.frame(vec![], Some(cmd));
+            h.settle();
+            if cmd == FormatCmd::Task {
+                assert_eq!(h.text, "- hello\n", "タスクを外すと普通の箇条書き");
+                h.frame(vec![], Some(FormatCmd::Bullet));
+                h.settle();
+            }
+            assert_eq!(h.text, "hello\n", "{cmd:?} をもう一度で本文に戻る");
+        }
+        let mut h = H::new("hello\n");
+        h.click_block(0);
+        h.frame(vec![], Some(FormatCmd::CodeBlock));
+        h.settle();
+        assert_eq!(h.text, "```\nhello\n```\n");
+        assert!(h.info.unwrap().code_block);
+        h.frame(vec![], Some(FormatCmd::CodeBlock));
+        h.settle();
+        assert_eq!(h.text, "hello\n");
+        // 箇条書き → 番号付き → タスク
+        let mut h = H::new("- a\n- b\n");
+        h.click_block(0);
+        h.frame(vec![], Some(FormatCmd::Numbered));
+        h.settle();
+        assert_eq!(h.text, "1. a\n2. b\n", "リスト全体が番号付きになる");
+        // 見出しからも箇条書きにできる
+        let mut h = H::new("# t\n");
+        h.click_block(0);
+        h.frame(vec![], Some(FormatCmd::Bullet));
+        h.settle();
+        assert!(h.text.starts_with("- "), "{:?}", h.text);
+    }
+
+    #[test]
+    fn insert_horizontal_rule_after_block() {
+        let mut h = H::new("a\n\nb\n");
+        h.click_block(0);
+        h.frame(vec![], Some(FormatCmd::Rule));
+        h.settle();
+        assert_eq!(h.text, "a\n\n---\n\nb\n");
+        h.type_text("n");
+        assert_eq!(h.text, "a\n\n---\n\nn\n\nb\n", "新しい空の段落に入る");
+    }
+
+    #[test]
+    fn arrows_walk_through_list_quote_and_code() {
+        let mut h = H::new("- a\n\n> q\n\n```\nc\n```\n\nz\n");
+        h.click_block(0);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::ArrowDown, Modifiers::NONE);
+        h.type_text("1");
+        assert_eq!(h.text, "- a\n\n> 1q\n\n```\nc\n```\n\nz\n");
+        h.key(Key::ArrowDown, Modifiers::NONE);
+        assert!(h.info.unwrap().code_block, "コードブロックに入る");
+        h.key(Key::ArrowDown, Modifiers::NONE);
+        h.type_text("2");
+        assert!(h.text.ends_with("2z\n"), "{:?}", h.text);
+        h.key(Key::ArrowUp, Modifiers::NONE);
+        assert!(h.info.unwrap().code_block);
+    }
+
+    // ---- 空の項目が前の段落の続きになってしまう書き方の防止 ----
+
+    fn has_heading(text: &str) -> bool {
+        fn any(bs: &[Block]) -> bool {
+            bs.iter().any(|b| match &b.kind {
+                BlockKind::Heading { .. } => true,
+                BlockKind::Quote { blocks } => any(blocks),
+                BlockKind::List { items, .. } => items.iter().any(|i| any(&i.blocks)),
+                _ => false,
+            })
+        }
+        any(&parse(text).blocks)
+    }
+
+    /// 2 つ目の項目の末尾で Enter → 文字を打つ → Tab (字下げ) → 打った文字を Backspace で消す
+    fn nest_then_empty(src: &str, mark: &str, typed: &str) -> H {
+        let mut h = H::new(src);
+        h.click_block(1);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::Enter, Modifiers::NONE);
+        h.type_text(typed);
+        h.key(Key::Tab, Modifiers::NONE);
+        assert!(h.text.contains(&format!("  {mark}{typed}")), "字下げされる: {:?}", h.text);
+        for _ in 0..typed.chars().count() {
+            h.key(Key::Backspace, Modifiers::NONE);
+        }
+        h
+    }
+
+    #[test]
+    fn emptying_nested_item_never_turns_parent_into_heading() {
+        for (src, mark, orig) in [
+            ("- りんご\n- みかん\n- ぶどう\n", "- ", "- りんご\n- みかん\n- ぶどう\n"),
+            ("- りんご\n- みかん\n- ぶどう\n", "- ", "- りんご\n- みかん\n- ぶどう\n"),
+            ("- [ ] a\n- [ ] みかん\n- [ ] c\n", "- [ ] ", "- [ ] a\n- [ ] みかん\n- [ ] c\n"),
+            ("1. a\n2. みかん\n3. c\n", "1. ", "1. a\n2. みかん\n3. c\n"),
+        ] {
+            for crlf in [false, true] {
+                let (src, orig) = if crlf { (src.replace('\n', "\r\n"), orig.replace('\n', "\r\n")) } else { (src.to_string(), orig.to_string()) };
+                let mut h = nest_then_empty(&src, mark, "いちご");
+                assert!(!has_heading(&h.text));
+                if mark.contains('[') {
+                    // チェックボックスつきの空の項目は、段落の下線にならないので、そのまま残る
+                    assert!(h.text.contains("  - [ ] \n") || h.text.contains("  - [ ] \r\n"), "{:?}", h.text);
+                    continue;
+                }
+                assert_eq!(h.text, orig, "項目の行は原文から外れる (crlf={crlf})");
+                assert!(h.info.is_some(), "空の項目の編集を続けている");
+                // 文字を打つと、項目が戻る
+                h.type_text("z");
+                assert!(!has_heading(&h.text), "{:?}", h.text);
+                assert!(h.text.contains(&format!("  {mark}z")) || h.text.contains(&format!("  1. z")), "{:?}", h.text);
+                assert!(h.text.contains("みかん"), "{:?}", h.text);
+                if crlf {
+                    assert!(!h.text.replace("\r\n", "").contains('\n'), "改行は CRLF のまま: {:?}", h.text);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn leaving_removed_empty_item_without_typing_keeps_it_removed() {
+        let mut h = nest_then_empty("- a\n- b\n- c\n", "- ", "xy");
+        assert_eq!(h.text, "- a\n- b\n- c\n");
+        h.key(Key::Escape, Modifiers::NONE);
+        assert_eq!(h.text, "- a\n- b\n- c\n");
+        assert!(!has_heading(&h.text));
+    }
+
+    #[test]
+    fn tab_on_empty_item_after_paragraph_does_not_corrupt() {
+        // 空の項目を字下げすると前の段落の下線になる書き方 → 行を外して続ける
+        let mut h = H::new("- a\n- b\n");
+        h.click_block(1);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::Enter, Modifiers::NONE);
+        h.key(Key::Tab, Modifiers::NONE);
+        assert!(!has_heading(&h.text), "{:?}", h.text);
+        h.type_text("q");
+        assert_eq!(h.text, "- a\n- b\n  - q\n");
+    }
+
+    #[test]
+    fn top_level_empty_item_stays_a_list_item() {
+        let mut h = H::new("- a\n- b\n");
+        h.click_block(1);
+        h.key(Key::A, CTRL);
+        h.key(Key::Backspace, Modifiers::NONE);
+        assert_eq!(h.text, "- a\n- \n");
+        assert!(!has_heading(&h.text));
+        h.type_text("c");
+        assert_eq!(h.text, "- a\n- c\n");
+    }
+
+    #[test]
+    fn crlf_plain_code_block_shows_lf_and_writes_crlf() {
+        let src = "a\r\n\r\n```\r\nx\r\ny\r\n```\r\n\r\nb\r\n";
+        let mut h = H::new(src);
+        h.click_block(1);
+        assert!(h.info.unwrap().code_block);
+        assert_eq!(h.text, src, "触っただけでは変わらない");
+        {
+            let key = egui::Id::new("t").with("md_edit_state");
+            let st = h.ctx.data(|d| d.get_temp::<Option<Active>>(key)).flatten().expect("active");
+            assert!(!st.buf.contains('\r'), "表示用の中身に CR を含まない: {:?}", st.buf);
+        }
+        h.key(Key::End, Modifiers::NONE);
+        h.type_text("!");
+        assert_eq!(h.text, "a\r\n\r\n```\r\nx\r\ny!\r\n```\r\n\r\nb\r\n");
     }
 }
