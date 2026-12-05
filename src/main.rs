@@ -1982,6 +1982,9 @@ struct Shared {
     sys: Box<dyn tabdrag::Sys>,
     /// 起動時刻 (`clock` の基準)
     t0: std::time::Instant,
+    /// テスト用: 時刻を固定する (`clock` がこの値を返す)
+    #[cfg(test)]
+    fake_clock: Option<f64>,
     /// 環境変数 `RSE_TRACE` に書いたファイルへ、切り離しの各段階の時刻を追記する (遅延の計測用)
     trace_path: Option<PathBuf>,
 }
@@ -2095,6 +2098,10 @@ impl Shared {
 
     /// 起動してからの秒数
     fn clock(&self) -> f64 {
+        #[cfg(test)]
+        if let Some(t) = self.fake_clock {
+            return t;
+        }
         self.t0.elapsed().as_secs_f64()
     }
 
@@ -2244,6 +2251,8 @@ impl Core {
                 wd_none_since: None,
                 sys: Box::new(tabdrag::WinSys),
                 t0: std::time::Instant::now(),
+                #[cfg(test)]
+                fake_clock: None,
                 trace_path: std::env::var_os("RSE_TRACE").map(PathBuf::from),
             },
         };
@@ -3654,6 +3663,21 @@ impl Core {
                     os_cancelled = true;
                     self.sh.trace("drag: native move loop cancelled by the OS (button still down)");
                 }
+                // 運び始めの補間の間は、まだ移動ループが無い (OS の取り消しは届かない):
+                // Esc はドラッグ側で受け取り、同じように (結合せず) ドラッグを終える
+                if !os_cancelled
+                    && gliding
+                    && down
+                    && !self.sh.sys.in_move_size()
+                    && self.sh.sys.escape_down()
+                    && self.window(win).is_some()
+                {
+                    os_cancelled = true;
+                    self.sh.trace("drag: cancelled by Esc during the glide");
+                }
+                // 結合できなかった (別のウィンドウに確認の画面が出ているなど) ときは、結合しなかったのと
+                // 同じに、通常の追従へ進む (補間も追従も止めない)
+                let mut want_follow = false;
                 if self.window(win).is_none() {
                     keep = false;
                 } else if os_cancelled {
@@ -3677,8 +3701,13 @@ impl Core {
                             target,
                             index: idx,
                         });
+                    } else if down {
+                        want_follow = true;
                     }
-                } else if {
+                } else {
+                    want_follow = true;
+                }
+                if want_follow && {
                     // 結合しないなら、表示を待たせていた運搬用のウィンドウを、いま表示する
                     // (このあとの移動ループの開始は、表示の後)
                     self.flush_visibility();
@@ -12224,6 +12253,80 @@ x");
         );
     }
 
+    /// 補間の間 (移動ループの前) に Esc を押したら、移動ループの取り消しと同じに、結合せずに
+    /// ドラッグを終えて、枠とメニューを戻す。移動ループは始めない
+    #[test]
+    fn esc_during_the_glide_cancels_the_drag() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        let d = win(&core, w2).tabs[0];
+        publish(&mut core, w1, 0.0, 0.0);
+        publish(&mut core, w2, 1000.0, 500.0);
+        core.window_mut(w1).unwrap().ui.hwnd = 55;
+        core.window_mut(w2).unwrap().ui.hwnd = 20;
+        core.sh.fake_clock = Some(10.0);
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(60.0, 120.0));
+            s.down = true;
+        }
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(a)));
+        core.pump(&ctx);
+        assert!(win(&core, w1).ui.glide.is_some());
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.esc = true; // 移動ループは無いまま
+            s.cursor = Some(egui::pos2(1100.0, 540.0)); // w2 のタブの列の上
+            s.window_rects =
+                vec![(55, egui::Rect::from_min_size(egui::pos2(100.0, 200.0), egui::vec2(800.0, 572.0)))];
+        }
+        core.sh.fake_clock = Some(10.03);
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_none(), "ドラッグは終わる");
+        assert_eq!(tabs_of(&core, w1), vec![a]);
+        assert_eq!(tabs_of(&core, w2), vec![d], "結合しない");
+        assert!(win(&core, w1).ui.chrome_hidden.is_none() && win(&core, w1).ui.deco_sent);
+        assert!(sys.0.lock().unwrap().starts.is_empty());
+    }
+
+    /// 結合できないタブの列 (別のウィンドウに確認の画面が出ている) の上でも、補間中のウィンドウは
+    /// カーソルに追従し続ける (列を出た瞬間に跳ばない)。ドラッグは続く
+    #[test]
+    fn glide_keeps_following_over_a_bar_that_cannot_accept() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        publish(&mut core, w1, 0.0, 0.0);
+        publish(&mut core, w2, 1000.0, 500.0);
+        core.window_mut(w1).unwrap().ui.hwnd = 55;
+        core.window_mut(w2).unwrap().ui.hwnd = 20;
+        core.window_mut(w2).unwrap().ui.modals.push_back(Modal::ConfirmExit);
+        core.sh.fake_clock = Some(10.0);
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(60.0, 120.0));
+            s.down = true;
+        }
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(a)));
+        core.pump(&ctx);
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(1100.0, 540.0)); // w2 のタブの列の上
+        core.sh.fake_clock = Some(10.05);
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_some(), "結合できないので、ドラッグは続く");
+        assert_eq!(tabs_of(&core, w1), vec![a]);
+        let grab = core.sh.drag.as_ref().unwrap().grab;
+        assert!((grab.y - (92.0 - 78.0 * 0.875)).abs() < 0.01, "補間は進む");
+        assert_eq!(
+            sys.0.lock().unwrap().moves.last(),
+            Some(&(55, (1100.0 - grab.x).round() as i32, (540.0 - grab.y).round() as i32)),
+            "同じフレームでも追従する"
+        );
+        assert!(sys.0.lock().unwrap().starts.is_empty());
+    }
+
     /// 運んでいる途中の終了は、枠とメニューを戻す (終了が取り消されても、隠れたまま残らない)
     #[test]
     fn exit_all_while_carrying_restores_the_chrome() {
@@ -12316,6 +12419,7 @@ x");
             s.cursor = Some(egui::pos2(60.0, 120.0));
             s.down = true;
         }
+        core.sh.fake_clock = Some(10.0); // 補間の時刻を固定する
         core.with_window(w1, |c| c.run(&ctx, Action::TearOff(a)));
         core.pump(&ctx);
         assert_eq!(core.windows.len(), 2, "新しいウィンドウは作らない");
@@ -12330,22 +12434,22 @@ x");
             sys.0.lock().unwrap().ops[0],
             Op::Outer(55, 0, 28, 800, 572)
         );
-        assert!((core.sh.drag.as_ref().unwrap().grab - egui::vec2(60.0, 92.0)).length() < 5.0, "始めは動かさない位置");
+        assert_eq!(core.sh.drag.as_ref().unwrap().grab, egui::vec2(60.0, 92.0), "始めは動かさない位置");
         assert!(win(&core, w1).ui.glide.is_some());
         assert!(win(&core, w1).ui.chrome_hidden.is_some());
-        // 補間の間も、カーソルには付いてくる。移動ループは始めない
+        // 補間の間も、カーソルには付いてくる。移動ループは始めない (50ms: イーズアウトで 87.5% 進む)
         sys.0.lock().unwrap().cursor = Some(egui::pos2(500.0, 500.0));
-        core.sh.t0 -= std::time::Duration::from_millis(50);
+        core.sh.fake_clock = Some(10.05);
         core.pump(&ctx);
         let mid = core.sh.drag.as_ref().unwrap().grab;
-        assert!(mid.y < 92.0 && mid.y > 14.0, "{mid:?}");
+        assert!((mid.y - (92.0 - 78.0 * 0.875)).abs() < 0.01, "{mid:?}");
         assert_eq!(
             sys.0.lock().unwrap().moves.last(),
             Some(&(55, (500.0 - mid.x).round() as i32, (500.0 - mid.y).round() as i32))
         );
         assert!(sys.0.lock().unwrap().starts.is_empty(), "補間の間は移動ループを始めない");
         // 補間が終わった: つかんだタブがカーソルの下に来て、移動ループを始める
-        core.sh.t0 -= std::time::Duration::from_millis(200);
+        core.sh.fake_clock = Some(10.1); // 100ms
         core.pump(&ctx);
         assert_eq!(core.sh.drag.as_ref().unwrap().grab, egui::vec2(60.0, 14.0));
         assert!(win(&core, w1).ui.glide.is_none());
