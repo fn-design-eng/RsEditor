@@ -1706,10 +1706,23 @@ struct WinUi {
     /// `Decorations(false)` を送った時点の `Shared::pass_epoch`。これより後のフレームになるまで、
     /// 隠して運ぶウィンドウを表示しない (`Core::flush_visibility`)
     deco_epoch: u64,
+    /// ウィンドウごと運び始めたときの、つかんだ位置 (`grab`) の補間 (`tabdrag::glide_grab`)。
+    /// 終わる・運び終わると None。補間の間は OS の移動ループを始めない
+    glide: Option<Glide>,
     /// 直近に描いたメニューの高さ (点)。隠すときの、タブの列の位置の計算に使う
     menu_h: f32,
     /// 最大化・全画面で表示している (最後に公開した位置の情報から)。隠さない
     maximized: bool,
+}
+
+/// ウィンドウごと運び始めたとき、タブの列を画面上で動かさない位置から、つかんだタブが
+/// カーソルの下に来る位置へ、なめらかに近づける (`grab` の補間)
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Glide {
+    /// 始めた時刻 (`Shared::clock` の秒)
+    start: f64,
+    from: egui::Vec2,
+    to: egui::Vec2,
 }
 
 /// タイトル行とメニューを隠したウィンドウが、戻すときに使う値
@@ -1832,6 +1845,7 @@ impl WinUi {
             chrome_hidden: None,
             deco_sent: true,
             deco_epoch: 0,
+            glide: None,
             menu_h: 0.0,
             maximized: false,
         }
@@ -2498,6 +2512,7 @@ impl Core {
         self.sh.chrome_restore.retain(|r| r.win != win);
         if let Some(w) = self.window_mut(win) {
             w.ui.chrome_hidden = None;
+            w.ui.glide = None;
         }
     }
 
@@ -2553,6 +2568,7 @@ impl Core {
             let vp = self.window(r.win).map(|w| w.ui.viewport);
             if let Some(w) = self.window_mut(r.win) {
                 w.ui.chrome_hidden = None;
+                w.ui.glide = None;
                 w.ui.geom = None; // 隠していたときの位置。次の描画で公開し直す
             }
             if let Some(vp) = vp {
@@ -3277,14 +3293,24 @@ impl Core {
                 // 来て、つかんでいたタブがつかんだ位置のままカーソルの下に来る場所へ置く
                 // (切り離しの判定が成り立った時点で、カーソルはタブの列から離れている)。
                 // 枠は `flush_chrome` が外す。外枠は枠の変更で変わらない
-                let size = tabdrag::hidden_chrome_rect(&geom, menu_px).size();
-                let hp = tabdrag::whole_window_placement_hidden(&geom, cursor, doc, menu_px).unwrap_or_else(|| {
-                    let o = tabdrag::hidden_chrome_rect(&geom, menu_px).min;
-                    tabdrag::Placement { outer_min: o, grab: cursor - o }
-                });
-                self.sh.sys.set_window_outer(hwnd, egui::Rect::from_min_size(hp.outer_min, size));
+                // 隠した瞬間は、タブの列を画面上で動かさない位置 (`hidden_chrome_rect`) に置き、
+                // つかんだタブをカーソルの下へ持ってくる最終の位置へは、約 0.1 秒かけて滑らせる
+                // (`drag_tick` が毎回 `grab` を補間する。その間は OS の移動ループを始めない:
+                // 移動ループは、始めた時点のカーソルとの距離を保つので、補間が終わってから始める)
+                let hidden = tabdrag::hidden_chrome_rect(&geom, menu_px);
+                let start_grab = cursor - hidden.min;
+                let final_grab = tabdrag::whole_window_placement_hidden(&geom, cursor, doc, menu_px)
+                    .map_or(start_grab, |p| p.grab);
+                self.sh.sys.set_window_outer(hwnd, hidden);
                 self.windows[fi].ui.chrome_hidden = Some(hidden_state);
-                (from, hp.grab)
+                if (final_grab - start_grab).length() > 0.5 {
+                    self.windows[fi].ui.glide = Some(Glide {
+                        start: self.sh.clock(),
+                        from: start_grab,
+                        to: final_grab,
+                    });
+                }
+                (from, start_grab)
             } else {
                 (from, tabdrag::whole_window_grab(&geom, cursor))
             }
@@ -3430,6 +3456,7 @@ impl Core {
             // ホストはまだ見ていない)
             w.ui.closing = false;
             w.ui.chrome_hidden = None; // 預ける間に枠を戻す (使い回すときに、また隠す)
+            w.ui.glide = None;
             w.ui.hwnd = hwnd;
             w.ui.spare = true;
             w.ui.shown = false;
@@ -3582,6 +3609,17 @@ impl Core {
         let mut os_cancelled = false;
         match s.phase {
             tabdrag::Phase::Carrying { win } => {
+                // 運び始めの補間: つかんだ位置を、最終の位置へ近づける
+                if let Some(g) = self.window(win).and_then(|w| w.ui.glide) {
+                    let (grab, done) = tabdrag::glide_grab(g.from, g.to, now - g.start);
+                    s.grab = grab;
+                    if done {
+                        if let Some(w) = self.window_mut(win) {
+                            w.ui.glide = None;
+                        }
+                    }
+                }
+                let gliding = self.window(win).is_some_and(|w| w.ui.glide.is_some());
                 // 動かしているウィンドウ・閉じる途中・タブの無いウィンドウは除く。
                 // 重なっているときは、実際の重なり順 (Z オーダー) で手前のウィンドウを選ぶ
                 let cands: Vec<tabdrag::Cand> = self
@@ -3670,6 +3708,7 @@ impl Core {
                     if USE_NATIVE_MOVE_LOOP
                         && down
                         && !show_pending
+                        && !gliding
                         && !native
                         && hwnd != 0
                         && shown
@@ -12151,6 +12190,40 @@ x");
         assert!(!win(&core, sp).ui.show_pending);
     }
 
+    /// 補間 (つかんだタブをカーソルの下へ滑らせる) の途中で放したら、既存どおり、枠とメニューを
+    /// タブの列をその場に残して戻す。補間は残らない
+    #[test]
+    fn release_during_the_glide_restores_as_usual() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        publish(&mut core, w1, 0.0, 0.0);
+        core.window_mut(w1).unwrap().ui.hwnd = 55;
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(60.0, 120.0));
+            s.down = true;
+        }
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(a)));
+        core.pump(&ctx);
+        assert!(win(&core, w1).ui.glide.is_some());
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.window_rects =
+                vec![(55, egui::Rect::from_min_size(egui::pos2(100.0, 200.0), egui::vec2(800.0, 572.0)))];
+            s.down = false;
+        }
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_none());
+        assert!(win(&core, w1).ui.chrome_hidden.is_none() && win(&core, w1).ui.glide.is_none());
+        assert!(win(&core, w1).ui.deco_sent);
+        assert!(sys.0.lock().unwrap().starts.is_empty());
+        assert_eq!(
+            sys.0.lock().unwrap().outers.last().unwrap().1,
+            egui::Rect::from_min_size(egui::pos2(92.0, 141.0), egui::vec2(816.0, 639.0))
+        );
+    }
+
     /// 運んでいる途中の終了は、枠とメニューを戻す (終了が取り消されても、隠れたまま残らない)
     #[test]
     fn exit_all_while_carrying_restores_the_chrome() {
@@ -12250,14 +12323,32 @@ x");
             core.sh.drag.as_ref().unwrap().phase,
             tabdrag::Phase::Carrying { win: w1 }
         );
-        // タイトル行とメニューを隠す: 外枠は内側の上端からメニュー (28) を引いた高さ。
-        // 切り離しの判定が成り立った時点で、カーソルはタブの列から離れている (120)。
-        // つかんだタブ (x = 4..104、タブの中の 56 の所) が、列の中央 (高さ 14) でカーソルの下に来るよう置く
+        // タイトル行とメニューを隠す: 外枠は、タブの列を画面上で動かさない位置 (内側の上端 + メニュー 28)
+        // から始まる。つかんだタブ (x = 4..104、タブの中の 56 の所) が、列の中央 (高さ 14) で
+        // カーソルの下に来る最終の位置へは、約 0.1 秒かけて滑らせる
         assert_eq!(
             sys.0.lock().unwrap().ops[0],
-            Op::Outer(55, 0, 106, 800, 572)
+            Op::Outer(55, 0, 28, 800, 572)
         );
+        assert!((core.sh.drag.as_ref().unwrap().grab - egui::vec2(60.0, 92.0)).length() < 5.0, "始めは動かさない位置");
+        assert!(win(&core, w1).ui.glide.is_some());
+        assert!(win(&core, w1).ui.chrome_hidden.is_some());
+        // 補間の間も、カーソルには付いてくる。移動ループは始めない
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(500.0, 500.0));
+        core.sh.t0 -= std::time::Duration::from_millis(50);
+        core.pump(&ctx);
+        let mid = core.sh.drag.as_ref().unwrap().grab;
+        assert!(mid.y < 92.0 && mid.y > 14.0, "{mid:?}");
+        assert_eq!(
+            sys.0.lock().unwrap().moves.last(),
+            Some(&(55, (500.0 - mid.x).round() as i32, (500.0 - mid.y).round() as i32))
+        );
+        assert!(sys.0.lock().unwrap().starts.is_empty(), "補間の間は移動ループを始めない");
+        // 補間が終わった: つかんだタブがカーソルの下に来て、移動ループを始める
+        core.sh.t0 -= std::time::Duration::from_millis(200);
+        core.pump(&ctx);
         assert_eq!(core.sh.drag.as_ref().unwrap().grab, egui::vec2(60.0, 14.0));
+        assert!(win(&core, w1).ui.glide.is_none());
         {
             // 追従した後のタブの矩形が、カーソルを含む
             let g = tabdrag::follow_target(egui::pos2(500.0, 500.0), core.sh.drag.as_ref().unwrap().grab);
@@ -12267,11 +12358,8 @@ x");
             );
             assert!(tab.contains(egui::pos2(500.0, 500.0)), "{tab:?}");
         }
-        assert!(win(&core, w1).ui.chrome_hidden.is_some());
-        // 隠した外枠の左上からの距離を保って付いてくる
-        sys.0.lock().unwrap().cursor = Some(egui::pos2(500.0, 500.0));
-        core.pump(&ctx);
         assert_eq!(sys.0.lock().unwrap().moves.last(), Some(&(55, 500 - 60, 500 - 14)));
+        assert_eq!(sys.0.lock().unwrap().starts, vec![55], "補間の後に移動ループを始める");
         // ウィンドウ 2 のタブの列の上でボタンを離す: 取り込まれる (離した瞬間も判定する)
         {
             let mut s = sys.0.lock().unwrap();
