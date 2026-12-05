@@ -1409,6 +1409,39 @@ impl TabReorder {
     }
 }
 
+/// 変換中の IME まわりの異常 (原因調査用の記録に使う)
+#[derive(Default, Clone, PartialEq, Eq, Debug)]
+struct ImeDiag {
+    /// フレームの出力に IME の欄が無い (egui-winit が `set_ime_allowed(false)` を呼ぶ)
+    no_ime_output: bool,
+    /// ソースの編集欄にフォーカスが無い
+    source_unfocused: bool,
+}
+
+/// 変換中の異常の状態が変わったときだけ、記録する 1 行を返す。
+/// 変換中でなければ状態を戻す (異常のまま終わったときは、その旨を 1 行返す)
+fn ime_diag_line(
+    prev: &mut ImeDiag,
+    composing: bool,
+    now: ImeDiag,
+    focused: Option<egui::Id>,
+) -> Option<String> {
+    if !composing {
+        let was = std::mem::take(prev);
+        return (was != ImeDiag::default()).then(|| "IME 変換が終わった (変換中に異常があった)".to_string());
+    }
+    if *prev == now {
+        return None;
+    }
+    *prev = now.clone();
+    Some(format!(
+        "IME 変換中: IME の欄の出力 {}、ソースの編集欄のフォーカス {} (フォーカスの先: {:?})",
+        if now.no_ime_output { "なし (IME を切り離す)" } else { "あり" },
+        if now.source_unfocused { "なし" } else { "あり" },
+        focused
+    ))
+}
+
 /// IME の変換確定 (Enter) が改行や「次を検索」として二重に処理されるのを防ぐ。
 ///
 /// 原因: Windows の winit は、IME が処理中のキー入力を論理キー `Named(Process)` として
@@ -1441,12 +1474,24 @@ struct ImeGuard {
     enter_held_since: Option<f64>,
     /// 今の変換の間に Enter の押下を取り除いたか
     dropped_enter_in_composition: bool,
+    /// 最後に Ime イベント (Enabled / Preedit / Commit / Disabled) が来た時刻
+    last_ime_at: Option<f64>,
+    /// OS の IME がいま変換中か (`ime::os_composing`)。Enter が来たフレームの前に、
+    /// 呼び出し側が調べて入れる。調べていない・取得できないときは `None`
+    os_composing: Option<bool>,
+    /// 変換中のまま固まった状態を解除した (記録に書くための印。書いたら呼び出し側が下ろす)
+    released: bool,
 }
 
 impl ImeGuard {
     /// 確定の Enter が Commit の前後どちらに来ても取り除くための猶予 (秒)。
     /// Enter の離した通知が届かなかったときも、この時間が過ぎれば Enter を通す
     const GRACE: f64 = 0.05;
+
+    /// 変換中のまま、Ime イベントがこの時間 (秒) 来ないときに Enter が来たら、
+    /// IME はもう終わっている (アプリだけが変換中と思っている) とみなして解除する。
+    /// 候補を選びながら考えている間も、Enter が来た時点で OS の IME が変換中なら解除しない
+    const STUCK_SECS: f64 = 3.0;
 
     /// 入力イベントを整える (確定の Enter と、偽の確定を取り除く)。
     ///
@@ -1467,6 +1512,9 @@ impl ImeGuard {
     fn filter(&mut self, time: f64, events: &mut Vec<egui::Event>) {
         let mut out = Vec::with_capacity(events.len() + 1);
         for e in events.drain(..) {
+            if matches!(e, egui::Event::Ime(_)) {
+                self.last_ime_at = Some(time);
+            }
             match &e {
                 // 新しい変換の開始: 前の変換の数え上げを持ち越さない
                 egui::Event::Ime(egui::ImeEvent::Enabled) => {
@@ -1544,9 +1592,25 @@ impl ImeGuard {
                     ..
                 } => {
                     if self.composing {
-                        self.dropped_enter_in_composition = true;
-                        self.enter_held_since = Some(time);
-                        continue;
+                        let idle = self.last_ime_at.is_some_and(|t| time - t >= Self::STUCK_SECS);
+                        if idle && self.os_composing != Some(true) {
+                            // 変換中のまま固まっている: 変換を終える。未確定文字列は本文に残る (消さない)。
+                            // egui の IME の状態は Disabled で戻す。この Enter は確定のつもりで押されたものなので、
+                            // 改行としては通さない (押し続けの繰り返しも同じ押下の続きとして捨てる)
+                            self.composing = false;
+                            self.preedit.clear();
+                            self.segs.clear();
+                            self.ends_since_preedit = None;
+                            self.dropped_enter_in_composition = false;
+                            self.released = true;
+                            out.push(egui::Event::Ime(egui::ImeEvent::Disabled));
+                            self.enter_held_since = Some(time);
+                            continue;
+                        } else {
+                            self.dropped_enter_in_composition = true;
+                            self.enter_held_since = Some(time);
+                            continue;
+                        }
                     }
                     // 取り除いた押下がまだ離されていない間 (猶予の間) の Enter は、同じ押下の続き
                     if let Some(t) = self.enter_held_since {
@@ -1812,6 +1876,8 @@ struct WinUi {
     /// 次のフレームで、ウィンドウの閉じるボタンと同じ扱いにする
     close_asked: bool,
     ime_guard: ImeGuard,
+    /// 変換中の IME まわりの異常の記録 (状態が変わったときだけ書くため、前回の状態を覚える)
+    ime_diag: ImeDiag,
     focus_editor: bool,
     last_title: String,
     find: FindState,
@@ -2042,6 +2108,7 @@ impl WinUi {
             closing: false,
             close_asked: false,
             ime_guard: ImeGuard::default(),
+            ime_diag: ImeDiag::default(),
             focus_editor: true,
             last_title: String::new(),
             find: FindState::default(),
@@ -7801,7 +7868,23 @@ impl Ctl<'_> {
             }
         }
         let time = raw_input.time.unwrap_or(0.0);
+        // 変換中のまま固まっていないかを見分けるため、Enter が来たときだけ OS の IME の状態を調べる
+        let enter_down = raw_input
+            .events
+            .iter()
+            .any(|e| matches!(e, egui::Event::Key { key: Key::Enter, pressed: true, .. }));
+        self.w.ime_guard.os_composing = (enter_down && self.w.ime_guard.composing)
+            .then(|| ime::os_composing(self.w.hwnd))
+            .flatten();
         self.w.ime_guard.filter(time, &mut raw_input.events);
+        if std::mem::take(&mut self.w.ime_guard.released) {
+            self.sh.trace(&format!(
+                "window {}: IME 変換中のまま {} 秒以上 Ime イベントが無いときに Enter が来たので、変換中の状態を解除した (OS の IME: {:?})",
+                self.w.id,
+                ImeGuard::STUCK_SECS,
+                self.w.ime_guard.os_composing
+            ));
+        }
         // タブを切り離すと、このウィンドウはマウスの取り込みを失い、ボタンを離した通知が
         // 来なくなる。egui の「押されたまま」の状態を、離した通知で終わらせる
         if std::mem::take(&mut self.w.synth_release) {
@@ -8113,6 +8196,24 @@ impl Ctl<'_> {
             } else {
                 self.close_window(ctx);
             }
+        }
+        self.record_ime_diag(ctx);
+    }
+
+    /// 変換中に、IME の欄の出力が無くなった・ソースの編集欄がフォーカスを失った、という
+    /// 異常を、状態が変わったときだけ記録する (原因調査用。`RSE_TRACE` が無ければ何も書かない)
+    fn record_ime_diag(&mut self, ctx: &egui::Context) {
+        let Some(d) = self.docs.get(self.w.active) else {
+            return;
+        };
+        let now = ImeDiag {
+            no_ime_output: ctx.output(|o| o.ime.is_none()),
+            source_unfocused: !ctx.memory(|m| m.has_focus(editor_id(d.id))),
+        };
+        let focused = ctx.memory(|m| m.focused());
+        let composing = self.w.ime_guard.composing;
+        if let Some(line) = ime_diag_line(&mut self.w.ime_diag, composing, now, focused) {
+            self.sh.trace(&format!("window {}: {}", self.w.id, line));
         }
     }
 
@@ -11303,6 +11404,113 @@ body
         assert_eq!(evs[0], egui::Event::Paste("a\nb\nc\nd".into()));
         assert_eq!(evs[1], egui::Event::Text("x\ny".into()));
         assert_eq!(evs[2], egui::Event::Text("plain".into()));
+    }
+
+    /// 変換中のまま固まった (Ime イベントが 3 秒以上来ない) ときの Enter は、変換を解除して通す
+    #[test]
+    fn ime_guard_releases_stuck_composition_on_idle_enter() {
+        let preedit = |t: &str| egui::Event::Ime(egui::ImeEvent::Preedit(t.into()));
+        let is_enter = |e: &egui::Event| matches!(e, egui::Event::Key { key: Key::Enter, pressed: true, .. });
+        // 3 秒以上たってからの Enter: 解除する (未確定文字列は消さず、Disabled で egui の状態を戻す)。
+        // その Enter は確定のつもりなので、改行としては通さない
+        let mut g = ImeGuard::default();
+        g.filter(1.0, &mut vec![preedit("ながい")]);
+        assert!(g.composing);
+        let mut ev = vec![enter_ev()];
+        g.filter(4.5, &mut ev);
+        assert!(!g.composing, "解除される");
+        assert!(g.released);
+        assert!(!ev.iter().any(is_enter), "確定のつもりの Enter で改行しない");
+        assert!(ev.contains(&egui::Event::Ime(egui::ImeEvent::Disabled)));
+        assert!(!ev.contains(&preedit("")), "未確定文字列は消さない");
+        // 時間が短いと解除しない (変換中の Enter は取り除く)
+        let mut g = ImeGuard::default();
+        g.filter(1.0, &mut vec![preedit("ながい")]);
+        let mut ev = vec![enter_ev()];
+        g.filter(3.9, &mut ev);
+        assert!(g.composing && !g.released);
+        assert!(ev.is_empty(), "Enter は取り除く");
+        // 間に Preedit が来ていれば (時間が経っていても) 解除しない
+        let mut g = ImeGuard::default();
+        g.filter(1.0, &mut vec![preedit("ながい")]);
+        g.filter(5.0, &mut vec![preedit("長い")]);
+        let mut ev = vec![enter_ev()];
+        g.filter(5.5, &mut ev);
+        assert!(g.composing && !g.released && ev.is_empty());
+        // OS の IME がまだ変換中なら、考え込んでいるだけなので解除しない
+        let mut g = ImeGuard::default();
+        g.filter(1.0, &mut vec![preedit("ながい")]);
+        g.os_composing = Some(true);
+        let mut ev = vec![enter_ev()];
+        g.filter(10.0, &mut ev);
+        assert!(g.composing && !g.released && ev.is_empty());
+        // OS が変換中でない (または取得できない) なら解除する
+        for os in [Some(false), None] {
+            let mut g = ImeGuard::default();
+            g.filter(1.0, &mut vec![preedit("ながい")]);
+            g.os_composing = os;
+            let mut ev = vec![enter_ev()];
+            g.filter(10.0, &mut ev);
+            assert!(!g.composing && g.released && !ev.iter().any(is_enter), "{os:?}");
+        }
+        // 解除の後、押し直した本物の Enter は通る
+        let mut g = ImeGuard::default();
+        g.filter(1.0, &mut vec![preedit("ながい")]);
+        g.filter(10.0, &mut vec![enter_ev()]);
+        g.filter(10.1, &mut vec![egui::Event::Key { key: Key::Enter, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        let mut ev = vec![enter_ev()];
+        g.filter(12.0, &mut ev);
+        assert!(ev.iter().any(is_enter), "押し直した Enter は改行になる");
+        // 変換中でなければ何もしない
+        let mut g = ImeGuard::default();
+        let mut ev = vec![enter_ev()];
+        g.filter(100.0, &mut ev);
+        assert!(!g.released && ev.iter().any(is_enter));
+    }
+
+    /// 変換中の異常の記録は、状態が変わったときだけ 1 行書く
+    #[test]
+    fn ime_diag_line_only_on_change() {
+        let id = Some(egui::Id::new("x"));
+        let ok = ImeDiag::default();
+        let bad = ImeDiag { no_ime_output: true, source_unfocused: true };
+        let mut prev = ImeDiag::default();
+        assert_eq!(ime_diag_line(&mut prev, true, ok.clone(), id), None, "正常なら書かない");
+        let l = ime_diag_line(&mut prev, true, bad.clone(), id).expect("変わったので書く");
+        assert!(l.contains("なし"));
+        assert_eq!(ime_diag_line(&mut prev, true, bad, id), None, "同じ状態は続けて書かない");
+        assert!(ime_diag_line(&mut prev, false, ok.clone(), id).is_some(), "異常のまま終わったら書く");
+        assert_eq!(ime_diag_line(&mut prev, false, ok, id), None);
+    }
+
+    /// 変換中にソースの編集欄がフォーカスを失うと、記録のファイルに書かれる
+    #[test]
+    fn ime_diag_is_traced_when_source_loses_focus_while_composing() {
+        let t = Tmp::new();
+        let log = t.0.join("trace.log");
+        let p = t.file("a.txt", b"abc");
+        let ctx = egui::Context::default();
+        let mut app = TestApp::blank(ctx.clone());
+        app.core.sh.trace_path = Some(log.clone());
+        let mut clock = 0.0;
+        app.open_path(p);
+        wait_loads(&mut app);
+        for _ in 0..3 {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        }
+        let eid = editor_id(app[0].id);
+        let ime = |e: egui::ImeEvent| egui::Event::Ime(e);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Enabled)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Preedit("あ".into()))]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        assert!(!log.exists() || !std::fs::read_to_string(&log).unwrap().contains("IME 変換中"), "正常な間は書かない");
+        ctx.memory_mut(|m| m.surrender_focus(eid));
+        for _ in 0..3 {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        }
+        let text = std::fs::read_to_string(&log).expect("記録が書かれる");
+        assert!(text.contains("IME 変換中"), "{text}");
+        assert_eq!(text.matches("IME 変換中").count(), 1, "状態が変わったときだけ: {text}");
     }
 
     /// 確定の Enter を取り除くのは 1 回だけ。猶予の間でも、続けて来た Enter は本物の改行にする
