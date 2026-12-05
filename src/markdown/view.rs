@@ -674,7 +674,8 @@ pub fn show_edit(ui: &mut egui::Ui, doc: &MdDoc, opts: &ViewOpts, edit: &EditIn,
         top_idx: 0,
         ed: edit.editable.then(|| edit::EdRt::begin(ui.ctx(), doc, opts, edit, id_salt)),
     };
-    let mut area = egui::ScrollArea::vertical().id_salt(id_salt).auto_shrink([false, false]);
+    // ドラッグは文字の選択に使うので、ドラッグでスクロールしない (ホイール・スクロールバーで動かす)
+    let mut area = egui::ScrollArea::vertical().id_salt(id_salt).auto_shrink([false, false]).drag_to_scroll(false);
     if let (Some(y), None) = (opts.set_scroll_y, opts.scroll_to.as_ref()) {
         area = area.vertical_scroll_offset(y.max(0.0));
     }
@@ -1193,7 +1194,7 @@ fn render_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, id: egui::Id) {
                             ui.label(RichText::new(lang).size(size * 0.75).color(cx.th.weak));
                         });
                     }
-                    egui::ScrollArea::horizontal().id_salt(id.with("code")).auto_shrink([false, true]).show(
+                    egui::ScrollArea::horizontal().id_salt(id.with("code")).auto_shrink([false, true]).drag_to_scroll(false).show(
                         ui,
                         |ui| {
                             let t = text.strip_suffix('\n').unwrap_or(text);
@@ -1517,7 +1518,7 @@ fn render_table(
     let head_bg = mix(panel, text, 0.12);
     let stripe_bg = mix(panel, text, 0.055);
     let border = Stroke::new(1.0, mix(panel, text, 0.35));
-    let shown = egui::ScrollArea::horizontal().id_salt(id.with("table_scroll")).auto_shrink([true, true]).show(ui, |ui| {
+    let shown = egui::ScrollArea::horizontal().id_salt(id.with("table_scroll")).auto_shrink([true, true]).drag_to_scroll(false).show(ui, |ui| {
         // 外枠の線が切れないよう、1px の余白を取る
         let (alloc, _) = ui.allocate_exact_size(total + egui::vec2(2.0, 2.0), egui::Sense::hover());
         let rect = alloc.shrink(1.0);

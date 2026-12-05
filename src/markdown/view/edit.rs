@@ -1291,6 +1291,18 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, b: Option<&Block>, idx: usize, b
                 let a = rich_to_buf_idx(&st.rich.text, anchor.min(st.rich.char_len()));
                 let b = snap_mid(&st.buf, out.galley.cursor_from_pos(p - out.galley_pos).ccursor.index, true);
                 set_cursor(&ctx, te_id, CCursorRange::two(CCursor::new(a), CCursor::new(b)));
+                // 見えている範囲の上下の外まで動かしたら、その方向へスクロールする
+                let clip = ui.clip_rect();
+                let dy = if p.y < clip.top() {
+                    (clip.top() - p.y).min(30.0)
+                } else if p.y > clip.bottom() {
+                    -(p.y - clip.bottom()).min(30.0)
+                } else {
+                    0.0
+                };
+                if dy != 0.0 {
+                    ui.scroll_with_delta(egui::vec2(0.0, dy));
+                }
                 ctx.request_repaint();
             }
             None => st.drag_anchor = None,
@@ -1607,6 +1619,25 @@ mod tests {
         // 選んだ範囲 (全体) を太字にする
         h.key(Key::B, CTRL);
         assert_eq!(h.text, "# 見出し\n\n**Alpha beta**\n\nGamma\n");
+    }
+
+    #[test]
+    fn dragging_selects_without_scrolling_the_page() {
+        // 画面より長い文書
+        let long: String = (0..60).map(|i| format!("段落 {i} の文字です。\n\n")).collect();
+        let mut h = H::new(&long);
+        let (_, y0, y1) = h.blocks[10].clone();
+        let y = h.top + (y0 + y1) / 2.0;
+        h.frame(h.ptr(30.0, y, None), None);
+        h.frame(h.ptr(30.0, y, Some(true)), None);
+        // 上へ引きずる (ドラッグでスクロールするなら、ページが下へ動く)
+        let mut last = None;
+        for dy in [20.0, 60.0, 120.0] {
+            last = Some(h.frame(h.ptr(30.0, y - dy, None), None));
+        }
+        h.frame(h.ptr(30.0, y - 120.0, Some(false)), None);
+        assert_eq!(last.unwrap().scroll_y, 0.0, "ドラッグでページがスクロールしない");
+        assert!(h.info.is_some(), "編集に入っている");
     }
 
     #[test]
