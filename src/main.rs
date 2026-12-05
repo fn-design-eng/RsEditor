@@ -6316,8 +6316,25 @@ impl Ctl<'_> {
                         } else if r.cancelled {
                             // 取り消した後は何もしない
                         } else {
-                            // 離したフレームも、そのときのポインタの位置まで並べ替える
-                            let to = ui.input(|i| i.pointer.interact_pos()).map_or(from, |pos| {
+                            // 離したフレームも、離した位置まで並べ替える (離した後に同じ入力の中で
+                            // ポインタが動いても、その動きは使わない)
+                            let release_pos = if dropped {
+                                ui.input(|i| {
+                                    i.events.iter().find_map(|e| match e {
+                                        egui::Event::PointerButton {
+                                            pos,
+                                            button: egui::PointerButton::Primary,
+                                            pressed: false,
+                                            ..
+                                        } => Some(*pos),
+                                        _ => None,
+                                    })
+                                })
+                            } else {
+                                None
+                            };
+                            let pos = release_pos.or_else(|| ui.input(|i| i.pointer.interact_pos()));
+                            let to = pos.map_or(from, |pos| {
                                 let others: Vec<(f32, f32)> = tab_rects
                                     .iter()
                                     .filter(|(d, _)| *d != id)
@@ -14739,6 +14756,31 @@ x");
         let g = shared.lock().unwrap();
         assert_eq!(tabs_of(&g, w1), vec![b, c, a]);
         assert_eq!(win(&g, w1).ui.active, 2, "動かしたタブを選択");
+    }
+
+    /// 離した後に同じ入力の中でポインタが動いても、行き先は離した位置で決める
+    #[test]
+    fn drag_reorder_uses_the_release_event_position() {
+        let (shared, _sys, ctx, w1, [a, b, c], mut t) = reorder_ready();
+        let bc = tab_center(&shared, w1, b);
+        let cc = tab_center(&shared, w1, c);
+        let at = egui::pos2(bc.x + 10.0, bc.y); // b と c の間 (c の中央より左)
+        let after = egui::pos2(cc.x + 10.0, cc.y); // c の中央より右
+        prod_frame(
+            &ctx,
+            &shared,
+            w1,
+            vec![reorder_ptr(at), reorder_press(at, false), reorder_ptr(after)],
+            Modifiers::NONE,
+            true,
+            &mut t,
+        );
+        for _ in 0..2 {
+            prod_frame(&ctx, &shared, w1, vec![], Modifiers::NONE, true, &mut t);
+        }
+        let g = shared.lock().unwrap();
+        assert_eq!(tabs_of(&g, w1), vec![b, a, c]);
+        assert_eq!(win(&g, w1).ui.active, 1, "動かしたタブを選択");
     }
 
     /// egui がドラッグとみなすのと同じ入力に届いた Esc も、並べ替えの取り消しになる
