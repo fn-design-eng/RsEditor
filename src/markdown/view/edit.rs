@@ -985,6 +985,14 @@ fn take_act(i: &mut egui::InputState, c: &Ctl, escape_only: bool, mode: Mode) ->
     Some(a)
 }
 
+/// 変換中に、ほかの欄 (ソースの編集欄など) からフォーカスを奪うことになるか。
+/// 変換中にフォーカスが移ると、egui は Ime イベントを捨て、IME の有効・無効も切り替わって、
+/// 確定できなくなる。そのため、ほかの欄で変換している間は、プレビューの要求は取り下げる
+/// (プレビュー自身で変換しているとき = フォーカスが自分にあるときは、今までどおり)
+fn steals_focus_from_composition(ctx: &egui::Context, te_id: egui::Id, composing: bool) -> bool {
+    composing && ctx.memory(|m| m.focused()).is_some_and(|f| f != te_id)
+}
+
 fn cursor_ctl(ctx: &egui::Context, te_id: egui::Id, st: &Active) -> Ctl {
     let is_code = st.code.is_some();
     let len = if is_code { st.buf.chars().count() } else { st.rich.char_len() };
@@ -1782,7 +1790,7 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
         }
     }
 
-    if std::mem::take(&mut st.focus_req) {
+    if std::mem::take(&mut st.focus_req) && !steals_focus_from_composition(&ctx, te_id, composing) {
         ctx.memory_mut(|m| m.request_focus(te_id));
     }
     // 書式つきテキストでの位置 (文字) を、編集欄の文字列での位置にして置く
@@ -2134,7 +2142,7 @@ fn active_code(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, li: usize, id: egui::I
         ctx.request_repaint();
         return;
     }
-    if std::mem::take(&mut st.focus_req) {
+    if std::mem::take(&mut st.focus_req) && !steals_focus_from_composition(&ctx, te_id, composing) {
         ctx.memory_mut(|m| m.request_focus(te_id));
     }
     if let Some(c) = st.caret.take() {
@@ -2662,6 +2670,8 @@ mod tests {
         opens: Vec<String>,
         t: f64,
         composing: bool,
+        /// 描く別の入力欄 (ソースの編集欄の代わり)。あれば画面の下に出す
+        other: Option<egui::Id>,
     }
 
     impl H {
@@ -2680,6 +2690,7 @@ mod tests {
                 opens: Vec::new(),
                 t: 0.0,
                 composing: false,
+                other: None,
             };
             h.frame(vec![], None);
             h.frame(vec![], None);
@@ -2699,7 +2710,14 @@ mod tests {
             let mut out = None;
             let mut top = 0.0;
             let doc = &self.doc;
+            let other = self.other;
             let _ = self.ctx.run(raw, |ctx| {
+                if let Some(id) = other {
+                    egui::TopBottomPanel::bottom("other_panel").show(ctx, |ui| {
+                        let mut s = String::new();
+                        ui.add(egui::TextEdit::singleline(&mut s).id(id));
+                    });
+                }
                 egui::CentralPanel::default().show(ctx, |ui| {
                     top = ui.cursor().top();
                     out = Some(show_edit(ui, doc, &opts, &ein, egui::Id::new("t")));
@@ -3176,6 +3194,48 @@ short
         h.frame(vec![Event::Ime(egui::ImeEvent::Commit("あ".into()))], None);
         h.settle();
         assert_eq!(h.text, "# 見出し\n\nAlpha betaあ\n\nGamma\n");
+    }
+
+    /// ほかの欄で変換している間は、プレビューの「フォーカスをください」の要求でフォーカスを奪わない
+    #[test]
+    fn focus_request_does_not_steal_focus_from_other_composition() {
+        let other = egui::Id::new("source_editor");
+        let key = egui::Id::new("t").with("md_edit_state");
+        let req = |h: &mut H| {
+            h.ctx.data_mut(|d| {
+                let mut st = d.get_temp::<Option<Active>>(key).flatten().expect("編集中");
+                st.focus_req = true;
+                d.insert_temp::<Option<Active>>(key, Some(st));
+            });
+        };
+        let te = egui::Id::new("t").with("md_edit_te");
+        // 変換中: フォーカスはほかの欄に残り、要求は取り下げられる
+        let mut h = H::new(DOC);
+        h.other = Some(other);
+        h.click_block(1);
+        h.ctx.memory_mut(|m| m.request_focus(other));
+        h.composing = true;
+        req(&mut h);
+        h.settle();
+        assert_eq!(h.ctx.memory(|m| m.focused()), Some(other));
+        h.composing = false;
+        h.settle();
+        assert_eq!(h.ctx.memory(|m| m.focused()), Some(other), "取り下げた要求は変換の後でも復活しない");
+        // 変換中でなければ、今までどおりフォーカスを取る
+        let mut h = H::new(DOC);
+        h.other = Some(other);
+        h.click_block(1);
+        h.ctx.memory_mut(|m| m.request_focus(other));
+        req(&mut h);
+        h.settle();
+        assert_eq!(h.ctx.memory(|m| m.focused()), Some(te));
+        // プレビュー自身で変換している (フォーカスが自分にある) ときは、要求も通る
+        let mut h = H::new(DOC);
+        h.click_block(1);
+        h.composing = true;
+        req(&mut h);
+        h.settle();
+        assert_eq!(h.ctx.memory(|m| m.focused()), Some(te));
     }
 
     #[test]

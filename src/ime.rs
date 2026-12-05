@@ -152,6 +152,39 @@ pub fn query(_hwnd: isize, _expected: &str) -> Vec<Segment> {
     Vec::new()
 }
 
+/// OS の IME がいま変換中 (未確定文字列がある) か。取得できなければ `None`。
+/// アプリが変換中と思っているのに、IME のほうはもう終わっているときの見分けに使う
+#[cfg(windows)]
+pub fn os_composing(hwnd: isize) -> Option<bool> {
+    use windows_sys::Win32::UI::Input::Ime::{
+        ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR,
+    };
+
+    if hwnd == 0 {
+        return None;
+    }
+    // SAFETY: hwnd は eframe が所有する自ウィンドウのハンドル。取得した IMC は必ず解放する。
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc == 0 {
+            // IME が切り離されている (`set_ime_allowed(false)` の後など): 変換中ではない
+            return Some(false);
+        }
+        let n = ImmGetCompositionStringW(himc, GCS_COMPSTR, std::ptr::null_mut(), 0);
+        ImmReleaseContext(hwnd, himc);
+        if n < 0 {
+            None
+        } else {
+            Some(n > 0)
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn os_composing(_hwnd: isize) -> Option<bool> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
