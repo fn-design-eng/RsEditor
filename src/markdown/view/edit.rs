@@ -1449,7 +1449,7 @@ pub(super) fn render_editable(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, id: egu
     match (&b.kind, leaf_kind) {
         (BlockKind::Code { .. }, LeafKind::Code) => {
             if is_active {
-                active_code(cx, ui, b, li);
+                active_code(cx, ui, b, li, id);
             } else {
                 passive_code(cx, ui, b, li, id);
             }
@@ -1964,6 +1964,23 @@ fn drag_autoscroll(ui: &mut egui::Ui, ctx: &egui::Context, p: egui::Pos2) {
 // コードブロック
 // ---------------------------------------------------------------------------
 
+/// コードブロックの横スクロールバーの分の高さ (浮き型のバーが文字に重ならないように、下に空ける)
+fn hbar_room(ui: &egui::Ui) -> f32 {
+    let sc = ui.spacing().scroll;
+    sc.bar_width + sc.bar_outer_margin
+}
+
+/// 横スクロールバーが出ているときの、バーの帯 (幅は `ScrollArea` と同じ計算)。出ていなければ `None`
+fn code_bar_zone(ui: &egui::Ui, inner: egui::Rect, content: egui::Vec2) -> Option<egui::Rect> {
+    if content.x <= inner.width() + 0.5 {
+        return None;
+    }
+    let sc = ui.spacing().scroll;
+    let bottom = inner.max.y + sc.allocated_width();
+    let top = (bottom - sc.bar_outer_margin - sc.bar_width).min(inner.max.y);
+    Some(egui::Rect::from_min_max(egui::pos2(inner.min.x, top), egui::pos2(inner.max.x, bottom)))
+}
+
 /// コードブロックの読み取りの表示 (クリックで編集に入る)
 fn passive_code(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, li: usize, id: egui::Id) {
     let BlockKind::Code { lang, text } = &b.kind else { return };
@@ -1977,7 +1994,8 @@ fn passive_code(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, li: usize, id: egui::
                 ui.label(egui::RichText::new(lang).size(size * 0.75).color(cx.th.weak));
             });
         }
-        egui::ScrollArea::horizontal().id_salt(id.with("code")).auto_shrink([false, true]).drag_to_scroll(false).show(ui, |ui| {
+        let view_w = ui.available_width();
+        let so = egui::ScrollArea::horizontal().id_salt(id.with("code")).auto_shrink([false, true]).drag_to_scroll(false).show(ui, |ui| {
             // 表示は LF にそろえる (CRLF の文書で改行が文字として描かれないように)
             let norm = text.replace("\r\n", "\n");
             let t = norm.strip_suffix('\n').unwrap_or(&norm);
@@ -1993,16 +2011,27 @@ fn passive_code(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, li: usize, id: egui::
             job.wrap.max_width = f32::INFINITY;
             let galley = ui.fonts(|f| f.layout_job(job));
             let r = ui.add(Label::new(galley.clone()).wrap_mode(TextWrapMode::Extend).selectable(false));
+            // 横にはみ出すときは、下にスクロールバーの分の余白を取る (バーが最後の行に重ならないように)
+            if galley.size().x > view_w + 0.5 {
+                ui.add_space(hbar_room(ui));
+            }
             body = Some((r.rect, galley));
         });
+        // `inner_rect` は縦を縮める前の値なので、縦は中身の高さにする
+        let inner = egui::Rect::from_min_size(so.inner_rect.min, egui::vec2(so.inner_rect.width(), so.content_size.y));
+        code_bar_zone(ui, inner, so.content_size)
     });
     let rect = fr.response.rect;
-    check_dblclick(cx, ui, rect, b.src.start);
-    if ui.rect_contains_pointer(rect) {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+    // 横スクロールバーの帯の上では、編集に入らない (バーの操作は egui に任せる)
+    let on_bar = fr.inner.is_some_and(|z| ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| z.contains(p)));
+    if !on_bar {
+        check_dblclick(cx, ui, rect, b.src.start);
+        if ui.rect_contains_pointer(rect) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+        }
     }
     let pressed = ui.input(|i| i.pointer.primary_pressed());
-    if pressed && ui.rect_contains_pointer(rect) {
+    if pressed && !on_bar && ui.rect_contains_pointer(rect) {
         if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
             let at = match &body {
                 Some((r, g)) if r.contains(p) => g.cursor_from_pos(p - r.min).ccursor.index,
@@ -2024,7 +2053,7 @@ fn passive_code(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, li: usize, id: egui::
 }
 
 /// 編集中のコードブロック: 等幅の編集欄と、右上の言語の欄
-fn active_code(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, li: usize) {
+fn active_code(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, li: usize, id: egui::Id) {
     let ctx = ui.ctx().clone();
     let Some(mut st) = cx.ed.as_mut().and_then(|e| e.st.take()) else { return };
     if st.code.is_none() {
@@ -2127,6 +2156,7 @@ fn active_code(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, li: usize) {
     let lang_id = te_id.with("md_code_lang");
     let mut galley_out = None;
     let mut text_out = None;
+    let mut hscroll = None;
     let fr = egui::Frame::none().fill(code_bg).rounding(4.0).inner_margin(8.0).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         // 言語の欄 (右上)
@@ -2142,31 +2172,47 @@ fn active_code(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, li: usize) {
             }
         });
         let lang_word = st.code.as_ref().and_then(|c| c.lang.split_whitespace().next().map(str::to_string)).unwrap_or_default();
-        let mut layouter = |ui: &egui::Ui, s: &str, wrap_width: f32| {
+        // 折り返さない (長い行は横スクロール)
+        let mut layouter = |ui: &egui::Ui, s: &str, _wrap_width: f32| {
             let hl = Highlighter::global(ui.ctx()).and_then(|h| h.highlight(s, &lang_word, dark, font.clone(), text_color));
             let mut job = match hl {
                 Some(j) => (*j).clone(),
-                None => LayoutJob::simple(s.to_owned(), font.clone(), text_color, wrap_width),
+                None => LayoutJob::simple(s.to_owned(), font.clone(), text_color, f32::INFINITY),
             };
-            job.wrap.max_width = wrap_width;
+            job.wrap.max_width = f32::INFINITY;
             ui.fonts(|f| f.layout_job(job))
         };
-        let old_fill = crate::hide_selection_fill(ui, composing);
-        let fill_slot = crate::reserve_preedit_slot(ui);
-        let out = egui::TextEdit::multiline(&mut st.buf)
-            .id(te_id)
-            .lock_focus(true)
-            .frame(false)
-            .margin(egui::Margin::ZERO)
-            .font(FontId::new(size * 0.92, FontFamily::Monospace))
-            .desired_rows(1)
-            .desired_width(ui.available_width())
-            .layouter(&mut layouter)
-            .show(ui);
-        ui.visuals_mut().selection.bg_fill = old_fill;
-        crate::paint_preedit_for(ui, &out, composing, input.segs, old_fill, fill_slot);
-        galley_out = Some((out.galley.clone(), out.galley_pos, out.response.has_focus()));
-        text_out = Some(out);
+        let col_w = ui.available_width();
+        // 読み取りの表示と同じ id にして、横スクロールの位置を引き継ぐ
+        let mut sa = egui::ScrollArea::horizontal().id_salt(id.with("code")).auto_shrink([false, true]).drag_to_scroll(false);
+        let want_x: Option<f32> = ctx.data_mut(|d| d.remove_temp(id.with("code_hx")));
+        if let Some(x) = want_x {
+            sa = sa.horizontal_scroll_offset(x);
+        }
+        let so = sa.show(ui, |ui| {
+            let old_fill = crate::hide_selection_fill(ui, composing);
+            let fill_slot = crate::reserve_preedit_slot(ui);
+            let out = egui::TextEdit::multiline(&mut st.buf)
+                .id(te_id)
+                .lock_focus(true)
+                .frame(false)
+                .margin(egui::Margin::ZERO)
+                .font(FontId::new(size * 0.92, FontFamily::Monospace))
+                .desired_rows(1)
+                .desired_width(col_w)
+                .layouter(&mut layouter)
+                .show(ui);
+            ui.visuals_mut().selection.bg_fill = old_fill;
+            crate::paint_preedit_for(ui, &out, composing, input.segs, old_fill, fill_slot);
+            if out.galley.size().x > col_w + 0.5 {
+                ui.add_space(hbar_room(ui));
+            }
+            galley_out = Some((out.galley.clone(), out.galley_pos, out.response.has_focus()));
+            text_out = Some(out);
+        });
+        hscroll = Some((so.inner_rect, so.state.offset.x));
+        #[cfg(test)]
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("test_code_hscroll"), (so.state.offset.x, text_out.as_ref().map_or(0, |o| o.galley.rows.len()))));
     });
     let Some(out) = text_out else { return };
     if let Some((g, _, focus)) = &galley_out {
@@ -2182,6 +2228,19 @@ fn active_code(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, li: usize) {
                 let b2 = out.galley.cursor_from_pos(p - out.galley_pos).ccursor.index;
                 set_cursor(&ctx, te_id, CCursorRange::two(CCursor::new(anchor.min(n)), CCursor::new(b2.min(n))));
                 drag_autoscroll(ui, &ctx, p);
+                // 左右の外まで動かしたら、その方向へ横スクロールする (次のフレームの位置として渡す)
+                if let Some((inner, x)) = hscroll {
+                    let dx = if p.x < inner.left() {
+                        -(inner.left() - p.x).min(30.0)
+                    } else if p.x > inner.right() {
+                        (p.x - inner.right()).min(30.0)
+                    } else {
+                        0.0
+                    };
+                    if dx != 0.0 {
+                        ctx.data_mut(|d| d.insert_temp(id.with("code_hx"), (x + dx).max(0.0)));
+                    }
+                }
             }
             None => st.drag_anchor = None,
         }
@@ -2752,6 +2811,89 @@ mod tests {
         h.frame(h.ptr(30.0, y - 120.0, Some(false)), None);
         assert_eq!(last.unwrap().scroll_y, 0.0, "ドラッグでページがスクロールしない");
         assert!(h.info.is_some(), "編集に入っている");
+    }
+
+    /// 長い行のコードブロックを持つ文書
+    fn long_code_doc() -> String {
+        format!("前
+
+```
+{}
+short
+```
+
+後
+", "x".repeat(400))
+    }
+
+    #[test]
+    fn code_hscrollbar_press_does_not_activate_but_text_does() {
+        let mut h = H::new(&long_code_doc());
+        h.settle();
+        let (_, _, y1) = h.blocks[1].clone();
+        // 下端の帯 (横スクロールバー) の上で押す
+        let yb = h.top + y1 - 8.0 - 3.0;
+        h.frame(h.ptr(100.0, yb, None), None);
+        h.frame(h.ptr(100.0, yb, Some(true)), None);
+        // 押したまま枠の中 (文字の上) へ動かしても、編集には入らない
+        h.frame(h.ptr(100.0, h.top + y1 - 8.0 - 20.0, None), None);
+        h.frame(h.ptr(100.0, h.top + y1 - 8.0 - 20.0, Some(false)), None);
+        h.settle();
+        assert!(h.info.is_none(), "スクロールバーの上では編集に入らない");
+        // 文字の上 (1 行目) を押すと入る
+        let yt = h.top + y1 - 8.0 - 26.0 + 5.0;
+        h.frame(h.ptr(100.0, yt, None), None);
+        h.frame(h.ptr(100.0, yt, Some(true)), None);
+        h.frame(h.ptr(100.0, yt, Some(false)), None);
+        h.settle();
+        assert!(h.info.is_some_and(|i| i.code_block), "文字の上を押すと編集に入る");
+    }
+
+    #[test]
+    fn active_code_does_not_wrap_and_keeps_scroll() {
+        let mut h = H::new(&long_code_doc());
+        h.click_block(1);
+        assert!(h.info.as_ref().is_some_and(|i| i.code_block), "コードブロックの編集に入る");
+        // 折り返さない: 表示の行数が論理行数 (長い行・short) のまま
+        let (_, rows) = code_scroll(&h);
+        assert_eq!(rows, 2, "長い行が折り返されない");
+        // 中身の先頭 (長い行の行頭) では横スクロールは 0。行末へ動かすと進む
+        h.key(Key::Home, Modifiers::CTRL);
+        let (before, _) = code_scroll(&h);
+        h.key(Key::End, Modifiers::NONE);
+        let (after, _) = code_scroll(&h);
+        assert!(after > before, "行末へ動かすと横スクロールが進む: {before} -> {after}");
+        assert_eq!(h.text, long_code_doc());
+    }
+
+    #[test]
+    fn code_hscroll_is_kept_from_passive_to_active() {
+        let mut h = H::new(&long_code_doc());
+        // 読み取りの表示で横にスクロールしておく (バーの帯をつかんで右へ)
+        let (_, _, y1) = h.blocks[1].clone();
+        let yb = h.top + y1 - 8.0 - 3.0;
+        h.frame(h.ptr(60.0, yb, None), None);
+        h.frame(h.ptr(60.0, yb, Some(true)), None);
+        for x in [100.0, 300.0, 500.0] {
+            h.frame(h.ptr(x, yb, None), None);
+        }
+        h.frame(h.ptr(500.0, yb, Some(false)), None);
+        h.settle();
+        assert!(h.info.is_none());
+        // 編集に入る (文字の上)
+        let yt = h.top + y1 - 8.0 - 26.0 + 5.0;
+        h.frame(h.ptr(300.0, yt, None), None);
+        h.frame(h.ptr(300.0, yt, Some(true)), None);
+        h.frame(h.ptr(300.0, yt, Some(false)), None);
+        h.settle();
+        assert!(h.info.is_some_and(|i| i.code_block));
+        let (x, _) = code_scroll(&h);
+        assert!(x > 0.0, "編集に入っても横スクロールの位置を引き継ぐ: {x}");
+    }
+
+    /// 編集中のコードブロックの (横スクロールの位置, 表示の行数) (テスト用)
+    fn code_scroll(h: &H) -> (f32, usize) {
+        h.ctx.data(|d| d.get_temp::<(f32, usize)>(egui::Id::new("test_code_hscroll"))).unwrap_or((0.0, 0))
     }
 
     #[test]
