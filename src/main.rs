@@ -1239,8 +1239,9 @@ enum Action {
     SelectDoc(u64),
 }
 
-/// タブの題名のボタンの、左右の内側の余白。選択中のタブの題名は、選択の背景 (青) の左端から
-/// この幅だけ離して書く (egui の既定は 4)
+/// タブの題名の左の空き。選択中のタブの題名を、選択の背景 (青) の左端からこの幅だけ離して書く。
+/// 題名のボタンは枠なし (`frame(false)`) で、egui は枠なしのボタンの内側の余白を 0 にするので、
+/// 題名の文字列の先頭の空き (`LayoutJob` の `leading_space`) で離す
 const TAB_TITLE_PAD_X: f32 = 8.0;
 
 /// 変更ありの印 (●) の色。暗い配色と明るい配色で、背景に合わせて濃さを変える
@@ -1257,14 +1258,17 @@ fn modified_mark_color(dark: bool) -> egui::Color32 {
 fn tab_title_job(ui: &egui::Ui, modified: bool, title: &str) -> egui::text::LayoutJob {
     let font = egui::TextStyle::Button.resolve(ui.style());
     let mut job = egui::text::LayoutJob::default();
+    // 先頭の空き (選択の背景の左端と題名の間)
+    let mut lead = TAB_TITLE_PAD_X;
     if modified {
         job.append(
             "● ",
-            0.0,
+            lead,
             egui::TextFormat::simple(font.clone(), modified_mark_color(ui.visuals().dark_mode)),
         );
+        lead = 0.0;
     }
-    job.append(title, 0.0, egui::TextFormat::simple(font, egui::Color32::PLACEHOLDER));
+    job.append(title, lead, egui::TextFormat::simple(font, egui::Color32::PLACEHOLDER));
     job
 }
 
@@ -6472,13 +6476,18 @@ impl Ctl<'_> {
                                     egui::Layout::left_to_right(egui::Align::Center)
                                         .with_main_align(egui::Align::Min),
                                     |ui| {
-                                        // 選択の背景の端と題名の間をあける
-                                        ui.spacing_mut().button_padding.x = TAB_TITLE_PAD_X;
+                                        // 入りきらない題名を「…」で切る。切る幅は、先頭の空きの分を
+                                        // 引いておく (egui の切り詰めは先頭の空きを数えないので、
+                                        // そのままだとタブが空きの分だけ広がる)
+                                        let mut job = title;
+                                        job.wrap = egui::text::TextWrapping::truncate_at_width(
+                                            (title_w - TAB_TITLE_PAD_X).max(1.0),
+                                        );
+                                        let galley = ui.fonts(|f| f.layout_job(job));
                                         ui.add(
-                                            egui::Button::new(title)
+                                            egui::Button::new(galley)
                                                 .selected(selected)
                                                 .frame(false)
-                                                .truncate()
                                                 .min_size(egui::vec2(title_w, 0.0))
                                                 .sense(egui::Sense::click_and_drag()),
                                         )
@@ -10560,6 +10569,42 @@ mod app_tests {
         let w0 = rects[0].1.width();
         assert!(rects.iter().all(|(_, r)| (r.width() - w0).abs() < 0.5), "{rects:?}");
         assert!(w0 <= TAB_MAX_WIDTH + 0.5 && w0 >= TAB_MIN_WIDTH - 0.5);
+    }
+
+    /// 選択中のタブの題名は、選択の背景 (青) の左端から離して書く
+    #[test]
+    fn selected_tab_title_is_inset_from_selection_background() {
+        let ctx = egui::Context::default();
+        let mut app = TestApp::blank(ctx.clone());
+        app.new_doc();
+        edit(&mut app, 1, |s| s.push('x'));
+        let mut t = 0.0;
+        frame(&ctx, &mut app, &mut t, vec![], false);
+        let out = frame(&ctx, &mut app, &mut t, vec![], false);
+        let sel = ctx.style().visuals.selection.bg_fill;
+        let mut bg = None;
+        let mut text = None;
+        fn walk(s: &egui::Shape, sel: egui::Color32, bg: &mut Option<egui::Rect>, text: &mut Option<egui::Pos2>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|x| walk(x, sel, bg, text)),
+                egui::Shape::Rect(r) if r.fill == sel => *bg = Some(r.rect),
+                egui::Shape::Text(tx) if tx.galley.text().contains("無題 2") => {
+                    let first = tx.galley.rows[0].glyphs[0].pos.x;
+                    *text = Some(tx.pos + egui::vec2(first, 0.0));
+                }
+                _ => {}
+            }
+        }
+        for cs in &out.shapes {
+            walk(&cs.shape, sel, &mut bg, &mut text);
+        }
+        let (bg, text) = (bg.expect("選択の背景"), text.expect("題名"));
+        assert!(
+            text.x - bg.min.x >= TAB_TITLE_PAD_X - 0.5,
+            "背景の左端 {} と題名の最初の文字 {} が近すぎる",
+            bg.min.x,
+            text.x
+        );
     }
 
     fn tab_ids(app: &TestApp) -> Vec<u64> {
