@@ -7,6 +7,7 @@ mod fileio;
 mod ime;
 #[cfg(windows)]
 mod instance;
+mod recovery;
 mod search;
 mod settings;
 mod tabdrag;
@@ -1164,9 +1165,23 @@ enum Modal {
         as_utf16: Option<Enc>,
     },
     Info(String),
+    /// 前回までに正しく終わらなかったプロセスの、復元できる文書の一覧 (中身は `Shared::recovery_offer`)
+    Recovery,
 }
 
 enum Action {
+    /// 自動退避の文書 (退避のファイル) を、このウィンドウのタブとして復元する
+    RecoverDoc(PathBuf),
+    /// 自動退避の文書を破棄する
+    DiscardRecovered(PathBuf),
+    /// 自動退避の文書をすべて、退避した時のウィンドウの分かれ方で復元する
+    RecoverAll,
+    /// 自動退避の文書をすべて破棄する (`false` は確かめを出すだけ、`true` で破棄する)
+    DiscardAllRecovered(bool),
+    /// 復元の一覧を閉じる (何も消さない。次の起動でまた出す)
+    RecoverLater,
+    /// 「すべて破棄」の確かめをやめて、一覧に戻る
+    CancelDiscardAll,
     New,
     Open,
     Save,
@@ -2062,6 +2077,16 @@ struct Shared {
     fake_clock: Option<f64>,
     /// 環境変数 `RSE_TRACE` に書いたファイルへ、切り離しの各段階の時刻を追記する (遅延の計測用)
     trace_path: Option<PathBuf>,
+    /// 保存していない編集の自動退避 (このプロセスのフォルダ)。作れなかったら `None` (退避しない)
+    recovery: Option<recovery::Session>,
+    /// 自動退避の、文書ごとの進み具合 (文書の id ごと)
+    rec_docs: HashMap<u64, RecTrack>,
+    /// 最後に書いたウィンドウとタブの並び
+    rec_layout: Vec<Vec<u64>>,
+    /// 起動時に見つかった、復元できる文書の一覧 (答えるまで、その退避のフォルダを握る)
+    recovery_offer: Option<RecoveryOffer>,
+    /// 「すべて復元」で、新しいウィンドウに開く文書のグループ (`Request::OpenRestored` が開く)
+    restore_groups: Vec<Vec<Doc>>,
 }
 
 /// 離した位置で開く予約 (`Shared::pending_open`)
@@ -2122,6 +2147,8 @@ enum Request {
     TearOff { from: WindowId, doc: u64 },
     /// すべてのウィンドウを閉じて終了する (未保存の確認は、ウィンドウごとに 1 つずつ)
     ExitAll,
+    /// 復元した文書 (`Shared::restore_groups`) を、グループごとに新しいウィンドウで開く
+    OpenRestored { from: WindowId },
 }
 
 /// 「すべて終了」の進行。未保存の文書があるウィンドウを 1 つずつ前面に出して確認し、
@@ -2161,7 +2188,7 @@ impl Shared {
                         *doc = new;
                     }
                 }
-                Request::NewWindow { .. } | Request::ExitAll => {}
+                Request::NewWindow { .. } | Request::ExitAll | Request::OpenRestored { .. } => {}
             }
         }
         for id in self.activate_requests.iter_mut() {
@@ -2263,6 +2290,101 @@ impl Shared {
     }
 }
 
+/// 自動退避の、文書ごとの進み具合
+#[derive(Clone, Debug, PartialEq)]
+struct RecTrack {
+    /// 最後に見た変更の世代 (`Doc::generation`)
+    seen_gen: u64,
+    /// 最後に世代が変わった時刻 (秒)
+    changed_at: f64,
+    /// 退避していない変更が始まった時刻 (秒)。退避済みなら `None`
+    pending_since: Option<f64>,
+    /// 退避のファイルに書いた世代 (書いていない・消したなら `None`)
+    written_gen: Option<u64>,
+}
+
+/// 起動時に見つかった、復元できる文書の一覧 (確認の画面 `Modal::Recovery` の中身)
+struct RecoveryOffer {
+    sessions: Vec<recovery::Claimed>,
+    /// 「すべて破棄」の確かめを出している
+    confirm_discard_all: bool,
+}
+
+impl RecoveryOffer {
+    fn count(&self) -> usize {
+        self.sessions.iter().map(|c| c.docs.len()).sum()
+    }
+
+    fn entries(&self) -> impl Iterator<Item = &recovery::Found> + '_ {
+        self.sessions.iter().flat_map(|c| c.docs.iter())
+    }
+
+    fn take(&mut self, file: &Path) -> Option<recovery::Found> {
+        self.sessions.iter_mut().find_map(|c| c.take(file))
+    }
+
+    fn discard(&mut self, file: &Path) {
+        for c in &mut self.sessions {
+            if c.discard(file) {
+                return;
+            }
+        }
+    }
+}
+
+/// 自動退避の対象にするか: 保存していない変更があり、大きすぎず、復号して開いた文書でない
+/// (復号した文書を退避すると、平文をディスクに残すことになる)
+fn recoverable(d: &Doc) -> bool {
+    d.has_unsaved() && !d.decrypted && d.text.len() <= recovery::MAX_BYTES
+}
+
+impl Doc {
+    /// 自動退避に書く内容 (本文を複製する)
+    fn recovery_record(&self) -> recovery::Record {
+        recovery::Record {
+            doc_id: self.id,
+            title: self.title(),
+            path: self.path.clone(),
+            untitled_no: self.untitled_no,
+            enc: self.enc,
+            eol: self.eol,
+            lossy_load: self.lossy_load,
+            mixed_eol: self.mixed_eol,
+            fingerprint: self.fingerprint.clone(),
+            plain_digest: self.plain_digest,
+            cursor: self.cursor_idx,
+            saved_at: recovery::now_secs(),
+            text: self.text.clone(),
+        }
+    }
+
+    /// 自動退避から復元した文書。保存するまで「変更あり」のまま (元のファイルは書き換えない)。
+    /// 元のファイルの指紋は退避した時点のものなので、その後にほかで書き換えられていれば、
+    /// 保存のときに「ファイルが変更されています」の確認が出る
+    fn from_recovered(id: u64, untitled_no: usize, r: recovery::Record) -> Self {
+        let mut d = Doc::blank(id, untitled_no);
+        d.path = r.path;
+        d.text = r.text;
+        d.enc = r.enc;
+        d.eol = r.eol;
+        d.lossy_load = r.lossy_load;
+        d.mixed_eol = r.mixed_eol;
+        d.fingerprint = r.fingerprint;
+        d.plain_digest = r.plain_digest;
+        // 保存済みの内容は分からない: どの内容とも一致しない要約にして、変更ありのままにする
+        d.saved = Snapshot {
+            len: usize::MAX,
+            hash: 0,
+            enc: r.enc,
+            eol: r.eol,
+            exact: false,
+        };
+        d.dirty = true;
+        d.generation = 1;
+        d
+    }
+}
+
 /// アプリ全体の状態。`Arc<Mutex<Core>>` として、ホスト (`Host`) と、すべてのエディタの
 /// ウィンドウの描画の処理が共有する。
 ///
@@ -2331,6 +2453,11 @@ impl Core {
                 #[cfg(test)]
                 fake_clock: None,
                 trace_path: std::env::var_os("RSE_TRACE").map(PathBuf::from),
+                recovery: None,
+                rec_docs: HashMap::new(),
+                rec_layout: Vec::new(),
+                recovery_offer: None,
+                restore_groups: Vec::new(),
             },
         };
         core.sh.saved_settings = core.sh.current_settings();
@@ -3239,6 +3366,12 @@ impl Core {
             match r {
                 Request::NewWindow { from } => {
                     self.open_new_window(Some(from));
+                }
+                Request::OpenRestored { from } => {
+                    for group in std::mem::take(&mut self.sh.restore_groups) {
+                        let nid = self.open_new_window(Some(from));
+                        self.with_window(nid, |c| c.fill_restored(ctx, group));
+                    }
                 }
                 Request::MoveToNewWindow { from, doc } => {
                     // 移す前に反映すべき持ち越しの入力が残っていれば、次の `pump` で再試行する
@@ -4231,6 +4364,97 @@ impl Core {
         true
     }
 
+    /// 保存していない編集の自動退避 (ホストの更新ごとに呼ぶ)。
+    ///
+    /// 変更の世代が最後に変わってから `recovery::IDLE_SECS` たった文書を書く (打っている間は
+    /// 書かない。打ち続けても `recovery::MAX_DELAY_SECS` を超えたら書く)。保存した・元に戻した・
+    /// 閉じた (保存しないで閉じたも含む) 文書の退避分は消す。どの閉じ方・保存の仕方でも漏れないよう、
+    /// 個別の操作ではなく、文書の今の状態と、書いた記録の違いで決める。
+    /// 書くのは書き込みのスレッドで、ここでは本文を複製して渡すだけ
+    fn recovery_tick(&mut self) {
+        let Some(sess) = self.sh.recovery.as_ref() else {
+            return;
+        };
+        let now = self.sh.clock();
+        let docs = &self.docs;
+        let track = &mut self.sh.rec_docs;
+        // 無くなった (閉じた) 文書
+        track.retain(|id, t| {
+            if docs.contains_key(id) {
+                return true;
+            }
+            if t.written_gen.is_some() {
+                sess.remove_doc(*id);
+            }
+            false
+        });
+        for (id, d) in docs {
+            let t = track.entry(*id).or_insert(RecTrack {
+                seen_gen: d.generation,
+                changed_at: now,
+                pending_since: None,
+                written_gen: None,
+            });
+            if t.seen_gen != d.generation {
+                t.seen_gen = d.generation;
+                t.changed_at = now;
+            }
+            if !recoverable(d) {
+                if t.written_gen.take().is_some() {
+                    sess.remove_doc(*id);
+                }
+                t.pending_since = None;
+                continue;
+            }
+            if t.written_gen == Some(d.generation) {
+                t.pending_since = None;
+                continue;
+            }
+            let since = *t.pending_since.get_or_insert(t.changed_at);
+            if now - t.changed_at >= recovery::IDLE_SECS || now - since >= recovery::MAX_DELAY_SECS {
+                sess.write_doc(d.recovery_record());
+                t.written_gen = Some(d.generation);
+                t.pending_since = None;
+            }
+        }
+        // ウィンドウとタブの並び (退避した文書だけ)
+        let groups: Vec<Vec<u64>> = self
+            .windows
+            .iter()
+            .map(|w| {
+                w.tabs
+                    .iter()
+                    .copied()
+                    .filter(|id| track.get(id).is_some_and(|t| t.written_gen.is_some()))
+                    .collect::<Vec<u64>>()
+            })
+            .filter(|g| !g.is_empty())
+            .collect();
+        if groups != self.sh.rec_layout {
+            sess.write_layout(groups.clone());
+            self.sh.rec_layout = groups;
+        }
+    }
+
+    /// 普通に終わるとき (ウィンドウが無くなったとき) に、自動退避を終える。頼んだ書き込みを
+    /// 済ませてから、自分の退避のフォルダを消す。保存していない文書が残ったまま終わる場合は消さない
+    /// (次の起動で復元の一覧に出す)。復元の一覧に答えていない退避分は、握りを放すだけ
+    fn end_recovery(&mut self) {
+        if let Some(offer) = self.sh.recovery_offer.take() {
+            if let Some(s) = &self.sh.recovery {
+                s.flush();
+            }
+            for c in offer.sessions {
+                c.close();
+            }
+        }
+        if let Some(sess) = self.sh.recovery.take() {
+            let keep = self.docs.values().any(recoverable);
+            sess.finish(!keep);
+        }
+        self.sh.rec_docs.clear();
+    }
+
     /// `closing` になったウィンドウを取り除く (そのタブの文書も、編集欄の状態ごと取り除く)
     fn reap_closed(&mut self, ctx: &egui::Context) {
         let mut i = 0;
@@ -4509,7 +4733,8 @@ fn host_frame(core: &mut Core, ctx: &egui::Context) -> bool {
     }
     if core.windows.is_empty() {
         // ウィンドウが 1 つも無くなった: アプリを終える (閉じる要求は取り消さない)。
-        // 終了の要求は一度だけ送る
+        // 普通の終了なので、自動退避のフォルダを片付ける。終了の要求は一度だけ送る
+        core.end_recovery();
         if !core.sh.root_close_sent {
             core.sh.root_close_sent = true;
             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -4530,6 +4755,8 @@ fn host_frame(core: &mut Core, ctx: &egui::Context) -> bool {
     // 他のプロセス (2 回目以降の起動) から届いたファイル
     core.serve_external_opens(ctx);
     core.pump(ctx);
+    // 保存していない編集の自動退避 (打つ手が止まってから書く。書くのは別のスレッド)
+    core.recovery_tick();
     // このフレームで閉じることになったウィンドウ (「すべて終了」など) は、eframe が壊す前に隠す
     core.hide_closing_windows();
     // 読み込みの完了は ROOT へ知らされる (読み込みの途中でウィンドウの間を動いた文書の
@@ -5775,6 +6002,12 @@ impl Ctl<'_> {
 
     fn run(&mut self, ctx: &egui::Context, act: Action) {
         match act {
+            Action::RecoverDoc(_)
+            | Action::DiscardRecovered(_)
+            | Action::RecoverAll
+            | Action::DiscardAllRecovered(_)
+            | Action::RecoverLater
+            | Action::CancelDiscardAll => self.run_recovery(ctx, act),
             Action::OpenFind(replace) => self.open_find(ctx, replace),
             Action::CloseFind => {
                 self.w.find.open = false;
@@ -7254,6 +7487,7 @@ impl Ctl<'_> {
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         };
         match m {
+            Modal::Recovery => self.show_recovery(ctx, acts),
             Modal::ConfirmClose(id) => {
                 let name = self
                     .index_of(id)
@@ -7535,6 +7769,287 @@ impl Ctl<'_> {
 }
 
 /// egui の既定フォントには日本語が含まれないので、Windows のフォントを読み込む
+impl Ctl<'_> {
+    /// 自動退避の文書から、復元した文書を作る。すぐに自分の退避のフォルダへ書き、書けたら元の
+    /// 退避のファイルを消す (どちらかが必ず残る)
+    fn make_restored(&mut self, found: recovery::Found) -> Doc {
+        let id = self.alloc_id();
+        let untitled_no = if found.rec.path.is_none() {
+            self.sh.untitled_counter += 1;
+            self.sh.untitled_counter
+        } else {
+            0
+        };
+        let doc = Doc::from_recovered(id, untitled_no, found.rec);
+        let now = self.sh.clock();
+        if let Some(sess) = &self.sh.recovery {
+            sess.write_restored(doc.recovery_record(), found.file);
+            self.sh.rec_docs.insert(
+                id,
+                RecTrack {
+                    seen_gen: doc.generation,
+                    changed_at: now,
+                    pending_since: None,
+                    written_gen: Some(doc.generation),
+                },
+            );
+        }
+        doc
+    }
+
+    /// 復元した文書を、このウィンドウのタブとして加えて選択する。起動したままの空のタブ 1 つ
+    /// だけなら、それと置き換える
+    fn place_restored(&mut self, ctx: &egui::Context, doc: Doc) {
+        reset_editor_state(ctx, editor_id(doc.id), doc.text.len());
+        let id = doc.id;
+        let replace = self.docs.len() == 1
+            && self.docs[0].path.is_none()
+            && !self.docs[0].has_unsaved()
+            && self.docs[0].text.is_empty()
+            && self.docs[0].rev == 0;
+        if replace {
+            let old_id = self.docs[0].id;
+            forget_editor_state(ctx, editor_id(old_id));
+            self.docs.replace(0, doc);
+            self.sh.repoint_doc(old_id, id);
+            if let Some((d, _)) = self.w.scroll_req.as_mut() {
+                if *d == old_id {
+                    *d = id;
+                }
+            }
+            self.w.active = 0;
+        } else {
+            self.docs.push(doc);
+            self.w.active = self.docs.len() - 1;
+        }
+    }
+
+    /// 新しく作ったウィンドウ (空のタブ 1 つ) に、復元した文書のグループを入れる
+    fn fill_restored(&mut self, ctx: &egui::Context, group: Vec<Doc>) {
+        for doc in group {
+            self.place_restored(ctx, doc);
+        }
+        self.w.active = 0;
+    }
+
+    /// 復元の一覧が空になったら、片付けて画面を閉じる
+    fn finish_offer_if_empty(&mut self) {
+        if self.sh.recovery_offer.as_ref().is_some_and(|o| o.count() == 0) {
+            self.close_offer();
+        }
+    }
+
+    /// 復元の一覧を閉じる。復元した文書の元の退避のファイルを書き込みのスレッドが消し終えるのを
+    /// 待ってから、握った退避のフォルダを放す (文書が残っていないフォルダは消す)
+    fn close_offer(&mut self) {
+        if let Some(offer) = self.sh.recovery_offer.take() {
+            if let Some(s) = &self.sh.recovery {
+                s.flush();
+            }
+            for c in offer.sessions {
+                c.close();
+            }
+        }
+        if matches!(self.w.modals.front(), Some(Modal::Recovery)) {
+            self.pop_modal();
+        }
+    }
+
+    /// 復元の一覧の操作
+    fn run_recovery(&mut self, ctx: &egui::Context, act: Action) {
+        match act {
+            Action::RecoverDoc(file) => {
+                let Some(found) = self.sh.recovery_offer.as_mut().and_then(|o| o.take(&file)) else {
+                    return;
+                };
+                let doc = self.make_restored(found);
+                self.w.status = format!("「{}」を復元しました", doc.title());
+                self.place_restored(ctx, doc);
+                self.w.focus_editor = true;
+                self.finish_offer_if_empty();
+            }
+            Action::DiscardRecovered(file) => {
+                if let Some(o) = self.sh.recovery_offer.as_mut() {
+                    o.discard(&file);
+                }
+                self.finish_offer_if_empty();
+            }
+            Action::RecoverAll => {
+                let Some(offer) = self.sh.recovery_offer.as_mut() else {
+                    return;
+                };
+                // 退避した時のウィンドウごとのグループ (並びに無い文書は、そのプロセスの最後のグループへ)
+                let mut groups: Vec<Vec<recovery::Found>> = Vec::new();
+                for c in &mut offer.sessions {
+                    let docs = std::mem::take(&mut c.docs);
+                    let mut gs: Vec<Vec<recovery::Found>> = c.layout.iter().map(|_| Vec::new()).collect();
+                    let mut rest = Vec::new();
+                    for f in docs {
+                        match c.layout.iter().position(|g| g.contains(&f.rec.doc_id)) {
+                            Some(i) => gs[i].push(f),
+                            None => rest.push(f),
+                        }
+                    }
+                    gs.retain(|g| !g.is_empty());
+                    match gs.last_mut() {
+                        Some(last) => last.extend(rest),
+                        None if !rest.is_empty() => gs.push(rest),
+                        None => {}
+                    }
+                    groups.extend(gs);
+                }
+                let n: usize = groups.iter().map(|g| g.len()).sum();
+                let mut groups = groups.into_iter();
+                // 最初のグループはこのウィンドウへ、ほかは新しいウィンドウへ
+                if let Some(first) = groups.next() {
+                    let mut sel = None;
+                    for f in first {
+                        let doc = self.make_restored(f);
+                        let id = doc.id;
+                        self.place_restored(ctx, doc);
+                        sel.get_or_insert(id);
+                    }
+                    if let Some(i) = sel.and_then(|id| self.index_of(id)) {
+                        self.w.active = i;
+                    }
+                }
+                let rest: Vec<Vec<Doc>> = groups
+                    .map(|g| g.into_iter().map(|f| self.make_restored(f)).collect())
+                    .collect();
+                if !rest.is_empty() {
+                    self.sh.restore_groups.extend(rest);
+                    self.request(Request::OpenRestored { from: self.w.id });
+                }
+                self.w.status = format!("{} 個の文書を復元しました", n);
+                self.w.focus_editor = true;
+                self.close_offer();
+            }
+            Action::DiscardAllRecovered(sure) => {
+                let Some(o) = self.sh.recovery_offer.as_mut() else {
+                    return;
+                };
+                if !sure {
+                    o.confirm_discard_all = true;
+                    return;
+                }
+                let files: Vec<PathBuf> = o.entries().map(|f| f.file.clone()).collect();
+                for f in files {
+                    o.discard(&f);
+                }
+                self.close_offer();
+            }
+            Action::RecoverLater => self.close_offer(),
+            Action::CancelDiscardAll => {
+                if let Some(o) = self.sh.recovery_offer.as_mut() {
+                    o.confirm_discard_all = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 復元の一覧の画面
+    fn show_recovery(&self, ctx: &egui::Context, acts: &mut Vec<Action>) {
+        let Some(offer) = self.sh.recovery_offer.as_ref() else {
+            // 一覧が無い (もう片付けた): 画面を閉じる
+            acts.push(Action::RecoverLater);
+            return;
+        };
+        let now = recovery::now_secs();
+        egui::Window::new("復元できる文書があります")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_max_width(560.0);
+                ui.label(
+                    "前回、RsEditor が正しく終了しなかったため、保存していない編集が残っています。\n\
+                     復元した文書は「変更あり」のタブとして開きます。元のファイルは、保存するまで書き換えません。",
+                );
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    for f in offer.entries() {
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.strong(&f.rec.title);
+                                if let Some(p) = &f.rec.path {
+                                    ui.weak(p.display().to_string());
+                                }
+                                ui.weak(format!(
+                                    "{} 文字・{} に退避",
+                                    with_commas(f.rec.text.chars().count()),
+                                    ago(now, f.rec.saved_at)
+                                ));
+                                let warn = match f.disk {
+                                    recovery::DiskState::Same => None,
+                                    recovery::DiskState::Changed => {
+                                        Some("注意: 元のファイルが、退避の後にほかで書き換えられています")
+                                    }
+                                    recovery::DiskState::Missing => Some("注意: 元のファイルが見つかりません"),
+                                };
+                                if let Some(w) = warn {
+                                    ui.colored_label(ui.visuals().warn_fg_color, w);
+                                }
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("破棄").clicked() {
+                                    acts.push(Action::DiscardRecovered(f.file.clone()));
+                                }
+                                if ui.button("復元").clicked() {
+                                    acts.push(Action::RecoverDoc(f.file.clone()));
+                                }
+                            });
+                        });
+                    }
+                });
+                ui.separator();
+                ui.add_space(4.0);
+                if offer.confirm_discard_all {
+                    ui.label(format!(
+                        "{} 個の文書をすべて破棄します。破棄した内容は元に戻せません。",
+                        offer.count()
+                    ));
+                    ui.horizontal(|ui| {
+                        if ui.button("すべて破棄する").clicked() {
+                            acts.push(Action::DiscardAllRecovered(true));
+                        }
+                        if ui.button("やめる").clicked() {
+                            acts.push(Action::CancelDiscardAll);
+                        }
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        if ui.button("すべて復元").clicked() {
+                            acts.push(Action::RecoverAll);
+                        }
+                        if ui.button("すべて破棄").clicked() {
+                            acts.push(Action::DiscardAllRecovered(false));
+                        }
+                        if ui.button("あとで").clicked() {
+                            acts.push(Action::RecoverLater);
+                        }
+                    });
+                    ui.weak("「あとで」を選ぶと、何も消さずに閉じます。次に起動したときに、もう一度この一覧を出します。");
+                }
+            });
+    }
+}
+
+/// 退避した時刻を「〜前」で表す
+fn ago(now: u64, then: u64) -> String {
+    let s = now.saturating_sub(then);
+    if s < 60 {
+        "1 分以内".into()
+    } else if s < 3600 {
+        format!("{} 分前", s / 60)
+    } else if s < 86400 {
+        format!("{} 時間前", s / 3600)
+    } else {
+        format!("{} 日前", s / 86400)
+    }
+}
+
 fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let dir = PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()))
@@ -7641,6 +8156,21 @@ fn main() -> eframe::Result<()> {
                 s.run(tx, move || ctx.request_repaint_of(egui::ViewportId::ROOT));
             }
             let first = core.add_window();
+            // 保存していない編集の自動退避を始める。前回までに正しく終わらなかったプロセスの
+            // 退避分 (動いているプロセスの分は除く) があれば、復元の一覧を出す
+            if let Some(root) = recovery::default_root() {
+                if let Ok(sess) = recovery::Session::create(&root) {
+                    let claimed = recovery::claim_orphans(&root, sess.dir());
+                    core.sh.recovery = Some(sess);
+                    if !claimed.is_empty() {
+                        core.sh.recovery_offer = Some(RecoveryOffer {
+                            sessions: claimed,
+                            confirm_discard_all: false,
+                        });
+                        core.with_window(first, |c| c.push_modal(Modal::Recovery));
+                    }
+                }
+            }
             // コマンドライン引数 (「プログラムから開く」やexeへのドラッグ&ドロップ) のファイルは、
             // 最初のウィンドウで開く
             core.with_window(first, |c| {
@@ -16619,5 +17149,412 @@ x");
         raw.viewports.insert(vid, egui::ViewportInfo::default());
         let out = ctx.run(raw, |ctx| editor_window_frame(&shared, w1, ctx));
         assert!(!out.shapes.is_empty(), "背景の塗りがある");
+    }
+
+    // ---- 保存していない編集の自動退避と復元 ----
+
+    /// 自動退避を (書き込みをその場で行う形で) 始めた `TestApp`。時刻は 0 に固定する
+    fn rec_app(t: &Tmp) -> TestApp {
+        let mut app = app();
+        app.core.sh.fake_clock = Some(0.0);
+        app.core.sh.recovery = Some(recovery::Session::create_sync(&t.0.join("recovery")).unwrap());
+        app
+    }
+
+    fn rec_dir(app: &TestApp) -> PathBuf {
+        app.core.sh.recovery.as_ref().unwrap().dir().to_path_buf()
+    }
+
+    /// 時刻を `at` 秒にして、ホストの更新と同じく退避を進める
+    fn rec_tick(app: &mut TestApp, at: f64) {
+        app.core.sh.fake_clock = Some(at);
+        app.core.recovery_tick();
+    }
+
+    /// 自分の退避のフォルダにある文書の (id, 本文)
+    fn rec_files(app: &TestApp) -> Vec<(u64, String)> {
+        let mut v: Vec<(u64, String)> = std::fs::read_dir(rec_dir(app))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "rsr"))
+            .map(|e| {
+                let r = recovery::decode(&std::fs::read(e.path()).unwrap()).unwrap();
+                (r.doc_id, r.text)
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn recovery_writes_only_after_typing_stops() {
+        let t = Tmp::new();
+        let mut app = rec_app(&t);
+        let id = app[0].id;
+        rec_tick(&mut app, 0.0);
+        assert!(rec_files(&app).is_empty(), "変更の無い文書は書かない");
+        edit(&mut app, 0, |s| s.push_str("abc"));
+        rec_tick(&mut app, 0.5);
+        rec_tick(&mut app, 2.4);
+        assert!(rec_files(&app).is_empty(), "最後の変更から 2 秒たつまで書かない");
+        rec_tick(&mut app, 2.5);
+        assert_eq!(rec_files(&app), vec![(id, "abc".into())]);
+        // 打ち直した: また 2 秒待ってから書き直す
+        edit(&mut app, 0, |s| s.push_str("d"));
+        rec_tick(&mut app, 3.0);
+        rec_tick(&mut app, 4.9);
+        assert_eq!(rec_files(&app), vec![(id, "abc".into())]);
+        rec_tick(&mut app, 5.0);
+        assert_eq!(rec_files(&app), vec![(id, "abcd".into())]);
+        // 並びも書く
+        let layout = std::fs::read_to_string(rec_dir(&app).join("layout")).unwrap();
+        assert_eq!(layout.trim(), id.to_string());
+    }
+
+    #[test]
+    fn recovery_writes_during_nonstop_typing_after_max_delay() {
+        let t = Tmp::new();
+        let mut app = rec_app(&t);
+        let mut now = 0.0;
+        while now < recovery::MAX_DELAY_SECS - 1.0 {
+            edit(&mut app, 0, |s| s.push('x'));
+            rec_tick(&mut app, now);
+            now += 0.5;
+        }
+        assert!(rec_files(&app).is_empty());
+        while now <= recovery::MAX_DELAY_SECS + 1.0 {
+            edit(&mut app, 0, |s| s.push('x'));
+            rec_tick(&mut app, now);
+            now += 0.5;
+        }
+        assert_eq!(rec_files(&app).len(), 1, "打ち続けても、一定の時間を超えたら書く");
+    }
+
+    #[test]
+    fn recovery_cleans_up_on_save_undo_and_close() {
+        let t = Tmp::new();
+        let p = t.file("a.txt", b"hello");
+        let mut app = rec_app(&t);
+        open(&mut app, &p);
+        app.new_doc();
+        app.new_doc();
+        edit(&mut app, 0, |s| s.push_str(" world"));
+        edit(&mut app, 1, |s| s.push_str("one"));
+        edit(&mut app, 2, |s| s.push_str("two"));
+        rec_tick(&mut app, 7.0);
+        rec_tick(&mut app, 10.0);
+        assert_eq!(rec_files(&app).len(), 3);
+        // 保存した文書の退避分は消える
+        let ctx = app.core.sh.ctx.clone();
+        assert!(app.write_doc(&ctx, 0, p.clone(), Then::None, Confirmed::default()));
+        rec_tick(&mut app, 11.0);
+        assert_eq!(rec_files(&app).len(), 2);
+        // 元の内容に戻した (変更なし) 文書の退避分は消える
+        edit(&mut app, 1, |s| s.clear());
+        assert!(!app[1].dirty);
+        rec_tick(&mut app, 12.0);
+        assert_eq!(rec_files(&app).len(), 1);
+        // 「保存せずに閉じる」で閉じた文書の退避分は消える
+        let id2 = app[2].id;
+        app.run(&ctx, Action::DiscardAndClose(id2));
+        rec_tick(&mut app, 13.0);
+        assert!(rec_files(&app).is_empty());
+        assert!(app.core.sh.rec_docs.get(&id2).is_none());
+    }
+
+    #[test]
+    fn recovery_removes_file_when_tab_is_closed() {
+        let t = Tmp::new();
+        let mut app = rec_app(&t);
+        app.new_doc();
+        edit(&mut app, 1, |s| s.push_str("bye"));
+        rec_tick(&mut app, 1.0);
+        rec_tick(&mut app, 5.0);
+        assert_eq!(rec_files(&app).len(), 1);
+        app.close_now(1);
+        rec_tick(&mut app, 6.0);
+        assert!(rec_files(&app).is_empty());
+    }
+
+    #[test]
+    fn recovery_skips_decrypted_documents() {
+        let t = Tmp::new();
+        let mut app = rec_app(&t);
+        app[0].decrypted = true;
+        edit(&mut app, 0, |s| s.push_str("secret"));
+        rec_tick(&mut app, 1.0);
+        rec_tick(&mut app, 10.0);
+        assert!(rec_files(&app).is_empty(), "復号して開いた文書は、平文をディスクに残さない");
+    }
+
+    #[test]
+    fn recovery_skips_large_documents() {
+        let t = Tmp::new();
+        let mut app = rec_app(&t);
+        edit(&mut app, 0, |s| s.push_str("small"));
+        rec_tick(&mut app, 1.0);
+        rec_tick(&mut app, 5.0);
+        assert_eq!(rec_files(&app).len(), 1);
+        // 大きくなったら、退避分を消して、もう書かない
+        edit(&mut app, 0, |s| s.push_str(&"x".repeat(recovery::MAX_BYTES)));
+        rec_tick(&mut app, 10.0);
+        assert!(rec_files(&app).is_empty());
+        rec_tick(&mut app, 20.0);
+        assert!(rec_files(&app).is_empty());
+    }
+
+    #[test]
+    fn recovery_folder_is_removed_on_normal_exit() {
+        let t = Tmp::new();
+        let mut app = rec_app(&t);
+        edit(&mut app, 0, |s| s.push_str("x"));
+        rec_tick(&mut app, 1.0);
+        rec_tick(&mut app, 5.0);
+        let dir = rec_dir(&app);
+        assert_eq!(rec_files(&app).len(), 1);
+        // 「保存せずに終了」でウィンドウが無くなった
+        let ctx = app.core.sh.ctx.clone();
+        app.run(&ctx, Action::ExitNow);
+        app.core.reap_closed(&ctx);
+        assert!(app.core.windows.is_empty());
+        app.core.end_recovery();
+        assert!(!dir.exists());
+        assert!(app.core.sh.recovery.is_none());
+    }
+
+    #[test]
+    fn recovery_folder_is_kept_if_unsaved_documents_remain_at_end() {
+        let t = Tmp::new();
+        let mut app = rec_app(&t);
+        edit(&mut app, 0, |s| s.push_str("x"));
+        rec_tick(&mut app, 1.0);
+        rec_tick(&mut app, 5.0);
+        let dir = rec_dir(&app);
+        app.core.end_recovery();
+        assert!(dir.join(format!("doc-{}.rsr", app[0].id)).exists());
+    }
+
+    /// 終わったプロセスの退避分を作る (グループごとの文書の本文)。並びは `groups` のとおり
+    fn dead_session(root: &Path, groups: &[&[&str]], path: Option<&Path>) -> PathBuf {
+        let s = recovery::Session::create_sync(root).unwrap();
+        let mut id = 100;
+        let mut layout = Vec::new();
+        for g in groups {
+            let mut ids = Vec::new();
+            for text in g.iter() {
+                id += 1;
+                s.write_doc(recovery::Record {
+                    doc_id: id,
+                    title: format!("無題 {id}"),
+                    path: path.map(Path::to_path_buf),
+                    untitled_no: id as usize,
+                    enc: Enc::Utf16Le,
+                    eol: Eol::Lf,
+                    lossy_load: false,
+                    mixed_eol: false,
+                    // 読み込んだ文書と同じく、内容の要約つきの指紋
+                    fingerprint: path.and_then(fileio::fingerprint_digested),
+                    plain_digest: None,
+                    cursor: 0,
+                    saved_at: recovery::now_secs(),
+                    text: (*text).into(),
+                });
+                ids.push(id);
+            }
+            layout.push(ids);
+        }
+        s.write_layout(layout);
+        let dir = s.dir().to_path_buf();
+        s.finish(false);
+        dir
+    }
+
+    /// 起動時と同じく、終わったプロセスの退避分を握って、復元の一覧を出す
+    fn offer(app: &mut TestApp, root: &Path) {
+        let own = rec_dir(app);
+        let claimed = recovery::claim_orphans(root, &own);
+        assert!(!claimed.is_empty());
+        app.core.sh.recovery_offer = Some(RecoveryOffer {
+            sessions: claimed,
+            confirm_discard_all: false,
+        });
+        app.push_modal(Modal::Recovery);
+    }
+
+    fn offer_files(app: &TestApp) -> Vec<PathBuf> {
+        app.core
+            .sh
+            .recovery_offer
+            .as_ref()
+            .map(|o| o.entries().map(|f| f.file.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn recover_one_document_opens_dirty_tab_and_moves_backup() {
+        let t = Tmp::new();
+        let root = t.0.join("recovery");
+        let p = t.file("orig.txt", b"on disk");
+        let dead = dead_session(&root, &[&["restored text", "second"]], Some(&p));
+        let mut app = rec_app(&t);
+        offer(&mut app, &root);
+        let ctx = app.core.sh.ctx.clone();
+        // 一覧の画面を描いても落ちない
+        let mut tm = 0.0;
+        frame(&ctx, &mut app, &mut tm, vec![], false);
+        let files = offer_files(&app);
+        assert_eq!(files.len(), 2);
+        app.run(&ctx, Action::RecoverDoc(files[0].clone()));
+        // 空のタブと置き換えて、変更ありのタブとして開く
+        assert_eq!(app.n_tabs(), 1);
+        assert_eq!(app[0].text, "restored text");
+        assert_eq!(app[0].path.as_deref(), Some(p.as_path()));
+        assert_eq!(app[0].enc, Enc::Utf16Le);
+        assert_eq!(app[0].eol, Eol::Lf);
+        assert!(app[0].dirty && app[0].has_unsaved());
+        app[0].update_dirty();
+        assert!(app[0].dirty, "保存するまで変更ありのまま");
+        // 元のファイルは書き換えない
+        assert_eq!(std::fs::read(&p).unwrap(), b"on disk");
+        // 退避分は自分のフォルダへ移る
+        assert!(!files[0].exists());
+        assert_eq!(rec_files(&app), vec![(app[0].id, "restored text".into())]);
+        assert!(matches!(app.modal(), Some(Modal::Recovery)), "残りがあるので一覧は出たまま");
+        // 残りを破棄すると、一覧が閉じ、終わったプロセスのフォルダも消える
+        app.run(&ctx, Action::DiscardRecovered(files[1].clone()));
+        assert!(app.modal().is_none());
+        assert!(app.core.sh.recovery_offer.is_none());
+        assert!(!dead.exists());
+        // 復元した文書は、そのまま退避の対象 (書き直さない)
+        rec_tick(&mut app, 10.0);
+        assert_eq!(rec_files(&app).len(), 1);
+    }
+
+    #[test]
+    fn restored_document_saves_over_unchanged_original() {
+        let t = Tmp::new();
+        let root = t.0.join("recovery");
+        let p = t.file("orig.txt", b"old");
+        dead_session(&root, &[&["new"]], Some(&p));
+        let mut app = rec_app(&t);
+        offer(&mut app, &root);
+        let ctx = app.core.sh.ctx.clone();
+        app.run(&ctx, Action::RecoverAll);
+        app[0].enc = Enc::Utf8;
+        assert!(app.write_doc(&ctx, 0, p.clone(), Then::None, Confirmed::default()));
+        assert!(app.modal().is_none(), "確認も通知も出ない");
+        // 元のファイルの控え (退避) も作らない
+        assert_eq!(std::fs::read_dir(&t.0).unwrap().flatten().filter(|e| e.path().is_file()).count(), 1);
+        assert_eq!(std::fs::read(&p).unwrap(), b"new");
+        assert!(!app[0].dirty);
+        rec_tick(&mut app, 10.0);
+        assert!(rec_files(&app).is_empty(), "保存したら退避分は消える");
+    }
+
+    #[test]
+    fn restored_document_warns_when_original_changed_later() {
+        let t = Tmp::new();
+        let root = t.0.join("recovery");
+        let p = t.file("orig.txt", b"old");
+        dead_session(&root, &[&["mine"]], Some(&p));
+        // 退避の後に、ほかで書き換えられた
+        std::fs::write(&p, b"someone else's edit").unwrap();
+        let mut app = rec_app(&t);
+        offer(&mut app, &root);
+        let disk = app.core.sh.recovery_offer.as_ref().unwrap().entries().next().unwrap().disk;
+        assert_eq!(disk, recovery::DiskState::Changed, "一覧で知らせる");
+        let ctx = app.core.sh.ctx.clone();
+        app.run(&ctx, Action::RecoverAll);
+        app[0].enc = Enc::Utf8;
+        app.write_doc(&ctx, 0, p.clone(), Then::None, Confirmed::default());
+        assert!(matches!(app.modal(), Some(Modal::Conflict { .. })), "保存のときも確認する");
+        assert_eq!(std::fs::read(&p).unwrap(), b"someone else's edit");
+    }
+
+    #[test]
+    fn recover_all_keeps_window_groups() {
+        let t = Tmp::new();
+        let root = t.0.join("recovery");
+        let dead = dead_session(&root, &[&["a1", "a2"], &["b1"]], None);
+        let mut app = rec_app(&t);
+        app.core.sh.untitled_counter = 5;
+        offer(&mut app, &root);
+        let ctx = app.core.sh.ctx.clone();
+        app.run(&ctx, Action::RecoverAll);
+        let texts: Vec<&str> = app.tabs_iter().map(|d| d.text.as_str()).collect();
+        assert_eq!(texts, vec!["a1", "a2"]);
+        assert_eq!(app.active, 0);
+        // 無題の番号は、今のプロセスの番号で振り直す
+        assert!(app.tabs_iter().all(|d| d.untitled_no > 5));
+        assert!(app.modal().is_none());
+        assert!(!dead.exists());
+        // 2 つ目のグループは新しいウィンドウへ
+        assert_eq!(app.core.sh.restore_groups.len(), 1);
+        assert!(app.core.sh.requests.contains(&Request::OpenRestored { from: app.wid }));
+        let before = app.core.windows.len();
+        app.core.pump(&ctx);
+        assert_eq!(app.core.windows.len(), before + 1);
+        let nw = app.core.windows.last().unwrap();
+        let texts: Vec<String> = nw.tabs.iter().map(|id| app.core.docs[id].text.clone()).collect();
+        assert_eq!(texts, vec!["b1".to_string()]);
+        assert!(app.core.sh.restore_groups.is_empty());
+        assert_eq!(rec_files(&app).len(), 3);
+    }
+
+    #[test]
+    fn discard_all_needs_confirmation() {
+        let t = Tmp::new();
+        let root = t.0.join("recovery");
+        let dead = dead_session(&root, &[&["x", "y"]], None);
+        let mut app = rec_app(&t);
+        offer(&mut app, &root);
+        let ctx = app.core.sh.ctx.clone();
+        app.run(&ctx, Action::DiscardAllRecovered(false));
+        assert_eq!(offer_files(&app).len(), 2, "まだ消さない");
+        app.run(&ctx, Action::CancelDiscardAll);
+        assert!(!app.core.sh.recovery_offer.as_ref().unwrap().confirm_discard_all);
+        app.run(&ctx, Action::DiscardAllRecovered(false));
+        let mut tm = 0.0;
+        frame(&ctx, &mut app, &mut tm, vec![], false);
+        app.run(&ctx, Action::DiscardAllRecovered(true));
+        assert!(app.modal().is_none());
+        assert!(!dead.exists());
+        assert_eq!(app.n_tabs(), 1);
+    }
+
+    #[test]
+    fn recover_later_keeps_files_for_next_start() {
+        let t = Tmp::new();
+        let root = t.0.join("recovery");
+        let dead = dead_session(&root, &[&["x"]], None);
+        let mut app = rec_app(&t);
+        offer(&mut app, &root);
+        let ctx = app.core.sh.ctx.clone();
+        app.run(&ctx, Action::RecoverLater);
+        assert!(app.modal().is_none());
+        assert!(app.core.sh.recovery_offer.is_none());
+        assert!(dead.exists());
+        // 次の起動 (別のプロセス) でまた見つかる
+        let other = recovery::Session::create_sync(&root).unwrap();
+        assert_eq!(recovery::claim_orphans(&root, other.dir()).len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn offer_holds_the_claim_until_answered() {
+        let t = Tmp::new();
+        let root = t.0.join("recovery");
+        dead_session(&root, &[&["x"]], None);
+        let mut app = rec_app(&t);
+        offer(&mut app, &root);
+        // 一覧に答えるまでは、ほかのプロセスには出ない (同じ退避分を 2 か所で復元しない)
+        let other = recovery::Session::create_sync(&root).unwrap();
+        assert!(recovery::claim_orphans(&root, other.dir()).is_empty());
+        // 自分のフォルダ (動いている) も、ほかのプロセスには出ない
+        edit(&mut app, 0, |s| s.push('z'));
+        rec_tick(&mut app, 1.0);
+        rec_tick(&mut app, 5.0);
+        assert_eq!(rec_files(&app).len(), 1);
+        assert!(recovery::claim_orphans(&root, other.dir()).is_empty());
     }
 }
