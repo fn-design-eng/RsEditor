@@ -289,17 +289,6 @@ pub struct DragSession {
     pub native_seen: bool,
 }
 
-/// 運搬中に低レベルの入力フックが記録する、順序つきの入力 (OS が配る順)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InputEv {
-    /// Esc の押下 (キーリピートを含む)
-    EscDown,
-    /// Esc の解放
-    EscUp,
-    /// 主ボタン (左ボタン。左右を入れ替えていれば右) の解放
-    PrimaryUp,
-}
-
 /// OS に触れる部分。ここにはロジックを置かない
 pub trait Sys: Send {
     /// 画面上のカーソルの位置 (物理ピクセル)
@@ -377,15 +366,6 @@ pub trait Sys: Send {
     /// Esc キーがいま押されているか (`GetAsyncKeyState`)。運び始めの補間の間は、まだ OS の
     /// 移動ループが無く、OS による取り消しが届かないので、ドラッグ側で Esc を受け取るのに使う
     fn escape_down(&self) -> bool;
-    /// 運搬中の入力の順序の記録 (`InputEv`) を、始める (true) / 止める (false)。始められたら true。
-    /// 低レベルのキーボード・マウスのフック (`WH_KEYBOARD_LL` / `WH_MOUSE_LL`) で、Esc の押下・解放と
-    /// 主ボタンの解放を、OS が配る順に記録する。ウィンドウごとの描画 (入力フック) の順序に依らず、
-    /// 「ボタンを放すのが先か、Esc が先か」を決められる。フックは、このスレッドのメッセージ
-    /// ループが動かす (記録は即座で、遅れると OS がフックを外すので、重い処理はしない)。
-    /// 始められなければ false (呼び出し側は、ウィンドウの入力イベントとポーリングで代用する)
-    fn watch_input(&self, on: bool) -> bool;
-    /// `watch_input` が溜めた記録を、順に取り出す (取り出したものは消える)
-    fn drain_input(&self) -> Vec<InputEv>;
 }
 
 /// タブの列の当たり (`topmost_bar_hit`) が決まった後の最終確認: カーソルの真上を実際に覆っている
@@ -422,154 +402,6 @@ fn is_cloaked(hwnd: isize) -> bool {
         )
     };
     hr >= 0 && cloaked != 0
-}
-
-/// 低レベルの入力フック (運搬中だけ設置する)。フックの手続きは文脈を持てないので、記録は静的な変数に置く
-#[cfg(windows)]
-mod llhook {
-    use super::InputEv;
-    use std::sync::Mutex;
-    use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
-    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GetMessageW, GetSystemMetrics, PeekMessageW, PostThreadMessageW,
-        SetWindowsHookExW, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, SM_SWAPBUTTON, WM_QUIT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_RBUTTONUP,
-        WM_SYSKEYDOWN, WM_SYSKEYUP,
-    };
-
-    static LOG: Mutex<Vec<InputEv>> = Mutex::new(Vec::new());
-    /// フック専用のスレッド (スレッド ID, ハンドル)。動いていなければ None
-    static THREAD: Mutex<Option<(u32, std::thread::JoinHandle<()>)>> = Mutex::new(None);
-
-    fn push(ev: InputEv) {
-        if let Ok(mut l) = LOG.lock() {
-            // 取り出されないまま溜まり続けないよう、上限を置く
-            if l.len() < 256 {
-                l.push(ev);
-            }
-        }
-    }
-
-    unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        if code >= 0 {
-            // SAFETY: WH_KEYBOARD_LL の lparam は KBDLLHOOKSTRUCT へのポインタ
-            let k = &*(lparam as *const KBDLLHOOKSTRUCT);
-            if k.vkCode == VK_ESCAPE as u32 {
-                match wparam as u32 {
-                    WM_KEYDOWN | WM_SYSKEYDOWN => push(InputEv::EscDown),
-                    WM_KEYUP | WM_SYSKEYUP => push(InputEv::EscUp),
-                    _ => {}
-                }
-            }
-        }
-        CallNextHookEx(0, code, wparam, lparam)
-    }
-
-    unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        if code >= 0 {
-            let primary_up = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { WM_RBUTTONUP } else { WM_LBUTTONUP };
-            if wparam as u32 == primary_up {
-                push(InputEv::PrimaryUp);
-            }
-        }
-        CallNextHookEx(0, code, wparam, lparam)
-    }
-
-    /// フック専用のスレッドの本体。フックを設置して、メッセージループだけを回す。
-    /// LL フックは設置したスレッドのメッセージループが呼ぶ。UI スレッドに置くと、運搬中に UI スレッドが
-    /// 長く止まったとき (同期保存など) に、Windows が通知なしでフックを外すことがある。
-    /// 専用のスレッドなら止まらない。WM_QUIT で抜けて、フックを外す
-    fn thread_main(ready: std::sync::mpsc::Sender<Option<u32>>) {
-        // SAFETY: 手続きはこのモジュールの extern "system" 関数 (モジュールのハンドルは要らない: 0)。
-        // 外すのは、このスレッドで設置したものだけ
-        unsafe {
-            // メッセージの待ち行列を作っておく (PostThreadMessage が届くように)
-            let mut msg: MSG = std::mem::zeroed();
-            PeekMessageW(&mut msg, 0, 0, 0, PM_NOREMOVE);
-            let k = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), 0, 0);
-            let m = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), 0, 0);
-            if k == 0 || m == 0 {
-                if k != 0 {
-                    UnhookWindowsHookEx(k);
-                }
-                if m != 0 {
-                    UnhookWindowsHookEx(m);
-                }
-                let _ = ready.send(None);
-                return;
-            }
-            let _ = ready.send(Some(GetCurrentThreadId()));
-            while GetMessageW(&mut msg, 0, 0, 0) > 0 {}
-            UnhookWindowsHookEx(k);
-            UnhookWindowsHookEx(m);
-        }
-    }
-
-    /// 入力の記録を始める/止める。止めるときは、スレッドに WM_QUIT を送って、終わるのを待つ
-    /// (フックは必ず外れる)。プロセスが終わるときは OS が外す
-    pub fn set(on: bool) -> bool {
-        let Ok(mut t) = THREAD.lock() else {
-            return false;
-        };
-        if on {
-            if t.is_some() {
-                return true;
-            }
-            if let Ok(mut l) = LOG.lock() {
-                l.clear();
-            }
-            let (tx, rx) = std::sync::mpsc::channel();
-            let Ok(handle) = std::thread::Builder::new()
-                .name("input-watch".into())
-                .spawn(move || thread_main(tx))
-            else {
-                return false;
-            };
-            match rx.recv() {
-                Ok(Some(tid)) => {
-                    *t = Some((tid, handle));
-                    true
-                }
-                _ => {
-                    let _ = handle.join();
-                    false
-                }
-            }
-        } else {
-            if let Some((tid, handle)) = t.take() {
-                // SAFETY: スレッド ID へ WM_QUIT を送るだけ
-                unsafe {
-                    PostThreadMessageW(tid, WM_QUIT, 0, 0);
-                }
-                let _ = handle.join();
-            }
-            true
-        }
-    }
-
-    pub fn drain() -> Vec<InputEv> {
-        LOG.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default()
-    }
-}
-
-/// フック専用のスレッドの寿命: 始めて止めるのを繰り返しても、スレッドは残らない
-#[cfg(all(test, windows))]
-mod llhook_tests {
-    use super::llhook;
-
-    #[test]
-    fn hook_thread_starts_and_stops_cleanly() {
-        for _ in 0..3 {
-            if !llhook::set(true) {
-                return; // 設置できない環境 (対話的でないセッションなど)
-            }
-            assert!(llhook::set(true), "二重の開始は何もしない");
-            assert!(llhook::drain().is_empty());
-            assert!(llhook::set(false));
-            assert!(llhook::set(false), "二重の停止は何もしない");
-        }
-    }
 }
 
 #[cfg(windows)]
@@ -708,14 +540,6 @@ impl Sys for WinSys {
         // SAFETY: ハンドルを読むだけ (無効なハンドルなら 0)
         let dpi = if hwnd == 0 { 0 } else { unsafe { GetDpiForWindow(hwnd) } };
         (dpi != 0).then(|| dpi as f32 / 96.0)
-    }
-
-    fn watch_input(&self, on: bool) -> bool {
-        llhook::set(on)
-    }
-
-    fn drain_input(&self) -> Vec<InputEv> {
-        llhook::drain()
     }
 
     fn escape_down(&self) -> bool {
@@ -1024,12 +848,6 @@ impl Sys for WinSys {
     fn escape_down(&self) -> bool {
         false
     }
-    fn watch_input(&self, _: bool) -> bool {
-        false
-    }
-    fn drain_input(&self) -> Vec<InputEv> {
-        Vec::new()
-    }
 }
 
 /// テスト用の偽物。状態は共有されていて、テストの側から書き換えられる
@@ -1087,12 +905,6 @@ pub mod fake {
         pub insets: Vec<(isize, Insets)>,
         /// `escape_down` が返す値
         pub esc: bool,
-        /// `watch_input(true)` が成功するか
-        pub watch_ok: bool,
-        /// いま `watch_input` が有効か
-        pub watching: bool,
-        /// `drain_input` が返す記録 (テストが書き足す)
-        pub input_log: Vec<InputEv>,
     }
 
     #[derive(Clone, Debug, PartialEq)]
@@ -1157,20 +969,6 @@ pub mod fake {
         }
         fn escape_down(&self) -> bool {
             self.0.lock().unwrap().esc
-        }
-        fn watch_input(&self, on: bool) -> bool {
-            let mut s = self.0.lock().unwrap();
-            if on {
-                s.watching = s.watch_ok;
-                s.input_log.clear();
-                s.watch_ok
-            } else {
-                s.watching = false;
-                true
-            }
-        }
-        fn drain_input(&self) -> Vec<InputEv> {
-            std::mem::take(&mut self.0.lock().unwrap().input_log)
         }
         fn frame_insets(&self, hwnd: isize) -> Option<Insets> {
             self.0.lock().unwrap().insets.iter().find(|(h, _)| *h == hwnd).map(|(_, i)| *i)
