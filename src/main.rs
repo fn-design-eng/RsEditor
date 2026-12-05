@@ -1703,6 +1703,9 @@ struct WinUi {
     /// winit へ送った枠の状態 (true = 枠あり)。`Core::flush_chrome` が、`chrome_hidden` に
     /// 合わせて、変わったときだけ `Decorations` を送る
     deco_sent: bool,
+    /// `Decorations(false)` を送った時点の `Shared::pass_epoch`。これより後のフレームになるまで、
+    /// 隠して運ぶウィンドウを表示しない (`Core::flush_visibility`)
+    deco_epoch: u64,
     /// 直近に描いたメニューの高さ (点)。隠すときの、タブの列の位置の計算に使う
     menu_h: f32,
     /// 最大化・全画面で表示している (最後に公開した位置の情報から)。隠さない
@@ -1828,6 +1831,7 @@ impl WinUi {
             pointer_pos: None,
             chrome_hidden: None,
             deco_sent: true,
+            deco_epoch: 0,
             menu_h: 0.0,
             maximized: false,
         }
@@ -1926,6 +1930,10 @@ struct Shared {
     dying: Vec<Dying>,
     /// 運び終わったウィンドウの、タイトル行とメニューを戻す待ち (`Core::serve_chrome_restore`)
     chrome_restore: Vec<ChromeRestore>,
+    /// 描画のフレーム (ホストの更新・エディタのウィンドウの描画) の通し番号。各フレームの最初に進める。
+    /// 命令は、それを送ったフレームが終わった後 (= 次のフレームの最初以降) に winit へ渡るので、
+    /// 枠を外す命令を送ったのと同じフレームの中の表示は、まだ反映前
+    pass_epoch: u64,
     /// ROOT へ終了 (`Close`) を一度送った (エディタのウィンドウが無くなった後)。
     /// 送った後の `Close` の通知は取り消さない (取り消すとプロセスが終わらない)
     root_close_sent: bool,
@@ -2210,6 +2218,7 @@ impl Core {
                 pending_attach: None,
                 dying: Vec::new(),
                 chrome_restore: Vec::new(),
+                pass_epoch: 0,
                 root_close_sent: false,
                 spare: None,
                 parked: None,
@@ -2455,10 +2464,12 @@ impl Core {
     /// 内側 (クライアント領域) だけが、枠のぶん広がる・縮む
     fn flush_chrome(&mut self) {
         let ctx = self.sh.ctx.clone();
+        let epoch = self.sh.pass_epoch;
         for w in &mut self.windows {
             let want = w.ui.chrome_hidden.is_none();
             if want != w.ui.deco_sent {
                 w.ui.deco_sent = want;
+                w.ui.deco_epoch = epoch;
                 ctx.send_viewport_cmd_to(w.ui.viewport, ViewportCommand::Decorations(want));
             }
         }
@@ -2523,12 +2534,17 @@ impl Core {
                 if let Some(cur) = self.sh.sys.window_rect(hwnd) {
                     let work = self.sh.sys.work_area(cur.center());
                     // 放した場所のモニターの DPI で、メニューの高さ・内側の大きさ・枠の太さを求める
-                    let k = self.sh.sys.window_scale(hwnd).unwrap_or(h.ppp);
+                    // 点 → 物理ピクセルは、実効の倍率 (OS の DPI × egui の表示倍率 = Ctrl+= などのズーム)。
+                    // OS の枠の太さは、OS の DPI だけ (`frame_insets`)
+                    let zoom = self.sh.ctx.zoom_factor();
+                    let hidden_os = h.ppp / zoom;
+                    let os_k = self.sh.sys.window_scale(hwnd).unwrap_or(hidden_os);
+                    let k = os_k * zoom;
                     let ins = self
                         .sh
                         .sys
                         .frame_insets(hwnd)
-                        .unwrap_or_else(|| tabdrag::Insets::from_offset(h.offset).scaled(k / h.ppp));
+                        .unwrap_or_else(|| tabdrag::Insets::from_offset(h.offset).scaled(os_k / hidden_os));
                     let rect = tabdrag::restore_rect(cur, h.inner_pt * k, h.menu_pt * k, ins, work);
                     self.sh.sys.set_window_outer(hwnd, rect);
                     self.sh.trace(&format!("chrome: restored (window {}, outer {:?})", r.win, rect));
@@ -2561,7 +2577,11 @@ impl Core {
             // (先に表示すると、タイトル行が一瞬見える)。この `pump` の最後の `flush_chrome` が
             // 命令を送り、次の `pump` で表示する (隠れている間の枠の変更は、可視でない
             // ウィンドウを隠し直すだけで害がない)
-            if w.ui.show_pending && w.ui.chrome_hidden.is_some() && w.ui.deco_sent {
+            // 送ったフレームが終わる前 (同じフレームの最初と最後の `pump` など) も待つ
+            if w.ui.show_pending
+                && w.ui.chrome_hidden.is_some()
+                && (w.ui.deco_sent || w.ui.deco_epoch >= self.sh.pass_epoch)
+            {
                 continue;
             }
             let show = std::mem::take(&mut w.ui.show_pending);
@@ -3588,8 +3608,18 @@ impl Core {
                 } else {
                     self.sh.sys.window_stack()
                 };
+                // OS の移動ループが (Esc などで) 取り消された: 一度動いた移動ループが、ボタンを
+                // 離さないまま終わった。結合の判定より先に調べる (取り消した瞬間にカーソルが
+                // 別のウィンドウのタブの列の上にあっても、結合しない)。追従も再投函もせず、
+                // ここでドラッグを終える (放したとき (何もない場所) と同じ後始末)
+                if s.native_seen && down && !self.sh.sys.in_move_size() && self.window(win).is_some() {
+                    os_cancelled = true;
+                    self.sh.trace("drag: native move loop cancelled by the OS (button still down)");
+                }
                 if self.window(win).is_none() {
                     keep = false;
+                } else if os_cancelled {
+                    // 何もしない (下の後始末へ)
                 } else if let Some(target) = tabdrag::topmost_bar_hit(cursor, &cands, &stack)
                     .filter(|t| !self.bar_covered_by_other(cursor, win, *t))
                 {
@@ -3625,11 +3655,6 @@ impl Core {
                             self.sh.trace("drag: native move loop running");
                         }
                         s.native_seen = true;
-                    } else if s.native_seen && down {
-                        // 一度動いた移動ループが、ボタンを離さないまま終わった: OS 側での取り消し
-                        // (Esc)。追従も再投函もせず、ここでドラッグを終える (放したときと同じ後始末)
-                        os_cancelled = true;
-                        self.sh.trace("drag: native move loop cancelled by the OS (button still down)");
                     } else if down && shown && hwnd != 0 {
                         // OS の移動ループが動いていなければ、こちらでカーソルに付ける。
                         // 表示された最初の 1 フレームから、毎回の進行で置き直す。
@@ -3644,7 +3669,6 @@ impl Core {
                     // 50ms おきにやり直し、1 回おきに egui の `StartDrag` (フォーカスが必要) を使う
                     if USE_NATIVE_MOVE_LOOP
                         && down
-                        && !os_cancelled
                         && !show_pending
                         && !native
                         && hwnd != 0
@@ -4124,6 +4148,7 @@ fn core_raw_input_hook(core: &Mutex<Core>, ctx: &egui::Context, raw_input: &mut 
 /// エディタのウィンドウ 1 つ分の描画 (deferred viewport の処理)
 fn editor_window_frame(core: &Mutex<Core>, id: WindowId, ctx: &egui::Context) {
     let mut core = lock_core(core);
+    core.sh.pass_epoch += 1;
     // このウィンドウにフォーカスがあるとき、`GetFocus` がこのウィンドウのハンドルを返す。
     // eframe はハンドルを渡してくれないので、フォーカスを得たときに控える (ウィンドウの移動・
     // 移動ループの取り消しに使う)。IME の入力先もフォーカスのあるウィンドウだけ。
@@ -4291,6 +4316,7 @@ const WATCHDOG_REVEAL_SECS: f64 = 2.0;
 /// 自分で送った `Close` を取り消すとプロセスが終わらないので、エディタのウィンドウが
 /// 残っているときだけ取り消す
 fn host_frame(core: &mut Core, ctx: &egui::Context) -> bool {
+    core.sh.pass_epoch += 1;
     let close_requested = ctx.input(|i| i.viewport().close_requested());
     core.reap_closed(ctx);
     // 予備 (隠れた先回りのウィンドウ) だけが残っているなら、実際のウィンドウは無い: 予備も片付ける
@@ -12015,6 +12041,116 @@ x");
         );
     }
 
+    /// 取り消した瞬間にカーソルが別のウィンドウのタブの列の上にあっても、結合しない
+    #[test]
+    fn os_cancel_over_another_windows_tab_bar_does_not_attach() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        let d = win(&core, w2).tabs[0];
+        publish(&mut core, w1, 0.0, 0.0);
+        publish(&mut core, w2, 1000.0, 500.0);
+        core.window_mut(w1).unwrap().ui.hwnd = 55;
+        core.window_mut(w2).unwrap().ui.hwnd = 20;
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(60.0, 120.0));
+            s.down = true;
+        }
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(a)));
+        core.pump(&ctx);
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.in_move = true;
+            s.cursor = Some(egui::pos2(300.0, 300.0));
+        }
+        core.pump(&ctx);
+        assert!(core.sh.drag.as_ref().unwrap().native_seen);
+        // 取り消された。カーソルは w2 のタブの列 (y = 528..556) の上 (ボタンは押されたまま)
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.in_move = false;
+            s.cursor = Some(egui::pos2(1100.0, 540.0));
+            s.window_rects =
+                vec![(55, egui::Rect::from_min_size(egui::pos2(0.0, 106.0), egui::vec2(800.0, 572.0)))];
+        }
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_none());
+        assert_eq!(tabs_of(&core, w1), vec![a], "結合しない");
+        assert_eq!(tabs_of(&core, w2), vec![d]);
+        assert!(win(&core, w1).ui.chrome_hidden.is_none());
+    }
+
+    /// egui の表示倍率 (ズーム 1.25) を変えていても、同じモニターで放して、内側の大きさと
+    /// メニューの高さ・タブの列の位置が変わらない (点 → 物理ピクセルは OS の DPI × ズーム、
+    /// 枠だけ OS の DPI)
+    #[test]
+    fn restore_keeps_size_and_bar_with_egui_zoom() {
+        let (mut core, sys, ctx) = core_with_sys();
+        ctx.options_mut(|o| o.zoom_factor = 1.25);
+        let w1 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        publish(&mut core, w1, 0.0, 0.0);
+        {
+            // 実効の倍率 1.25 (OS は 100%): 内側 800x600 px = 640x480 点、メニュー 28 点 = 35 px
+            let w = core.window_mut(w1).unwrap();
+            w.ui.hwnd = 55;
+            w.ui.menu_h = 28.0;
+            let g = w.ui.geom.as_mut().unwrap();
+            g.ppp = 1.25;
+        }
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(60.0, 120.0));
+            s.down = true;
+        }
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(a)));
+        core.pump(&ctx);
+        let h = win(&core, w1).ui.chrome_hidden.unwrap();
+        assert_eq!((h.menu_pt, h.inner_pt, h.ppp), (28.0, egui::vec2(640.0, 480.0), 1.25));
+        let hidden = egui::Rect::from_min_size(egui::pos2(300.0, 400.0), egui::vec2(800.0, 565.0));
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.window_rects = vec![(55, hidden)];
+            s.insets = vec![(55, tabdrag::Insets { left: 8.0, top: 31.0, right: 8.0, bottom: 8.0 })];
+            s.scales = vec![(55, 1.0)];
+            s.down = false;
+        }
+        core.pump(&ctx);
+        // 内側は 800x600 px (640x480 点 × 1.25)、メニューは 35 px: 内側の上端 365、外枠の上端 334
+        assert_eq!(
+            sys.0.lock().unwrap().outers.last().unwrap().1,
+            egui::Rect::from_min_size(egui::pos2(292.0, 334.0), egui::vec2(816.0, 639.0))
+        );
+    }
+
+    /// 本番と同じく、1 つのフレームの最初と最後に `pump` を呼んでも、枠を外す命令を送った
+    /// フレームの中では表示しない (命令はフレームが終わってから winit に渡る)。次のフレームで表示する
+    #[test]
+    fn show_waits_for_the_frame_that_sent_the_decorations_command() {
+        let (mut core, sys, ctx, w1, ids) = drag_ready(3);
+        warm(&mut core, &ctx, w1);
+        let sp = spare_of(&core).unwrap();
+        sys.0.lock().unwrap().titles = vec![(88, window_title_marker(sp))];
+        redeclare(&mut core, sp);
+        let shared = Mutex::new(core);
+        frame_of(&ctx, &shared, sp, false);
+        let mut core = shared.into_inner().unwrap();
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(150.0, 120.0));
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(ids[1])));
+        // フレームの最初の pump (切り離しが実行され、枠を外す命令が出る) と、最後の pump
+        core.sh.pass_epoch += 1;
+        core.pump(&ctx);
+        core.pump(&ctx);
+        assert!(!sys.0.lock().unwrap().ops.contains(&Op::Show(88)), "同じフレームでは表示しない");
+        assert!(win(&core, sp).ui.show_pending);
+        core.sh.pass_epoch += 1;
+        core.pump(&ctx);
+        assert!(sys.0.lock().unwrap().ops.contains(&Op::Show(88)));
+        assert!(!win(&core, sp).ui.show_pending);
+    }
+
     /// 運んでいる途中の終了は、枠とメニューを戻す (終了が取り消されても、隠れたまま残らない)
     #[test]
     fn exit_all_while_carrying_restores_the_chrome() {
@@ -13209,12 +13345,16 @@ x");
         // 外枠 (隠すのでメニューの高さのぶん低い) → タイトル。枠を外す命令が反映される次の pump で、
         // 表示 → (同じ進行の中で) 置き直し・移動ループの開始。表示の前に仮の位置・大きさは無い
         core.pump(&ctx);
+        assert!(!sys.0.lock().unwrap().ops.contains(&Op::Show(88)), "同じフレームの中では表示しない");
+        core.sh.pass_epoch += 1; // 次のフレーム
+        core.pump(&ctx);
         let ops = sys.0.lock().unwrap().ops.clone();
         assert_eq!(
             ops,
             vec![
                 Op::Outer(88, want.0, want.1, 800, 572),
                 Op::Title(88),
+                Op::Move(88, want.0, want.1),
                 Op::Move(88, want.0, want.1),
                 Op::Show(88),
                 Op::Move(88, want.0, want.1),
@@ -13253,7 +13393,8 @@ x");
         let grab = core.sh.drag.as_ref().unwrap().grab;
         assert!(!win(&core, sp).ui.focused, "まだフォーカスを得ていない");
         let n0 = sys.0.lock().unwrap().moves.len();
-        // 移動ループが始まらない間は、毎回の進行で置き直す
+        // 移動ループが始まらない間は、毎回の進行で置き直す (次のフレームから。枠を外す命令が反映された後)
+        core.sh.pass_epoch += 1;
         for (i, (x, y)) in [(200.0f32, 150.0f32), (230.0, 170.0), (260.0, 200.0)].into_iter().enumerate() {
             sys.0.lock().unwrap().cursor = Some(egui::pos2(x, y));
             core.pump(&ctx);
@@ -13672,6 +13813,7 @@ x");
         };
         raw.viewports.clear();
         raw.viewports.insert(window_viewport_id(sp), egui::ViewportInfo::default());
+        core.sh.pass_epoch += 1; // 次のフレーム
         let out2 = ctx.run(raw, |ctx| core.pump(ctx));
         let out_cmds2 = cmds_of(&out2, sp);
         assert!(out_cmds2.iter().any(|c| matches!(c, ViewportCommand::Visible(true))), "{out_cmds2:?}");
