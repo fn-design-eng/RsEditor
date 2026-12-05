@@ -430,16 +430,17 @@ mod llhook {
     use super::InputEv;
     use std::sync::Mutex;
     use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GetSystemMetrics, SetWindowsHookExW, UnhookWindowsHookEx, KBDLLHOOKSTRUCT,
-        SM_SWAPBUTTON, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_RBUTTONUP,
+        CallNextHookEx, GetMessageW, GetSystemMetrics, PeekMessageW, PostThreadMessageW,
+        SetWindowsHookExW, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, SM_SWAPBUTTON, WM_QUIT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_RBUTTONUP,
         WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
 
     static LOG: Mutex<Vec<InputEv>> = Mutex::new(Vec::new());
-    /// 設置したフックのハンドル (キーボード, マウス)。設置していなければ (0, 0)
-    static HOOKS: Mutex<(isize, isize)> = Mutex::new((0, 0));
+    /// フック専用のスレッド (スレッド ID, ハンドル)。動いていなければ None
+    static THREAD: Mutex<Option<(u32, std::thread::JoinHandle<()>)>> = Mutex::new(None);
 
     fn push(ev: InputEv) {
         if let Ok(mut l) = LOG.lock() {
@@ -475,56 +476,99 @@ mod llhook {
         CallNextHookEx(0, code, wparam, lparam)
     }
 
+    /// フック専用のスレッドの本体。フックを設置して、メッセージループだけを回す。
+    /// LL フックは設置したスレッドのメッセージループが呼ぶ。UI スレッドに置くと、運搬中に UI スレッドが
+    /// 長く止まったとき (同期保存など) に、Windows が通知なしでフックを外すことがある。
+    /// 専用のスレッドなら止まらない。WM_QUIT で抜けて、フックを外す
+    fn thread_main(ready: std::sync::mpsc::Sender<Option<u32>>) {
+        // SAFETY: 手続きはこのモジュールの extern "system" 関数 (モジュールのハンドルは要らない: 0)。
+        // 外すのは、このスレッドで設置したものだけ
+        unsafe {
+            // メッセージの待ち行列を作っておく (PostThreadMessage が届くように)
+            let mut msg: MSG = std::mem::zeroed();
+            PeekMessageW(&mut msg, 0, 0, 0, PM_NOREMOVE);
+            let k = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), 0, 0);
+            let m = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), 0, 0);
+            if k == 0 || m == 0 {
+                if k != 0 {
+                    UnhookWindowsHookEx(k);
+                }
+                if m != 0 {
+                    UnhookWindowsHookEx(m);
+                }
+                let _ = ready.send(None);
+                return;
+            }
+            let _ = ready.send(Some(GetCurrentThreadId()));
+            while GetMessageW(&mut msg, 0, 0, 0) > 0 {}
+            UnhookWindowsHookEx(k);
+            UnhookWindowsHookEx(m);
+        }
+    }
+
+    /// 入力の記録を始める/止める。止めるときは、スレッドに WM_QUIT を送って、終わるのを待つ
+    /// (フックは必ず外れる)。プロセスが終わるときは OS が外す
     pub fn set(on: bool) -> bool {
-        let Ok(mut h) = HOOKS.lock() else {
+        let Ok(mut t) = THREAD.lock() else {
             return false;
         };
         if on {
-            if h.0 != 0 && h.1 != 0 {
+            if t.is_some() {
                 return true;
             }
             if let Ok(mut l) = LOG.lock() {
                 l.clear();
             }
-            // SAFETY: 手続きはこのモジュールの extern "system" 関数。LL フックは、設置したスレッドの
-            // メッセージループが呼ぶので、モジュールのハンドルは要らない (0)
-            let (k, m) = unsafe {
-                (
-                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), 0, 0),
-                    SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), 0, 0),
-                )
-            };
-            if k == 0 || m == 0 {
-                // SAFETY: 設置できたほうだけ外す
-                unsafe {
-                    if k != 0 {
-                        UnhookWindowsHookEx(k);
-                    }
-                    if m != 0 {
-                        UnhookWindowsHookEx(m);
-                    }
-                }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let Ok(handle) = std::thread::Builder::new()
+                .name("input-watch".into())
+                .spawn(move || thread_main(tx))
+            else {
                 return false;
+            };
+            match rx.recv() {
+                Ok(Some(tid)) => {
+                    *t = Some((tid, handle));
+                    true
+                }
+                _ => {
+                    let _ = handle.join();
+                    false
+                }
             }
-            *h = (k, m);
-            true
         } else {
-            // SAFETY: 設置したハンドルだけを外す
-            unsafe {
-                if h.0 != 0 {
-                    UnhookWindowsHookEx(h.0);
+            if let Some((tid, handle)) = t.take() {
+                // SAFETY: スレッド ID へ WM_QUIT を送るだけ
+                unsafe {
+                    PostThreadMessageW(tid, WM_QUIT, 0, 0);
                 }
-                if h.1 != 0 {
-                    UnhookWindowsHookEx(h.1);
-                }
+                let _ = handle.join();
             }
-            *h = (0, 0);
             true
         }
     }
 
     pub fn drain() -> Vec<InputEv> {
         LOG.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default()
+    }
+}
+
+/// フック専用のスレッドの寿命: 始めて止めるのを繰り返しても、スレッドは残らない
+#[cfg(all(test, windows))]
+mod llhook_tests {
+    use super::llhook;
+
+    #[test]
+    fn hook_thread_starts_and_stops_cleanly() {
+        for _ in 0..3 {
+            if !llhook::set(true) {
+                return; // 設置できない環境 (対話的でないセッションなど)
+            }
+            assert!(llhook::set(true), "二重の開始は何もしない");
+            assert!(llhook::drain().is_empty());
+            assert!(llhook::set(false));
+            assert!(llhook::set(false), "二重の停止は何もしない");
+        }
     }
 }
 
