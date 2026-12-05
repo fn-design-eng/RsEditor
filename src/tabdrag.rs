@@ -363,6 +363,9 @@ pub trait Sys: Send {
     /// ウィンドウ (`hwnd`) の、枠のあるときのタイトル行・枠の太さを、いまの DPI で
     /// (`AdjustWindowRectExForDpi`)。取得できなければ None
     fn frame_insets(&self, hwnd: isize) -> Option<Insets>;
+    /// Esc キーがいま押されているか (`GetAsyncKeyState`)。運び始めの補間の間は、まだ OS の
+    /// 移動ループが無く、OS による取り消しが届かないので、ドラッグ側で Esc を受け取るのに使う
+    fn escape_down(&self) -> bool;
 }
 
 /// タブの列の当たり (`topmost_bar_hit`) が決まった後の最終確認: カーソルの真上を実際に覆っている
@@ -537,6 +540,12 @@ impl Sys for WinSys {
         // SAFETY: ハンドルを読むだけ (無効なハンドルなら 0)
         let dpi = if hwnd == 0 { 0 } else { unsafe { GetDpiForWindow(hwnd) } };
         (dpi != 0).then(|| dpi as f32 / 96.0)
+    }
+
+    fn escape_down(&self) -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+        // SAFETY: 引数を読むだけ
+        unsafe { (GetAsyncKeyState(VK_ESCAPE as i32) as u16 & 0x8000) != 0 }
     }
 
     fn frame_insets(&self, hwnd: isize) -> Option<Insets> {
@@ -836,6 +845,9 @@ impl Sys for WinSys {
     fn frame_insets(&self, _: isize) -> Option<Insets> {
         None
     }
+    fn escape_down(&self) -> bool {
+        false
+    }
 }
 
 /// テスト用の偽物。状態は共有されていて、テストの側から書き換えられる
@@ -891,6 +903,8 @@ pub mod fake {
         pub scales: Vec<(isize, f32)>,
         /// `frame_insets` が返す枠の太さ (ハンドルごと。無ければ None)
         pub insets: Vec<(isize, Insets)>,
+        /// `escape_down` が返す値
+        pub esc: bool,
     }
 
     #[derive(Clone, Debug, PartialEq)]
@@ -952,6 +966,9 @@ pub mod fake {
         }
         fn window_scale(&self, hwnd: isize) -> Option<f32> {
             self.0.lock().unwrap().scales.iter().find(|(h, _)| *h == hwnd).map(|(_, k)| *k)
+        }
+        fn escape_down(&self) -> bool {
+            self.0.lock().unwrap().esc
         }
         fn frame_insets(&self, hwnd: isize) -> Option<Insets> {
             self.0.lock().unwrap().insets.iter().find(|(h, _)| *h == hwnd).map(|(_, i)| *i)
