@@ -143,6 +143,50 @@ pub fn whole_window_grab(g: &WinGeom, cursor: Pos2) -> Vec2 {
     cursor - g.outer_min()
 }
 
+/// ドラッグ中にタイトル行とメニューを隠したウィンドウの、外枠 (= 内側。枠が無いので同じ)。
+/// いま描かれているウィンドウ `g` から、タブの列が画面上で動かないように決める:
+/// 左・右・下は内側のまま、上だけメニューの高さ `menu_px` (物理ピクセル) ぶん下げる
+pub fn hidden_chrome_rect(g: &WinGeom, menu_px: f32) -> Rect {
+    let top = (g.inner.top() + menu_px.max(0.0)).min(g.inner.bottom());
+    Rect::from_min_max(Pos2::new(g.inner.left(), top), g.inner.max)
+}
+
+/// `tear_placement` の、タイトル行とメニューを隠す版: 新しいウィンドウは枠が無い
+/// (`outer_min` は内側の左上と同じ) うえ、タブの列がウィンドウの一番上に来る。
+/// 1 つ目のタブは、つかんでいた位置のままカーソルの下に来る (縦は、列の中央にカーソル)
+pub fn tear_placement_hidden(g: &WinGeom, cursor: Pos2, doc: u64, menu_px: f32) -> Option<Placement> {
+    let (_, x0, x1) = *g.tabs.iter().find(|(id, _, _)| *id == doc)?;
+    let grab_x = (cursor.x - x0).clamp(0.0, (x1 - x0).max(0.0));
+    let first_x = g.bar.left() + 4.0 * g.ppp;
+    let outer_min = Pos2::new(
+        cursor.x - grab_x - (first_x - g.inner.left()),
+        cursor.y - (g.bar.center().y - g.inner.top() - menu_px.max(0.0)),
+    );
+    Some(Placement {
+        outer_min,
+        grab: cursor - outer_min,
+    })
+}
+
+/// 隠していたタイトル行とメニューを戻すときの、外枠の新しい位置と大きさ。
+/// タブの列を画面上のその場に残す: 外枠の上端を、メニューの高さ `menu_px` とタイトル行
+/// (`offset.y`) のぶん上へずらし、下端は変えない (上へ広げる)。左右は枠 (`offset.x`) ぶん広げ、
+/// 下にも枠のぶんを足す。`work` (ウィンドウのある画面の作業領域) の上端からはみ出すときは、
+/// 大きさを変えずに、はみ出したぶんだけ下へずらして画面内に収める
+pub fn restore_rect(hidden: Rect, menu_px: f32, offset: Vec2, work: Option<Rect>) -> Rect {
+    let mut r = Rect::from_min_max(
+        Pos2::new(hidden.left() - offset.x, hidden.top() - menu_px.max(0.0) - offset.y),
+        Pos2::new(hidden.right() + offset.x, hidden.bottom() + offset.x),
+    );
+    if let Some(w) = work {
+        let over = w.top() - r.top();
+        if over > 0.0 {
+            r = r.translate(Vec2::new(0.0, over));
+        }
+    }
+    r
+}
+
 /// カーソルに付いてくるウィンドウの、外枠の左上の目標 (画面の物理ピクセル)
 pub fn follow_target(cursor: Pos2, grab: Vec2) -> (i32, i32) {
     let p = cursor - grab;
@@ -235,6 +279,15 @@ pub trait Sys: Send {
     /// 通す (`WS_EX_TRANSPARENT`) でないウィンドウだけを、Z オーダーで手前から調べる。
     /// 該当が無い・取得できなければ 0
     fn window_at(&self, p: Pos2, exclude: isize) -> isize;
+    /// ウィンドウ (`hwnd`) の外枠 (`GetWindowRect`。画面の物理ピクセル)。無効なハンドルなら None
+    fn window_rect(&self, hwnd: isize) -> Option<Rect>;
+    /// ウィンドウ (`hwnd`) の外枠を `r` (画面の物理ピクセル) にする (重なり・フォーカスはそのまま)。
+    /// `set_window_rect` が内側の大きさで合わせるのと違い、外枠そのものを指定するので、枠の有無
+    /// (winit の `set_decorations` が、これから反映される途中でもよい: 反映は外枠を変えない) に
+    /// 左右されない。別の DPI のモニターへ移って大きさが変わったときは、読み戻して合わせ直す
+    fn set_window_outer(&self, hwnd: isize, r: Rect);
+    /// 画面の点 `p` があるモニターの作業領域 (タスクバーを除く。物理ピクセル)。取得できなければ None
+    fn work_area(&self, p: Pos2) -> Option<Rect>;
 }
 
 /// タブの列の当たり (`topmost_bar_hit`) が決まった後の最終確認: カーソルの真上を実際に覆っている
@@ -362,6 +415,70 @@ impl Sys for WinSys {
                 let dy = (wr.bottom - wr.top) - cur_h;
                 SetWindowPos(hwnd, 0, x, y, cw + dx, ch + dy, SWP_NOZORDER | SWP_NOACTIVATE);
             }
+        }
+    }
+
+    fn window_rect(&self, hwnd: isize) -> Option<Rect> {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        // SAFETY: 有効な RECT へ書き込ませるだけ (無効なハンドルなら失敗する)
+        unsafe {
+            let mut r: RECT = std::mem::zeroed();
+            if hwnd == 0 || GetWindowRect(hwnd, &mut r) == 0 {
+                return None;
+            }
+            Some(Rect::from_min_max(
+                Pos2::new(r.left as f32, r.top as f32),
+                Pos2::new(r.right as f32, r.bottom as f32),
+            ))
+        }
+    }
+
+    fn set_window_outer(&self, hwnd: isize, r: Rect) {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+        };
+        let (x, y) = (r.left().round() as i32, r.top().round() as i32);
+        let (w, h) = (r.width().round() as i32, r.height().round() as i32);
+        // SAFETY: 有効な RECT へ書き込ませるだけ。無効なハンドルなら失敗するので何もしない。
+        // 別の DPI のモニターへ移ると WM_DPICHANGED で大きさが変わりうるので、読み戻して最大 3 回合わせる
+        unsafe {
+            for _ in 0..3 {
+                SetWindowPos(hwnd, 0, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                let mut cur: RECT = std::mem::zeroed();
+                if GetWindowRect(hwnd, &mut cur) == 0 {
+                    return;
+                }
+                if cur.left == x && cur.top == y && cur.right - cur.left == w && cur.bottom - cur.top == h {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn work_area(&self, p: Pos2) -> Option<Rect> {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        };
+        // SAFETY: cbSize を設定した MONITORINFO へ書き込ませるだけ
+        unsafe {
+            let pt = POINT { x: p.x.round() as i32, y: p.y.round() as i32 };
+            let m = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            if m == 0 {
+                return None;
+            }
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(m, &mut info) == 0 {
+                return None;
+            }
+            let w = info.rcWork;
+            Some(Rect::from_min_max(
+                Pos2::new(w.left as f32, w.top as f32),
+                Pos2::new(w.right as f32, w.bottom as f32),
+            ))
         }
     }
 
@@ -596,6 +713,13 @@ impl Sys for WinSys {
     fn window_at(&self, _: Pos2, _: isize) -> isize {
         0
     }
+    fn window_rect(&self, _: isize) -> Option<Rect> {
+        None
+    }
+    fn set_window_outer(&self, _: isize, _: Rect) {}
+    fn work_area(&self, _: Pos2) -> Option<Rect> {
+        None
+    }
 }
 
 /// テスト用の偽物。状態は共有されていて、テストの側から書き換えられる
@@ -641,6 +765,12 @@ pub mod fake {
         /// DWM に隠されている (別の仮想デスクトップにある) ウィンドウ。`window_stack` と
         /// `window_at` は、これらを除く
         pub cloaked: Vec<isize>,
+        /// `set_window_outer` の呼び出しの記録 (`window_rects` も更新する)
+        pub outers: Vec<(isize, Rect)>,
+        /// `window_rect` が返す外枠 (`set_window_outer` で更新される。テストが直接置いてもよい)
+        pub window_rects: Vec<(isize, Rect)>,
+        /// `work_area` が返す作業領域 (None なら取得できない)
+        pub work: Option<Rect>,
     }
 
     #[derive(Clone, Debug, PartialEq)]
@@ -648,6 +778,8 @@ pub mod fake {
         Move(isize, i32, i32),
         /// `set_window_rect` (hwnd, x, y, 内側の幅, 内側の高さ)
         Rect(isize, i32, i32, i32, i32),
+        /// `set_window_outer` (hwnd, 外枠の左上の x, y, 幅, 高さ)
+        Outer(isize, i32, i32, i32, i32),
         Show(isize),
         Hide(isize),
         Start(isize),
@@ -677,6 +809,26 @@ pub mod fake {
         fn set_window_rect(&self, hwnd: isize, x: i32, y: i32, cw: i32, ch: i32) {
             let mut s = self.0.lock().unwrap();
             s.ops.push(Op::Rect(hwnd, x, y, cw, ch));
+        }
+        fn window_rect(&self, hwnd: isize) -> Option<Rect> {
+            let s = self.0.lock().unwrap();
+            s.window_rects.iter().find(|(h, _)| *h == hwnd).map(|(_, r)| *r)
+        }
+        fn set_window_outer(&self, hwnd: isize, r: Rect) {
+            let mut s = self.0.lock().unwrap();
+            s.outers.push((hwnd, r));
+            s.ops.push(Op::Outer(
+                hwnd,
+                r.left().round() as i32,
+                r.top().round() as i32,
+                r.width().round() as i32,
+                r.height().round() as i32,
+            ));
+            s.window_rects.retain(|(h, _)| *h != hwnd);
+            s.window_rects.push((hwnd, r));
+        }
+        fn work_area(&self, _: Pos2) -> Option<Rect> {
+            self.0.lock().unwrap().work
         }
         fn cancel_move_loop(&self, hwnd: isize) {
             let mut s = self.0.lock().unwrap();
@@ -870,5 +1022,85 @@ mod tests {
         // ウィンドウごと動かすときは、外枠の左上からの距離
         assert_eq!(whole_window_grab(&g, cursor), cursor - pos2(100.0, 100.0));
         assert_eq!(follow_target(pos2(500.4, 300.6), vec2(142.0, 160.0)), (358, 141));
+    }
+
+    fn geom_with_menu() -> WinGeom {
+        // 外枠の左上が (100, 100)、タイトル行 31、枠 8。メニューは内側の上から 28、
+        // タブの列はその下の 28..56
+        WinGeom {
+            inner: r(108.0, 131.0, 908.0, 731.0),
+            outer_offset: vec2(8.0, 31.0),
+            ppp: 1.0,
+            bar: r(108.0, 159.0, 908.0, 187.0),
+            tabs: vec![(1, 112.0, 212.0), (2, 212.0, 312.0)],
+        }
+    }
+
+    /// 隠したウィンドウは、タブの列の上端が、画面上で元の位置のまま (動かない)。
+    /// 左・右・下は内側のまま、上だけメニューの高さぶん下がる
+    #[test]
+    fn hidden_chrome_rect_keeps_the_bar_on_screen() {
+        let g = geom_with_menu();
+        let h = hidden_chrome_rect(&g, 28.0);
+        assert_eq!(h, r(108.0, 159.0, 908.0, 731.0));
+        assert_eq!(h.top(), g.bar.top(), "タブの列の上端は動かない");
+        // つかんだ位置: 元の外枠の左上からの距離が、枠・タイトル行・メニューのぶん減る
+        let cursor = pos2(150.0, 170.0);
+        assert_eq!(cursor - h.min, whole_window_grab(&g, cursor) - vec2(8.0, 31.0 + 28.0));
+        // 異常な値でも壊れない (高さが負・内側より大きい)
+        assert_eq!(hidden_chrome_rect(&g, -5.0), g.inner);
+        assert_eq!(hidden_chrome_rect(&g, 9999.0).height(), 0.0);
+    }
+
+    /// 隠して切り離す: 1 つ目のタブが、つかんでいた位置のままカーソルの下に来て、
+    /// タブの列がウィンドウの一番上 (外枠 = 内側)
+    #[test]
+    fn tear_placement_hidden_puts_the_bar_at_the_top() {
+        let g = geom_with_menu();
+        let cursor = pos2(242.0, 260.0);
+        let p = tear_placement_hidden(&g, cursor, 2, 28.0).unwrap();
+        // 横は、通常と同じ (外枠が無い分だけ、外枠の左上 = 内側の左上)
+        let normal = tear_placement(&g, cursor, 2).unwrap();
+        assert_eq!(p.outer_min.x, normal.outer_min.x + g.outer_offset.x);
+        // 縦: タブの列の中央にカーソル。列の中央は、ウィンドウの上端から列の高さの半分
+        assert_eq!(cursor.y - p.outer_min.y, g.bar.height() / 2.0);
+        assert_eq!(p.grab, cursor - p.outer_min);
+        assert_eq!(tear_placement_hidden(&g, cursor, 99, 28.0), None);
+        // メニューが 0 でも、枠が無い分だけ (メニューの高さの分は動かない)
+        let p0 = tear_placement_hidden(&g, cursor, 2, 0.0).unwrap();
+        assert_eq!(p0.outer_min.y, p.outer_min.y - 28.0);
+    }
+
+    /// 戻す: 外枠の上端がタイトル行とメニューのぶん上へ、下端は動かない。タブの列は元の位置
+    #[test]
+    fn restore_rect_expands_upward_and_keeps_the_bar() {
+        let g = geom_with_menu();
+        let hidden = hidden_chrome_rect(&g, 28.0);
+        let back = restore_rect(hidden, 28.0, g.outer_offset, None);
+        // 元の外枠 (100, 100)-(916, 739) に戻る (下の枠は 8)
+        assert_eq!(back, r(100.0, 100.0, 916.0, 739.0));
+        // 戻した後のタブの列の上端 = 外枠の上端 + タイトル行 + メニュー = 隠していたときの上端
+        assert_eq!(back.top() + 31.0 + 28.0, hidden.top());
+        // 内側の下端は動かない
+        assert_eq!(back.bottom() - 8.0, hidden.bottom());
+    }
+
+    /// 戻したとき画面の上端からはみ出すなら、大きさはそのままで下へずらして収める
+    #[test]
+    fn restore_rect_stays_inside_the_work_area() {
+        let hidden = r(500.0, 20.0, 1300.0, 620.0);
+        let work = Some(r(0.0, 0.0, 1920.0, 1040.0));
+        let back = restore_rect(hidden, 28.0, vec2(8.0, 31.0), work);
+        assert_eq!(back.top(), 0.0, "上端が画面の上端に収まる");
+        assert_eq!(back.size(), vec2(816.0, 620.0 + 8.0 - 20.0 + 28.0 + 31.0));
+        // はみ出さないなら、ずらさない
+        let ok = restore_rect(r(500.0, 200.0, 1300.0, 700.0), 28.0, vec2(8.0, 31.0), work);
+        assert_eq!(ok.top(), 200.0 - 28.0 - 31.0);
+        // 作業領域が分からなければ、そのまま
+        let none = restore_rect(hidden, 28.0, vec2(8.0, 31.0), None);
+        assert_eq!(none.top(), 20.0 - 28.0 - 31.0);
+        // 作業領域の上端が 0 でなくても (上にタスクバー)、その上端まで
+        let bar_top = Some(r(0.0, 48.0, 1920.0, 1080.0));
+        assert_eq!(restore_rect(hidden, 28.0, vec2(8.0, 31.0), bar_top).top(), 48.0);
     }
 }

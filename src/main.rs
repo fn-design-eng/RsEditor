@@ -1697,6 +1697,36 @@ struct WinUi {
     tab_rects_local: Vec<(u64, egui::Rect)>,
     /// 前のフレームの終わりのポインタの位置 (ウィンドウの中の点)。`synth_release` で使う
     pointer_pos: Option<egui::Pos2>,
+    /// タブをドラッグして運んでいる間だけ、タイトル行とメニューを隠している (`Core::hide_chrome`)。
+    /// 戻すときに必要な値を持つ。隠していなければ None
+    chrome_hidden: Option<HiddenChrome>,
+    /// winit へ送った枠の状態 (true = 枠あり)。`Core::flush_chrome` が、`chrome_hidden` に
+    /// 合わせて、変わったときだけ `Decorations` を送る
+    deco_sent: bool,
+    /// 直近に描いたメニューの高さ (点)。隠すときの、タブの列の位置の計算に使う
+    menu_h: f32,
+    /// 最大化・全画面で表示している (最後に公開した位置の情報から)。隠さない
+    maximized: bool,
+}
+
+/// タイトル行とメニューを隠したウィンドウが、戻すときに使う値
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HiddenChrome {
+    /// 隠したメニューの高さ (物理ピクセル)
+    menu_px: f32,
+    /// 隠したタイトル行・枠の大きさ (物理ピクセル。外枠の左上から内側の左上まで)
+    offset: egui::Vec2,
+}
+
+/// ドラッグの運搬が終わったウィンドウの、タイトル行とメニューを戻す待ち
+/// (OS の移動ループが終わってから、元の位置へ広げて戻す: `Core::serve_chrome_restore`)
+#[derive(Clone, Copy, Debug)]
+struct ChromeRestore {
+    win: WindowId,
+    /// 待ち始めた時刻 (秒)。ループが終わらなくても、`DYING_TIMEOUT_SECS` で諦めて戻す
+    since: f64,
+    /// 最後に移動ループの取り消しを投函した時刻 (秒)
+    last_cancel: f64,
 }
 
 /// 新しいウィンドウを作るときの位置と大きさ
@@ -1737,6 +1767,9 @@ impl WinUi {
         self.vis_sync = old.vis_sync;
         self.created = old.created;
         self.declared_at = old.declared_at;
+        // 枠の状態は winit の実際の状態 (まだ送っていない戻しも `flush_chrome` が送る)
+        self.deco_sent = old.deco_sent;
+        self.menu_h = old.menu_h;
     }
 
     fn new(id: WindowId) -> Self {
@@ -1788,6 +1821,10 @@ impl WinUi {
             bar_local: None,
             tab_rects_local: Vec::new(),
             pointer_pos: None,
+            chrome_hidden: None,
+            deco_sent: true,
+            menu_h: 0.0,
+            maximized: false,
         }
     }
 }
@@ -1882,6 +1919,8 @@ struct Shared {
     pending_attach: Option<PendingAttach>,
     /// OS の移動ループが終わるのを待ってから閉じるウィンドウ (と、待ち始めた時刻)
     dying: Vec<Dying>,
+    /// 運び終わったウィンドウの、タイトル行とメニューを戻す待ち (`Core::serve_chrome_restore`)
+    chrome_restore: Vec<ChromeRestore>,
     /// ROOT へ終了 (`Close`) を一度送った (エディタのウィンドウが無くなった後)。
     /// 送った後の `Close` の通知は取り消さない (取り消すとプロセスが終わらない)
     root_close_sent: bool,
@@ -2165,6 +2204,7 @@ impl Core {
                 drag: None,
                 pending_attach: None,
                 dying: Vec::new(),
+                chrome_restore: Vec::new(),
                 root_close_sent: false,
                 spare: None,
                 parked: None,
@@ -2394,10 +2434,110 @@ impl Core {
         self.drive_exit(ctx);
         self.drag_tick(ctx);
         self.serve_pending_attach(ctx);
+        self.serve_chrome_restore();
         self.serve_pending_open();
         self.settle_parked();
         self.tidy_spare();
         self.flush_visibility();
+        self.flush_chrome();
+    }
+
+    /// 各ウィンドウの枠 (OS のタイトル行) の状態を、`chrome_hidden` に合わせて winit へ送る。
+    /// 変わったときだけ送る。`flush_visibility` の後に送る: 表示の命令が先に届かないと、
+    /// winit は (枠の変更で) まだ「非表示」のウィンドウを隠してしまう
+    /// (`apply_diff` が、可視でないフラグのとき `SW_HIDE` する)。
+    /// 枠の変更は外枠の位置・大きさを変えない (`SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED`)。
+    /// 内側 (クライアント領域) だけが、枠のぶん広がる・縮む
+    fn flush_chrome(&mut self) {
+        let ctx = self.sh.ctx.clone();
+        for w in &mut self.windows {
+            let want = w.ui.chrome_hidden.is_none();
+            if want != w.ui.deco_sent {
+                w.ui.deco_sent = want;
+                ctx.send_viewport_cmd_to(w.ui.viewport, ViewportCommand::Decorations(want));
+            }
+        }
+    }
+
+    /// 運び終わったウィンドウ `win` の、タイトル行とメニューを戻す予約をする。
+    /// 隠していなければ何もしない。OS の移動ループが終わってから、`serve_chrome_restore` が
+    /// タブの列を画面上のその場に残して (上へ広げて) 戻す
+    fn end_carry(&mut self, win: WindowId) {
+        if !self.window(win).is_some_and(|w| w.ui.chrome_hidden.is_some()) {
+            return;
+        }
+        let now = self.sh.clock();
+        self.sh.chrome_restore.retain(|r| r.win != win);
+        self.sh.chrome_restore.push(ChromeRestore {
+            win,
+            since: now,
+            last_cancel: now,
+        });
+        self.sh.ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+
+    /// 運んでいたウィンドウ `win` が別のウィンドウへ結合して空になった (預ける・片付ける):
+    /// 位置は戻さず、枠とメニューの状態だけ元に戻す (隠れるウィンドウなので)
+    fn drop_chrome(&mut self, win: WindowId) {
+        self.sh.chrome_restore.retain(|r| r.win != win);
+        if let Some(w) = self.window_mut(win) {
+            w.ui.chrome_hidden = None;
+        }
+    }
+
+    /// `end_carry` の予約を進める (毎回の `pump`)。OS の移動ループが続いている間は待つ
+    /// (ループの最中に位置を変えない。取り消しは 1 秒おきに投函し直す)。終わったら、
+    /// 外枠の上端を、メニューとタイトル行の高さぶん上へずらして広げ (下端は動かさない)、
+    /// タブの列を画面上のその場に残す。画面の作業領域の上端からはみ出すときは、下へずらして収める。
+    /// 枠は `flush_chrome` が戻す (外枠を先に決めるので、反映の順序に左右されない)
+    fn serve_chrome_restore(&mut self) {
+        if self.sh.chrome_restore.is_empty() {
+            return;
+        }
+        let now = self.sh.clock();
+        let in_loop = self.sh.sys.in_move_size();
+        let mut wait = Vec::new();
+        for mut r in std::mem::take(&mut self.sh.chrome_restore) {
+            let Some(w) = self.window(r.win) else {
+                continue; // もう無い
+            };
+            let Some(h) = w.ui.chrome_hidden else {
+                continue; // もう戻した
+            };
+            let hwnd = w.ui.hwnd;
+            if in_loop && now - r.since < DYING_TIMEOUT_SECS {
+                if hwnd != 0 && now - r.last_cancel > 1.0 {
+                    r.last_cancel = now;
+                    self.sh.sys.cancel_move_loop(hwnd);
+                }
+                wait.push(r);
+                continue;
+            }
+            let live = !w.tabs.is_empty() && !w.ui.spare && !w.ui.closing && w.ui.shown;
+            if live && hwnd != 0 {
+                if let Some(cur) = self.sh.sys.window_rect(hwnd) {
+                    let work = self.sh.sys.work_area(cur.center());
+                    let rect = tabdrag::restore_rect(cur, h.menu_px, h.offset, work);
+                    self.sh.sys.set_window_outer(hwnd, rect);
+                    self.sh.trace(&format!("chrome: restored (window {}, outer {:?})", r.win, rect));
+                }
+            }
+            let vp = self.window(r.win).map(|w| w.ui.viewport);
+            if let Some(w) = self.window_mut(r.win) {
+                w.ui.chrome_hidden = None;
+                w.ui.geom = None; // 隠していたときの位置。次の描画で公開し直す
+            }
+            if let Some(vp) = vp {
+                self.sh.ctx.request_repaint_of(vp);
+            }
+        }
+        if !wait.is_empty() {
+            self.sh
+                .ctx
+                .request_repaint_after_for(std::time::Duration::from_millis(30), egui::ViewportId::ROOT);
+        }
+        wait.append(&mut self.sh.chrome_restore);
+        self.sh.chrome_restore = wait;
     }
 
     /// 各ウィンドウの最終の可視状態を、winit へ 1 度だけ送る (`WinUi::vis_sync`)。
@@ -2716,6 +2856,18 @@ impl Core {
     /// 位置 `pos` が分からなければ (元のウィンドウの場所が不明。最小化中など) 動かさず、
     /// 予備を作ったときの場所のまま表示する
     fn show_spare_at(&mut self, sid: WindowId, pos: Option<(i32, i32)>, size: Option<egui::Vec2>) {
+        self.show_spare_placed(sid, pos, size, None);
+    }
+
+    /// `show_spare_at` の本体。`outer` があれば、位置と大きさの代わりに、外枠をその矩形
+    /// (画面の物理ピクセル) にする (タイトル行とメニューを隠して運ぶウィンドウ: `tear_off`)
+    fn show_spare_placed(
+        &mut self,
+        sid: WindowId,
+        pos: Option<(i32, i32)>,
+        size: Option<egui::Vec2>,
+        outer: Option<egui::Rect>,
+    ) {
         // 移した文書の本当のタイトル (通常の更新と同じ文字列)。表示する前に付けて、
         // 内部の識別用の印が一瞬でも見えないようにする
         let title = self
@@ -2735,6 +2887,11 @@ impl Core {
         }
         let (hwnd, vp) = (w.ui.hwnd, w.ui.viewport);
         match (pos, size) {
+            _ if outer.is_some() => {
+                let r = outer.unwrap();
+                self.sh.sys.set_window_outer(hwnd, r);
+                self.sh.trace(&format!("spare: placed (outer {r:?}, chrome hidden) (window {sid})"));
+            }
             (Some((x, y)), Some(sz)) => {
                 let (cw, ch) = (sz.x.round() as i32, sz.y.round() as i32);
                 self.sh.sys.set_window_rect(hwnd, x, y, cw, ch);
@@ -3060,10 +3217,28 @@ impl Core {
         let Some(geom) = self.windows[fi].ui.geom.clone() else {
             return TearOutcome::No;
         };
+        // 運搬を終えて戻す途中のウィンドウは、まだ持たない
+        if self.windows[fi].ui.chrome_hidden.is_some() {
+            return TearOutcome::No;
+        }
         let n_tabs = self.windows[fi].tabs.len();
+        let menu_px = self.windows[fi].ui.menu_h * geom.ppp;
         let (win, grab) = if n_tabs <= 1 {
             self.sh.trace(&format!("tear-off: begin (window {from}, doc {doc}, whole window)"));
-            (from, tabdrag::whole_window_grab(&geom, cursor))
+            let (hwnd, maximized) = (self.windows[fi].ui.hwnd, self.windows[fi].ui.maximized);
+            if hwnd != 0 && !maximized {
+                // ドラッグの間、タイトル行とメニューを隠す: 外枠を、タブの列の上端から内側の下端までにする
+                // (タブの列は画面上で動かない)。枠は `flush_chrome` が外す。外枠は枠の変更で変わらない
+                let h = tabdrag::hidden_chrome_rect(&geom, menu_px);
+                self.sh.sys.set_window_outer(hwnd, h);
+                self.windows[fi].ui.chrome_hidden = Some(HiddenChrome {
+                    menu_px,
+                    offset: geom.outer_offset,
+                });
+                (from, cursor - h.min)
+            } else {
+                (from, tabdrag::whole_window_grab(&geom, cursor))
+            }
         } else {
             let Some(pl) = tabdrag::tear_placement(&geom, cursor, doc) else {
                 return TearOutcome::No;
@@ -3083,9 +3258,20 @@ impl Core {
             let Some(nid) = self.detach_doc_via(doc, Some(init), Some(spare)) else {
                 return TearOutcome::No;
             };
-            // 元のウィンドウと同じ大きさに合わせて、置いてから表示する
-            self.show_spare(nid, cursor, pl.grab, Some(geom.inner.size()));
-            (nid, pl.grab)
+            // タイトル行とメニューを隠したウィンドウとして、置いてから表示する。タブの列が
+            // ウィンドウの一番上に来て、1 つ目のタブがつかんだ位置のままカーソルの下に来る。
+            // 大きさは、元の内側からメニューの高さを引いたもの (戻すと元の大きさになる)
+            let hp = tabdrag::tear_placement_hidden(&geom, cursor, doc, menu_px).unwrap_or(pl);
+            let rect = egui::Rect::from_min_size(hp.outer_min, tabdrag::hidden_chrome_rect(&geom, menu_px).size());
+            self.show_spare_placed(nid, None, None, Some(rect));
+            if let Some(w) = self.window_mut(nid) {
+                w.ui.chrome_hidden = Some(HiddenChrome {
+                    menu_px,
+                    offset: geom.outer_offset,
+                });
+                w.ui.menu_h = menu_px / geom.ppp;
+            }
+            (nid, hp.grab)
         };
         if press_in_from {
             if let Some(w) = self.window_mut(from) {
@@ -3197,6 +3383,7 @@ impl Core {
             // `move_doc` が空になったウィンドウに付けた「閉じる」を外す (同じロックの中なので、
             // ホストはまだ見ていない)
             w.ui.closing = false;
+            w.ui.chrome_hidden = None; // 預ける間に枠を戻す (使い回すときに、また隠す)
             w.ui.hwnd = hwnd;
             w.ui.spare = true;
             w.ui.shown = false;
@@ -3215,6 +3402,7 @@ impl Core {
             w.ui.vis_sync = Some(false);
             w.ui.show_pending = false;
         }
+        self.sh.chrome_restore.retain(|r| r.win != win);
         if native {
             self.sh.parked_cancel = self.sh.clock();
             self.sh.sys.cancel_move_loop(hwnd);
@@ -3247,9 +3435,12 @@ impl Core {
                     self.sh.sys.cancel_move_loop(hwnd);
                 }
             }
+            // その場に残すので、タイトル行とメニューも、タブの列をその場に残して戻す
+            self.end_carry(win);
             ctx.request_repaint_of(egui::ViewportId::ROOT);
             return;
         }
+        self.drop_chrome(win);
         if native {
             if hwnd == 0 {
                 hwnd = self.sh.sys.focused_hwnd();
@@ -3549,6 +3740,8 @@ impl Core {
                         self.sh.sys.cancel_move_loop(w.ui.hwnd);
                     }
                 }
+                // 何もない場所で放した: 隠していたタイトル行とメニューを、タブの列をその場に残して戻す
+                self.end_carry(win);
             }
         }
         ctx.request_repaint_of(egui::ViewportId::ROOT);
@@ -3558,6 +3751,10 @@ impl Core {
     fn start_exit_all(&mut self, ctx: &egui::Context) {
         if self.sh.exit.is_some() {
             return;
+        }
+        // 運んでいる途中の終了: 終了を取り消されても、ウィンドウが隠れたまま残らないようにする
+        if let Some(tabdrag::Phase::Carrying { win }) = self.sh.drag.as_ref().map(|s| s.phase) {
+            self.end_carry(win);
         }
         self.sh.drag = None;
         self.sh.tear_wait = None;
@@ -6471,10 +6668,16 @@ impl Ctl<'_> {
     /// このウィンドウの、画面上の位置の情報を公開する (他のウィンドウとのタブのドラッグ用)。
     /// egui の矩形 (点) を、画面の物理ピクセルに直す。ウィンドウごとに DPI が違っても比べられる
     fn publish_geom(&mut self, ctx: &egui::Context) {
-        let (inner, outer, ppp) = ctx.input(|i| {
+        let (inner, outer, ppp, maximized) = ctx.input(|i| {
             let v = i.viewport();
-            (v.inner_rect, v.outer_rect, i.pixels_per_point())
+            (
+                v.inner_rect,
+                v.outer_rect,
+                i.pixels_per_point(),
+                v.maximized.unwrap_or(false) || v.fullscreen.unwrap_or(false),
+            )
         });
+        self.w.maximized = maximized;
         let (Some(inner), Some(bar)) = (inner, self.w.bar_local) else {
             self.w.geom = None;
             return;
@@ -6579,9 +6782,13 @@ impl Ctl<'_> {
         }
 
         self.update_find_pos(ctx);
-        egui::TopBottomPanel::top(egui::Id::new(("menu", self.w.id))).show(ctx, |ui| {
-            ui.add_enabled_ui(enabled, |ui| self.menu_bar(ui, &mut acts));
-        });
+        // タブをドラッグして運んでいる間は、メニューを描かない (タブの列がウィンドウの一番上に来る)
+        if self.w.chrome_hidden.is_none() {
+            let menu = egui::TopBottomPanel::top(egui::Id::new(("menu", self.w.id))).show(ctx, |ui| {
+                ui.add_enabled_ui(enabled, |ui| self.menu_bar(ui, &mut acts));
+            });
+            self.w.menu_h = menu.response.rect.height();
+        }
         egui::TopBottomPanel::top(egui::Id::new(("tabs", self.w.id))).show(ctx, |ui| {
             ui.add_enabled_ui(enabled, |ui| self.tab_bar(ui, &mut acts));
         });
@@ -11194,6 +11401,7 @@ x");
             bar,
             tabs,
         });
+        w.ui.menu_h = 28.0; // メニューは内側の上から 28px (タブの列はその下)
     }
 
     /// 文書を別のウィンドウへ移しても、文書・編集欄の状態 (選択範囲) は付いてくる。
@@ -11518,15 +11726,18 @@ x");
         assert_eq!(drag.phase, tabdrag::Phase::Carrying { win: w3 });
         assert!(win(&core, w1).ui.synth_release, "元のウィンドウには離した通知が来ない");
         // 新しいウィンドウの 1 つ目のタブが、つかんだ位置のままカーソルの下に来る
-        // (置いてから表示する: 大きさと位置 → タイトル → 表示)
+        // (置いてから表示する: 外枠 → タイトル → 表示)。ドラッグの間は、タイトル行とメニューを隠す
+        // ので、外枠 = 内側で、タブの列 (高さ 28) がウィンドウの一番上。高さはメニュー (28) の分だけ低い
         let want = ((150.0 - drag.grab.x).round() as i32, (120.0 - drag.grab.y).round() as i32);
         assert_eq!(
             sys.0.lock().unwrap().ops[..3],
-            [Op::Rect(77, want.0, want.1, 800, 600), Op::Title(77), Op::Show(77)]
+            [Op::Outer(77, want.0, want.1, 800, 572), Op::Title(77), Op::Show(77)]
         );
-        let inner_min = egui::pos2(want.0 as f32, want.1 as f32) + egui::vec2(8.0, 31.0);
-        assert_eq!(150.0 - inner_min.x, 4.0 + (150.0 - 104.0));
-        assert_eq!(120.0 - inner_min.y, 42.0);
+        assert_eq!(150.0 - want.0 as f32, 4.0 + (150.0 - 104.0));
+        assert_eq!(120.0 - want.1 as f32, 14.0, "列の中央にカーソル");
+        assert!(win(&core, w3).ui.chrome_hidden.is_some(), "運んでいる間はメニューを隠す");
+        assert!(!win(&core, w3).ui.deco_sent, "枠を外す命令を送る");
+        assert!(win(&core, w1).ui.chrome_hidden.is_none(), "元のウィンドウはそのまま");
         // 作らないので、予備の作り直しは、ドラッグが終わるまで先送り
         assert_eq!(core.sh.spare, None);
         // カーソルに付いてくる
@@ -11576,6 +11787,195 @@ x");
         assert!(core.sh.spare.is_some());
     }
 
+    /// 運んでいる間だけタイトル行とメニューを隠す: 切り離して隠す → 結合 (預けるので、枠を戻す。
+    /// 結合先は動かさない) → 再び運ぶ (また隠す) → 何もない場所で放す (タブの列をその場に残して
+    /// 上へ広げ、枠とメニューを戻す)
+    #[test]
+    fn chrome_hidden_insert_restores_state_and_release_expands_upward() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        let _a = win(&core, w1).tabs[0];
+        let b = add_tab(&mut core, w1);
+        let _c = add_tab(&mut core, w1);
+        publish(&mut core, w1, 0.0, 0.0);
+        publish(&mut core, w2, 1000.0, 0.0);
+        core.window_mut(w2).unwrap().ui.hwnd = 20;
+        let (mut core, sp) = ready_spare_window(core, &sys, &ctx, w1, 88);
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(150.0, 120.0));
+            s.down = true;
+        }
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(b)));
+        core.pump(&ctx);
+        assert_eq!(core.sh.drag.as_ref().unwrap().phase, tabdrag::Phase::Carrying { win: sp });
+        assert_eq!(
+            win(&core, sp).ui.chrome_hidden,
+            Some(HiddenChrome { menu_px: 28.0, offset: egui::vec2(8.0, 31.0) })
+        );
+        assert!(!win(&core, sp).ui.deco_sent);
+        // 結合する: 預けるので、枠は戻す。結合先 (w2) の位置・表示は変えない
+        let n_ops = sys.0.lock().unwrap().ops.len();
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(1100.0, 40.0));
+        core.pump(&ctx);
+        assert_eq!(core.sh.drag.as_ref().unwrap().phase, tabdrag::Phase::Inserted { target: w2 });
+        assert_eq!(core.sh.parked, Some(sp));
+        assert!(win(&core, sp).ui.chrome_hidden.is_none());
+        assert!(win(&core, sp).ui.deco_sent, "預けたウィンドウは、枠を戻す命令を送る");
+        assert!(core.sh.chrome_restore.is_empty(), "位置は戻さない (隠れるウィンドウ)");
+        assert!(win(&core, w2).ui.chrome_hidden.is_none() && win(&core, w2).ui.deco_sent);
+        assert!(
+            !sys.0.lock().unwrap().ops[n_ops..].iter().any(|o| matches!(o, Op::Outer(..))),
+            "結合では外枠を動かさない"
+        );
+        // 再び運ぶ (預けたウィンドウを使い回す): また隠したまま
+        publish(&mut core, w2, 1000.0, 0.0);
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(1020.0, 200.0));
+        core.pump(&ctx);
+        assert_eq!(core.sh.drag.as_ref().unwrap().phase, tabdrag::Phase::Carrying { win: sp });
+        assert!(win(&core, sp).ui.chrome_hidden.is_some());
+        assert!(!win(&core, sp).ui.deco_sent, "また枠を外す");
+        // 何もない場所で放す。ウィンドウはいま、(900, 150)-(1700, 722) にある
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.window_rects = vec![(88, egui::Rect::from_min_max(egui::pos2(900.0, 150.0), egui::pos2(1700.0, 722.0)))];
+            s.cursor = Some(egui::pos2(1300.0, 400.0));
+            s.down = false;
+        }
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_none());
+        assert!(win(&core, sp).ui.chrome_hidden.is_none());
+        assert!(win(&core, sp).ui.deco_sent, "枠を戻す");
+        assert_eq!(tabs_of(&core, sp), vec![b]);
+        assert!(!win(&core, sp).ui.closing && win(&core, sp).ui.shown);
+        // 上端はタイトル行 (31) とメニュー (28) のぶん上へ、下端は枠 (8) のぶんだけ下へ、左右は枠のぶん広がる
+        let last = *sys.0.lock().unwrap().outers.last().unwrap();
+        assert_eq!(
+            last,
+            (88, egui::Rect::from_min_max(egui::pos2(892.0, 91.0), egui::pos2(1708.0, 730.0)))
+        );
+    }
+
+    /// 放した瞬間に OS の移動ループがまだ続いているときは、終わるまで位置を変えず待つ。
+    /// 画面の作業領域の上端からはみ出すなら、大きさを変えずに下へずらして収める
+    #[test]
+    fn chrome_restore_waits_for_the_move_loop_and_stays_in_the_work_area() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        publish(&mut core, w1, 0.0, 0.0);
+        core.window_mut(w1).unwrap().ui.hwnd = 55;
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(60.0, 120.0));
+            s.down = true;
+        }
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(a)));
+        core.pump(&ctx);
+        assert!(win(&core, w1).ui.chrome_hidden.is_some());
+        assert_eq!(sys.0.lock().unwrap().outers.len(), 1, "隠すときの 1 回だけ");
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.in_move = true;
+            s.ignore_cancel = true;
+            s.window_rects = vec![(55, egui::Rect::from_min_max(egui::pos2(100.0, 20.0), egui::pos2(900.0, 592.0)))];
+            s.work = Some(egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1920.0, 1040.0)));
+            s.down = false;
+        }
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_none());
+        assert!(win(&core, w1).ui.chrome_hidden.is_some(), "ループが終わるまで戻さない");
+        assert_eq!(sys.0.lock().unwrap().outers.len(), 1);
+        assert!(!sys.0.lock().unwrap().cancels.is_empty(), "取り消しを投函する");
+        sys.0.lock().unwrap().in_move = false;
+        core.pump(&ctx);
+        assert!(win(&core, w1).ui.chrome_hidden.is_none() && win(&core, w1).ui.deco_sent);
+        // 上端 20 - 28 - 31 = -39 が画面の上端 0 からはみ出す: 39 下へずらす (高さ 572 + 67 = 639 は同じ)
+        let last = *sys.0.lock().unwrap().outers.last().unwrap();
+        assert_eq!(
+            last,
+            (55, egui::Rect::from_min_max(egui::pos2(92.0, 0.0), egui::pos2(908.0, 639.0)))
+        );
+    }
+
+    /// 運んでいる途中の終了は、枠とメニューを戻す (終了が取り消されても、隠れたまま残らない)
+    #[test]
+    fn exit_all_while_carrying_restores_the_chrome() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        publish(&mut core, w1, 0.0, 0.0);
+        core.window_mut(w1).unwrap().ui.hwnd = 55;
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(60.0, 120.0));
+            s.down = true;
+        }
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(a)));
+        core.pump(&ctx);
+        assert!(win(&core, w1).ui.chrome_hidden.is_some());
+        core.sh.requests.push(Request::ExitAll);
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_none());
+        assert!(win(&core, w1).ui.chrome_hidden.is_none());
+    }
+
+    /// 最大化したウィンドウは、タイトル行とメニューを隠さない (外枠を動かさない)
+    #[test]
+    fn maximized_window_keeps_its_chrome_while_carried() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        publish(&mut core, w1, 0.0, 0.0);
+        core.window_mut(w1).unwrap().ui.hwnd = 55;
+        core.window_mut(w1).unwrap().ui.maximized = true;
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(60.0, 120.0));
+            s.down = true;
+        }
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(a)));
+        core.pump(&ctx);
+        assert!(win(&core, w1).ui.chrome_hidden.is_none());
+        assert!(sys.0.lock().unwrap().outers.is_empty());
+        assert_eq!(core.sh.drag.as_ref().unwrap().grab, egui::vec2(68.0, 151.0));
+    }
+
+    /// メニューを描かないと、タブの列は、メニューの高さのぶん上へ上がる
+    /// (隠したウィンドウのタブの列がウィンドウの一番上に来る)
+    #[test]
+    fn hiding_the_menu_moves_the_tab_bar_up_by_the_menu_height() {
+        let (mut core, _, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let mut frame = |core: &mut Core| {
+            let vid = window_viewport_id(w1);
+            for t in 0..3 {
+                let mut raw = egui::RawInput {
+                    viewport_id: vid,
+                    time: Some(1.0 + t as f64),
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                    ..Default::default()
+                };
+                raw.viewports.clear();
+                raw.viewports.insert(vid, egui::ViewportInfo::default());
+                let _ = ctx.run(raw, |ctx| {
+                    core.with_window(w1, |c| c.update_ui(ctx, 0));
+                });
+            }
+        };
+        frame(&mut core);
+        let shown = win(&core, w1).ui.bar_local.unwrap();
+        let menu_h = win(&core, w1).ui.menu_h;
+        assert!(menu_h > 10.0, "メニューの高さを測っている: {menu_h}");
+        core.window_mut(w1).unwrap().ui.chrome_hidden =
+            Some(HiddenChrome { menu_px: menu_h, offset: egui::vec2(8.0, 31.0) });
+        frame(&mut core);
+        let hidden = win(&core, w1).ui.bar_local.unwrap();
+        assert!((shown.top() - hidden.top() - menu_h).abs() < 0.01, "{shown:?} {hidden:?} {menu_h}");
+        assert_eq!(win(&core, w1).ui.menu_h, menu_h, "隠している間は測り直さない");
+    }
+
     #[test]
     fn drag_single_tab_window_moves_whole_window_and_reattaches_on_release() {
         let (mut core, sys, ctx) = core_with_sys();
@@ -11598,10 +11998,17 @@ x");
             core.sh.drag.as_ref().unwrap().phase,
             tabdrag::Phase::Carrying { win: w1 }
         );
-        // 外枠の左上 (-8, -31) からの距離を保って付いてくる
+        // タイトル行とメニューを隠す: 外枠は、タブの列の上端 (0, 28) から内側の下端まで。
+        // タブの列は画面上で動かない。つかんだ位置は (60, 120 - 28)
+        assert_eq!(
+            sys.0.lock().unwrap().ops[0],
+            Op::Outer(55, 0, 28, 800, 572)
+        );
+        assert!(win(&core, w1).ui.chrome_hidden.is_some());
+        // 隠した外枠の左上からの距離を保って付いてくる
         sys.0.lock().unwrap().cursor = Some(egui::pos2(500.0, 500.0));
         core.pump(&ctx);
-        assert_eq!(sys.0.lock().unwrap().moves.last(), Some(&(55, 500 - 68, 500 - 151)));
+        assert_eq!(sys.0.lock().unwrap().moves.last(), Some(&(55, 500 - 60, 500 - 92)));
         // ウィンドウ 2 のタブの列の上でボタンを離す: 取り込まれる (離した瞬間も判定する)
         {
             let mut s = sys.0.lock().unwrap();
@@ -12678,7 +13085,7 @@ x");
         assert_eq!(
             ops,
             vec![
-                Op::Rect(88, want.0, want.1, 800, 600),
+                Op::Outer(88, want.0, want.1, 800, 572),
                 Op::Title(88),
                 Op::Show(88),
                 Op::Move(88, want.0, want.1),
@@ -12777,7 +13184,7 @@ x");
         let want = ((300.0 - drag.grab.x).round() as i32, (260.0 - drag.grab.y).round() as i32);
         assert_eq!(
             sys.0.lock().unwrap().ops[..3],
-            [Op::Rect(77, want.0, want.1, 800, 600), Op::Title(77), Op::Show(77)]
+            [Op::Outer(77, want.0, want.1, 800, 572), Op::Title(77), Op::Show(77)]
         );
         assert_eq!(core.windows.len(), 2);
     }
@@ -13600,7 +14007,7 @@ x");
             assert_eq!(core.sh.parked, None);
             assert_eq!(tabs_of(&core, sp), vec![b]);
             let ops = sys.0.lock().unwrap().ops.clone();
-            assert!(matches!(ops[n_ops], Op::Rect(88, _, _, 800, 600)), "{:?}", &ops[n_ops..]);
+            assert!(matches!(ops[n_ops], Op::Outer(88, _, _, 800, 572)), "{:?}", &ops[n_ops..]);
             assert_eq!(ops[n_ops + 1..n_ops + 3], [Op::Title(88), Op::Show(88)]);
             // 動かしている間も、作らない
             core.pump(&ctx);
