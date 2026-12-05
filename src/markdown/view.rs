@@ -1115,6 +1115,11 @@ fn render_blocks(cx: &mut Cx, ui: &mut egui::Ui, blocks: &[Block], id: egui::Id,
             cx.top_idx = i;
         }
         render_block(cx, ui, b, id.with(i));
+        // 入れ物の中の、まだ原文にない空の段落 (このブロックの直後)
+        if !top && cx.ed.as_ref().and_then(|e| e.phantom_in()) == Some(b.src.start) {
+            ui.add_space(cx.th.size * 0.7);
+            edit::render_phantom(cx, ui);
+        }
         if leaf {
             let bottom = ui.min_rect().bottom().max(top_y);
             cx.out.block_pos.push((b.src.clone(), top_y - cx.content_top, bottom - cx.content_top));
@@ -1154,8 +1159,8 @@ fn heading_tail(cx: &mut Cx, ui: &mut egui::Ui, level: u8, inlines: &[Inline], t
 }
 
 fn render_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, id: egui::Id) {
-    // 最上位の段落・見出しは、編集できる形で描く
-    if cx.depth == 1 && cx.ed.is_some() && edit::render_editable(cx, ui, b) {
+    // 編集できる葉 (段落・見出し・コードブロック。入れ物の中も) は、編集できる形で描く
+    if cx.ed.is_some() && edit::render_editable(cx, ui, b, id) {
         return;
     }
     let size = cx.th.size;
@@ -1333,6 +1338,11 @@ fn render_list(cx: &mut Cx, ui: &mut egui::Ui, ordered: bool, start: u64, items:
         if i > 0 {
             ui.add_space(size * 0.2);
         }
+        // 最上位のリストの途中にある空の段落 (編集中) は、この項目の前に描く
+        if cx.depth == 1 && cx.ed.as_ref().and_then(|e| e.phantom_split()) == Some((cx.top_idx, i)) {
+            edit::render_phantom(cx, ui);
+            ui.add_space(size * 0.7);
+        }
         let top = ui.cursor().top();
         let left = ui.cursor().left();
         let right = left + margin - size * 0.4;
@@ -1342,13 +1352,22 @@ fn render_list(cx: &mut Cx, ui: &mut egui::Ui, ordered: bool, start: u64, items:
         cx.capture_first_line = matches!(item.blocks.first().map(|b| &b.kind), Some(BlockKind::Paragraph { .. }));
         egui::Frame::none().inner_margin(egui::Margin { left: margin, ..Default::default() }).show(ui, |ui| {
             ui.data_mut(|d| d.insert_temp(depth_id, depth + 1));
+            if item.blocks.is_empty() && cx.ed.is_some() {
+                edit::render_empty_item(cx, ui, item.src.start);
+            }
             render_blocks(cx, ui, &item.blocks, id.with(i), true);
             ui.data_mut(|d| d.insert_temp(depth_id, depth));
         });
         let center_y = cx.first_line_center.take().unwrap_or(snap_pos(egui::pos2(0.0, top), ppp).y + default_center);
         (cx.first_line_center, cx.capture_first_line) = outer;
         match item.task {
-            Some(checked) => paint_checkbox(ui, checkbox_rect(right, center_y, size, ppp), checked, &cx.th),
+            Some(checked) => {
+                let r = checkbox_rect(right, center_y, size, ppp);
+                paint_checkbox(ui, r, checked, &cx.th);
+                if cx.ed.is_some() {
+                    edit::checkbox_click(cx, ui, r, item.src.start);
+                }
+            }
             None if ordered => {
                 let galley = ui.fonts(|f| f.layout_no_wrap(markers[i].clone(), font.clone(), cx.th.text));
                 let c = ref_ink_center(ui.ctx(), &galley, &[], 1).unwrap_or(galley.size().y / 2.0);

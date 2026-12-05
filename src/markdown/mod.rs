@@ -10,6 +10,7 @@
 use std::ops::Range;
 use std::path::Path;
 
+pub mod blockops;
 pub mod highlight;
 pub mod link;
 pub mod parse;
