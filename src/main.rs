@@ -3689,7 +3689,9 @@ impl Core {
         let Some(mut s) = self.sh.drag.take() else {
             return;
         };
-        let down = self.sh.sys.primary_down();
+        // フックが主ボタンの解放を記録していたら、そのドラッグはそこで終わっている:
+        // pump までの間に押し直されていても (primary_down が真でも)、ドロップを一度だけ行って終える
+        let down = self.sh.sys.primary_down() && !(self.sh.input_watch && self.sh.primary_up_seen);
         let mut keep = true;
         // OS の移動ループが (Esc などで) 取り消され、ボタンはまだ押されている
         let mut os_cancelled = false;
@@ -6815,7 +6817,12 @@ impl Ctl<'_> {
             matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. })
         });
         let cancel_esc = |k: usize, e: &egui::Event| is_esc_press(e) && release_at.map_or(true, |r| k < r);
-        let has_cancel_esc = !self.sh.input_watch
+        // 低レベルの記録がある間は、その記録が主ボタンの解放を観測していれば (解放が先)、イベントの Esc は
+        // 取り消しにしない。解放を観測していなければ、エディタが実際に受け取った Esc 押下は取り消しに使う:
+        // フックが外れた (記録が来ない) 場合の救済。低レベルの記録で取り消し済みの Esc は、上で
+        // 取り除かれているので二重には数えない
+        let rescue = !(self.sh.input_watch && self.sh.primary_up_seen);
+        let has_cancel_esc = rescue
             && raw_input.events.iter().enumerate().any(|(k, e)| cancel_esc(k, e));
         let carrying = matches!(self.sh.drag.as_ref().map(|d| d.phase), Some(tabdrag::Phase::Carrying { .. }))
             && !self.sh.drag.as_ref().is_some_and(|d| d.native_seen)
@@ -12804,6 +12811,91 @@ x");
         assert_eq!(tabs_of(&core, w2), vec![d], "結合しない");
     }
 
+    /// フックが外れた (低レベルの記録が来ない) 想定: エディタが実際に受け取った Esc 押下は、
+    /// 取り消しに使う。記録がある Esc は二重には数えない
+    #[test]
+    fn esc_event_cancels_when_the_low_level_log_is_missing() {
+        let (mut core, sys, ctx, w1, w2, a, d) = carrying_whole_window_with(true);
+        assert!(core.sh.input_watch);
+        // 記録は空のまま、イベントだけ Esc が届く
+        let mut raw = esc_event_input();
+        core.with_window(w2, |c| c.raw_input_hook(&ctx, &mut raw));
+        assert!(core.sh.esc_seen, "イベントの Esc を取り消しとして記録する");
+        assert!(
+            !raw.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Escape, .. })),
+            "取り消しに使った Esc は渡さない"
+        );
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(1100.0, 540.0)); // w2 のタブの列の上 (ボタンは押されたまま)
+        }
+        core.sh.fake_clock = Some(10.2);
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_none(), "取り消してドラッグを終える");
+        assert_eq!(tabs_of(&core, w1), vec![a]);
+        assert_eq!(tabs_of(&core, w2), vec![d], "結合しない");
+        // 記録がある Esc は、イベントが続いても二重には数えない
+        let (mut core, sys, ctx, _w1, w2, _a, _d) = carrying_whole_window_with(true);
+        sys.0.lock().unwrap().input_log = vec![tabdrag::InputEv::EscDown];
+        let mut raw = esc_event_input();
+        core.with_window(w2, |c| c.raw_input_hook(&ctx, &mut raw));
+        assert!(core.sh.esc_cancel && !core.sh.esc_seen, "記録のほうだけで数える");
+    }
+
+    /// フックが主ボタンの解放を記録していれば、pump までに押し直されていても (primary_down が真)、
+    /// そのドラッグはそこで終わる: ドロップは一度だけで、押し直しでウィンドウは動かない
+    #[test]
+    fn logged_release_ends_the_drag_even_if_pressed_again() {
+        use tabdrag::InputEv::*;
+        // その場に残す (何もない場所)
+        let (mut core, sys, ctx, w1, _w2, a, _d) = carrying_whole_window_with(true);
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.input_log = vec![PrimaryUp];
+            s.down = true; // 解放のあとに押し直された
+            s.cursor = Some(egui::pos2(300.0, 300.0));
+            s.moves.clear();
+        }
+        core.sh.fake_clock = Some(10.2);
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_none(), "解放でドラッグは終わる");
+        assert_eq!(tabs_of(&core, w1), vec![a], "その場に残す");
+        assert!(!sys.0.lock().unwrap().watching);
+        let n = sys.0.lock().unwrap().moves.len();
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(400.0, 350.0));
+        core.sh.fake_clock = Some(10.3);
+        core.pump(&ctx);
+        assert_eq!(sys.0.lock().unwrap().moves.len(), n, "押し直しでウィンドウは動かない");
+        // 別のウィンドウのタブの列の上: 結合する
+        let (mut core, sys, ctx, w1, w2, _a, _d) = carrying_whole_window_with(true);
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.input_log = vec![PrimaryUp];
+            s.down = true;
+            s.cursor = Some(egui::pos2(1100.0, 540.0));
+        }
+        core.sh.fake_clock = Some(10.2);
+        core.pump(&ctx);
+        core.window_mut(w1).unwrap().ui.in_flight = false;
+        core.window_mut(w2).unwrap().ui.in_flight = false;
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_none());
+        assert_eq!(tabs_of(&core, w2).len(), 2, "結合する");
+        // 解放より前の Esc は、取り消し
+        let (mut core, sys, ctx, w1, w2, a, d) = carrying_whole_window_with(true);
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.input_log = vec![EscDown, PrimaryUp];
+            s.down = true;
+            s.cursor = Some(egui::pos2(1100.0, 540.0));
+        }
+        core.sh.fake_clock = Some(10.2);
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_none());
+        assert_eq!(tabs_of(&core, w1), vec![a]);
+        assert_eq!(tabs_of(&core, w2), vec![d]);
+    }
+
     /// 低レベルの記録で取り消した Esc の抑止は、無関係な空の入力では解けず、Esc を含む入力
     /// (解放を観測した後) で解ける
     #[test]
@@ -12821,6 +12913,7 @@ x");
         core.with_window(w2, |c| c.raw_input_hook(&ctx, &mut raw));
         assert!(raw.events.is_empty(), "取り消した Esc の押下は渡さない");
         assert!(!core.sh.esc_consumed, "Esc の入力を処理したので解く");
+        core.sh.drag = None; // ドラッグが続いていれば、新しい Esc は取り消しになる
         let mut raw = esc_event_input();
         core.with_window(w2, |c| c.raw_input_hook(&ctx, &mut raw));
         assert_eq!(raw.events.len(), 1, "次の独立した Esc は通す");
