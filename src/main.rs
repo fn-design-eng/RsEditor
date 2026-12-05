@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 const APP_NAME: &str = "RsEditor";
 
-/// タブを切り離したウィンドウを、OS の移動ループ (`ViewportCommand::StartDrag`) でカーソルに
+/// タブを切り離したウィンドウを、OS の移動ループ (`Sys::start_move_loop`) でカーソルに
 /// 付けるか。false なら、毎フレーム `Sys::set_window_pos` で動かすだけにする
 const USE_NATIVE_MOVE_LOOP: bool = true;
 /// Cargo.toml の version (例: "1.0.0")
@@ -3630,10 +3630,11 @@ impl Core {
                 // (補間が終わる直前の Esc を取りこぼさない)
                 // 記録された Esc (pump の間に押して離されたもの) は、条件にかかわらず一度で消費する
                 let esc_event = std::mem::take(&mut self.sh.esc_seen);
-                if down
-                    && !s.native_seen
+                // 記録された Esc は、ボタンを放した後の tick でも取り消しとして確定する
+                // (Esc を押してから放すまでが pump の間に収まっても、結合しない)
+                if !s.native_seen
                     && !self.sh.sys.in_move_size()
-                    && (esc_event || self.sh.sys.escape_down())
+                    && (esc_event || (down && self.sh.sys.escape_down()))
                     && self.window(win).is_some()
                 {
                     os_cancelled = true;
@@ -3724,8 +3725,8 @@ impl Core {
                     self.window(win).is_some()
                 } {
                     let w = self.window(win).unwrap();
-                    let (hwnd, vp, focused, shown, show_pending) =
-                        (w.ui.hwnd, w.ui.viewport, w.ui.focused, w.ui.shown, w.ui.show_pending);
+                    let (hwnd, vp, shown, show_pending) =
+                        (w.ui.hwnd, w.ui.viewport, w.ui.shown, w.ui.show_pending);
                     let native = self.sh.sys.in_move_size();
                     if native {
                         if !s.native_seen {
@@ -3743,7 +3744,9 @@ impl Core {
                     }
                     // OS の移動ループ (滑らか) を始める。ハンドルが分かって表示されたらすぐ、
                     // 直接投函する (フォーカスも egui の命令の往復も待たない)。始まらなければ
-                    // 50ms おきにやり直し、1 回おきに egui の `StartDrag` (フォーカスが必要) を使う
+                    // 50ms おきにやり直す (毎回、直接の投函。egui の `StartDrag` は、フレームの出力の段階で
+                    // winit が投函するので、同じフレームの中の取り消し (`WM_CANCELMODE`) より後になりうる。
+                    // 直接の投函はフォーカスを要さないので、`StartDrag` へ切り替える利点も無い)
                     if USE_NATIVE_MOVE_LOOP
                         && down
                         && !show_pending
@@ -3756,12 +3759,8 @@ impl Core {
                     {
                         s.native_attempts += 1;
                         s.last_attempt = now;
-                        if s.native_attempts % 2 == 1 {
-                            self.sh.sys.start_move_loop(hwnd);
-                            self.sh.trace(&format!("drag: start_move_loop #{}", s.native_attempts));
-                        } else if focused {
-                            ctx.send_viewport_cmd_to(vp, ViewportCommand::StartDrag);
-                        }
+                        self.sh.sys.start_move_loop(hwnd);
+                        self.sh.trace(&format!("drag: start_move_loop #{}", s.native_attempts));
                     }
                     ctx.request_repaint_of(vp);
                 }
@@ -6695,7 +6694,19 @@ impl Ctl<'_> {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         // 運搬中の Esc の押下を、ドラッグ単位で記録する (運搬ウィンドウがフォーカスを持たなくても、
         // フォーカスのあるどのウィンドウが受け取ってもよい)
-        if self.sh.drag.is_some()
+        // ドラッグの取り消しとして使う Esc (移動ループがまだ無い間のもの) は、通常のショートカット
+        // (検索バーを閉じるなど) には渡さない。移動ループが動いている間の Esc は OS が取り消すので、
+        // 従来どおり
+        let carrying = matches!(self.sh.drag.as_ref().map(|d| d.phase), Some(tabdrag::Phase::Carrying { .. }))
+            && !self.sh.drag.as_ref().is_some_and(|d| d.native_seen)
+            && !self.sh.sys.in_move_size();
+        if carrying {
+            let is_esc = |e: &egui::Event| matches!(e, egui::Event::Key { key: Key::Escape, pressed: true, .. });
+            if raw_input.events.iter().any(is_esc) {
+                self.sh.esc_seen = true;
+                raw_input.events.retain(|e| !is_esc(e));
+            }
+        } else if self.sh.drag.is_some()
             && raw_input
                 .events
                 .iter()
@@ -12468,6 +12479,64 @@ x");
         assert!(win(&core, w1).ui.chrome_hidden.is_none());
     }
 
+    /// 再試行 (偶数回目) も、直接の `start_move_loop` を投函する (egui の `StartDrag` は使わない)。
+    /// その直後に Esc で取り消すと、取り消しを投函する
+    #[test]
+    fn retried_move_loop_start_is_direct_and_cancellable() {
+        let (mut core, sys, ctx, _w1, _w2, _a, _d) = carrying_whole_window();
+        core.sh.fake_clock = Some(10.2);
+        core.pump(&ctx);
+        core.sh.fake_clock = Some(10.3); // 50ms 以上たった: 2 回目の試行
+        core.pump(&ctx);
+        assert_eq!(core.sh.drag.as_ref().unwrap().native_attempts, 2);
+        assert_eq!(sys.0.lock().unwrap().starts, vec![55, 55], "2 回目も直接の投函");
+        sys.0.lock().unwrap().esc = true;
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_none());
+        assert_eq!(sys.0.lock().unwrap().cancels, vec![55]);
+    }
+
+    /// Esc を押してからボタンを放すまでが、同じ pump の間に収まっても、結合せずに取り消す
+    #[test]
+    fn esc_event_and_button_release_in_the_same_gap_does_not_attach() {
+        let (mut core, sys, ctx, w1, w2, a, d) = carrying_whole_window();
+        core.sh.fake_clock = Some(10.2);
+        core.with_window(w2, |c| c.raw_input_hook(&ctx, &mut esc_event_input()));
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.esc = false;
+            s.down = false; // 放した
+            s.cursor = Some(egui::pos2(1100.0, 540.0)); // w2 のタブの列の上
+        }
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_none());
+        assert_eq!(tabs_of(&core, w1), vec![a]);
+        assert_eq!(tabs_of(&core, w2), vec![d], "結合しない");
+        assert!(win(&core, w1).ui.chrome_hidden.is_none());
+    }
+
+    /// ドラッグを取り消す Esc は、通常のショートカット (検索バーを閉じる) には渡さない。
+    /// ドラッグが無いとき・移動ループが動いているときは、従来どおり渡す
+    #[test]
+    fn esc_that_cancels_the_drag_is_not_passed_on() {
+        let (mut core, sys, ctx, _w1, w2, _a, _d) = carrying_whole_window();
+        let mut raw = esc_event_input();
+        core.with_window(w2, |c| c.raw_input_hook(&ctx, &mut raw));
+        assert!(raw.events.is_empty(), "取り消しに使った Esc は渡さない");
+        assert!(core.sh.esc_seen);
+        // 移動ループが動いている間の Esc は、OS が取り消す: 渡す
+        sys.0.lock().unwrap().in_move = true;
+        let mut raw = esc_event_input();
+        core.with_window(w2, |c| c.raw_input_hook(&ctx, &mut raw));
+        assert_eq!(raw.events.len(), 1);
+        // ドラッグが無いとき
+        core.sh.drag = None;
+        sys.0.lock().unwrap().in_move = false;
+        let mut raw = esc_event_input();
+        core.with_window(w2, |c| c.raw_input_hook(&ctx, &mut raw));
+        assert_eq!(raw.events.len(), 1);
+    }
+
     /// 開始を投函した直後に別のウィンドウへ結合したときも、取り消しを投函する。
     /// 放したときも同じ。開始が観測済みで終わっているときは投函しない
     #[test]
@@ -12587,7 +12656,7 @@ x");
     fn hiding_the_menu_moves_the_tab_bar_up_by_the_menu_height() {
         let (mut core, _, ctx) = core_with_sys();
         let w1 = core.add_window();
-        let mut frame = |core: &mut Core| {
+        let frame = |core: &mut Core| {
             let vid = window_viewport_id(w1);
             for t in 0..3 {
                 let mut raw = egui::RawInput {
@@ -13805,13 +13874,13 @@ x");
             assert_eq!(last, (88, (x - grab.x).round() as i32, (y - grab.y).round() as i32));
             assert_eq!(sys.0.lock().unwrap().moves.len(), n0 + i + 1);
         }
-        // 投函は 50ms おき: 1 回目は表示と同時。2 回目 (egui の StartDrag) はフォーカスが無いので何もしない
+        // 投函は 50ms おき: 1 回目は表示と同時。2 回目以降も直接の投函 (egui の StartDrag は使わない)
         assert_eq!(sys.0.lock().unwrap().starts.len(), 1);
         core.sh.t0 -= std::time::Duration::from_millis(80);
         core.pump(&ctx);
         core.sh.t0 -= std::time::Duration::from_millis(80);
         core.pump(&ctx);
-        assert_eq!(sys.0.lock().unwrap().starts.len(), 2, "3 回目は直接の投函にもどる");
+        assert_eq!(sys.0.lock().unwrap().starts.len(), 3, "毎回、直接の投函");
         // 移動ループが動き出したら、こちらでは動かさない
         sys.0.lock().unwrap().in_move = true;
         let n1 = sys.0.lock().unwrap().moves.len();
