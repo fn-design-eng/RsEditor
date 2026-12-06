@@ -1281,6 +1281,9 @@ struct TabReorder {
     orig_order: Vec<u64>,
     /// Esc で取り消した (ボタンを離すまで、並べ替えも切り離しもしない)
     cancelled: bool,
+    /// タブをつかんだ位置 (タブの左端からポインタまで。点)。ドラッグの間、タブをこの位置で
+    /// ポインタに付けて描き、入れる位置はタブの中央で決める
+    grab_x: f32,
 }
 
 impl TabReorder {
@@ -1715,6 +1718,8 @@ struct WinUi {
     /// 同じウィンドウの中でタブをドラッグして並べ替えている途中 (`tab_bar`)。ドラッグを始めたときの
     /// 位置を控え、Esc で元へ戻す
     tab_reorder: Option<TabReorder>,
+    /// この時刻 (egui の秒) までは、並びが変わったタブを滑らせる (並べ替えの後の動き)
+    tab_anim_until: f64,
     /// 並べ替えの途中で Esc が押された (`Ctl::raw_input_hook` が記録し、`tab_bar` が消費する)
     reorder_esc: bool,
     /// 前のフレームでボタンが押されていたタブ (文書の id・位置)。egui がまだドラッグとみなす前の
@@ -1931,6 +1936,7 @@ impl WinUi {
             tab_freeze: None,
             tab_freeze_pending: None,
             tab_reorder: None,
+            tab_anim_until: 0.0,
             reorder_esc: false,
             tab_press: None,
             tab_strip_w: 0.0,
@@ -2967,6 +2973,7 @@ impl Core {
                     last_attempt: f64::NEG_INFINITY,
                     native_seen: false,
                     origin: None,
+                    tab_grab: 0.0,
                 },
                 ctx,
             );
@@ -3632,6 +3639,12 @@ impl Core {
                 }
             }
         };
+        // つかんだ位置 (タブの左端から。物理ピクセル)
+        let tab_grab = geom
+            .tabs
+            .iter()
+            .find(|(id, _, _)| *id == doc)
+            .map_or(0.0, |(_, x0, x1)| (cursor.x - x0).clamp(0.0, (x1 - x0).max(0.0)));
         let (win, grab) = if n_tabs <= 1 {
             self.sh.trace(&format!("tear-off: begin (window {from}, doc {doc}, whole window)"));
             let (hwnd, maximized) = (src_hwnd, src_maximized);
@@ -3732,6 +3745,7 @@ impl Core {
             last_attempt: f64::NEG_INFINITY,
             native_seen: false,
             origin: Some(origin),
+            tab_grab,
         });
         if self.sh.tear_wait == Some((from, doc)) {
             self.sh.tear_wait = None;
@@ -4079,7 +4093,7 @@ impl Core {
                     let idx = self
                         .window(target)
                         .and_then(|w| w.ui.geom.as_ref())
-                        .map_or(0, |g| tabdrag::insertion_index(cursor.x, &g.other_tabs(s.doc)));
+                        .map_or(0, |g| tabdrag::insertion_index(drag_point(cursor.x, s.tab_grab, g), &g.other_tabs(s.doc)));
                     if self.move_doc(s.doc, target, idx) {
                         self.cancel_pending_start(&s, win);
                         self.park_carried(win, ctx);
@@ -4178,7 +4192,7 @@ impl Core {
                             if self.sh.tear_wait.take().is_some() {
                                 self.sh.trace("pending tear-off: cancelled (cursor is back in the tab bar)");
                             }
-                            let idx = tabdrag::insertion_index(cursor.x, &g.other_tabs(s.doc));
+                            let idx = tabdrag::insertion_index(drag_point(cursor.x, s.tab_grab, &g), &g.other_tabs(s.doc));
                             self.move_doc(s.doc, target, idx);
                         }
                         let waiting = self.sh.tear_wait.is_some();
@@ -4314,6 +4328,7 @@ impl Core {
                 if let Some(mut new) = self.sh.drag.take() {
                     // 戻す先は、ドラッグを始めた最初の場所のまま
                     new.origin = s.origin.take().or(new.origin);
+                    new.tab_grab = s.tab_grab;
                     *s = new;
                 }
             }
@@ -4948,6 +4963,58 @@ impl Core {
 /// ユーザーの操作でウィンドウを前面に出す。最小化されていれば先に戻す
 /// (winit の `focus_window` は最小化中のウィンドウには効かないので、確認の画面などが見えなくなる)。
 /// ハンドルが分かっていれば OS に直接頼み (同期)、分からなくても `Minimized(false)` を送る
+/// 別のウィンドウのタブの列へ入れたタブの、入れる位置を決める点 (タブの中央。物理ピクセル)。
+/// タブの幅は、結合先のタブの幅 (どれも同じ)。タブが無ければカーソルのまま
+fn drag_point(cursor_x: f32, tab_grab: f32, g: &tabdrag::WinGeom) -> f32 {
+    match g.tabs.first() {
+        Some((_, x0, x1)) => tabdrag::dragged_center(cursor_x, tab_grab, x1 - x0),
+        None => cursor_x,
+    }
+}
+
+/// タブがよけるときの、滑らせる秒数
+const TAB_SLIDE_SECS: f32 = 0.12;
+
+/// このウィンドウの層で、いま次に描かれる図形の番号
+fn next_shape(ui: &egui::Ui) -> egui::layers::ShapeIdx {
+    ui.ctx()
+        .graphics(|g| g.get(ui.layer_id()).map_or(egui::layers::ShapeIdx(0), |l| l.next_idx()))
+}
+
+/// `start..end` に描いた図形を、横に `dx` だけずらして見せる (入力の位置は変えない)。
+/// 切り抜きの範囲はそのまま (タブの列の外へははみ出さない)
+fn shift_shapes(ui: &egui::Ui, start: egui::layers::ShapeIdx, end: egui::layers::ShapeIdx, dx: f32) {
+    if dx == 0.0 {
+        return;
+    }
+    let t = egui::emath::TSTransform::from_translation(egui::vec2(dx, 0.0));
+    ui.ctx().graphics_mut(|g| {
+        let list = g.entry(ui.layer_id());
+        for i in start.0..end.0 {
+            list.mutate_shape(egui::layers::ShapeIdx(i), |c| c.shape.transform(t));
+        }
+    });
+}
+
+/// `start..end` に描いた図形を取り出す (元の場所は空にする)。後で一番上に描き直すため
+fn take_shapes(
+    ui: &egui::Ui,
+    start: egui::layers::ShapeIdx,
+    end: egui::layers::ShapeIdx,
+) -> Vec<egui::epaint::ClippedShape> {
+    let mut out = Vec::new();
+    ui.ctx().graphics_mut(|g| {
+        let list = g.entry(ui.layer_id());
+        for i in start.0..end.0 {
+            list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
+                out.push(c.clone());
+                c.shape = egui::Shape::Noop;
+            });
+        }
+    });
+    out
+}
+
 fn raise_window(sys: &dyn tabdrag::Sys, ctx: &egui::Context, viewport: egui::ViewportId, hwnd: isize) {
     if hwnd != 0 {
         sys.restore_window(hwnd);
@@ -6834,8 +6901,30 @@ impl Ctl<'_> {
         let mut mouse_closed: Option<u64> = None;
         let mut tab_rects_out: Vec<(u64, egui::Rect)> = Vec::new();
         let mut tear_candidate: Option<(u64, usize)> = None;
+        // ポインタに付けて描くタブ (文書, つかんだ位置 (点), ポインタの x (点))。同じウィンドウの中の
+        // 並べ替えと、別のウィンドウから入れたタブ
+        let ppp = ui.ctx().pixels_per_point();
+        let float: Option<(u64, f32, f32)> = if let Some(r) = self.w.tab_reorder.as_ref().filter(|r| !r.cancelled) {
+            ui.input(|i| i.pointer.interact_pos()).map(|p| (r.doc, r.grab_x, p.x))
+        } else if let Some(doc) = inserted_doc {
+            let grab = self.sh.drag.as_ref().map_or(0.0, |s| s.tab_grab) / ppp;
+            let inner = ui.ctx().input(|i| i.viewport().inner_rect);
+            self.sh.sys.cursor_pos().zip(inner).map(|(c, inner)| (doc, grab, c.x / ppp - inner.min.x))
+        } else {
+            None
+        };
+        let now = ui.input(|i| i.time);
+        if float.is_some() {
+            // 並べ替えの間と、終わった後しばらくは、よけるタブを滑らせる
+            self.w.tab_anim_until = now + 0.3;
+        }
+        let animating = float.is_some() || now < self.w.tab_anim_until;
         egui::ScrollArea::horizontal().show(ui, |ui| {
             ui.horizontal(|ui| {
+                // タブの列の見えている範囲と、1 つ目のタブの左端 (よける位置の基準。スクロールしても変わらない)
+                let vis = ui.clip_rect();
+                let origin_x = ui.cursor().min.x;
+                let mut lifted: Vec<egui::epaint::ClippedShape> = Vec::new();
                 // ドラッグ中のタブ (id と位置)・ドラッグが終わったか・各タブの範囲
                 let mut dragging: Option<(u64, usize)> = None;
                 let mut dropped = false;
@@ -6880,6 +6969,23 @@ impl Ctl<'_> {
                     // 前のタブの id を引き継ぎ、前のタブの「ボタンを離した」がそのタブに当たって
                     // 並べ替え・選択が起きてしまう。ドラッグの途中で並べ替えたときも、ドラッグ中の
                     // タブの id が変わるとドラッグが途切れる (`keyed_child`)
+                    // 見せる位置: ポインタに付けるタブはポインタの位置へ (列の中に収める)、
+                    // ほかのタブは並びが変わった位置へ滑らせる
+                    let slot_left = ui.cursor().min.x;
+                    let anim_id = egui::Id::new(("tab_x", self.w.id, d.id));
+                    let floating = float.filter(|f| f.0 == d.id);
+                    let dx = if let Some((_, grab, px)) = floating {
+                        let left = (px - grab).clamp(vis.left(), (vis.right() - tab_w).max(vis.left()));
+                        // 離した後は、いまの位置から並びの位置へ滑らせる
+                        ui.ctx().animate_value_with_time(anim_id, left - origin_x, 0.0);
+                        left - slot_left
+                    } else {
+                        let rel = slot_left - origin_x;
+                        let shown_at =
+                            ui.ctx().animate_value_with_time(anim_id, rel, if animating { TAB_SLIDE_SECS } else { 0.0 });
+                        shown_at - rel
+                    };
+                    let shape_start = next_shape(ui);
                     let shown = keyed_child(ui, egui::Id::new(("tab", d.id)), tab_w, |ui| frame.show(ui, |ui| {
                         ui.set_width(inner_w);
                         ui.horizontal(|ui| {
@@ -6972,6 +7078,12 @@ impl Ctl<'_> {
                             }
                         });
                     }));
+                    let shape_end = next_shape(ui);
+                    shift_shapes(ui, shape_start, shape_end, dx);
+                    if floating.is_some() {
+                        // ポインタに付けるタブは、ほかのタブの上に描く
+                        lifted = take_shapes(ui, shape_start, shape_end);
+                    }
                     tab_rects.push((d.id, shown.response.rect));
                     if selected {
                         // 選択が変わったとき、または列の幅が変わって選択中のタブが見える範囲の
@@ -6993,7 +7105,17 @@ impl Ctl<'_> {
                     Some((id, from)) => {
                         // ドラッグの始まり (または別のタブのドラッグ): 始めたときの並びを控える
                         if reorder.as_ref().map_or(true, |r| r.doc != id) {
-                            reorder = Some(TabReorder { doc: id, orig_order: present.clone(), cancelled: false });
+                            // つかんだ位置: 押し始めた位置から、そのタブの左端まで
+                            let grab_x = ui
+                                .input(|i| i.pointer.press_origin())
+                                .zip(tab_rects.iter().find(|(d, _)| *d == id).map(|(_, r)| *r))
+                                .map_or(tab_w / 2.0, |(p, r)| (p.x - r.left()).clamp(0.0, tab_w));
+                            reorder = Some(TabReorder {
+                                doc: id,
+                                orig_order: present.clone(),
+                                cancelled: false,
+                                grab_x,
+                            });
                         }
                         let r = reorder.as_mut().unwrap();
                         let orig = r.orig_index(&present);
@@ -7026,13 +7148,16 @@ impl Ctl<'_> {
                                 None
                             };
                             let pos = release_pos.or_else(|| ui.input(|i| i.pointer.interact_pos()));
+                            let grab_x = r.grab_x;
                             let to = pos.map_or(from, |pos| {
                                 let others: Vec<(f32, f32)> = tab_rects
                                     .iter()
                                     .filter(|(d, _)| *d != id)
                                     .map(|(_, r)| (r.left(), r.right()))
                                     .collect();
-                                tabdrag::insertion_index(pos.x, &others)
+                                // ポインタに付けて描いているタブの中央で決める (列の中に収めた位置)
+                                let left = (pos.x - grab_x).clamp(vis.left(), (vis.right() - tab_w).max(vis.left()));
+                                tabdrag::insertion_index(left + tab_w / 2.0, &others)
                             });
                             if to != from {
                                 // 動かした後の並び (他のタブの間の `to` 番目)
@@ -7060,7 +7185,12 @@ impl Ctl<'_> {
                             // (同じ入力でボタンも離されたときは、そのクリックを止めるだけで、状態は残さない:
                             // `cancelled_press`)
                             if let Some((id, _)) = press {
-                                reorder = Some(TabReorder { doc: id, orig_order: present.clone(), cancelled: true });
+                                reorder = Some(TabReorder {
+                                    doc: id,
+                                    orig_order: present.clone(),
+                                    cancelled: true,
+                                    grab_x: 0.0,
+                                });
                             }
                         } else if press.map_or(true, |(p, _)| reorder.as_ref().map_or(true, |r| r.doc != p)) {
                             reorder = None;
@@ -7073,6 +7203,14 @@ impl Ctl<'_> {
                     .clicked()
                 {
                     acts.push(Action::New);
+                }
+                if !lifted.is_empty() {
+                    ui.ctx().graphics_mut(|g| {
+                        let list = g.entry(ui.layer_id());
+                        for c in lifted {
+                            list.add(c.clip_rect, c.shape);
+                        }
+                    });
                 }
                 tab_rects_out = tab_rects;
             });
@@ -14796,6 +14934,7 @@ x");
                     last_attempt: 0.0,
                     native_seen: false,
                     origin: None,
+                    tab_grab: 0.0,
                 });
             }),
             ("exit-all", |c, _| {
@@ -15926,6 +16065,46 @@ x");
         w.tabs[w.ui.active]
     }
 
+    /// タブの右寄りをつかんだときは、ポインタが隣のタブの中央を越えても、ポインタに付けて描いた
+    /// タブの中央が越えるまでは入れ替わらない (つかんだ位置のままタブが付いてくる)
+    #[test]
+    fn drag_reorder_uses_the_dragged_tabs_center() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        let b = add_tab(&mut core, w1);
+        let c = add_tab(&mut core, w1);
+        let shared = Mutex::new(core);
+        let mut t = 0.0;
+        let fr = |ev: Vec<egui::Event>, t: &mut f64| {
+            prod_frame(&ctx, &shared, w1, ev, Modifiers::NONE, true, t);
+        };
+        for _ in 0..3 {
+            fr(vec![], &mut t);
+        }
+        let ra = shared.lock().unwrap().window(w1).unwrap().ui.tab_rects_local[0].1;
+        let w = ra.width();
+        // a の左端から幅の 6 割の所 (題名の上。右端には「×」がある) を押してドラッグを始める
+        let p = egui::pos2(ra.left() + w * 0.6, ra.center().y);
+        fr(vec![reorder_ptr(p), reorder_press(p, true)], &mut t);
+        fr(vec![reorder_ptr(p + egui::vec2(8.0, 0.0))], &mut t);
+        fr(vec![reorder_ptr(p + egui::vec2(9.0, 0.0))], &mut t);
+        let grab = shared.lock().unwrap().window(w1).unwrap().ui.tab_reorder.clone().unwrap().grab_x;
+        assert!((grab - w * 0.6).abs() < 1.0, "{grab}");
+        let bc = tab_center(&shared, w1, b);
+        // ポインタは b の中央を越えたが (前の判定なら入れ替わる)、a の中央 (ポインタ - 幅の 1 割) はまだ手前
+        let q = egui::pos2(bc.x + w * 0.05, bc.y);
+        fr(vec![reorder_ptr(q)], &mut t);
+        fr(vec![], &mut t);
+        assert_eq!(tabs_of(&shared.lock().unwrap(), w1), vec![a, b, c], "タブの中央はまだ b の中央の手前");
+        // タブの中央が b の中央を越えた
+        let q = egui::pos2(bc.x + w * 0.15, bc.y);
+        fr(vec![reorder_ptr(q)], &mut t);
+        fr(vec![], &mut t);
+        assert_eq!(tabs_of(&shared.lock().unwrap(), w1), vec![b, a, c]);
+        drop(sys);
+    }
+
     /// 同じウィンドウの中のドラッグ: タブの並びがポインタに合わせてその場で変わり (縦線を出して
     /// 離したときに動かすのではない)、ドラッグ中のタブは枠で目立たせる。選択中の文書は途中では
     /// 変わらず、離したときに動かしたタブが選択される。同じ位置に留まっても行き来しない
@@ -15938,11 +16117,11 @@ x");
         {
             let g = shared.lock().unwrap();
             assert_eq!(tabs_of(&g, w1), vec![a, b, c], "b の中央はまだ越えていない");
-            assert_eq!(
-                win(&g, w1).ui.tab_reorder,
-                Some(TabReorder { doc: a, orig_order: vec![a, b, c], cancelled: false }),
-                "ドラッグ中のタブを控える (枠を付ける)"
-            );
+            let r = win(&g, w1).ui.tab_reorder.clone().expect("ドラッグ中のタブを控える (枠を付ける)");
+            assert_eq!((r.doc, r.orig_order, r.cancelled), (a, vec![a, b, c], false));
+            // タブの中央を押してつかんだ (つかんだ位置 = タブの幅の半分)
+            let w = win(&g, w1).ui.tab_rects_local[0].1.width();
+            assert!((r.grab_x - w / 2.0).abs() < 1.0, "{} vs {}", r.grab_x, w / 2.0);
         }
         // b の中央を越えた: 離す前に並びが変わる
         let bc = tab_center(&shared, w1, b);
@@ -17839,6 +18018,7 @@ x");
             last_attempt: 0.0,
             native_seen: false,
             origin: None,
+            tab_grab: 0.0,
         });
         let (_, ack) = send_external_acked(&mut core, &ctx, vec![t.file("c.txt", b"ccc")]);
         assert!(ack.try_recv().is_err(), "まだ返事をしない");
