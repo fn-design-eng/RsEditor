@@ -317,6 +317,16 @@ pub struct DragSession {
     /// ドラッグを始めた場所 (Esc で取り消したときに戻す先)。同じドラッグの中で切り離し直しても、
     /// 最初の場所のまま
     pub origin: Option<Origin>,
+    /// タブをつかんだ位置 (タブの左端からカーソルまで。物理ピクセル)。タブの列に入れている間は、
+    /// タブをこの位置でカーソルに付けて描き、入れる位置はタブの中央で決める
+    pub tab_grab: f32,
+}
+
+/// ドラッグしているタブを、つかんだ位置 `grab` のままカーソル `cursor_x` に付けたときの、タブの
+/// 中央の x (`tab_w` はタブの幅。`grab` はタブの幅に収める)。入れる位置 (`insertion_index`) は、
+/// カーソルではなくタブの中央で決める: タブが隣のタブの中央を越えたら入れ替わる
+pub fn dragged_center(cursor_x: f32, grab: f32, tab_w: f32) -> f32 {
+    cursor_x - grab.clamp(0.0, tab_w.max(0.0)) + tab_w / 2.0
 }
 
 /// ドラッグを始めた場所
@@ -1220,6 +1230,13 @@ mod tests {
         // 別のモニター (DPI 100%) のウィンドウと、物理ピクセルのまま比べられる
         let other = to_screen(r(2560.0, 0.0, 3560.0, 700.0), 1.0, r(0.0, 28.0, 1000.0, 56.0));
         assert!(other.left() > bar.right());
+    }
+
+    #[test]
+    fn dragged_center_uses_the_grab_position() {
+        assert_eq!(dragged_center(150.0, 46.0, 100.0), 154.0);
+        assert_eq!(dragged_center(150.0, 0.0, 100.0), 200.0);
+        assert_eq!(dragged_center(150.0, 300.0, 100.0), 100.0, "つかんだ位置はタブの幅に収める");
     }
 
     #[test]
