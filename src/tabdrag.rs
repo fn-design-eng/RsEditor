@@ -1,7 +1,7 @@
 //! タブをウィンドウの間で動かすドラッグ (Chrome 風) のための、画面の座標の計算と、
 //! Win32 への薄い橋渡し。
 //!
-//! - 座標の計算 (`to_screen` `insertion_index` `topmost_bar_hit` `tear_off_needed` `tear_placement` ...) は
+//! - 座標の計算 (`to_screen` `insertion_index` `topmost_bar_hit` `near_strip` `tear_placement` ...) は
 //!   純粋な関数で、OS に触れない (単体テストできる)。座標はすべて「画面の物理ピクセル」
 //!   (egui の点 × `pixels_per_point`)。モニターごとの DPI が違っても、物理ピクセルなら比べられる。
 //! - OS に触れる部分は `Sys` に閉じ込めてある (カーソル位置・ボタンの状態・ウィンドウの移動・
@@ -10,8 +10,16 @@
 
 use eframe::egui::{Pos2, Rect, Vec2};
 
-/// タブの列から縦にこれだけ (点) 離れたら、ウィンドウから切り離す
-pub const TEAR_OFF_THRESHOLD: f32 = 30.0;
+/// タブの列の周りのこの幅 (点) の外へ出たら、ウィンドウから切り離す (元のウィンドウの列へは、
+/// この幅の中まで来れば戻す)
+pub const STRIP_MARGIN: f32 = 24.0;
+/// 別のウィンドウの列へ入れたタブは、列の周りのこの幅 (点) の中にある間は、その列に入れたままにする
+pub const KEEP_MARGIN: f32 = 4.0;
+
+/// カーソル `p` が、タブの列 `bar` を上下左右に `margin` 広げた範囲の中にあるか (単位はどれも同じ)
+pub fn near_strip(p: Pos2, bar: Rect, margin: f32) -> bool {
+    bar.expand(margin).contains(p)
+}
 
 /// ウィンドウの中の矩形 (点。ウィンドウの左上が原点) を、画面の物理ピクセルへ直す。
 /// `inner_pts` はウィンドウの内側 (クライアント領域) の画面上の位置 (点。egui の
@@ -31,6 +39,34 @@ pub fn insertion_index(cursor_x: f32, others: &[(f32, f32)]) -> usize {
         .iter()
         .filter(|(x0, x1)| (x0 + x1) / 2.0 < cursor_x)
         .count()
+}
+
+/// タブ 1 つを並べ替えるときの行き先 (ほかのタブの間の位置)。`slots` はドラッグ中のタブも含めた
+/// いまの並びの各タブの左右の端、`from` はドラッグ中のタブの位置、`left` はポインタに付けて描いている
+/// ドラッグ中のタブの左端 (列の中に収めた位置)、`width` はその幅。
+/// 右へは、ドラッグ中のタブの右端が隣のタブの左端からその幅の 6 割まで入ったら、左へは、左端が隣の
+/// タブの右端からその幅の 6 割まで入ったら入れ替わる (半分より深く入るので、入れ替わった直後に
+/// 同じ位置で元へ戻らない)
+pub fn overlap_reorder_index(left: f32, width: f32, slots: &[(f32, f32)], from: usize) -> usize {
+    let right = left + width;
+    let others: Vec<(f32, f32)> = slots
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != from)
+        .map(|(_, s)| *s)
+        .collect();
+    others
+        .iter()
+        .enumerate()
+        .position(|(i, (x0, x1))| {
+            let overlap = (x1 - x0) * 0.6;
+            if i < from {
+                left <= x1 - overlap
+            } else {
+                right < x0 + overlap
+            }
+        })
+        .unwrap_or(others.len())
 }
 
 /// 重なり順 (Z オーダー) を考えた、タブの列の候補 1 つ分
@@ -99,12 +135,6 @@ pub fn topmost_body_hit(cursor: Pos2, cands: &[Cand], stack: &[isize]) -> Option
     v.iter()
         .find(|(_, c)| c.body.contains(cursor) || c.bar.contains(cursor))
         .map(|(_, c)| c.id)
-}
-
-/// カーソル `p` が、タブの列 `bar` から縦に `threshold` を超えて離れた、またはウィンドウ
-/// (`window`) の外に出たか (座標の単位はどれも同じ)
-pub fn tear_off_needed(p: Pos2, bar: Rect, window: Rect, threshold: f32) -> bool {
-    !window.contains(p) || p.y > bar.bottom() + threshold || p.y < bar.top() - threshold
 }
 
 /// 1 つのウィンドウの、画面上の位置の情報 (毎フレーム、そのウィンドウが公開する)
@@ -343,26 +373,6 @@ impl DragSession {
 #[cfg(test)]
 pub fn dragged_center(cursor_x: f32, grab: f32, tab_w: f32) -> f32 {
     cursor_x - grab.clamp(0.0, tab_w.max(0.0)) + tab_w / 2.0
-}
-
-/// 複数のタブをまとめて動かすときの行き先 (ほかのタブ `m` 個の間の位置)。`x` は、まとめたタブの
-/// 左端 (1 つ目のタブの位置を 0 とする)、`pitch` はタブ 1 つ分の間隔、`current` はいまの位置。
-/// 右へは、左端がタブ 1 つ分右の位置に達したら 1 つ進み、左へは 1 つ分左に達したら 1 つ戻る
-/// (タブ 1 つなら、ドラッグ中のタブの中央が隣のタブの中央を越えたら入れ替わるのと同じ)。
-/// いまの並びのタブの位置を使わないので、まとめたタブが大きくても先頭・末尾へ届き、
-/// 同じ位置で行き来しない
-pub fn block_index(x: f32, pitch: f32, current: usize, m: usize) -> usize {
-    let mut k = current.min(m);
-    if pitch <= 0.0 {
-        return k;
-    }
-    while k < m && x >= (k + 1) as f32 * pitch - 0.5 {
-        k += 1;
-    }
-    while k > 0 && x <= (k - 1) as f32 * pitch + 0.5 {
-        k -= 1;
-    }
-    k
 }
 
 /// ドラッグを始めた場所
@@ -1292,23 +1302,6 @@ mod tests {
     }
 
     #[test]
-    fn block_index_moves_a_slot_per_pitch_and_reaches_both_ends() {
-        // ほかのタブ 3 つ、まとめたタブは 1 番目 (100) の位置にある
-        assert_eq!(block_index(100.0, 100.0, 1, 3), 1);
-        assert_eq!(block_index(190.0, 100.0, 1, 3), 1, "まだ 1 つ分に達しない");
-        assert_eq!(block_index(200.0, 100.0, 1, 3), 2);
-        assert_eq!(block_index(10.0, 100.0, 1, 3), 1, "左へも 1 つ分まで");
-        assert_eq!(block_index(0.0, 100.0, 1, 3), 0, "先頭へ届く");
-        assert_eq!(block_index(300.0, 100.0, 1, 3), 3, "末尾へ届く");
-        assert_eq!(block_index(9999.0, 100.0, 0, 3), 3);
-        assert_eq!(block_index(-50.0, 100.0, 3, 3), 0);
-        // 同じ位置なら動かない
-        for x in [100.0, 150.0, 180.0] {
-            assert_eq!(block_index(x, 100.0, 1, 3), 1);
-        }
-    }
-
-    #[test]
     fn restore_index_puts_doc_back_between_its_old_neighbours() {
         let order = [1, 2, 3, 4];
         assert_eq!(restore_index(&order, 3, &[1, 2, 4]), 2);
@@ -1395,17 +1388,32 @@ mod tests {
     }
 
     #[test]
-    fn tear_off_needed_by_distance_or_leaving_window() {
+    fn near_strip_is_the_bar_widened_on_every_side() {
         let bar = r(0.0, 28.0, 800.0, 56.0);
-        let win = r(0.0, 0.0, 800.0, 600.0);
-        let t = TEAR_OFF_THRESHOLD;
-        assert!(!tear_off_needed(pos2(400.0, 40.0), bar, win, t));
-        assert!(!tear_off_needed(pos2(400.0, 56.0 + t - 1.0), bar, win, t));
-        assert!(tear_off_needed(pos2(400.0, 56.0 + t + 1.0), bar, win, t));
-        assert!(!tear_off_needed(pos2(400.0, 1.0), bar, win, t));
-        assert!(tear_off_needed(pos2(-3.0, 40.0), bar, win, t), "横に出た");
-        assert!(tear_off_needed(pos2(900.0, 40.0), bar, win, t));
-        assert!(tear_off_needed(pos2(400.0, -4.0), bar, win, t), "上に出た");
+        let m = STRIP_MARGIN;
+        assert!(near_strip(pos2(400.0, 40.0), bar, m));
+        assert!(near_strip(pos2(400.0, 56.0 + m - 1.0), bar, m));
+        assert!(!near_strip(pos2(400.0, 56.0 + m + 1.0), bar, m), "下へ出た");
+        assert!(!near_strip(pos2(400.0, 28.0 - m - 1.0), bar, m), "上へ出た");
+        assert!(near_strip(pos2(-m + 1.0, 40.0), bar, m));
+        assert!(!near_strip(pos2(-m - 1.0, 40.0), bar, m), "横へ出た");
+        assert!(!near_strip(pos2(800.0 + m + 1.0, 40.0), bar, m));
+    }
+
+    #[test]
+    fn overlap_reorder_index_swaps_at_sixty_percent_of_the_neighbour() {
+        // 幅 100 のタブ 3 つ (0..100, 100..200, 200..300)。真ん中 (1) をドラッグ
+        let slots = [(0.0, 100.0), (100.0, 200.0), (200.0, 300.0)];
+        assert_eq!(overlap_reorder_index(100.0, 100.0, &slots, 1), 1, "動かしていない");
+        // 右へ: 右端が右隣 (200..300) の 6 割 (260) まで入ったら入れ替わる
+        assert_eq!(overlap_reorder_index(159.5, 100.0, &slots, 1), 1);
+        assert_eq!(overlap_reorder_index(160.5, 100.0, &slots, 1), 2);
+        // 左へ: 左端が左隣 (0..100) の右端から 6 割 (40) まで入ったら入れ替わる
+        assert_eq!(overlap_reorder_index(40.5, 100.0, &slots, 1), 1);
+        assert_eq!(overlap_reorder_index(39.5, 100.0, &slots, 1), 0);
+        // 入れ替わった直後 (中央を少し越えただけ) は戻らない: 位置 2 にいるタブが 150 にある
+        let after = [(0.0, 100.0), (100.0, 200.0), (200.0, 300.0)];
+        assert_eq!(overlap_reorder_index(150.0, 100.0, &after, 2), 2);
     }
 
     #[test]
