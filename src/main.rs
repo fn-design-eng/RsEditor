@@ -1823,8 +1823,10 @@ struct WinUi {
     glide: Option<Glide>,
     /// 直近に描いたメニューの高さ (点)。隠すときの、タブの列の位置の計算に使う
     menu_h: f32,
-    /// 最大化・全画面で表示している (最後に公開した位置の情報から)。隠さない
+    /// 最大化・全画面で表示している (最後に公開した位置の情報から)
     maximized: bool,
+    /// 運搬を取り消して元の位置へ戻した後、枠を戻してから最大化し直す (`Core::flush_chrome`)
+    maximize_pending: bool,
 }
 
 /// ウィンドウごと運び始めたとき、タブの列を画面上で動かさない位置から、つかんだタブが
@@ -1858,6 +1860,8 @@ struct ChromeRestore {
     win: WindowId,
     /// 戻す外枠 (画面の物理ピクセル)。`None` なら、タブの列をその場に残して広げる
     to: Option<egui::Rect>,
+    /// 戻した後で最大化し直す
+    maximize: bool,
     /// 待ち始めた時刻 (秒)。ループが終わらなくても、`DYING_TIMEOUT_SECS` で諦めて戻す
     since: f64,
     /// 最後に移動ループの取り消しを投函した時刻 (秒)
@@ -1965,6 +1969,7 @@ impl WinUi {
             glide: None,
             menu_h: 0.0,
             maximized: false,
+            maximize_pending: false,
         }
     }
 }
@@ -2764,6 +2769,11 @@ impl Core {
                 w.ui.deco_epoch = epoch;
                 ctx.send_viewport_cmd_to(w.ui.viewport, ViewportCommand::Decorations(want));
             }
+            // 枠を戻す命令の後に、最大化し直す (順序を保つ)
+            if w.ui.maximize_pending && want && w.ui.deco_sent {
+                w.ui.maximize_pending = false;
+                ctx.send_viewport_cmd_to(w.ui.viewport, ViewportCommand::Maximized(true));
+            }
         }
     }
 
@@ -2771,13 +2781,14 @@ impl Core {
     /// 隠していなければ何もしない。OS の移動ループが終わってから、`serve_chrome_restore` が
     /// タブの列を画面上のその場に残して (上へ広げて) 戻す
     fn end_carry(&mut self, win: WindowId) {
-        self.end_carry_to(win, None);
+        self.end_carry_to(win, None, false);
     }
 
     /// `end_carry` の、戻す外枠を決める版 (`to`。Esc で取り消して元の位置へ戻すとき)。
     /// タイトル行を隠していなくても、`to` があれば、移動ループが終わってからその位置へ戻す
-    fn end_carry_to(&mut self, win: WindowId, to: Option<egui::Rect>) {
-        if to.is_none() && !self.window(win).is_some_and(|w| w.ui.chrome_hidden.is_some()) {
+    /// `maximize` なら、戻した後で最大化し直す (最大化から運び出したウィンドウの取り消し)
+    fn end_carry_to(&mut self, win: WindowId, to: Option<egui::Rect>, maximize: bool) {
+        if to.is_none() && !maximize && !self.window(win).is_some_and(|w| w.ui.chrome_hidden.is_some()) {
             return;
         }
         let now = self.sh.clock();
@@ -2785,6 +2796,7 @@ impl Core {
         self.sh.chrome_restore.push(ChromeRestore {
             win,
             to,
+            maximize,
             since: now,
             last_cancel: now,
         });
@@ -2818,7 +2830,7 @@ impl Core {
                 continue; // もう無い
             };
             let hidden = w.ui.chrome_hidden;
-            if hidden.is_none() && r.to.is_none() {
+            if hidden.is_none() && r.to.is_none() && !r.maximize {
                 continue; // もう戻した
             }
             let hwnd = w.ui.hwnd;
@@ -2860,6 +2872,9 @@ impl Core {
                 w.ui.chrome_hidden = None;
                 w.ui.glide = None;
                 w.ui.geom = None; // 隠していたときの位置。次の描画で公開し直す
+                if r.maximize && live {
+                    w.ui.maximize_pending = true;
+                }
             }
             if let Some(vp) = vp {
                 self.sh.ctx.request_repaint_of(vp);
@@ -3576,9 +3591,14 @@ impl Core {
         let n_tabs = self.windows[fi].tabs.len();
         let menu_pt = self.windows[fi].ui.menu_h;
         let menu_px = menu_pt * geom.ppp;
+        let src_hwnd = self.windows[fi].ui.hwnd;
+        let src_maximized = self.windows[fi].ui.maximized;
+        // 最大化しているウィンドウから運び出すときは、元に戻したときの大きさ (標準の大きさ) にする
+        let normal_inner = src_maximized.then(|| self.normal_inner_px(src_hwnd, &geom));
+        let base_inner = normal_inner.unwrap_or(geom.inner.size());
         let hidden_state = HiddenChrome {
             menu_pt,
-            inner_pt: geom.inner.size() / geom.ppp,
+            inner_pt: base_inner / geom.ppp,
             ppp: geom.ppp,
             offset: geom.outer_offset,
         };
@@ -3587,8 +3607,14 @@ impl Core {
         let origin = {
             let w = &self.windows[fi];
             if n_tabs <= 1 {
-                let rect = if w.ui.hwnd != 0 { self.sh.sys.window_rect(w.ui.hwnd) } else { None };
-                tabdrag::Origin { win: from, order: Vec::new(), active: None, rect }
+                let rect = if w.ui.hwnd == 0 {
+                    None
+                } else if src_maximized {
+                    self.sh.sys.normal_rect(w.ui.hwnd)
+                } else {
+                    self.sh.sys.window_rect(w.ui.hwnd)
+                };
+                tabdrag::Origin { win: from, order: Vec::new(), active: None, rect, maximized: src_maximized && w.ui.hwnd != 0 }
             } else {
                 let order = w
                     .ui
@@ -3597,13 +3623,42 @@ impl Core {
                     .filter(|r| r.doc == doc && !r.cancelled)
                     .map(|r| r.orig_order.clone())
                     .unwrap_or_else(|| w.tabs.clone());
-                tabdrag::Origin { win: from, order, active: w.tabs.get(w.ui.active).copied(), rect: None }
+                tabdrag::Origin {
+                    win: from,
+                    order,
+                    active: w.tabs.get(w.ui.active).copied(),
+                    rect: None,
+                    maximized: false,
+                }
             }
         };
         let (win, grab) = if n_tabs <= 1 {
             self.sh.trace(&format!("tear-off: begin (window {from}, doc {doc}, whole window)"));
-            let (hwnd, maximized) = (self.windows[fi].ui.hwnd, self.windows[fi].ui.maximized);
-            if hwnd != 0 && !maximized {
+            let (hwnd, maximized) = (src_hwnd, src_maximized);
+            if hwnd != 0 && maximized {
+                // 最大化から運び出す: 元に戻したときの大きさにし、タイトル行とメニューを隠して、
+                // つかんでいたタブがつかんだ位置のままカーソルの下に来る場所へ置く
+                let (_, x0, x1) = geom.tabs.iter().find(|(id, _, _)| *id == doc).copied().unwrap_or((
+                    doc,
+                    geom.bar.left(),
+                    geom.bar.left(),
+                ));
+                let grab_x = (cursor.x - x0).clamp(0.0, (x1 - x0).min(base_inner.x - 8.0 * geom.ppp).max(0.0));
+                let outer_min = egui::pos2(
+                    cursor.x - grab_x - (x0 - geom.inner.left()),
+                    cursor.y - (geom.bar.center().y - geom.inner.top() - menu_px),
+                );
+                let rect = egui::Rect::from_min_size(
+                    outer_min,
+                    egui::vec2(base_inner.x, (base_inner.y - menu_px).max(1.0)),
+                );
+                self.sh.sys.unmaximize(hwnd);
+                self.sh.sys.set_window_outer(hwnd, rect);
+                let w = &mut self.windows[fi];
+                w.ui.chrome_hidden = Some(hidden_state);
+                w.ui.maximized = false;
+                (from, cursor - outer_min)
+            } else if hwnd != 0 {
                 // ドラッグの間、タイトル行とメニューを隠す。外枠は、タブの列がウィンドウの一番上に
                 // 来て、つかんでいたタブがつかんだ位置のままカーソルの下に来る場所へ置く
                 // (切り離しの判定が成り立った時点で、カーソルはタブの列から離れている)。
@@ -3635,7 +3690,7 @@ impl Core {
             };
             let init = InitGeom {
                 outer_min: pl.outer_min,
-                inner_size: geom.inner.size() / geom.ppp,
+                inner_size: base_inner / geom.ppp,
                 ppp: geom.ppp,
             };
             // 預かったウィンドウか予備がすぐ使えれば、それへ入れる (作る待ち時間が無い)。
@@ -3652,7 +3707,10 @@ impl Core {
             // ウィンドウの一番上に来て、1 つ目のタブがつかんだ位置のままカーソルの下に来る。
             // 大きさは、元の内側からメニューの高さを引いたもの (戻すと元の大きさになる)
             let hp = tabdrag::tear_placement_hidden(&geom, cursor, doc, menu_px).unwrap_or(pl);
-            let rect = egui::Rect::from_min_size(hp.outer_min, tabdrag::hidden_chrome_rect(&geom, menu_px).size());
+            let rect = egui::Rect::from_min_size(
+                hp.outer_min,
+                egui::vec2(base_inner.x, (base_inner.y - menu_px).max(1.0)),
+            );
             self.show_spare_placed(nid, None, None, Some(rect));
             if let Some(w) = self.window_mut(nid) {
                 w.ui.chrome_hidden = Some(hidden_state);
@@ -3681,6 +3739,23 @@ impl Core {
         }
         self.sh.ctx.request_repaint_of(egui::ViewportId::ROOT);
         TearOutcome::Done
+    }
+
+    /// 最大化しているウィンドウ (`hwnd`) を元に戻したときの、内側の大きさ (物理ピクセル)。
+    /// OS から取れなければ、新しいウィンドウの既定の大きさ (1000x700 点)
+    fn normal_inner_px(&self, hwnd: isize, geom: &tabdrag::WinGeom) -> egui::Vec2 {
+        let ins = self
+            .sh
+            .sys
+            .frame_insets(hwnd)
+            .unwrap_or_else(|| tabdrag::Insets::from_offset(geom.outer_offset));
+        match self.sh.sys.normal_rect(hwnd) {
+            Some(r) => egui::vec2(
+                (r.width() - ins.left - ins.right).max(100.0 * geom.ppp),
+                (r.height() - ins.top - ins.bottom).max(100.0 * geom.ppp),
+            ),
+            None => egui::vec2(1000.0, 700.0) * geom.ppp,
+        }
     }
 
     /// 切り離しを待たせる (一度だけ記録する)
@@ -4280,11 +4355,11 @@ impl Core {
             let tabdrag::Phase::Carrying { win } = s.phase else {
                 return false;
             };
-            if win != o.win || o.rect.is_none() {
+            if win != o.win || (o.rect.is_none() && !o.maximized) {
                 return false;
             }
             self.stop_move_loop(s, win);
-            self.end_carry_to(win, o.rect);
+            self.end_carry_to(win, o.rect, o.maximized);
             self.sh.trace(&format!("drag: cancelled, window {win} goes back to the start"));
             ctx.request_repaint_of(egui::ViewportId::ROOT);
             return true;
@@ -14174,9 +14249,10 @@ x");
         assert!(win(&core, w1).ui.chrome_hidden.is_none());
     }
 
-    /// 最大化したウィンドウは、タイトル行とメニューを隠さない (外枠を動かさない)
+    /// 最大化したウィンドウをタブごと運ぶときは、元に戻したときの大きさにして、タイトル行と
+    /// メニューを隠し、つかんだタブがカーソルの下に来るように置く
     #[test]
-    fn maximized_window_keeps_its_chrome_while_carried() {
+    fn maximized_window_is_unmaximized_and_carried() {
         let (mut core, sys, ctx) = core_with_sys();
         let w1 = core.add_window();
         let a = win(&core, w1).tabs[0];
@@ -14188,11 +14264,58 @@ x");
             s.cursor = Some(egui::pos2(60.0, 120.0));
             s.down = true;
         }
+        sys.0.lock().unwrap().normal_rects =
+            vec![(55, egui::Rect::from_min_size(egui::pos2(300.0, 200.0), egui::vec2(616.0, 439.0)))];
         core.with_window(w1, |c| c.run(&ctx, Action::TearOff(a)));
         core.pump(&ctx);
+        assert!(win(&core, w1).ui.chrome_hidden.is_some());
+        let s = sys.0.lock().unwrap();
+        assert_eq!(s.unmaximized, vec![55]);
+        // 内側 600x400 (外枠 616x439 から枠 8+8・31+8 を引く)、メニュー 28 を除いた高さ
+        // 1 つ目のタブ (4..104) の 56 の位置をつかんで、タブの列 (28..56 の中央 42 = 隠すと 14) にカーソル
+        let want = egui::Rect::from_min_size(egui::pos2(60.0 - 56.0 - 4.0, 120.0 - 14.0), egui::vec2(600.0, 372.0));
+        assert_eq!(s.outers.last().unwrap().1, want);
+        assert_eq!(s.ops.iter().position(|o| *o == Op::Unmaximize(55)), Some(0), "先に元に戻す");
+        drop(s);
+        assert_eq!(core.sh.drag.as_ref().unwrap().grab, egui::vec2(60.0, 14.0));
+        assert!(!win(&core, w1).ui.maximized);
+        // Esc で取り消すと、元に戻した大きさへ置き、枠を戻してから最大化し直す
+        sys.0.lock().unwrap().esc = true;
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_none());
         assert!(win(&core, w1).ui.chrome_hidden.is_none());
-        assert!(sys.0.lock().unwrap().outers.is_empty());
-        assert_eq!(core.sh.drag.as_ref().unwrap().grab, egui::vec2(68.0, 151.0));
+        assert_eq!(
+            sys.0.lock().unwrap().outers.last().unwrap().1,
+            egui::Rect::from_min_size(egui::pos2(300.0, 200.0), egui::vec2(616.0, 439.0)),
+            "元に戻したときの位置・大きさへ置いてから"
+        );
+        assert!(win(&core, w1).ui.deco_sent);
+        assert!(!win(&core, w1).ui.maximize_pending, "枠を戻す命令の後に最大化を送った");
+    }
+
+    /// 最大化しているウィンドウからタブを切り離すと、新しいウィンドウは標準の大きさ
+    #[test]
+    fn tab_torn_from_maximized_window_gets_the_normal_size() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let b = add_tab(&mut core, w1);
+        publish(&mut core, w1, 0.0, 0.0);
+        core.window_mut(w1).unwrap().ui.hwnd = 55;
+        core.window_mut(w1).unwrap().ui.maximized = true;
+        let (mut core, _w3) = ready_spare_window(core, &sys, &ctx, w1, 77);
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(150.0, 120.0));
+            s.down = true;
+            s.normal_rects = vec![(55, egui::Rect::from_min_size(egui::pos2(300.0, 200.0), egui::vec2(616.0, 439.0)))];
+        }
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(b)));
+        core.pump(&ctx);
+        let s = sys.0.lock().unwrap();
+        let (h, r) = *s.outers.last().unwrap();
+        assert_eq!(h, 77);
+        assert_eq!(r.size(), egui::vec2(600.0, 372.0), "最大化した大きさ (800x600) ではない");
+        assert!(s.unmaximized.is_empty(), "元のウィンドウは最大化のまま");
     }
 
     /// メニューを描かないと、タブの列は、メニューの高さのぶん上へ上がる

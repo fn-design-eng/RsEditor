@@ -330,6 +330,8 @@ pub struct Origin {
     pub active: Option<u64>,
     /// ウィンドウごと運んだときの、元の外枠 (画面の物理ピクセル)
     pub rect: Option<Rect>,
+    /// ウィンドウごと運んだとき、元は最大化していた (取り消したら最大化し直す)
+    pub maximized: bool,
 }
 
 /// 文書 `doc` を、始めたときの並び `order` での位置へ戻すときの挿入位置 (`cur` は、いまの元の
@@ -432,6 +434,13 @@ pub trait Sys: Send {
     /// Esc キーがいま押されているか (`GetAsyncKeyState`)。運び始めの補間の間は、まだ OS の
     /// 移動ループが無く、OS による取り消しが届かないので、ドラッグ側で Esc を受け取るのに使う
     fn escape_down(&self) -> bool;
+    /// 最大化しているウィンドウ (`hwnd`) の、元に戻したときの外枠 (`GetWindowPlacement` の
+    /// `rcNormalPosition`)。大きさだけを使う (位置は作業領域の座標で、画面の座標とずれうる)。
+    /// 取得できなければ None
+    fn normal_rect(&self, hwnd: isize) -> Option<Rect>;
+    /// 最大化しているウィンドウ (`hwnd`) を、元の大きさへ戻す (`ShowWindow(SW_RESTORE)`)。
+    /// 最大化から運び出すときに使う (この後で `set_window_outer` で置き直す)
+    fn unmaximize(&self, hwnd: isize);
 }
 
 /// タブの列の当たり (`topmost_bar_hit`) が決まった後の最終確認: カーソルの真上を実際に覆っている
@@ -841,6 +850,42 @@ impl Sys for WinSys {
         }
     }
 
+    fn normal_rect(&self, hwnd: isize) -> Option<Rect> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, WINDOWPLACEMENT};
+        if hwnd == 0 {
+            return None;
+        }
+        // SAFETY: 長さを設定した WINDOWPLACEMENT へ書き込ませるだけ (無効なハンドルなら失敗する)
+        unsafe {
+            let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+            wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+            if GetWindowPlacement(hwnd, &mut wp) == 0 {
+                return None;
+            }
+            let r = wp.rcNormalPosition;
+            if r.right <= r.left || r.bottom <= r.top {
+                return None;
+            }
+            Some(Rect::from_min_max(
+                Pos2::new(r.left as f32, r.top as f32),
+                Pos2::new(r.right as f32, r.bottom as f32),
+            ))
+        }
+    }
+
+    fn unmaximize(&self, hwnd: isize) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsZoomed, ShowWindow, SW_RESTORE};
+        if hwnd == 0 {
+            return;
+        }
+        // SAFETY: 最大化しているときだけ元に戻す。無効なハンドルなら IsZoomed が 0 を返して何もしない
+        unsafe {
+            if IsZoomed(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+        }
+    }
+
     fn restore_window(&self, hwnd: isize) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindow, SW_RESTORE};
         if hwnd == 0 {
@@ -903,6 +948,10 @@ impl Sys for WinSys {
     fn show_window(&self, _: isize) {}
     fn hide_window(&self, _: isize) {}
     fn raise_behind(&self, _: isize, _: isize) {}
+    fn normal_rect(&self, _: isize) -> Option<Rect> {
+        None
+    }
+    fn unmaximize(&self, _: isize) {}
     fn hide_closing_window(&self, _: isize) {}
     fn restore_window(&self, _: isize) {}
     fn start_move_loop(&self, _: isize) {}
@@ -988,6 +1037,10 @@ pub mod fake {
         pub esc: bool,
         /// `raise_behind` の呼び出しの記録 (hwnd, above)
         pub raises: Vec<(isize, isize)>,
+        /// `normal_rect` が返す外枠 (ハンドルごと)
+        pub normal_rects: Vec<(isize, Rect)>,
+        /// `unmaximize` の呼び出しの記録
+        pub unmaximized: Vec<isize>,
     }
 
     #[derive(Clone, Debug, PartialEq)]
@@ -1003,6 +1056,8 @@ pub mod fake {
         Title(isize),
         /// `restore_window`
         Restore(isize),
+        /// `unmaximize`
+        Unmaximize(isize),
     }
 
     #[derive(Clone, Default)]
@@ -1088,6 +1143,15 @@ pub mod fake {
         fn hide_closing_window(&self, hwnd: isize) {
             let mut s = self.0.lock().unwrap();
             s.closing_hides.push(hwnd);
+        }
+        fn normal_rect(&self, hwnd: isize) -> Option<Rect> {
+            let s = self.0.lock().unwrap();
+            s.normal_rects.iter().find(|(h, _)| *h == hwnd).map(|(_, r)| *r)
+        }
+        fn unmaximize(&self, hwnd: isize) {
+            let mut s = self.0.lock().unwrap();
+            s.unmaximized.push(hwnd);
+            s.ops.push(Op::Unmaximize(hwnd));
         }
         fn raise_behind(&self, hwnd: isize, above: isize) {
             let mut s = self.0.lock().unwrap();
