@@ -2010,6 +2010,16 @@ struct WindowState {
 }
 
 impl WindowState {
+    /// タブ `doc` をつかんでドラッグしたときに、まとめて動かすタブ (並びの順)。
+    /// 複数選択の中のタブならその選択、そうでなければ空 (`doc` だけ)
+    fn drag_group(&self, doc: u64) -> Vec<u64> {
+        if self.ui.tab_sel.len() >= 2 && self.ui.tab_sel.contains(&doc) {
+            self.tabs.iter().copied().filter(|d| self.ui.tab_sel.contains(d)).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
     /// 予備のウィンドウとして今すぐ使える状態か (作られて最初の描画が済み、ROOT が宣言し直し、
     /// ハンドルが分かっていて、まだ空)。`Core::ready_spare` と、その記録の共通の条件
     fn spare_is_ready(&self) -> bool {
@@ -3671,23 +3681,26 @@ impl Core {
         let Some(fi) = self.windows.iter().position(|w| w.ui.id == from) else {
             return TearOutcome::No;
         };
-        let Some(geom) = self.windows[fi].ui.geom.clone() else {
+        let Some(mut geom) = self.windows[fi].ui.geom.clone() else {
             return TearOutcome::No;
         };
+        // 列の中でドラッグしていたタブは、押し始めた位置でつかんだままポインタに付けて描いている:
+        // そのタブの位置を、並びの位置ではなく描いている位置 (カーソルからつかんだ位置だけ左) にして、
+        // 切り離した後もつかんだ位置を保つ
+        if let Some(r) = self.windows[fi].ui.tab_reorder.as_ref().filter(|r| r.doc == doc && !r.cancelled) {
+            let ppp = geom.ppp;
+            if let Some(t) = geom.tabs.iter_mut().find(|(id, _, _)| *id == doc) {
+                let w = t.2 - t.1;
+                t.1 = cursor.x - (r.grab_x * ppp).clamp(0.0, w.max(0.0));
+                t.2 = t.1 + w;
+            }
+        }
         // 運搬を終えて戻す途中のウィンドウは、まだ持たない
         if self.windows[fi].ui.chrome_hidden.is_some() {
             return TearOutcome::No;
         }
         let n_tabs = self.windows[fi].tabs.len();
-        // 複数選択の中のタブなら、選択したタブをまとめて運ぶ (並びの順)
-        let group: Vec<u64> = {
-            let w = &self.windows[fi];
-            if w.ui.tab_sel.len() >= 2 && w.ui.tab_sel.contains(&doc) {
-                w.tabs.iter().copied().filter(|d| w.ui.tab_sel.contains(d)).collect()
-            } else {
-                Vec::new()
-            }
-        };
+        let group = self.windows[fi].drag_group(doc);
         // 全部のタブを運ぶなら、ウィンドウごと
         let whole = n_tabs <= group.len().max(1);
         let menu_pt = self.windows[fi].ui.menu_h;
@@ -3715,7 +3728,14 @@ impl Core {
                 } else {
                     self.sh.sys.window_rect(w.ui.hwnd)
                 };
-                tabdrag::Origin { win: from, order: Vec::new(), active: None, rect, maximized: src_maximized && w.ui.hwnd != 0 }
+                tabdrag::Origin {
+                    win: from,
+                    order: w.tabs.clone(),
+                    whole: true,
+                    active: w.tabs.get(w.ui.active).copied(),
+                    rect,
+                    maximized: src_maximized && w.ui.hwnd != 0,
+                }
             } else {
                 let order = w
                     .ui
@@ -3727,6 +3747,7 @@ impl Core {
                 tabdrag::Origin {
                     win: from,
                     order,
+                    whole: false,
                     active: w.tabs.get(w.ui.active).copied(),
                     rect: None,
                     maximized: false,
@@ -3921,24 +3942,55 @@ impl Core {
 
     /// 離した位置 `cursor` に、文書 `doc` を普通の新しいウィンドウとして開く (ボタンは離れているので、
     /// 前面に出てよい)。開いたら true
+    /// 複数選択の中のタブなら、選択したタブをまとめて開く (`tear_off` と同じ。全部なら何もしない)。
+    /// 最大化しているウィンドウからは、元に戻したときの大きさで開く
     fn open_released_at(&mut self, from: WindowId, doc: u64, cursor: egui::Pos2) -> bool {
-        let Some(geom) = self.window(from).and_then(|w| w.ui.geom.clone()) else {
+        let Some(w) = self.window(from) else {
             return false;
         };
-        let Some(pl) = tabdrag::tear_placement(&geom, cursor, doc) else {
+        let Some(geom) = w.ui.geom.clone() else {
             return false;
         };
+        let group = w.drag_group(doc);
+        if w.tabs.len() <= group.len().max(1) {
+            return false; // 全部のタブ: 切り離しても同じ
+        }
+        let (hwnd, maximized) = (w.ui.hwnd, w.ui.maximized);
+        let Some(mut pl) = tabdrag::tear_placement(&geom, cursor, doc) else {
+            return false;
+        };
+        // まとめて開くときは、つかんだタブがカーソルの下に来るよう、その前に並ぶタブの分だけ左へ
+        let lead_k = group.iter().position(|d| *d == doc).unwrap_or(0);
+        let pitch = geom.tabs.get(1).zip(geom.tabs.first()).map_or(0.0, |(b, a)| b.1 - a.1);
+        pl.grab.x += lead_k as f32 * pitch;
+        pl.outer_min.x -= lead_k as f32 * pitch;
+        let inner_px = if maximized { self.normal_inner_px(hwnd, &geom) } else { geom.inner.size() };
         let init = InitGeom {
             outer_min: pl.outer_min,
-            inner_size: geom.inner.size() / geom.ppp,
+            inner_size: inner_px / geom.ppp,
             ppp: geom.ppp,
         };
         let spare = self.ready_fresh_spare();
-        let Some(nid) = self.detach_doc_via(doc, Some(init), spare) else {
-            return false;
+        let nid = if group.len() > 1 {
+            let (nid, fresh) = match spare {
+                Some(sid) => (sid, false),
+                None => (self.add_empty_window(Some(init)), true),
+            };
+            if !self.move_group(&group, nid, 0, doc) {
+                if fresh {
+                    self.windows.retain(|w| w.ui.id != nid);
+                }
+                return false;
+            }
+            nid
+        } else {
+            let Some(nid) = self.detach_doc_via(doc, Some(init), spare) else {
+                return false;
+            };
+            nid
         };
         if spare == Some(nid) {
-            self.show_spare(nid, cursor, pl.grab, Some(geom.inner.size()));
+            self.show_spare(nid, cursor, pl.grab, Some(inner_px));
         }
         self.sh.trace(&format!(
             "pending tear-off: released before a window was ready, opened normally (window {nid}, doc {doc})"
@@ -4384,6 +4436,12 @@ impl Core {
         if carried_hwnd == 0 {
             carried_hwnd = self.sh.sys.focused_hwnd();
         }
+        if carried_hwnd == 0 {
+            // 運んでいるウィンドウのハンドルが分からないと、そのすぐ後ろへ出せない
+            // (一番前へ出してしまう): 分かるまで待つ
+            self.sh.body_hover = None;
+            return;
+        }
         let target = tabdrag::topmost_body_hit(cursor, cands, stack).filter(|t| {
             let h = self.window(*t).map_or(0, |w| w.ui.hwnd);
             h != 0 && self.sh.sys.window_at(cursor, carried_hwnd) == h
@@ -4475,10 +4533,72 @@ impl Core {
         }
     }
 
+    /// `return_to_origin` の、ウィンドウごと運んでいたときの版。運んでいるのが元のウィンドウなら、
+    /// 元の位置・大きさへ戻す。別のウィンドウへ入れた (元のウィンドウは空になって預かっている)
+    /// なら、預かっているそのウィンドウへタブを全部戻して、元の位置・大きさ・並びで表示し直す
+    fn return_whole_window(&mut self, s: &tabdrag::DragSession, o: &tabdrag::Origin, ctx: &egui::Context) -> bool {
+        if let tabdrag::Phase::Carrying { win } = s.phase {
+            if win == o.win {
+                if o.rect.is_none() && !o.maximized {
+                    return false;
+                }
+                self.stop_move_loop(s, win);
+                self.end_carry_to(win, o.rect, o.maximized);
+                self.sh.trace(&format!("drag: cancelled, window {win} goes back to the start"));
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+                return true;
+            }
+        }
+        // 元のウィンドウは、空になって預かっている間だけ使い直せる
+        let kept = self.sh.parked == Some(o.win)
+            && self
+                .window(o.win)
+                .is_some_and(|w| w.ui.spare && w.tabs.is_empty() && !w.ui.closing && w.ui.hwnd != 0);
+        let members: Vec<u64> = o.order.iter().copied().filter(|d| self.docs.contains_key(d)).collect();
+        if !kept || members.is_empty() {
+            return false;
+        }
+        // 預かっているウィンドウは、まだ移動ループの取り消しを待っていることがある。
+        // 運んでいる途中 (別のウィンドウ) なら、そのループも先に終える
+        if let tabdrag::Phase::Carrying { win } = s.phase {
+            self.stop_move_loop(s, win);
+        }
+        let lead = o.active.filter(|a| members.contains(a)).unwrap_or(members[0]);
+        if !self.move_group(&members, o.win, 0, lead) {
+            return false;
+        }
+        if let Some(w) = self.window_mut(o.win) {
+            w.ui.tab_sel = if s.members().len() > 1 { members.clone() } else { Vec::new() };
+            if let Some(i) = w.tabs.iter().position(|d| *d == lead) {
+                w.ui.active = i;
+            }
+        }
+        // 外枠を元の位置・大きさへ置いてから表示する (預かったときに枠は戻してある)
+        self.show_spare_placed(o.win, None, None, o.rect);
+        if o.maximized {
+            if let Some(w) = self.window_mut(o.win) {
+                w.ui.maximize_pending = true;
+            }
+        }
+        // 運んでいたウィンドウ (別のウィンドウへ入れた後にもう一度切り離した) は空になったので預かる
+        if let tabdrag::Phase::Carrying { win } = s.phase {
+            if win != o.win {
+                self.park_carried(win, ctx);
+            }
+        }
+        if let Some(w) = self.window(o.win) {
+            let (vp, hwnd) = (w.ui.viewport, w.ui.hwnd);
+            raise_window(&*self.sh.sys, ctx, vp, hwnd);
+        }
+        self.sh.trace(&format!("drag: cancelled, window {} comes back with its tabs", o.win));
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+        true
+    }
+
     /// Esc (または OS の取り消し) でドラッグを取り消した: 文書を始めた場所へ戻す。
     /// - タブを切り離していた: 元のウィンドウの、始めたときの位置へ入れ直し、選択を始めたときの
     ///   タブへ戻して、元のウィンドウを前面へ。空になった運搬用のウィンドウは預かる
-    /// - ウィンドウごと運んでいた: そのウィンドウを元の位置・大きさへ戻す
+    /// - ウィンドウごと運んでいた: そのウィンドウを元の位置・大きさへ戻す (`return_whole_window`)
     ///
     /// 戻せない (元のウィンドウが無い・閉じる途中・確認の画面が出ているなど) ときは false
     /// (呼び出し側が、従来の終わり方 (`finish_drag`) をする)
@@ -4486,19 +4606,8 @@ impl Core {
         let Some(o) = s.origin.clone() else {
             return false;
         };
-        if o.order.is_empty() {
-            // ウィンドウごと運んでいた: 同じウィンドウを運んでいる間だけ、元の位置へ戻せる
-            let tabdrag::Phase::Carrying { win } = s.phase else {
-                return false;
-            };
-            if win != o.win || (o.rect.is_none() && !o.maximized) {
-                return false;
-            }
-            self.stop_move_loop(s, win);
-            self.end_carry_to(win, o.rect, o.maximized);
-            self.sh.trace(&format!("drag: cancelled, window {win} goes back to the start"));
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
-            return true;
+        if o.whole {
+            return self.return_whole_window(s, &o, ctx);
         }
         let live = self
             .window(o.win)
@@ -5143,6 +5252,18 @@ fn insert_index_for(
 
 /// タブがよけるときの、滑らせる秒数
 const TAB_SLIDE_SECS: f32 = 0.12;
+
+/// ポインタに付けて描く、まとめたタブ (`n` 個。つかんだタブはその `lk` 番目) の左端。`lead_left` は
+/// つかんだタブの左端 (ポインタの位置から)。全体が列の見えている範囲 `vis` に収まるなら全体を収め、
+/// 収まらない (まとめたタブが列より広い) なら、つかんだタブだけを収める
+fn floating_block_left(lead_left: f32, lk: usize, n: usize, pitch: f32, tab_w: f32, vis: egui::Rect) -> f32 {
+    let lead_off = lk as f32 * pitch;
+    if n as f32 * pitch <= vis.width() + 0.5 {
+        (lead_left - lead_off).clamp(vis.left(), (vis.right() - n as f32 * pitch).max(vis.left()))
+    } else {
+        lead_left.clamp(vis.left(), (vis.right() - tab_w).max(vis.left())) - lead_off
+    }
+}
 
 /// このウィンドウの層で、いま次に描かれる図形の番号
 fn next_shape(ui: &egui::Ui) -> egui::layers::ShapeIdx {
@@ -6643,6 +6764,10 @@ impl Ctl<'_> {
             return;
         };
         let active_id = self.docs[self.w.active].id;
+        // 選択中のタブが複数選択の外なら (新しいタブを開いたなど)、そのタブから選び直す
+        if !self.w.tab_sel.contains(&active_id) {
+            self.w.tab_sel.clear();
+        }
         if self.w.tab_sel.is_empty() {
             self.w.tab_sel.push(active_id);
         }
@@ -7080,7 +7205,8 @@ impl Ctl<'_> {
             let docs = &self.docs;
             self.w.tab_sel.retain(|d| docs.iter().any(|x| x.id == *d));
         }
-        if self.w.tab_sel.len() < 2 {
+        // 選択中のタブが複数選択の外 (新しいタブを開いた・別の操作で選んだ) なら、複数選択を解く
+        if self.w.tab_sel.len() < 2 || !self.w.tab_sel.contains(&active_id) {
             self.w.tab_sel.clear();
         }
         let multi = self.w.tab_sel.clone();
@@ -7257,8 +7383,7 @@ impl Ctl<'_> {
                     let dx = if let Some((k, lk, n, grab, px)) = floating {
                         // まとめて動かすタブは、つかんだタブの前後に並べて付ける (全体を列の中に収める)
                         let pitch = tab_w + spacing_x;
-                        let block_left = (px - grab - lk as f32 * pitch)
-                            .clamp(vis.left(), (vis.right() - n as f32 * pitch).max(vis.left()));
+                        let block_left = floating_block_left(px - grab, lk, n, pitch, tab_w, vis);
                         let left = block_left + k as f32 * pitch;
                         // 離した後は、いまの位置から並びの位置へ滑らせる
                         ui.ctx().animate_value_with_time(anim_id, left - origin_x, 0.0);
@@ -7377,6 +7502,15 @@ impl Ctl<'_> {
                         lifted.extend(take_shapes(ui, shape_start, shape_end));
                     }
                     tab_rects.push((d.id, shown.response.rect));
+                    if float.as_ref().is_some_and(|f| f.1 == d.id) {
+                        // ポインタに付けているタブの並びの位置が見える範囲の外へ出たら、そこまでスクロールする
+                        // (列からはみ出すほどタブが多い・まとめたタブが列より広いときも、端まで動かせる)
+                        let vis = ui.clip_rect();
+                        let r = shown.response.rect;
+                        if r.left() < vis.left() - 0.5 || r.right() > vis.right() + 0.5 {
+                            shown.response.scroll_to_me(None);
+                        }
+                    }
                     if selected {
                         // 選択が変わったとき、または列の幅が変わって選択中のタブが見える範囲の
                         // 外に出たときだけスクロールする
@@ -7458,8 +7592,7 @@ impl Ctl<'_> {
                             let rest: Vec<u64> = present.iter().copied().filter(|d| !members.contains(d)).collect();
                             let to = pos.map(|pos| {
                                 // ポインタに付けて描いている位置 (列の中に収めた位置) で決める
-                                let left = (pos.x - grab_x - lk as f32 * pitch)
-                                    .clamp(vis.left(), (vis.right() - n as f32 * pitch).max(vis.left()));
+                                let left = floating_block_left(pos.x - grab_x, lk, n, pitch, tab_w, vis);
                                 if n > 1 {
                                     // いまの位置: つかんだタブより前にある、ほかのタブの数
                                     let current = present
@@ -11574,6 +11707,23 @@ mod app_tests {
         assert_eq!(app[app.active].id, ids[3], "選択中の文書は変えない");
     }
 
+    /// 複数選択の外のタブを新しく開いて選択中になったら、次の Ctrl+クリックはそのタブから選び直す
+    #[test]
+    fn new_tab_outside_the_selection_starts_a_fresh_multi_selection() {
+        let ctx = egui::Context::default();
+        let mut app = TestApp::blank(ctx.clone());
+        app.new_doc();
+        app.new_doc();
+        let ids = tab_ids(&app);
+        app.active = 0;
+        app.run(&ctx, Action::ToggleTabSel(ids[1]));
+        assert_eq!(app.tab_sel, vec![ids[0], ids[1]]);
+        app.new_doc();
+        let c = tab_ids(&app)[app.active];
+        app.run(&ctx, Action::ToggleTabSel(ids[2]));
+        assert_eq!(app.tab_sel, vec![c, ids[2]]);
+    }
+
     /// タブを右へ・左へ動かすと並びが変わり、選択中の文書は変わらない
     #[test]
     fn move_tab_reorders_and_keeps_selection() {
@@ -13750,6 +13900,36 @@ x");
         assert!(core.sh.body_hover.is_none());
     }
 
+    /// 運んでいるウィンドウのハンドルが分からないうちは、前に出さない (一番前へ出してしまうので)
+    #[test]
+    fn drag_body_hover_waits_for_the_carried_window_handle() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        let b = add_tab(&mut core, w1);
+        add_tab(&mut core, w1);
+        core.window_mut(w2).unwrap().ui.hwnd = 22;
+        publish(&mut core, w1, 0.0, 0.0);
+        publish(&mut core, w2, 1000.0, 0.0);
+        let (mut core, w3) = ready_spare_window(core, &sys, &ctx, w1, 77);
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(150.0, 120.0));
+            s.down = true;
+            let w2_body = egui::Rect::from_min_max(egui::pos2(992.0, -31.0), egui::pos2(1808.0, 608.0));
+            s.rects = vec![(22, w2_body)];
+            s.stack = vec![77, 22];
+        }
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(b)));
+        core.pump(&ctx);
+        core.window_mut(w3).unwrap().ui.hwnd = 0;
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(1300.0, 300.0));
+        core.pump(&ctx);
+        advance(&mut core, 1.0);
+        core.pump(&ctx);
+        assert!(sys.0.lock().unwrap().raises.is_empty());
+    }
+
     /// 関係のないウィンドウ (カーソルの真下に見えていないもの) は前に出さない
     #[test]
     fn drag_body_hover_ignores_window_covered_by_another_app() {
@@ -13940,6 +14120,76 @@ x");
         assert_eq!(tabs_of(&core, w2), vec![d]);
         assert_eq!(tabs_of(&core, w1), vec![a, b, c]);
         assert!(core.sh.esc_consumed, "同じ Esc はエディタへ渡さない");
+    }
+
+    /// ウィンドウごと運んで別のウィンドウの列へ入れた後の Esc: 預かっている元のウィンドウへ
+    /// タブを全部戻し、元の並び・位置・大きさで表示し直す (最大化していたら最大化し直す)
+    #[test]
+    fn esc_after_merging_a_whole_window_brings_the_window_back() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        let b = add_tab(&mut core, w1);
+        let d = win(&core, w2).tabs[0];
+        core.window_mut(w1).unwrap().ui.tab_sel = vec![a, b];
+        core.window_mut(w1).unwrap().ui.active = 0;
+        core.window_mut(w1).unwrap().ui.hwnd = 55;
+        publish(&mut core, w1, 0.0, 0.0);
+        publish(&mut core, w2, 1000.0, 0.0);
+        let start = egui::Rect::from_min_size(egui::pos2(-8.0, -31.0), egui::vec2(816.0, 639.0));
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(150.0, 120.0));
+            s.down = true;
+            s.window_rects = vec![(55, start)];
+        }
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(b)));
+        core.pump(&ctx);
+        assert_eq!(core.sh.drag.as_ref().unwrap().phase, tabdrag::Phase::Carrying { win: w1 });
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(1250.0, 40.0));
+        core.pump(&ctx);
+        assert_eq!(tabs_of(&core, w2), vec![d, a, b]);
+        assert_eq!(core.sh.parked, Some(w1), "空になった元のウィンドウは預かる");
+        sys.0.lock().unwrap().esc = true;
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_none());
+        assert_eq!(tabs_of(&core, w2), vec![d]);
+        assert_eq!(tabs_of(&core, w1), vec![a, b], "元の並びで戻る");
+        let w = win(&core, w1);
+        assert!(!w.ui.spare && !w.ui.closing && w.ui.shown);
+        assert_eq!(w.tabs[w.ui.active], a, "選択も始めたときのタブ");
+        assert_eq!(w.ui.tab_sel, vec![a, b]);
+        assert_eq!(sys.0.lock().unwrap().outers.last().unwrap().1, start, "元の位置・大きさへ");
+    }
+
+    /// 列の中でドラッグしてから切り離すと、押し始めたときにつかんだ位置を保つ
+    /// (並べ替えでタブの並びの位置が動いていても)
+    #[test]
+    fn tear_off_after_reordering_keeps_the_press_grab() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        let b = add_tab(&mut core, w1);
+        let c = add_tab(&mut core, w1);
+        publish(&mut core, w1, 0.0, 0.0);
+        let (mut core, w3) = ready_spare_window(core, &sys, &ctx, w1, 77);
+        core.window_mut(w1).unwrap().ui.tab_reorder = Some(TabReorder {
+            doc: b,
+            orig_order: vec![a, b, c],
+            cancelled: false,
+            grab_x: 10.0,
+            group: Vec::new(),
+        });
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(150.0, 120.0)); // 並びの位置 (104..204) なら 46 の所
+            s.down = true;
+        }
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(b)));
+        core.pump(&ctx);
+        assert_eq!(tabs_of(&core, w3), vec![b]);
+        assert_eq!(core.sh.drag.as_ref().unwrap().tab_grab, 10.0);
     }
 
     /// ウィンドウごと運んでいる途中の Esc (OS の取り消し): 元の位置・大きさへ戻す
@@ -16233,6 +16483,41 @@ x");
         }
     }
 
+    /// 待つ間にボタンが離された (複数選択・最大化中のウィンドウ): 選んだタブをまとめて、
+    /// 元に戻したときの大きさの新しいウィンドウで開く
+    #[test]
+    fn pending_tear_off_released_opens_the_whole_selection_at_the_normal_size() {
+        let (mut core, sys, ctx, w1, ids) = drag_ready(4);
+        warm(&mut core, &ctx, w1);
+        {
+            let w = core.window_mut(w1).unwrap();
+            w.ui.tab_sel = vec![ids[1], ids[3]];
+            w.ui.hwnd = 55;
+            w.ui.maximized = true;
+        }
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(150.0, 120.0));
+            s.normal_rects = vec![(55, egui::Rect::from_min_size(egui::pos2(300.0, 200.0), egui::vec2(616.0, 439.0)))];
+        }
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(ids[1])));
+        core.pump(&ctx);
+        assert_eq!(core.sh.tear_wait, Some((w1, ids[1])));
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.down = false;
+            s.cursor = Some(egui::pos2(300.0, 260.0));
+        }
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_none() && core.sh.tear_wait.is_none());
+        let nw = core.windows.last().unwrap().ui.id;
+        assert_eq!(tabs_of(&core, w1), vec![ids[0], ids[2]]);
+        assert_eq!(tabs_of(&core, nw), vec![ids[1], ids[3]], "選んだタブをまとめて");
+        assert_eq!(win(&core, nw).ui.tab_sel, vec![ids[1], ids[3]]);
+        let g = win(&core, nw).ui.init_geom.unwrap();
+        assert_eq!(g.inner_size * g.ppp, egui::vec2(600.0, 400.0), "元に戻したときの大きさ (枠を除く)");
+    }
+
     /// 予備がまったく無い (待っても来ない) ときだけ、待たせた切り離しのために作る
     #[test]
     fn pending_tear_off_with_no_spare_at_all_creates_one() {
@@ -16527,13 +16812,54 @@ x");
         w.tabs[w.ui.active]
     }
 
+    /// まとめたタブが列の見えている範囲より広くても、端まで並べ替えられる
+    #[test]
+    fn drag_reorder_moves_a_block_wider_than_the_bar() {
+        let (mut core, _sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let mut ids = vec![win(&core, w1).tabs[0]];
+        for _ in 1..14 {
+            ids.push(add_tab(&mut core, w1));
+        }
+        core.window_mut(w1).unwrap().ui.active = 0;
+        core.window_mut(w1).unwrap().ui.tab_sel = ids[..10].to_vec();
+        let shared = Mutex::new(core);
+        let mut t = 0.0;
+        let fr = |ev: Vec<egui::Event>, t: &mut f64| {
+            prod_frame(&ctx, &shared, w1, ev, Modifiers::NONE, true, t);
+        };
+        for _ in 0..3 {
+            fr(vec![], &mut t);
+        }
+        let p = tab_center(&shared, w1, ids[0]);
+        fr(vec![reorder_ptr(p), reorder_press(p, true)], &mut t);
+        fr(vec![reorder_ptr(p + egui::vec2(8.0, 0.0))], &mut t);
+        fr(vec![reorder_ptr(p + egui::vec2(9.0, 0.0))], &mut t);
+        // 右端へ: まとめて末尾へ
+        for _ in 0..4 {
+            fr(vec![reorder_ptr(egui::pos2(790.0, p.y))], &mut t);
+        }
+        let want: Vec<u64> = ids[10..].iter().chain(ids[..10].iter()).copied().collect();
+        assert_eq!(tabs_of(&shared.lock().unwrap(), w1), want);
+        // 左端へ: まとめて先頭へ
+        for _ in 0..4 {
+            fr(vec![reorder_ptr(egui::pos2(5.0, p.y))], &mut t);
+        }
+        assert_eq!(tabs_of(&shared.lock().unwrap(), w1), ids);
+    }
+
     /// 複数選択したタブの 1 つをドラッグすると、選択したタブがまとめて並んで動く
     /// (離れていたタブは、つかんだタブのところへ集まる)。Esc で元の並びへ戻る
     #[test]
     fn drag_reorder_moves_multi_selected_tabs_as_a_block() {
         let (shared, _sys, ctx, w1, ids, mut t) = reorder_pressed(4, 0);
         let (a, b, c, d) = (ids[0], ids[1], ids[2], ids[3]);
-        shared.lock().unwrap().window_mut(w1).unwrap().ui.tab_sel = vec![a, c];
+        {
+            let mut g = shared.lock().unwrap();
+            let w = g.window_mut(w1).unwrap();
+            w.ui.tab_sel = vec![a, c];
+            w.ui.active = 0; // 選択中のタブは複数選択の中
+        }
         let fr = |ev: Vec<egui::Event>, t: &mut f64| {
             prod_frame(&ctx, &shared, w1, ev, Modifiers::NONE, true, t);
         };
