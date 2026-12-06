@@ -2155,6 +2155,9 @@ struct Shared {
     /// 終了の途中に、出し直しを待っていたウィンドウを出した: 表示の命令を送った後で、
     /// 保存の確認を出しているウィンドウ (`ExitState::asking`) を前面へ出し直す (`Core::pump`)
     reraise_asking: bool,
+    /// `reraise_asking` の念押し: 出し直したウィンドウの表示・最大化が反映された後 (この時刻以降の
+    /// `pump`) に、もう一度だけ確認のウィンドウを前面へ (別のウィンドウへの命令の反映の順序に頼らない)
+    reraise_asking_at: Option<f64>,
     /// 使えるウィンドウが無くて、切り離しを待たせている (元のウィンドウ, 文書)。
     /// 使えるようになったら、そのときのカーソルの下へ切り離す。待つ間に離されたら、
     /// 普通の新しいウィンドウとして開く (`Core::open_released`)
@@ -2584,6 +2587,7 @@ impl Core {
                 parked: None,
                 parked_cancel: 0.0,
                 reraise_asking: false,
+                reraise_asking_at: None,
                 tear_wait: None,
                 warm_deferred: false,
                 pending_open: None,
@@ -2882,7 +2886,17 @@ impl Core {
         self.tidy_spare();
         self.flush_visibility();
         self.flush_chrome();
-        if std::mem::take(&mut self.sh.reraise_asking) {
+        let now = self.sh.clock();
+        let again = self.sh.reraise_asking_at.is_some_and(|t| now >= t);
+        if again {
+            self.sh.reraise_asking_at = None;
+        }
+        let first = std::mem::take(&mut self.sh.reraise_asking);
+        if first {
+            self.sh.reraise_asking_at = Some(now + 0.2);
+            ctx.request_repaint_after_for(std::time::Duration::from_millis(220), egui::ViewportId::ROOT);
+        }
+        if first || again {
             if let Some(w) = self.sh.exit.as_ref().and_then(|e| e.asking).and_then(|a| self.window(a)) {
                 let (vp, hwnd) = (w.ui.viewport, w.ui.hwnd);
                 raise_window(&*self.sh.sys, ctx, vp, hwnd);
@@ -4666,6 +4680,47 @@ impl Core {
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
                 return true;
             }
+        }
+        // 運んでいる間に元のウィンドウへタブが増えた (読み込みが終わったなど) ので、元のウィンドウは
+        // 預からずに残っている: 運んだタブをそこへ戻し (元の並びで先頭に)、後から増えたタブは残す
+        let live_origin = self.sh.parked != Some(o.win)
+            && self.window(o.win).is_some_and(|w| {
+                !w.ui.spare && !w.ui.closing && !w.tabs.is_empty() && w.ui.reshow.is_none() && w.ui.modals.is_empty()
+            });
+        if live_origin {
+            let members: Vec<u64> = o.order.iter().copied().filter(|d| self.docs.contains_key(d)).collect();
+            if members.is_empty() {
+                return false;
+            }
+            let lead = o.active.filter(|a| members.contains(a)).unwrap_or(members[0]);
+            if let tabdrag::Phase::Carrying { win } = s.phase {
+                self.stop_move_loop(s, win);
+            }
+            if !self.move_group(&members, o.win, 0, lead) {
+                return false;
+            }
+            if let Some(w) = self.window_mut(o.win) {
+                let extra: Vec<u64> = w.tabs.iter().copied().filter(|d| !members.contains(d)).collect();
+                w.tabs = members.iter().copied().chain(extra).collect();
+                w.ui.tab_sel = if s.members().len() > 1 { members.clone() } else { Vec::new() };
+                if let Some(i) = w.tabs.iter().position(|d| *d == lead) {
+                    w.ui.active = i;
+                }
+            }
+            if let tabdrag::Phase::Carrying { win } = s.phase {
+                if win != o.win {
+                    self.park_carried(win, ctx);
+                }
+            }
+            // 元の位置・大きさへ (移動ループが終わってから: `serve_chrome_restore`)
+            self.end_carry_to(o.win, o.rect, o.maximized);
+            if let Some(w) = self.window(o.win) {
+                let (vp, hwnd) = (w.ui.viewport, w.ui.hwnd);
+                raise_window(&*self.sh.sys, ctx, vp, hwnd);
+            }
+            self.sh.trace(&format!("drag: cancelled, tabs go back to window {} (kept open)", o.win));
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+            return true;
         }
         // 元のウィンドウは、空になって預かっている間だけ使い直せる
         let kept = self.sh.parked == Some(o.win)
@@ -14378,6 +14433,45 @@ x");
         assert_eq!(core.sh.drag.as_ref().unwrap().tab_grab, 10.0);
     }
 
+    /// ウィンドウごと運んでいる間に、元のウィンドウへタブが増えた (読み込みが終わったなど) ので、
+    /// 結合しても元のウィンドウは残る: Esc で、運んだタブをそこへ戻す (増えたタブは残す)
+    #[test]
+    fn esc_after_merging_returns_tabs_to_an_origin_that_gained_a_tab() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        let d = win(&core, w2).tabs[0];
+        core.window_mut(w1).unwrap().ui.hwnd = 55;
+        publish(&mut core, w1, 0.0, 0.0);
+        publish(&mut core, w2, 1000.0, 0.0);
+        let start = egui::Rect::from_min_size(egui::pos2(-8.0, -31.0), egui::vec2(816.0, 639.0));
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(60.0, 120.0));
+            s.down = true;
+            s.window_rects = vec![(55, start)];
+        }
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(a)));
+        core.pump(&ctx);
+        assert_eq!(core.sh.drag.as_ref().unwrap().phase, tabdrag::Phase::Carrying { win: w1 });
+        // 運んでいる間に、元のウィンドウへタブが増えた
+        let c = add_tab(&mut core, w1);
+        core.window_mut(w1).unwrap().ui.active = 0;
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(1250.0, 40.0));
+        core.pump(&ctx);
+        assert_eq!(tabs_of(&core, w2), vec![d, a]);
+        assert_eq!(tabs_of(&core, w1), vec![c], "元のウィンドウは残る");
+        sys.0.lock().unwrap().esc = true;
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_none());
+        assert_eq!(tabs_of(&core, w2), vec![d]);
+        assert_eq!(tabs_of(&core, w1), vec![a, c], "運んだタブは元の並びで先頭に、増えたタブは残す");
+        assert_eq!(win(&core, w1).tabs[win(&core, w1).ui.active], a);
+        core.pump(&ctx);
+        assert_eq!(sys.0.lock().unwrap().outers.last().unwrap().1, start, "元の位置・大きさへ");
+    }
+
     /// 出し直しを待っている元のウィンドウはタブを持つ普通のウィンドウとして数える: 待つ間に
     /// 最後に見えていたウィンドウが閉じても、予備だけが残ったとみなして終了しない (文書を失わない)
     #[test]
@@ -14454,6 +14548,17 @@ x");
         let raised_b = ops.iter().rposition(|o| *o == Op::Restore(22)).expect("B を前面へ");
         assert!(raised_b > shown_a, "確認のウィンドウを後から前面へ: {ops:?}");
         assert!(!ops.contains(&Op::Restore(11)), "出し直したウィンドウは前面化しない");
+        // 表示・最大化の反映の後で、もう一度だけ前面へ (命令の反映の順序に頼らない)
+        let n = |sys: &FakeSys| sys.0.lock().unwrap().ops.iter().filter(|o| **o == Op::Restore(22)).count();
+        let before = n(&sys);
+        core.pump(&ctx);
+        assert_eq!(n(&sys), before, "すぐには繰り返さない");
+        advance(&mut core, 0.3);
+        core.pump(&ctx);
+        assert_eq!(n(&sys), before + 1);
+        advance(&mut core, 0.3);
+        core.pump(&ctx);
+        assert_eq!(n(&sys), before + 1, "一度だけ");
     }
 
     /// 出し直しを待っている (まだ見えない) ウィンドウは、右クリックの移動先にも、ほかのプロセスから
