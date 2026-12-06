@@ -370,8 +370,10 @@ pub fn block_index(x: f32, pitch: f32, current: usize, m: usize) -> usize {
 pub struct Origin {
     /// 元のウィンドウ
     pub win: u64,
-    /// 始めたときの、元のウィンドウのタブの並び (ウィンドウごと運んだときは空)
+    /// 始めたときの、元のウィンドウのタブの並び
     pub order: Vec<u64>,
+    /// ウィンドウごと運んだ (タブを全部)
+    pub whole: bool,
     /// 始めたときに選択していたタブ
     pub active: Option<u64>,
     /// ウィンドウごと運んだときの、元の外枠 (画面の物理ピクセル)
@@ -481,8 +483,7 @@ pub trait Sys: Send {
     /// 移動ループが無く、OS による取り消しが届かないので、ドラッグ側で Esc を受け取るのに使う
     fn escape_down(&self) -> bool;
     /// 最大化しているウィンドウ (`hwnd`) の、元に戻したときの外枠 (`GetWindowPlacement` の
-    /// `rcNormalPosition`)。大きさだけを使う (位置は作業領域の座標で、画面の座標とずれうる)。
-    /// 取得できなければ None
+    /// `rcNormalPosition` を、画面の座標に直したもの)。取得できなければ None
     fn normal_rect(&self, hwnd: isize) -> Option<Rect>;
     /// 最大化しているウィンドウ (`hwnd`) を、元の大きさへ戻す (`ShowWindow(SW_RESTORE)`)。
     /// 最大化から運び出すときに使う (この後で `set_window_outer` で置き直す)
@@ -897,6 +898,9 @@ impl Sys for WinSys {
     }
 
     fn normal_rect(&self, hwnd: isize) -> Option<Rect> {
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        };
         use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, WINDOWPLACEMENT};
         if hwnd == 0 {
             return None;
@@ -912,9 +916,21 @@ impl Sys for WinSys {
             if r.right <= r.left || r.bottom <= r.top {
                 return None;
             }
+            // 位置は作業領域の座標 (タスクバーが上・左にあると、その分ずれる): ウィンドウのある
+            // モニターの、作業領域とモニターの左上の差を足して、画面の座標にする
+            let (mut dx, mut dy) = (0, 0);
+            let m = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if m != 0 {
+                let mut info: MONITORINFO = std::mem::zeroed();
+                info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                if GetMonitorInfoW(m, &mut info) != 0 {
+                    dx = info.rcWork.left - info.rcMonitor.left;
+                    dy = info.rcWork.top - info.rcMonitor.top;
+                }
+            }
             Some(Rect::from_min_max(
-                Pos2::new(r.left as f32, r.top as f32),
-                Pos2::new(r.right as f32, r.bottom as f32),
+                Pos2::new((r.left + dx) as f32, (r.top + dy) as f32),
+                Pos2::new((r.right + dx) as f32, (r.bottom + dy) as f32),
             ))
         }
     }
