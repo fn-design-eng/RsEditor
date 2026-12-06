@@ -2152,6 +2152,9 @@ struct Shared {
     parked: Option<WindowId>,
     /// 預かったウィンドウの移動ループの取り消しを最後に投函した時刻 (秒)
     parked_cancel: f64,
+    /// 終了の途中に、出し直しを待っていたウィンドウを出した: 表示の命令を送った後で、
+    /// 保存の確認を出しているウィンドウ (`ExitState::asking`) を前面へ出し直す (`Core::pump`)
+    reraise_asking: bool,
     /// 使えるウィンドウが無くて、切り離しを待たせている (元のウィンドウ, 文書)。
     /// 使えるようになったら、そのときのカーソルの下へ切り離す。待つ間に離されたら、
     /// 普通の新しいウィンドウとして開く (`Core::open_released`)
@@ -2580,6 +2583,7 @@ impl Core {
                 spare: None,
                 parked: None,
                 parked_cancel: 0.0,
+                reraise_asking: false,
                 tear_wait: None,
                 warm_deferred: false,
                 pending_open: None,
@@ -2849,7 +2853,8 @@ impl Core {
         self.sh.peers = self
             .windows
             .iter()
-            .filter(|w| !w.ui.closing && !w.tabs.is_empty())
+            // 出し直しを待っている (まだ見えない) ウィンドウは、移す先に出さない
+            .filter(|w| !w.ui.closing && !w.tabs.is_empty() && w.ui.reshow.is_none())
             .map(|w| {
                 let name = w
                     .tabs
@@ -2877,6 +2882,12 @@ impl Core {
         self.tidy_spare();
         self.flush_visibility();
         self.flush_chrome();
+        if std::mem::take(&mut self.sh.reraise_asking) {
+            if let Some(w) = self.sh.exit.as_ref().and_then(|e| e.asking).and_then(|a| self.window(a)) {
+                let (vp, hwnd) = (w.ui.viewport, w.ui.hwnd);
+                raise_window(&*self.sh.sys, ctx, vp, hwnd);
+            }
+        }
     }
 
     /// 各ウィンドウの枠 (OS のタイトル行) の状態を、`chrome_hidden` に合わせて winit へ送る。
@@ -3064,7 +3075,11 @@ impl Core {
             }
             w.ui.focus_editor = true;
         }
-        if let Some(w) = self.window(id) {
+        let asking = self.sh.exit.as_ref().and_then(|e| e.asking);
+        if ending && asking.is_some_and(|a| a != id) {
+            // 終了の途中: 保存の確認を出しているウィンドウを、このウィンドウの表示の後で前面へ戻す
+            self.sh.reraise_asking = true;
+        } else if let Some(w) = self.window(id) {
             let (vp, hwnd) = (w.ui.viewport, w.ui.hwnd);
             let ctx = self.sh.ctx.clone();
             raise_window(&*self.sh.sys, &ctx, vp, hwnd);
@@ -3531,12 +3546,19 @@ impl Core {
                 && !w.tabs.is_empty()
                 && !self.sh.dying.iter().any(|d| d.win == w.ui.id)
         };
-        if let Some(w) = self.sh.last_focused.and_then(|id| self.window(id)) {
-            if live(w) {
+        // 見えているウィンドウを先に (出し直しを待っているウィンドウは、ほかに無いときだけ)
+        for visible in [true, false] {
+            let ok = |w: &WindowState| live(w) && (!visible || w.ui.reshow.is_none());
+            if let Some(w) = self.sh.last_focused.and_then(|id| self.window(id)) {
+                if ok(w) {
+                    return Some(w.ui.id);
+                }
+            }
+            if let Some(w) = self.windows.iter().find(|w| ok(w)) {
                 return Some(w.ui.id);
             }
         }
-        self.windows.iter().find(|w| live(w)).map(|w| w.ui.id)
+        None
     }
 
     /// 他のプロセスから頼まれたファイル `paths` を開く。
@@ -5030,7 +5052,10 @@ impl Core {
             || self.sh.exit.is_some()
             || !self.sh.requests.is_empty()
             || !self.sh.loads.is_empty()
-            || self.windows.iter().any(|w| w.ui.in_exit_all || !w.ui.modals.is_empty());
+            || self
+                .windows
+                .iter()
+                .any(|w| w.ui.in_exit_all || !w.ui.modals.is_empty() || w.ui.reshow.is_some());
         // 未保存の文書があるあいだは終えない (理由: 保存していない内容を失わないため)
         let unsaved = self
             .windows
@@ -14361,7 +14386,12 @@ x");
         let w1 = core.add_window();
         let w2 = core.add_window();
         let a = win(&core, w1).tabs[0];
-        core.docs.get_mut(&a).unwrap().text = "unsaved".into();
+        {
+            let d = core.docs.get_mut(&a).unwrap();
+            d.text = "unsaved".into();
+            d.dirty = true;
+        }
+        assert!(core.docs[&a].has_unsaved());
         core.window_mut(w1).unwrap().ui.hwnd = 55;
         publish(&mut core, w1, 0.0, 0.0);
         publish(&mut core, w2, 1000.0, 0.0);
@@ -14390,9 +14420,60 @@ x");
         assert_eq!(root_close_count(&out), 0);
         assert_eq!(tabs_of(&core, w1), vec![a]);
         assert_eq!(core.docs[&a].text, "unsaved", "文書は残る");
-        sys.0.lock().unwrap().in_move = false;
+        // 待っている間の「すべて終了」: 待たずに出し直して、そのウィンドウで保存を確かめる
+        core.sh.requests.push(Request::ExitAll);
         core.pump(&ctx);
         assert!(win(&core, w1).ui.shown && win(&core, w1).ui.reshow.is_none(), "出し直す");
+        assert!(win(&core, w1).ui.modals.iter().any(|m| matches!(m, Modal::ConfirmExit)), "保存の確認");
+        assert!(core.docs.contains_key(&a));
+    }
+
+    /// 終了の途中に出し直したウィンドウが、保存の確認を出しているウィンドウより前に出ない
+    #[test]
+    fn reshown_window_does_not_cover_the_exit_confirmation() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let wa = core.add_window();
+        let wb = core.add_window();
+        let b = win(&core, wb).tabs[0];
+        core.docs.get_mut(&b).unwrap().dirty = true;
+        {
+            let u = &mut core.window_mut(wa).unwrap().ui;
+            u.hwnd = 11;
+            u.shown = false;
+            u.hidden_start = true;
+            u.reshow = Some(Reshow { to: None, maximize: false, since: 0.0, last_cancel: 0.0 });
+        }
+        core.window_mut(wb).unwrap().ui.hwnd = 22;
+        sys.0.lock().unwrap().in_move = true;
+        core.sh.requests.push(Request::ExitAll);
+        core.pump(&ctx);
+        assert_eq!(core.sh.exit.as_ref().and_then(|e| e.asking), Some(wb));
+        assert!(win(&core, wa).ui.shown, "終了の途中は待たずに出す");
+        let ops = sys.0.lock().unwrap().ops.clone();
+        let shown_a = ops.iter().rposition(|o| *o == Op::Show(11)).expect("A を表示");
+        let raised_b = ops.iter().rposition(|o| *o == Op::Restore(22)).expect("B を前面へ");
+        assert!(raised_b > shown_a, "確認のウィンドウを後から前面へ: {ops:?}");
+        assert!(!ops.contains(&Op::Restore(11)), "出し直したウィンドウは前面化しない");
+    }
+
+    /// 出し直しを待っている (まだ見えない) ウィンドウは、右クリックの移動先にも、ほかのプロセスから
+    /// 頼まれたファイルを開く先にも選ばない (見えているウィンドウがあれば)
+    #[test]
+    fn window_waiting_to_be_shown_again_is_not_a_destination() {
+        let (mut core, _sys, _ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        {
+            let u = &mut core.window_mut(w1).unwrap().ui;
+            u.shown = false;
+            u.reshow = Some(Reshow { to: None, maximize: false, since: 0.0, last_cancel: 0.0 });
+        }
+        core.sh.last_focused = Some(w1);
+        core.refresh_peers();
+        assert_eq!(core.sh.peers.iter().map(|p| p.0).collect::<Vec<_>>(), vec![w2]);
+        assert_eq!(core.external_target(), Some(w2), "見えているウィンドウを先に");
+        core.window_mut(w2).unwrap().ui.closing = true;
+        assert_eq!(core.external_target(), Some(w1), "ほかに無ければ");
     }
 
     /// 出し直しの予約はウィンドウごと: 2 つ続いても、どちらも出す
