@@ -3885,6 +3885,7 @@ impl Core {
                     order: w.tabs.clone(),
                     whole: true,
                     active: before.or_else(|| w.tabs.get(w.ui.active).copied()),
+                    sel: w.ui.tab_sel.clone(),
                     rect,
                     maximized: src_maximized && w.ui.hwnd != 0,
                 }
@@ -3903,17 +3904,23 @@ impl Core {
                     order,
                     whole: false,
                     active: before.or_else(|| w.tabs.get(w.ui.active).copied()),
+                    sel: w
+                        .ui
+                        .tab_reorder
+                        .as_ref()
+                        .filter(|r| r.doc == doc)
+                        .map_or_else(|| w.ui.tab_sel.clone(), |r| r.orig_sel.clone()),
                     rect: None,
                     maximized: false,
                 }
             }
         };
-        // つかんだ位置 (タブの左端から。物理ピクセル)
+        // つかんだ位置 (タブの左端から。点: 倍率の違うウィンドウへ入れても、タブの中の同じ位置をつかむ)
         let tab_grab = geom
             .tabs
             .iter()
             .find(|(id, _, _)| *id == doc)
-            .map_or(0.0, |(_, x0, x1)| (cursor.x - x0).clamp(0.0, (x1 - x0).max(0.0)));
+            .map_or(0.0, |(_, x0, x1)| (cursor.x - x0).clamp(0.0, (x1 - x0).max(0.0)) / geom.ppp.max(0.01));
         // まとめて運ぶとき、つかんだタブより前に並ぶタブの数 (新しいウィンドウで、つかんだタブが
         // カーソルの下に来るよう、その幅の分だけ左へずらす)
         let lead_k = group.iter().position(|d| *d == doc).unwrap_or(0);
@@ -4882,6 +4889,11 @@ impl Core {
             if let Some(i) = o.active.and_then(|a| w.tabs.iter().position(|&t| t == a)) {
                 w.ui.active = i;
             }
+            // 複数選択も、始める前のものへ (運んだタブを含まない選択でも)
+            let sel: Vec<u64> = o.sel.iter().copied().filter(|d| w.tabs.contains(d)).collect();
+            if sel.len() > 1 {
+                w.ui.tab_sel = sel;
+            }
             w.ui.focus_editor = true;
             let (vp, hwnd) = (w.ui.viewport, w.ui.hwnd);
             raise_window(&*self.sh.sys, ctx, vp, hwnd);
@@ -5467,7 +5479,7 @@ fn insert_index_for(
             let w = (x1 - x0).max(0.0);
             // 描くとき (`tab_bar`) と同じ: つかんだ位置はこのタブの幅に収め、左端はタブの列の見えている
             // 範囲 `strip` に収める
-            let left = (cursor_x - s.tab_grab.clamp(0.0, w)).clamp(strip.0, (strip.1 - w).max(strip.0));
+            let left = (cursor_x - (s.tab_grab * g.ppp).clamp(0.0, w)).clamp(strip.0, (strip.1 - w).max(strip.0));
             let slots: Vec<(f32, f32)> = g.tabs.iter().map(|(_, a, b)| (*a, *b)).collect();
             tabdrag::overlap_reorder_index(left, w, &slots, from)
         }
@@ -7534,7 +7546,7 @@ impl Ctl<'_> {
                 ui.input(|i| i.pointer.interact_pos()).map(|p| (r.members(), r.doc, r.grab_x, p.x))
             } else if let Some(doc) = inserted_doc {
                 // つかんだ位置は、このウィンドウのタブの幅に収める (元のタブが広くても。`insert_index_for` と同じ)
-                let grab = (self.sh.drag.as_ref().map_or(0.0, |s| s.tab_grab) / ppp).clamp(0.0, tab_w);
+                let grab = self.sh.drag.as_ref().map_or(0.0, |s| s.tab_grab).clamp(0.0, tab_w);
                 let inner = ui.ctx().input(|i| i.viewport().inner_rect);
                 self.sh
                     .sys
@@ -7717,7 +7729,21 @@ impl Ctl<'_> {
                             if r.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down()) {
                                 press = Some((d.id, i));
                                 if ui.input(|i| i.pointer.primary_pressed()) {
-                                    let m = ui.input(|i| i.modifiers);
+                                    // 押したときの Ctrl・Shift (押した後、同じフレームの間に離されても)
+                                    let m = ui.input(|i| {
+                                        i.events
+                                            .iter()
+                                            .find_map(|e| match e {
+                                                egui::Event::PointerButton {
+                                                    button: egui::PointerButton::Primary,
+                                                    pressed: true,
+                                                    modifiers,
+                                                    ..
+                                                } => Some(*modifiers),
+                                                _ => None,
+                                            })
+                                            .unwrap_or(i.modifiers)
+                                    });
                                     press_mod = Some(m.command || m.shift);
                                 }
                             }
@@ -14459,6 +14485,55 @@ x");
         assert_eq!(sys.0.lock().unwrap().outers.last().unwrap().1, start, "元の位置・大きさへ");
     }
 
+    /// 複数選択の外のタブを列の中で動かしてから切り離し、別のウィンドウへ入れてから Esc: タブも、
+    /// 選択中のタブも、複数選択も、始める前のとおりに戻る
+    #[test]
+    fn esc_after_tearing_a_tab_outside_the_multi_selection_restores_the_selection() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        let b = add_tab(&mut core, w1);
+        let c = add_tab(&mut core, w1);
+        let d = win(&core, w2).tabs[0];
+        {
+            let w = core.window_mut(w1).unwrap();
+            // a・b を複数選択して b が選択中。c を押してドラッグを始めた (c が選択中になり、複数選択は解けた)
+            w.ui.active = 2;
+            w.ui.tab_sel = Vec::new();
+            w.ui.tab_reorder = Some(TabReorder {
+                doc: c,
+                orig_order: vec![a, b, c],
+                cancelled: false,
+                grab_x: 46.0,
+                group: Vec::new(),
+                orig_active: Some(b),
+                orig_sel: vec![a, b],
+            });
+        }
+        publish(&mut core, w1, 0.0, 0.0);
+        publish(&mut core, w2, 1000.0, 0.0);
+        let (mut core, _w3) = ready_spare_window(core, &sys, &ctx, w1, 77);
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(250.0, 120.0));
+            s.down = true;
+        }
+        core.with_window(w1, |cw| cw.run(&ctx, Action::TearOff(c)));
+        core.pump(&ctx);
+        assert_eq!(tabs_of(&core, w1), vec![a, b]);
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(1250.0, 40.0));
+        core.pump(&ctx);
+        assert_eq!(tabs_of(&core, w2), vec![d, c]);
+        sys.0.lock().unwrap().esc = true;
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_none());
+        let w = win(&core, w1);
+        assert_eq!(w.tabs, vec![a, b, c]);
+        assert_eq!(w.tabs[w.ui.active], b);
+        assert_eq!(w.ui.tab_sel, vec![a, b]);
+    }
+
     /// 全部のタブを選んで、選択中でないタブをつかんでウィンドウごと運んだ: 結合する前の Esc でも、
     /// 結合した後の Esc でも、選択はドラッグを始める前のタブへ戻る
     #[test]
@@ -17890,7 +17965,15 @@ x");
                 prod_frame(&ctx, &shared, w1, vec![], Modifiers::NONE, true, &mut t);
             }
             let p = tab_center(&shared, w1, a);
-            prod_frame(&ctx, &shared, w1, vec![reorder_ptr(p), reorder_press(p, true)], mods, true, &mut t);
+            // 押した入力には Ctrl・Shift が付いている。同じフレームのうちに離した (フレームの修飾キーは無し)
+            // ときも、押したときの状態で見る
+            let press = egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: mods,
+            };
+            prod_frame(&ctx, &shared, w1, vec![reorder_ptr(p), press], Modifiers::NONE, true, &mut t);
             for k in 1..6 {
                 let q = p + egui::vec2(k as f32 * 20.0, 0.0);
                 prod_frame(&ctx, &shared, w1, vec![reorder_ptr(q)], Modifiers::NONE, true, &mut t);
@@ -19283,6 +19366,17 @@ x");
         // 見えている範囲の右端が 200 なら、右端は 200 で止まり (208 に届かない)、入れ替わらない
         assert_eq!(insert_index_for(1000.0, &s, &[2], &g, true, (0.0, 200.0)), 1);
         assert_eq!(insert_index_for(1000.0, &s, &[2], &g, true, full), 3);
+        // つかんだ位置は点: 倍率 2 のウィンドウでは物理ピクセルで 2 倍 (タブの中の同じ位置)
+        let g2 = tabdrag::WinGeom {
+            ppp: 2.0,
+            tabs: vec![(1, 0.0, 160.0), (2, 160.0, 320.0), (3, 320.0, 480.0)],
+            ..g.clone()
+        };
+        let s2 = tabdrag::DragSession { tab_grab: 30.0, ..s.clone() };
+        // 左端 = 430 - 60 = 370、右端 530: 右隣 (320..480) の 6 割 (416) を越える
+        assert_eq!(insert_index_for(430.0, &s2, &[2], &g2, true, (0.0, 1600.0)), 2);
+        // 物理ピクセルのまま (30) なら、左端 400・右端 560 で同じ。境目の手前で比べる: 右端 410 では入れ替わらない
+        assert_eq!(insert_index_for(310.0, &s2, &[2], &g2, true, (0.0, 1600.0)), 1);
     }
 
     /// 最後の本物のウィンドウを個別に閉じたとき、預かったウィンドウの移動ループが続いていれば、
