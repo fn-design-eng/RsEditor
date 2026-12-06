@@ -2218,6 +2218,9 @@ struct PendingOpen {
     doc: u64,
     /// 離した位置 (画面の物理ピクセル)
     cursor: egui::Pos2,
+    /// タブをカーソルに付けて描いていたときの、つかんだ位置 (タブの左端から。点)。新しいウィンドウでも、
+    /// タブの中のこの位置がカーソルの下に来るよう置く。無ければ、列の中のタブの位置から
+    grab: Option<f32>,
 }
 
 /// `Core::tear_off` の結果
@@ -3163,7 +3166,7 @@ impl Core {
             return;
         }
         self.sh.pending_open = None;
-        self.open_released_at(p.from, p.doc, p.cursor);
+        self.open_released_at(p.from, p.doc, p.cursor, p.grab);
     }
 
     /// 放した瞬間に移せなかった結合 (`PendingAttach`) を、入力の反映が済んでから実行する。
@@ -3777,7 +3780,10 @@ impl Core {
                                 // 待つ間にボタンが離された: 普通の新しいウィンドウとして開く
                                 self.sh.tear_wait = None;
                                 if !self.sh.sys.primary_down() {
-                                    self.queue_open_released(from, doc, tabdrag::STRIP_MARGIN);
+                                    let grab = self.window(from).and_then(|w| {
+                                        w.ui.tab_reorder.as_ref().filter(|r| r.doc == doc && !r.cancelled).map(|r| r.grab_x)
+                                    });
+                                    self.queue_open_released(from, doc, tabdrag::STRIP_MARGIN, grab);
                                 }
                             } else {
                                 // 持ち越しの入力の反映待ちなら、次の `pump` で再試行する
@@ -4107,14 +4113,15 @@ impl Core {
     /// 普通の新しいウィンドウを開く予約をする (`serve_pending_open` が、元のウィンドウの入力の
     /// 反映が済んでから開く)。予約したら true
     /// `margin` は、その列で使う余白 (元の列は `STRIP_MARGIN`、運んで入れた別の列は `KEEP_MARGIN`)
-    fn queue_open_released(&mut self, from: WindowId, doc: u64, margin: f32) -> bool {
+    /// `grab` は、タブをカーソルに付けて描いていたときのつかんだ位置 (点。`PendingOpen::grab`)
+    fn queue_open_released(&mut self, from: WindowId, doc: u64, margin: f32, grab: Option<f32>) -> bool {
         let Some(cursor) = self.sh.sys.cursor_pos() else {
             return false;
         };
         if self.cursor_back_in_bar(from, margin) {
             return false;
         }
-        self.sh.pending_open = Some(PendingOpen { from, doc, cursor });
+        self.sh.pending_open = Some(PendingOpen { from, doc, cursor, grab });
         self.sh.ctx.request_repaint_of(egui::ViewportId::ROOT);
         true
     }
@@ -4123,13 +4130,23 @@ impl Core {
     /// 前面に出てよい)。開いたら true
     /// 複数選択の中のタブなら、選択したタブをまとめて開く (`tear_off` と同じ。全部なら何もしない)。
     /// 最大化しているウィンドウからは、元に戻したときの大きさで開く
-    fn open_released_at(&mut self, from: WindowId, doc: u64, cursor: egui::Pos2) -> bool {
+    fn open_released_at(&mut self, from: WindowId, doc: u64, cursor: egui::Pos2, grab: Option<f32>) -> bool {
         let Some(w) = self.window(from) else {
             return false;
         };
-        let Some(geom) = w.ui.geom.clone() else {
+        let Some(mut geom) = w.ui.geom.clone() else {
             return false;
         };
+        // カーソルに付けて描いていたタブは、描いていた位置 (カーソルからつかんだ位置だけ左) から置く
+        // (`tear_off` と同じ)
+        if let Some(grab_pt) = grab {
+            let ppp = geom.ppp;
+            if let Some(t) = geom.tabs.iter_mut().find(|(id, _, _)| *id == doc) {
+                let w = t.2 - t.1;
+                t.1 = cursor.x - (grab_pt * ppp).clamp(0.0, w.max(0.0));
+                t.2 = t.1 + w;
+            }
+        }
         let group = w.drag_group(doc);
         if w.tabs.len() <= group.len().max(1) {
             return false; // 全部のタブ: 切り離しても同じ
@@ -4593,7 +4610,7 @@ impl Core {
                 // 列から離れたかは、運んでいる間と同じ余白で見る
                 let own = s.origin.as_ref().is_some_and(|o| o.win == target);
                 let margin = if own { tabdrag::STRIP_MARGIN } else { tabdrag::KEEP_MARGIN };
-                self.queue_open_released(target, s.doc, margin)
+                self.queue_open_released(target, s.doc, margin, Some(s.tab_grab))
             };
             if !opened {
                 if !(os_cancelled && self.return_to_origin(&s, ctx)) {
@@ -19347,7 +19364,11 @@ x");
         }
         assert!(core.sh.drag.is_none());
         assert_eq!(tabs_of(&core, w2).len(), 1, "結合先には残らない");
-        assert!(core.windows.iter().any(|w| w.tabs == vec![b] && w.ui.id != w2));
+        let nw = core.windows.iter().find(|w| w.tabs == vec![b] && w.ui.id != w2).expect("b の新しいウィンドウ");
+        // タブの中のつかんだ位置 (b の左端から 46) がカーソルの下に来る (列の中の b の位置からではない)
+        let g2 = win(&core, w2).ui.geom.clone().unwrap();
+        let want_x = 1020.0 - 46.0 * g2.ppp - (g2.bar.left() + 4.0 * g2.ppp - g2.inner.left()) - g2.outer_offset.x;
+        assert_eq!(nw.ui.place_at.map(|p| p.0), Some(want_x.round() as i32));
     }
 
     /// 結合先でのタブ 1 つの並べ替え: つかんだ位置は結合先のタブの幅に収め、左端は列の見えている
