@@ -1234,6 +1234,13 @@ enum Action {
     /// 位置は実行するときに、いま残っている文書だけで数え直す (同じフレームの先の操作でタブが
     /// 閉じられても、前後のタブとの関係を保つ)。選択中の文書は変えない
     MoveTab { doc: u64, order: Vec<u64> },
+    /// タブを、この並び (文書の id) にする (複数選択したタブをまとめて動かすとき)。並びに無い
+    /// 文書は後ろへ、いま無い文書は飛ばす。選択中の文書は変えない
+    ReorderTabs(Vec<u64>),
+    /// Ctrl+クリック: タブ (文書の id) を複数選択に加える / 外す
+    ToggleTabSel(u64),
+    /// Shift+クリック: 選択中のタブからこのタブ (文書の id) までを複数選択にする
+    RangeTabSel(u64),
     /// 文書 (id) のタブを選択する (タブのドラッグを離したとき。同じフレームの他の操作で
     /// 並びが変わっても取り違えない)
     SelectDoc(u64),
@@ -1284,9 +1291,21 @@ struct TabReorder {
     /// タブをつかんだ位置 (タブの左端からポインタまで。点)。ドラッグの間、タブをこの位置で
     /// ポインタに付けて描き、入れる位置はタブの中央で決める
     grab_x: f32,
+    /// 複数選択したタブをまとめて動かしているときの、そのタブ (並びの順。`doc` を含む)。
+    /// 1 つだけなら空
+    group: Vec<u64>,
 }
 
 impl TabReorder {
+    /// 動かしているタブ (並びの順)
+    fn members(&self) -> Vec<u64> {
+        if self.group.is_empty() {
+            vec![self.doc]
+        } else {
+            self.group.clone()
+        }
+    }
+
     /// ドラッグを始めたときの並びで、いまも残っている文書 (`present`) の中での `doc` の位置。
     /// ドラッグの途中で他のタブが閉じられても、残ったタブとの前後関係で元へ戻せる
     fn orig_index(&self, present: &[u64]) -> usize {
@@ -1720,6 +1739,8 @@ struct WinUi {
     tab_reorder: Option<TabReorder>,
     /// この時刻 (egui の秒) までは、並びが変わったタブを滑らせる (並べ替えの後の動き)
     tab_anim_until: f64,
+    /// 複数選択しているタブ (文書の id。選択中のタブを含む)。2 つ以上のときだけ意味を持つ
+    tab_sel: Vec<u64>,
     /// 並べ替えの途中で Esc が押された (`Ctl::raw_input_hook` が記録し、`tab_bar` が消費する)
     reorder_esc: bool,
     /// 前のフレームでボタンが押されていたタブ (文書の id・位置)。egui がまだドラッグとみなす前の
@@ -1937,6 +1958,7 @@ impl WinUi {
             tab_freeze_pending: None,
             tab_reorder: None,
             tab_anim_until: 0.0,
+            tab_sel: Vec::new(),
             reorder_esc: false,
             tab_press: None,
             tab_strip_w: 0.0,
@@ -2165,6 +2187,8 @@ enum TearOutcome {
 #[derive(Clone, Debug, PartialEq)]
 struct PendingAttach {
     doc: u64,
+    /// まとめて運んでいたタブ (並びの順。1 つだけなら空)
+    group: Vec<u64>,
     /// 文書を運んでいたウィンドウ (結合したら退役させる)
     win: WindowId,
     target: WindowId,
@@ -2680,6 +2704,63 @@ impl Core {
         si != di && (self.has_pending_input(si) || self.has_pending_input(di))
     }
 
+    /// 複数のタブ `group` (並びの順) を、ウィンドウ `dst` の、ほかのタブ (`group` を除いたタブ) の
+    /// 間の `index` 番目へ、並べてまとめて入れる (別のウィンドウからでも、同じウィンドウの中の
+    /// 並べ替えでも)。`lead` を選択中にし、`group` を `dst` の複数選択にする。
+    /// 1 つでも動かせない (確認の画面・入力の反映待ち・閉じる途中) なら、何も動かさず false
+    /// (一部だけ動いて抜けたり重なったりしない)。1 つだけなら `move_doc` と同じ
+    fn move_group(&mut self, group: &[u64], dst: WindowId, index: usize, lead: u64) -> bool {
+        if group.len() <= 1 {
+            let doc = group.first().copied().unwrap_or(lead);
+            return self.move_doc(doc, dst, index);
+        }
+        let Some(di) = self.windows.iter().position(|w| w.ui.id == dst) else {
+            return false;
+        };
+        if self.windows[di].ui.closing || !self.windows[di].ui.modals.is_empty() || self.has_pending_input(di) {
+            return false;
+        }
+        for d in group {
+            let Some(si) = self.windows.iter().position(|w| w.tabs.contains(d)) else {
+                return false;
+            };
+            if !self.windows[si].ui.modals.is_empty() || self.has_pending_input(si) {
+                return false;
+            }
+        }
+        // 別のウィンドウのタブを、まず `dst` へ移す (確かめたとおり、断られない)
+        for d in group {
+            if !self.windows[di].tabs.contains(d) {
+                let end = self.windows.iter().find(|w| w.ui.id == dst).map_or(0, |w| w.tabs.len());
+                if !self.move_doc(*d, dst, end) {
+                    return false;
+                }
+            }
+        }
+        let Some(dw) = self.window_mut(dst) else {
+            return false;
+        };
+        let mut order: Vec<u64> = dw.tabs.iter().copied().filter(|d| !group.contains(d)).collect();
+        let at = index.min(order.len());
+        order.splice(at..at, group.iter().copied());
+        dw.tabs = order;
+        if let Some(i) = dw.tabs.iter().position(|d| *d == lead) {
+            dw.ui.active = i;
+        }
+        dw.ui.tab_sel = group.to_vec();
+        dw.ui.tab_shown = None;
+        dw.ui.focus_editor = true;
+        let vp = dw.ui.viewport;
+        // 元のウィンドウの複数選択から外す
+        for w in &mut self.windows {
+            if w.ui.id != dst {
+                w.ui.tab_sel.retain(|d| !group.contains(d));
+            }
+        }
+        self.sh.ctx.request_repaint_of(vp);
+        true
+    }
+
     /// 文書 `doc` を、新しいウィンドウ (位置・大きさは `init`) へ切り離す。
     /// そのウィンドウのタブが `doc` 1 つだけなら (切り離しても同じなので) 何もしない
     #[cfg(test)]
@@ -2960,7 +3041,8 @@ impl Core {
             ctx.request_repaint_of(egui::ViewportId::ROOT);
             return;
         }
-        if self.move_doc(p.doc, p.target, p.index) {
+        let members = if p.group.len() > 1 { p.group.clone() } else { vec![p.doc] };
+        if self.move_group(&members, p.target, p.index, p.doc) {
             self.sh.pending_attach = None;
             self.park_carried(p.win, ctx);
             // ドラッグで結合したときと同じく、結合先で選択して前面へ
@@ -2974,6 +3056,7 @@ impl Core {
                     native_seen: false,
                     origin: None,
                     tab_grab: 0.0,
+                    group: p.group.clone(),
                 },
                 ctx,
             );
@@ -3596,6 +3679,17 @@ impl Core {
             return TearOutcome::No;
         }
         let n_tabs = self.windows[fi].tabs.len();
+        // 複数選択の中のタブなら、選択したタブをまとめて運ぶ (並びの順)
+        let group: Vec<u64> = {
+            let w = &self.windows[fi];
+            if w.ui.tab_sel.len() >= 2 && w.ui.tab_sel.contains(&doc) {
+                w.tabs.iter().copied().filter(|d| w.ui.tab_sel.contains(d)).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        // 全部のタブを運ぶなら、ウィンドウごと
+        let whole = n_tabs <= group.len().max(1);
         let menu_pt = self.windows[fi].ui.menu_h;
         let menu_px = menu_pt * geom.ppp;
         let src_hwnd = self.windows[fi].ui.hwnd;
@@ -3613,7 +3707,7 @@ impl Core {
         // 並べ替える前の並び
         let origin = {
             let w = &self.windows[fi];
-            if n_tabs <= 1 {
+            if whole {
                 let rect = if w.ui.hwnd == 0 {
                     None
                 } else if src_maximized {
@@ -3645,7 +3739,15 @@ impl Core {
             .iter()
             .find(|(id, _, _)| *id == doc)
             .map_or(0.0, |(_, x0, x1)| (cursor.x - x0).clamp(0.0, (x1 - x0).max(0.0)));
-        let (win, grab) = if n_tabs <= 1 {
+        // まとめて運ぶとき、つかんだタブより前に並ぶタブの数 (新しいウィンドウで、つかんだタブが
+        // カーソルの下に来るよう、その幅の分だけ左へずらす)
+        let lead_k = group.iter().position(|d| *d == doc).unwrap_or(0);
+        let pitch = geom
+            .tabs
+            .iter()
+            .find(|(id, _, _)| *id == doc)
+            .map_or(0.0, |(_, x0, x1)| x1 - x0);
+        let (win, grab) = if whole {
             self.sh.trace(&format!("tear-off: begin (window {from}, doc {doc}, whole window)"));
             let (hwnd, maximized) = (src_hwnd, src_maximized);
             if hwnd != 0 && maximized {
@@ -3713,13 +3815,24 @@ impl Core {
                 return if blocked { TearOutcome::No } else { TearOutcome::Wait };
             };
             self.sh.trace(&format!("tear-off: begin (window {from}, doc {doc}, reusing window {spare})"));
-            let Some(nid) = self.detach_doc_via(doc, Some(init), Some(spare)) else {
+            let moved = if group.len() > 1 {
+                self.move_group(&group, spare, 0, doc).then_some(spare)
+            } else {
+                self.detach_doc_via(doc, Some(init), Some(spare))
+            };
+            let Some(nid) = moved else {
                 return TearOutcome::No;
             };
             // タイトル行とメニューを隠したウィンドウとして、置いてから表示する。タブの列が
             // ウィンドウの一番上に来て、1 つ目のタブがつかんだ位置のままカーソルの下に来る。
             // 大きさは、元の内側からメニューの高さを引いたもの (戻すと元の大きさになる)
-            let hp = tabdrag::tear_placement_hidden(&geom, cursor, doc, menu_px).unwrap_or(pl);
+            let mut hp = tabdrag::tear_placement_hidden(&geom, cursor, doc, menu_px).unwrap_or(pl);
+            if lead_k > 0 {
+                // つかんだタブの前に並ぶタブの分だけ左へ
+                let shift = egui::vec2(lead_k as f32 * pitch, 0.0);
+                hp.outer_min -= shift;
+                hp.grab += shift;
+            }
             let rect = egui::Rect::from_min_size(
                 hp.outer_min,
                 egui::vec2(base_inner.x, (base_inner.y - menu_px).max(1.0)),
@@ -3746,6 +3859,7 @@ impl Core {
             native_seen: false,
             origin: Some(origin),
             tab_grab,
+            group: if group.len() > 1 { group.clone() } else { Vec::new() },
         });
         if self.sh.tear_wait == Some((from, doc)) {
             self.sh.tear_wait = None;
@@ -4090,11 +4204,12 @@ impl Core {
                 } else if let Some(target) = tabdrag::topmost_bar_hit(cursor, &cands, &stack)
                     .filter(|t| !self.bar_covered_by_other(cursor, win, *t))
                 {
+                    let members = s.members();
                     let idx = self
                         .window(target)
                         .and_then(|w| w.ui.geom.as_ref())
-                        .map_or(0, |g| tabdrag::insertion_index(drag_point(cursor.x, s.tab_grab, g), &g.other_tabs(s.doc)));
-                    if self.move_doc(s.doc, target, idx) {
+                        .map_or(0, |g| insert_index_for(cursor.x, &s, &members, g, None));
+                    if self.move_group(&members, target, idx, s.doc) {
                         self.cancel_pending_start(&s, win);
                         self.park_carried(win, ctx);
                         s.phase = tabdrag::Phase::Inserted { target };
@@ -4103,6 +4218,7 @@ impl Core {
                         // 反映が済んでから実行する (これが無いと、独立したウィンドウが残る)
                         self.sh.pending_attach = Some(PendingAttach {
                             doc: s.doc,
+                            group: s.group.clone(),
                             win,
                             target,
                             index: idx,
@@ -4192,8 +4308,13 @@ impl Core {
                             if self.sh.tear_wait.take().is_some() {
                                 self.sh.trace("pending tear-off: cancelled (cursor is back in the tab bar)");
                             }
-                            let idx = tabdrag::insertion_index(drag_point(cursor.x, s.tab_grab, &g), &g.other_tabs(s.doc));
-                            self.move_doc(s.doc, target, idx);
+                            let members = s.members();
+                            // いまの位置 (つかんだタブより前にある、ほかのタブの数)
+                            let current = self.window(target).map(|w| {
+                                w.tabs.iter().take_while(|d| **d != s.doc).filter(|d| !members.contains(d)).count()
+                            });
+                            let idx = insert_index_for(cursor.x, &s, &members, &g, current);
+                            self.move_group(&members, target, idx, s.doc);
                         }
                         let waiting = self.sh.tear_wait.is_some();
                         let d = std::time::Duration::from_millis(20);
@@ -4385,16 +4506,38 @@ impl Core {
         if !live {
             return false;
         }
+        let members = s.members();
         let cur: Vec<u64> = self
             .window(o.win)
-            .map(|w| w.tabs.iter().copied().filter(|d| *d != s.doc).collect())
+            .map(|w| w.tabs.iter().copied().filter(|d| !members.contains(d)).collect())
             .unwrap_or_default();
-        let idx = tabdrag::restore_index(&o.order, s.doc, &cur);
         if let tabdrag::Phase::Carrying { win } = s.phase {
             self.stop_move_loop(s, win);
         }
-        if !self.move_doc(s.doc, o.win, idx) {
-            return false;
+        if members.len() > 1 {
+            // まとめて運んでいたタブを、それぞれ始めたときの位置へ (離れて並んでいたタブも元どおり)
+            let mut order = cur;
+            let mut sorted = members.clone();
+            sorted.sort_by_key(|d| o.order.iter().position(|x| x == d).unwrap_or(usize::MAX));
+            for d in &sorted {
+                let i = tabdrag::restore_index(&o.order, *d, &order);
+                order.insert(i, *d);
+            }
+            // いったん元のウィンドウへまとめて入れ、並びを始めたときのとおりにする
+            if !self.move_group(&members, o.win, 0, s.doc) {
+                return false;
+            }
+            if let Some(w) = self.window_mut(o.win) {
+                let present: Vec<u64> = order.iter().copied().filter(|d| w.tabs.contains(d)).collect();
+                let extra: Vec<u64> = w.tabs.iter().copied().filter(|d| !present.contains(d)).collect();
+                w.tabs = present.into_iter().chain(extra).collect();
+                w.ui.tab_sel = members.clone();
+            }
+        } else {
+            let idx = tabdrag::restore_index(&o.order, s.doc, &cur);
+            if !self.move_doc(s.doc, o.win, idx) {
+                return false;
+            }
         }
         if let tabdrag::Phase::Carrying { win } = s.phase {
             if win != o.win {
@@ -4963,12 +5106,38 @@ impl Core {
 /// ユーザーの操作でウィンドウを前面に出す。最小化されていれば先に戻す
 /// (winit の `focus_window` は最小化中のウィンドウには効かないので、確認の画面などが見えなくなる)。
 /// ハンドルが分かっていれば OS に直接頼み (同期)、分からなくても `Minimized(false)` を送る
-/// 別のウィンドウのタブの列へ入れたタブの、入れる位置を決める点 (タブの中央。物理ピクセル)。
-/// タブの幅は、結合先のタブの幅 (どれも同じ)。タブが無ければカーソルのまま
-fn drag_point(cursor_x: f32, tab_grab: f32, g: &tabdrag::WinGeom) -> f32 {
-    match g.tabs.first() {
-        Some((_, x0, x1)) => tabdrag::dragged_center(cursor_x, tab_grab, x1 - x0),
-        None => cursor_x,
+/// 運んでいるタブ (まとめて運ぶときはその全体) を、結合先のタブの列のどこへ入れるか。
+/// つかんだタブをつかんだ位置のままカーソルに付けたときの、運んでいるタブ全体の中央で決める
+/// `current` は、まとめて運ぶタブがもうその列にあるときの、いまの位置 (ほかのタブの間の何番目か)
+fn insert_index_for(
+    cursor_x: f32,
+    s: &tabdrag::DragSession,
+    members: &[u64],
+    g: &tabdrag::WinGeom,
+    current: Option<usize>,
+) -> usize {
+    let others: Vec<(f32, f32)> = g
+        .tabs
+        .iter()
+        .filter(|(id, _, _)| !members.contains(id))
+        .map(|(_, a, b)| (*a, *b))
+        .collect();
+    let Some(&(_, x0, x1)) = g.tabs.first() else {
+        return 0;
+    };
+    let w = x1 - x0;
+    let lead_left = cursor_x - s.tab_grab.clamp(0.0, w.max(0.0));
+    if members.len() <= 1 {
+        // つかんだタブの中央が、ほかのタブの中央を越えたら入れ替わる
+        return tabdrag::insertion_index(lead_left + w / 2.0, &others);
+    }
+    let pitch = g.tabs.get(1).map_or(w, |t| t.1 - x0);
+    let lk = members.iter().position(|d| *d == s.doc).unwrap_or(0);
+    let left = lead_left - lk as f32 * pitch;
+    match current {
+        Some(k) => tabdrag::block_index(left - x0, pitch, k, others.len()),
+        // まだ列に無い: まとめたタブの 1 つ目の中央で決める
+        None => tabdrag::insertion_index(left + w / 2.0, &others),
     }
 }
 
@@ -6464,6 +6633,84 @@ impl Ctl<'_> {
     ///   `tab_shown`・閉じる要求・検索の結果は、いずれも文書の id で持つので並べ替えの影響を受けない。
     /// - 念のため、確認の画面が出ている間は並べ替えない (確認の続きは添字を前提に動く保存処理へ
     ///   つながるため、位置が動かないことを保証して安全側に倒す)。
+    /// Ctrl+クリック: タブ `id` を複数選択に加える (選択中にする) / 外す。初めての Ctrl+クリックは、
+    /// いま選択中のタブも複数選択に入れる。外したのが選択中のタブなら、残りのうち近いタブを選択中にする
+    fn toggle_tab_sel(&mut self, id: u64) {
+        if !self.w.modals.is_empty() {
+            return;
+        }
+        let Some(i) = self.index_of(id) else {
+            return;
+        };
+        let active_id = self.docs[self.w.active].id;
+        if self.w.tab_sel.is_empty() {
+            self.w.tab_sel.push(active_id);
+        }
+        if let Some(k) = self.w.tab_sel.iter().position(|d| *d == id) {
+            if self.w.tab_sel.len() <= 1 {
+                return; // 最後の 1 つは外さない
+            }
+            self.w.tab_sel.remove(k);
+            if id == active_id {
+                // 残りのうち、外したタブにいちばん近いもの
+                let next = self
+                    .w
+                    .tab_sel
+                    .iter()
+                    .filter_map(|d| self.index_of(*d))
+                    .min_by_key(|j| j.abs_diff(i));
+                if let Some(j) = next {
+                    self.w.active = j;
+                }
+            }
+        } else {
+            self.w.tab_sel.push(id);
+            self.w.active = i;
+        }
+        if self.w.tab_sel.len() < 2 {
+            self.w.tab_sel.clear();
+        }
+        self.w.focus_editor = true;
+    }
+
+    /// Shift+クリック: いま選択中のタブからタブ `id` までを複数選択にし、`id` を選択中にする
+    fn range_tab_sel(&mut self, id: u64) {
+        if !self.w.modals.is_empty() {
+            return;
+        }
+        let Some(i) = self.index_of(id) else {
+            return;
+        };
+        let a = self.w.active;
+        let (lo, hi) = (a.min(i), a.max(i));
+        self.w.tab_sel = (lo..=hi).map(|k| self.docs[k].id).collect();
+        if self.w.tab_sel.len() < 2 {
+            self.w.tab_sel.clear();
+        }
+        self.w.active = i;
+        self.w.focus_editor = true;
+    }
+
+    /// タブを並び `order` にする (`Action::ReorderTabs`)
+    fn reorder_tabs(&mut self, order: &[u64]) {
+        if !self.w.modals.is_empty() {
+            return;
+        }
+        let active_id = self.docs[self.w.active].id;
+        let mut k = 0;
+        for id in order {
+            if let Some(from) = self.index_of(*id) {
+                if from != k {
+                    self.docs.move_to(from, k);
+                }
+                k += 1;
+            }
+        }
+        if let Some(i) = self.index_of(active_id) {
+            self.w.active = i;
+        }
+    }
+
     fn move_tab(&mut self, doc: u64, order: &[u64]) {
         if !self.w.modals.is_empty() {
             return;
@@ -6549,8 +6796,12 @@ impl Ctl<'_> {
                 if i < self.docs.len() {
                     self.w.active = i;
                     self.w.focus_editor = true;
+                    self.w.tab_sel.clear();
                 }
             }
+            Action::ToggleTabSel(id) => self.toggle_tab_sel(id),
+            Action::RangeTabSel(id) => self.range_tab_sel(id),
+            Action::ReorderTabs(order) => self.reorder_tabs(&order),
             Action::Close(i) => {
                 if i < self.docs.len() {
                     self.request_close(i)
@@ -6560,10 +6811,12 @@ impl Ctl<'_> {
             Action::NextTab => {
                 self.w.active = (self.w.active + 1) % self.docs.len();
                 self.w.focus_editor = true;
+                self.w.tab_sel.clear();
             }
             Action::PrevTab => {
                 self.w.active = (self.w.active + self.docs.len() - 1) % self.docs.len();
                 self.w.focus_editor = true;
+                self.w.tab_sel.clear();
             }
             Action::MoveTab { doc, order } => self.move_tab(doc, &order),
             Action::SelectDoc(id) => {
@@ -6822,13 +7075,27 @@ impl Ctl<'_> {
         // (Ctrl+Tab でタブが多いとき、選択中のタブが画面の外に出てしまうため)
         let active_id = self.docs[self.w.active].id;
         let scroll_to_active = self.w.tab_shown != Some(active_id);
+        // 複数選択 (閉じた・移ったタブは外す。1 つ以下なら選択していないのと同じ)
+        {
+            let docs = &self.docs;
+            self.w.tab_sel.retain(|d| docs.iter().any(|x| x.id == *d));
+        }
+        if self.w.tab_sel.len() < 2 {
+            self.w.tab_sel.clear();
+        }
+        let multi = self.w.tab_sel.clone();
         // 他のウィンドウのタブをここへドラッグして入れている間、そのタブを枠で目立たせる
         let inserted_doc = self.sh.drag.as_ref().and_then(|s| match s.phase {
             tabdrag::Phase::Inserted { target } if target == self.w.id => Some(s.doc),
             _ => None,
         });
+        let inserted_group: Vec<u64> = match (inserted_doc, self.sh.drag.as_ref()) {
+            (Some(_), Some(s)) => s.members(),
+            _ => Vec::new(),
+        };
         // 同じウィンドウの中で並べ替えているタブも、同じ枠で目立たせる
-        let reorder_doc = self.w.tab_reorder.as_ref().filter(|r| !r.cancelled).map(|r| r.doc);
+        let reorder_group: Vec<u64> =
+            self.w.tab_reorder.as_ref().filter(|r| !r.cancelled).map_or(Vec::new(), |r| r.members());
         // 並べ替えの途中で押された Esc (`Ctl::raw_input_hook` が記録する)
         let reorder_esc = std::mem::take(&mut self.w.reorder_esc);
         let mut reorder = self.w.tab_reorder.clone();
@@ -6904,15 +7171,21 @@ impl Ctl<'_> {
         // ポインタに付けて描くタブ (文書, つかんだ位置 (点), ポインタの x (点))。同じウィンドウの中の
         // 並べ替えと、別のウィンドウから入れたタブ
         let ppp = ui.ctx().pixels_per_point();
-        let float: Option<(u64, f32, f32)> = if let Some(r) = self.w.tab_reorder.as_ref().filter(|r| !r.cancelled) {
-            ui.input(|i| i.pointer.interact_pos()).map(|p| (r.doc, r.grab_x, p.x))
-        } else if let Some(doc) = inserted_doc {
-            let grab = self.sh.drag.as_ref().map_or(0.0, |s| s.tab_grab) / ppp;
-            let inner = ui.ctx().input(|i| i.viewport().inner_rect);
-            self.sh.sys.cursor_pos().zip(inner).map(|(c, inner)| (doc, grab, c.x / ppp - inner.min.x))
-        } else {
-            None
-        };
+        // (動かしているタブ (並びの順), つかんだタブ, つかんだ位置 (点), ポインタの x (点))
+        let float: Option<(Vec<u64>, u64, f32, f32)> =
+            if let Some(r) = self.w.tab_reorder.as_ref().filter(|r| !r.cancelled) {
+                ui.input(|i| i.pointer.interact_pos()).map(|p| (r.members(), r.doc, r.grab_x, p.x))
+            } else if let Some(doc) = inserted_doc {
+                let grab = self.sh.drag.as_ref().map_or(0.0, |s| s.tab_grab) / ppp;
+                let inner = ui.ctx().input(|i| i.viewport().inner_rect);
+                self.sh
+                    .sys
+                    .cursor_pos()
+                    .zip(inner)
+                    .map(|(c, inner)| (inserted_group.clone(), doc, grab, c.x / ppp - inner.min.x))
+            } else {
+                None
+            };
         let now = ui.input(|i| i.time);
         if float.is_some() {
             // 並べ替えの間と、終わった後しばらくは、よけるタブを滑らせる
@@ -6932,7 +7205,7 @@ impl Ctl<'_> {
                 for (i, d) in self.docs.iter().enumerate() {
                     let selected = i == self.w.active;
                     let title = tab_title_job(ui, d.has_unsaved(), &d.title());
-                    let stroke = if inserted_doc == Some(d.id) || reorder_doc == Some(d.id) {
+                    let stroke = if inserted_group.contains(&d.id) || reorder_group.contains(&d.id) {
                         egui::Stroke::new(2.0, ui.visuals().selection.bg_fill)
                     } else if selected {
                         ui.visuals().widgets.active.bg_stroke
@@ -6950,6 +7223,9 @@ impl Ctl<'_> {
                         })
                         .fill(if selected {
                             ui.visuals().extreme_bg_color
+                        } else if multi.contains(&d.id) {
+                            // 複数選択しているタブ (選択中のタブ以外)
+                            ui.visuals().selection.bg_fill.gamma_multiply(0.35)
                         } else {
                             ui.visuals().faint_bg_color
                         })
@@ -6973,9 +7249,17 @@ impl Ctl<'_> {
                     // ほかのタブは並びが変わった位置へ滑らせる
                     let slot_left = ui.cursor().min.x;
                     let anim_id = egui::Id::new(("tab_x", self.w.id, d.id));
-                    let floating = float.filter(|f| f.0 == d.id);
-                    let dx = if let Some((_, grab, px)) = floating {
-                        let left = (px - grab).clamp(vis.left(), (vis.right() - tab_w).max(vis.left()));
+                    let floating = float.as_ref().and_then(|(g, lead, grab, px): &(Vec<u64>, u64, f32, f32)| {
+                        let k = g.iter().position(|x| *x == d.id)?;
+                        let lk = g.iter().position(|x| x == lead).unwrap_or(0);
+                        Some((k, lk, g.len(), *grab, *px))
+                    });
+                    let dx = if let Some((k, lk, n, grab, px)) = floating {
+                        // まとめて動かすタブは、つかんだタブの前後に並べて付ける (全体を列の中に収める)
+                        let pitch = tab_w + spacing_x;
+                        let block_left = (px - grab - lk as f32 * pitch)
+                            .clamp(vis.left(), (vis.right() - n as f32 * pitch).max(vis.left()));
+                        let left = block_left + k as f32 * pitch;
                         // 離した後は、いまの位置から並びの位置へ滑らせる
                         ui.ctx().animate_value_with_time(anim_id, left - origin_x, 0.0);
                         left - slot_left
@@ -7062,9 +7346,17 @@ impl Ctl<'_> {
                                 dragging = Some((d.id, i));
                                 dropped = true;
                             }
-                            // Esc で取り消した押下を離したときは、クリックとして選択しない
+                            // Esc で取り消した押下を離したときは、クリックとして選択しない。
+                            // Ctrl+クリックは複数選択に加える / 外す、Shift+クリックは範囲を選ぶ
                             if r.clicked() && cancelled_press != Some(d.id) {
-                                acts.push(Action::Select(i));
+                                let m = ui.input(|i| i.modifiers);
+                                if m.command {
+                                    acts.push(Action::ToggleTabSel(d.id));
+                                } else if m.shift {
+                                    acts.push(Action::RangeTabSel(d.id));
+                                } else {
+                                    acts.push(Action::Select(i));
+                                }
                             }
                             if r.middle_clicked() {
                                 acts.push(Action::Close(i));
@@ -7082,7 +7374,7 @@ impl Ctl<'_> {
                     shift_shapes(ui, shape_start, shape_end, dx);
                     if floating.is_some() {
                         // ポインタに付けるタブは、ほかのタブの上に描く
-                        lifted = take_shapes(ui, shape_start, shape_end);
+                        lifted.extend(take_shapes(ui, shape_start, shape_end));
                     }
                     tab_rects.push((d.id, shown.response.rect));
                     if selected {
@@ -7110,11 +7402,18 @@ impl Ctl<'_> {
                                 .input(|i| i.pointer.press_origin())
                                 .zip(tab_rects.iter().find(|(d, _)| *d == id).map(|(_, r)| *r))
                                 .map_or(tab_w / 2.0, |(p, r)| (p.x - r.left()).clamp(0.0, tab_w));
+                            // 複数選択の中のタブなら、選択したタブをまとめて動かす
+                            let group: Vec<u64> = if multi.contains(&id) {
+                                present.iter().copied().filter(|d| multi.contains(d)).collect()
+                            } else {
+                                Vec::new()
+                            };
                             reorder = Some(TabReorder {
                                 doc: id,
                                 orig_order: present.clone(),
                                 cancelled: false,
                                 grab_x,
+                                group,
                             });
                         }
                         let r = reorder.as_mut().unwrap();
@@ -7123,7 +7422,9 @@ impl Ctl<'_> {
                             // Esc: 元の位置へ戻して取り消す (選択はもともと変えていない)。
                             // ボタンを離すまで、並べ替えも切り離しもしない (待たせている切り離しも取り下げる)
                             r.cancelled = true;
-                            if from != orig {
+                            if r.group.len() > 1 {
+                                acts.push(Action::ReorderTabs(r.orig_order.clone()));
+                            } else if from != orig {
                                 acts.push(Action::MoveTab { doc: id, order: r.orig_order.clone() });
                             }
                             cancel_tear = Some(id);
@@ -7149,25 +7450,56 @@ impl Ctl<'_> {
                             };
                             let pos = release_pos.or_else(|| ui.input(|i| i.pointer.interact_pos()));
                             let grab_x = r.grab_x;
-                            let to = pos.map_or(from, |pos| {
-                                let others: Vec<(f32, f32)> = tab_rects
-                                    .iter()
-                                    .filter(|(d, _)| *d != id)
-                                    .map(|(_, r)| (r.left(), r.right()))
-                                    .collect();
-                                // ポインタに付けて描いているタブの中央で決める (列の中に収めた位置)
-                                let left = (pos.x - grab_x).clamp(vis.left(), (vis.right() - tab_w).max(vis.left()));
-                                tabdrag::insertion_index(left + tab_w / 2.0, &others)
+                            let members = r.members();
+                            let n = members.len();
+                            let lk = members.iter().position(|x| *x == id).unwrap_or(0);
+                            let pitch = tab_w + spacing_x;
+                            // 動かしているタブを除いたタブの並び
+                            let rest: Vec<u64> = present.iter().copied().filter(|d| !members.contains(d)).collect();
+                            let to = pos.map(|pos| {
+                                // ポインタに付けて描いている位置 (列の中に収めた位置) で決める
+                                let left = (pos.x - grab_x - lk as f32 * pitch)
+                                    .clamp(vis.left(), (vis.right() - n as f32 * pitch).max(vis.left()));
+                                if n > 1 {
+                                    // いまの位置: つかんだタブより前にある、ほかのタブの数
+                                    let current = present
+                                        .iter()
+                                        .take_while(|d| **d != id)
+                                        .filter(|d| !members.contains(d))
+                                        .count();
+                                    tabdrag::block_index(left - origin_x, pitch, current, rest.len())
+                                } else {
+                                    // つかんだタブの中央が、ほかのタブの中央を越えたら入れ替わる
+                                    let others: Vec<(f32, f32)> = tab_rects
+                                        .iter()
+                                        .filter(|(d, _)| *d != id)
+                                        .map(|(_, r)| (r.left(), r.right()))
+                                        .collect();
+                                    tabdrag::insertion_index(left + tab_w / 2.0, &others)
+                                }
                             });
-                            if to != from {
-                                // 動かした後の並び (他のタブの間の `to` 番目)
-                                let mut order: Vec<u64> = present.iter().copied().filter(|d| *d != id).collect();
-                                order.insert(to.min(order.len()), id);
-                                acts.push(Action::MoveTab { doc: id, order });
+                            // 動かした後の並び (他のタブの間の `to` 番目に、動かしているタブを並べて入れる)
+                            let order: Vec<u64> = match to {
+                                Some(to) => {
+                                    let mut o = rest.clone();
+                                    let at = to.min(o.len());
+                                    o.splice(at..at, members.iter().copied());
+                                    o
+                                }
+                                None => present.clone(),
+                            };
+                            if order != present {
+                                if n > 1 {
+                                    acts.push(Action::ReorderTabs(order.clone()));
+                                } else {
+                                    acts.push(Action::MoveTab { doc: id, order: order.clone() });
+                                }
                             }
                             if dropped {
                                 // 離した: 動かしていれば、動かしたタブを選択する (従来と同じ結果)
-                                if to != orig {
+                                let orig_now: Vec<u64> =
+                                    r.orig_order.iter().copied().filter(|d| present.contains(d)).collect();
+                                if order != orig_now {
                                     acts.push(Action::SelectDoc(id));
                                 }
                             } else {
@@ -7190,6 +7522,7 @@ impl Ctl<'_> {
                                     orig_order: present.clone(),
                                     cancelled: true,
                                     grab_x: 0.0,
+                                    group: Vec::new(),
                                 });
                             }
                         } else if press.map_or(true, |(p, _)| reorder.as_ref().map_or(true, |r| r.doc != p)) {
@@ -11204,6 +11537,43 @@ mod app_tests {
         app.tabs_iter().map(|d| d.id).collect()
     }
 
+    /// Ctrl+クリックで複数選択に加える・外す。Shift+クリックで範囲。普通のクリックで解く
+    #[test]
+    fn tab_multi_selection_with_ctrl_and_shift_click() {
+        let ctx = egui::Context::default();
+        let mut app = TestApp::blank(ctx.clone());
+        app.new_doc();
+        app.new_doc();
+        app.new_doc();
+        let ids = tab_ids(&app);
+        app.active = 0;
+        // Ctrl+クリック: 選択中のタブ (0) とクリックしたタブ (2)。クリックしたタブが選択中になる
+        app.run(&ctx, Action::ToggleTabSel(ids[2]));
+        assert_eq!(app.tab_sel, vec![ids[0], ids[2]]);
+        assert_eq!(app.active, 2);
+        app.run(&ctx, Action::ToggleTabSel(ids[3]));
+        assert_eq!(app.tab_sel, vec![ids[0], ids[2], ids[3]]);
+        // 選択中のタブを外すと、残りのうち近いタブが選択中に
+        app.run(&ctx, Action::ToggleTabSel(ids[3]));
+        assert_eq!(app.tab_sel, vec![ids[0], ids[2]]);
+        assert_eq!(app.active, 2);
+        // 1 つだけ残るなら、複数選択ではない
+        app.run(&ctx, Action::ToggleTabSel(ids[0]));
+        assert!(app.tab_sel.is_empty());
+        assert_eq!(app.active, 2);
+        // Shift+クリック: 選択中のタブ (2) から 0 まで
+        app.run(&ctx, Action::RangeTabSel(ids[0]));
+        assert_eq!(app.tab_sel, vec![ids[0], ids[1], ids[2]]);
+        assert_eq!(app.active, 0);
+        // 普通のクリックで解く
+        app.run(&ctx, Action::Select(3));
+        assert!(app.tab_sel.is_empty());
+        // 並び替えの一括
+        app.run(&ctx, Action::ReorderTabs(vec![ids[2], ids[0], ids[3], ids[1]]));
+        assert_eq!(tab_ids(&app), vec![ids[2], ids[0], ids[3], ids[1]]);
+        assert_eq!(app[app.active].id, ids[3], "選択中の文書は変えない");
+    }
+
     /// タブを右へ・左へ動かすと並びが変わり、選択中の文書は変わらない
     #[test]
     fn move_tab_reorders_and_keeps_selection() {
@@ -13409,6 +13779,97 @@ x");
         assert!(sys.0.lock().unwrap().raises.is_empty());
     }
 
+    /// 複数選択したタブ (離れていてもよい) をまとめて切り離し、別のウィンドウへまとめて入れ、
+    /// Esc でそれぞれ始めたときの位置へ戻す
+    #[test]
+    fn multi_selected_tabs_tear_off_merge_and_return_together() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        let b = add_tab(&mut core, w1);
+        let c = add_tab(&mut core, w1);
+        let e = add_tab(&mut core, w1);
+        let d = win(&core, w2).tabs[0];
+        core.window_mut(w1).unwrap().ui.tab_sel = vec![b, e];
+        core.window_mut(w1).unwrap().ui.active = 1;
+        publish(&mut core, w1, 0.0, 0.0);
+        publish(&mut core, w2, 1000.0, 0.0);
+        let (mut core, w3) = ready_spare_window(core, &sys, &ctx, w1, 77);
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(150.0, 120.0)); // b (104..204) の 46 の所
+            s.down = true;
+        }
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(b)));
+        core.pump(&ctx);
+        assert_eq!(tabs_of(&core, w1), vec![a, c]);
+        assert_eq!(tabs_of(&core, w3), vec![b, e], "まとめて、並びの順に");
+        let drag = core.sh.drag.clone().unwrap();
+        assert_eq!(drag.members(), vec![b, e]);
+        assert_eq!(win(&core, w3).ui.tab_sel, vec![b, e]);
+        assert!(win(&core, w1).ui.tab_sel.is_empty());
+        // ウィンドウ 2 の列の右寄り: d の後ろへ、まとめて入る
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(1150.0, 40.0));
+        core.pump(&ctx);
+        assert_eq!(tabs_of(&core, w2), vec![d, b, e]);
+        assert_eq!(win(&core, w2).tabs[win(&core, w2).ui.active], b, "つかんだタブが選択中");
+        assert!(win(&core, w3).tabs.is_empty());
+        // 列の左へ: まとめて d の前へ
+        publish(&mut core, w2, 1000.0, 0.0);
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(1010.0, 40.0));
+        core.pump(&ctx);
+        assert_eq!(tabs_of(&core, w2), vec![b, e, d]);
+        // Esc: それぞれ始めたときの位置へ (a b c e)
+        sys.0.lock().unwrap().esc = true;
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_none());
+        assert_eq!(tabs_of(&core, w2), vec![d]);
+        assert_eq!(tabs_of(&core, w1), vec![a, b, c, e]);
+        assert_eq!(win(&core, w1).ui.tab_sel, vec![b, e], "複数選択も戻る");
+    }
+
+    /// 全部のタブを複数選択して運ぶと、ウィンドウごと運ぶ
+    #[test]
+    fn all_tabs_selected_carries_the_whole_window() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        let b = add_tab(&mut core, w1);
+        core.window_mut(w1).unwrap().ui.tab_sel = vec![a, b];
+        core.window_mut(w1).unwrap().ui.hwnd = 55;
+        publish(&mut core, w1, 0.0, 0.0);
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(150.0, 120.0));
+            s.down = true;
+        }
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(b)));
+        core.pump(&ctx);
+        assert_eq!(core.sh.drag.as_ref().unwrap().phase, tabdrag::Phase::Carrying { win: w1 });
+        assert_eq!(tabs_of(&core, w1), vec![a, b]);
+        assert_eq!(core.windows.len(), 1, "新しいウィンドウへ切り離さない");
+    }
+
+    /// まとめて動かせないタブがあれば (確認の画面が出ている)、どれも動かさない
+    #[test]
+    fn move_group_is_all_or_nothing() {
+        let (mut core, _sys, _ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        let b = add_tab(&mut core, w1);
+        let d = win(&core, w2).tabs[0];
+        core.window_mut(w2).unwrap().ui.modals.push_back(Modal::ConfirmExit);
+        assert!(!core.move_group(&[a, b], w2, 0, a));
+        assert_eq!(tabs_of(&core, w1), vec![a, b]);
+        assert_eq!(tabs_of(&core, w2), vec![d]);
+        core.window_mut(w2).unwrap().ui.modals.clear();
+        assert!(core.move_group(&[a, b], w2, 1, b));
+        assert_eq!(tabs_of(&core, w2), vec![d, a, b]);
+        assert_eq!(win(&core, w2).tabs[win(&core, w2).ui.active], b);
+    }
+
     /// 切り離して運んでいる途中の Esc: タブを元のウィンドウの元の位置へ戻し、選択も始めたときの
     /// タブへ戻す。空になった運搬用のウィンドウは預かる
     #[test]
@@ -14935,6 +15396,7 @@ x");
                     native_seen: false,
                     origin: None,
                     tab_grab: 0.0,
+                    group: Vec::new(),
                 });
             }),
             ("exit-all", |c, _| {
@@ -16065,6 +16527,35 @@ x");
         w.tabs[w.ui.active]
     }
 
+    /// 複数選択したタブの 1 つをドラッグすると、選択したタブがまとめて並んで動く
+    /// (離れていたタブは、つかんだタブのところへ集まる)。Esc で元の並びへ戻る
+    #[test]
+    fn drag_reorder_moves_multi_selected_tabs_as_a_block() {
+        let (shared, _sys, ctx, w1, ids, mut t) = reorder_pressed(4, 0);
+        let (a, b, c, d) = (ids[0], ids[1], ids[2], ids[3]);
+        shared.lock().unwrap().window_mut(w1).unwrap().ui.tab_sel = vec![a, c];
+        let fr = |ev: Vec<egui::Event>, t: &mut f64| {
+            prod_frame(&ctx, &shared, w1, ev, Modifiers::NONE, true, t);
+        };
+        let p = tab_center(&shared, w1, a);
+        fr(vec![reorder_ptr(p + egui::vec2(8.0, 0.0))], &mut t);
+        fr(vec![reorder_ptr(p + egui::vec2(9.0, 0.0))], &mut t);
+        fr(vec![], &mut t);
+        let r = shared.lock().unwrap().window(w1).unwrap().ui.tab_reorder.clone().unwrap();
+        assert_eq!(r.members(), vec![a, c]);
+        // 動かし始めた位置のまま: a と c が先頭に集まる
+        assert_eq!(tabs_of(&shared.lock().unwrap(), w1), vec![a, c, b, d]);
+        // 右端まで: まとめて末尾へ
+        let dc = tab_center(&shared, w1, d);
+        fr(vec![reorder_ptr(egui::pos2(dc.x + 400.0, dc.y))], &mut t);
+        fr(vec![], &mut t);
+        assert_eq!(tabs_of(&shared.lock().unwrap(), w1), vec![b, d, a, c]);
+        // Esc: 始めたときの並びへ
+        fr(vec![esc_key(true)], &mut t);
+        fr(vec![esc_key(false)], &mut t);
+        assert_eq!(tabs_of(&shared.lock().unwrap(), w1), vec![a, b, c, d]);
+    }
+
     /// タブの右寄りをつかんだときは、ポインタが隣のタブの中央を越えても、ポインタに付けて描いた
     /// タブの中央が越えるまでは入れ替わらない (つかんだ位置のままタブが付いてくる)
     #[test]
@@ -16897,7 +17388,7 @@ x");
         let w1 = core.add_window();
         let w2 = core.add_window();
         let a = win(&core, w1).tabs[0];
-        core.sh.pending_attach = Some(PendingAttach { doc: a, win: w1, target: w2, index: 0 });
+        core.sh.pending_attach = Some(PendingAttach { doc: a, group: Vec::new(), win: w1, target: w2, index: 0 });
         core.window_mut(w2).unwrap().ui.closing = true;
         core.pump(&ctx);
         assert!(core.sh.pending_attach.is_none());
@@ -18019,6 +18510,7 @@ x");
             native_seen: false,
             origin: None,
             tab_grab: 0.0,
+            group: Vec::new(),
         });
         let (_, ack) = send_external_acked(&mut core, &ctx, vec![t.file("c.txt", b"ccc")]);
         assert!(ack.try_recv().is_err(), "まだ返事をしない");

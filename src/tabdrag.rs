@@ -128,6 +128,7 @@ impl WinGeom {
     }
 
     /// ドラッグ中の文書 `doc` を除いたタブの左右の端
+    #[cfg(test)]
     pub fn other_tabs(&self, doc: u64) -> Vec<(f32, f32)> {
         self.tabs
             .iter()
@@ -320,13 +321,48 @@ pub struct DragSession {
     /// タブをつかんだ位置 (タブの左端からカーソルまで。物理ピクセル)。タブの列に入れている間は、
     /// タブをこの位置でカーソルに付けて描き、入れる位置はタブの中央で決める
     pub tab_grab: f32,
+    /// 複数選択したタブをまとめて動かしているときの、そのタブ (並びの順。`doc` を含む)。
+    /// 1 つだけなら空
+    pub group: Vec<u64>,
+}
+
+impl DragSession {
+    /// 動かしているタブ (並びの順)
+    pub fn members(&self) -> Vec<u64> {
+        if self.group.len() > 1 {
+            self.group.clone()
+        } else {
+            vec![self.doc]
+        }
+    }
 }
 
 /// ドラッグしているタブを、つかんだ位置 `grab` のままカーソル `cursor_x` に付けたときの、タブの
 /// 中央の x (`tab_w` はタブの幅。`grab` はタブの幅に収める)。入れる位置 (`insertion_index`) は、
 /// カーソルではなくタブの中央で決める: タブが隣のタブの中央を越えたら入れ替わる
+#[cfg(test)]
 pub fn dragged_center(cursor_x: f32, grab: f32, tab_w: f32) -> f32 {
     cursor_x - grab.clamp(0.0, tab_w.max(0.0)) + tab_w / 2.0
+}
+
+/// 複数のタブをまとめて動かすときの行き先 (ほかのタブ `m` 個の間の位置)。`x` は、まとめたタブの
+/// 左端 (1 つ目のタブの位置を 0 とする)、`pitch` はタブ 1 つ分の間隔、`current` はいまの位置。
+/// 右へは、左端がタブ 1 つ分右の位置に達したら 1 つ進み、左へは 1 つ分左に達したら 1 つ戻る
+/// (タブ 1 つなら、ドラッグ中のタブの中央が隣のタブの中央を越えたら入れ替わるのと同じ)。
+/// いまの並びのタブの位置を使わないので、まとめたタブが大きくても先頭・末尾へ届き、
+/// 同じ位置で行き来しない
+pub fn block_index(x: f32, pitch: f32, current: usize, m: usize) -> usize {
+    let mut k = current.min(m);
+    if pitch <= 0.0 {
+        return k;
+    }
+    while k < m && x >= (k + 1) as f32 * pitch - 0.5 {
+        k += 1;
+    }
+    while k > 0 && x <= (k - 1) as f32 * pitch + 0.5 {
+        k -= 1;
+    }
+    k
 }
 
 /// ドラッグを始めた場所
@@ -1237,6 +1273,23 @@ mod tests {
         assert_eq!(dragged_center(150.0, 46.0, 100.0), 154.0);
         assert_eq!(dragged_center(150.0, 0.0, 100.0), 200.0);
         assert_eq!(dragged_center(150.0, 300.0, 100.0), 100.0, "つかんだ位置はタブの幅に収める");
+    }
+
+    #[test]
+    fn block_index_moves_a_slot_per_pitch_and_reaches_both_ends() {
+        // ほかのタブ 3 つ、まとめたタブは 1 番目 (100) の位置にある
+        assert_eq!(block_index(100.0, 100.0, 1, 3), 1);
+        assert_eq!(block_index(190.0, 100.0, 1, 3), 1, "まだ 1 つ分に達しない");
+        assert_eq!(block_index(200.0, 100.0, 1, 3), 2);
+        assert_eq!(block_index(10.0, 100.0, 1, 3), 1, "左へも 1 つ分まで");
+        assert_eq!(block_index(0.0, 100.0, 1, 3), 0, "先頭へ届く");
+        assert_eq!(block_index(300.0, 100.0, 1, 3), 3, "末尾へ届く");
+        assert_eq!(block_index(9999.0, 100.0, 0, 3), 3);
+        assert_eq!(block_index(-50.0, 100.0, 3, 3), 0);
+        // 同じ位置なら動かない
+        for x in [100.0, 150.0, 180.0] {
+            assert_eq!(block_index(x, 100.0, 1, 3), 1);
+        }
     }
 
     #[test]
