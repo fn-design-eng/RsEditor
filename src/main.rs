@@ -1760,6 +1760,10 @@ struct WinUi {
     tab_press: Option<(u64, usize)>,
     /// いまの押下は Ctrl・Shift を押しながらだった (複数選択のクリック: ドラッグを始めない)
     tab_press_mod: bool,
+    /// いまの押下の位置 (egui の `press_origin` は離したフレームでは無くなるので、自分で控える)
+    tab_press_pos: Option<egui::Pos2>,
+    /// いまの押下は Ctrl 付きだった (Ctrl が Shift より優先)
+    tab_press_cmd: bool,
     /// 前のフレームのタブの列の表示幅。変わったときに、選択中のタブが画面外なら見える所まで
     /// スクロールする (手動のスクロールとは争わない)
     tab_strip_w: f32,
@@ -1993,6 +1997,8 @@ impl WinUi {
             reorder_esc: false,
             tab_press: None,
             tab_press_mod: false,
+            tab_press_pos: None,
+            tab_press_cmd: false,
             tab_strip_w: 0.0,
             deferred_events: None,
             editor_focused: false,
@@ -7500,17 +7506,39 @@ impl Ctl<'_> {
         // このフレームで押し始めたときの、Ctrl・Shift の有無。押した入力の修飾キーで見る (押した後、
         // 同じフレームの間に離されても)。同じフレームに何度も押したときは、いま押している最後の押下
         // (押して離した直後の押下は、egui がタブを押したとみなさないことがあるので、タブを問わず記録する)
-        let press_mod: Option<bool> = ui.input(|i| {
+        let press_ev: Option<(bool, bool, egui::Pos2)> = ui.input(|i| {
             i.events.iter().rev().find_map(|e| match e {
                 egui::Event::PointerButton {
                     button: egui::PointerButton::Primary,
                     pressed: true,
                     modifiers,
-                    ..
-                } => Some(modifiers.command || modifiers.shift),
+                    pos,
+                } => Some((modifiers.command || modifiers.shift, modifiers.command, *pos)),
                 _ => None,
             })
         });
+        let press_mod: Option<bool> = press_ev.map(|e| e.0);
+        let press_cmd: bool = press_ev.map_or(self.w.tab_press_cmd, |e| e.1);
+        // 押した位置 (このフレームに押したならその位置、なければ前のフレームまでの記録)
+        let press_at: Option<egui::Pos2> = press_ev.map(|e| e.2).or(self.w.tab_press_pos);
+        // このフレームで主ボタンを離した位置
+        let release_at: Option<egui::Pos2> = ui.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } => Some(*pos),
+                _ => None,
+            })
+        });
+        // 動いたか: 押した位置から、いまのポインタ (離したフレームでは離した位置) まで
+        // `TAB_DRAG_START` 以上。egui の判定 (6 点を超える・0.8 秒を超える) には頼らない
+        let moved = press_at
+            .zip(release_at.or_else(|| ui.input(|i| i.pointer.interact_pos())))
+            .is_some_and(|(a, b)| a.distance(b) >= TAB_DRAG_START);
+        let press_ctl = press_mod.unwrap_or(self.w.tab_press_mod);
         // Esc で取り消した切り離しの待ち (`Request::TearOff`) を取り下げる文書
         let mut cancel_tear: Option<u64> = None;
         let mut restore_sel: Option<Vec<u64>> = None;
@@ -7629,6 +7657,7 @@ impl Ctl<'_> {
                 // ドラッグ中のタブ (id と位置)・ドラッグが終わったか・各タブの範囲
                 let mut dragging: Option<(u64, usize)> = None;
                 let mut dropped = false;
+                let mut released: Option<(u64, usize)> = None;
                 let mut tab_rects: Vec<(u64, egui::Rect)> = Vec::new();
                 for (i, d) in self.docs.iter().enumerate() {
                     let selected = i == self.w.active;
@@ -7769,21 +7798,10 @@ impl Ctl<'_> {
                             if r.dragged_by(egui::PointerButton::Primary) {
                                 dragging = Some((d.id, i));
                             }
-                            if r.drag_stopped_by(egui::PointerButton::Primary) {
-                                dragging = Some((d.id, i));
-                                dropped = true;
-                            }
-                            // Esc で取り消した押下を離したときは、クリックとして選択しない。
-                            // Ctrl+クリックは複数選択に加える / 外す、Shift+クリックは範囲を選ぶ
-                            if r.clicked() && cancelled_press != Some(d.id) {
-                                let m = ui.input(|i| i.modifiers);
-                                if m.command {
-                                    acts.push(Action::ToggleTabSel(d.id));
-                                } else if m.shift {
-                                    acts.push(Action::RangeTabSel(d.id));
-                                } else {
-                                    acts.push(Action::Select(i));
-                                }
+                            // 離したタブ (egui がクリックとみなしても、ドラッグとみなしても)。
+                            // クリックかドラッグかは、下で自分の判定 (`moved`) で決める
+                            if r.drag_stopped_by(egui::PointerButton::Primary) || r.clicked() {
+                                released = Some((d.id, i));
                             }
                             if r.middle_clicked() {
                                 acts.push(Action::Close(i));
@@ -7831,16 +7849,48 @@ impl Ctl<'_> {
                 let present: Vec<u64> = tab_rects.iter().map(|(d, _)| *d).collect();
                 // ドラッグを始めるのは、Ctrl・Shift を押さずに押したタブを、押した位置から
                 // `TAB_DRAG_START` 以上動かしたときだけ (egui は長く押しただけでもドラッグとみなす)
-                if let Some((id, _)) = dragging {
-                    let started = reorder.as_ref().is_some_and(|r| r.doc == id);
-                    let moved = ui.input(|i| {
-                        i.pointer
-                            .press_origin()
-                            .zip(i.pointer.interact_pos())
-                            .is_some_and(|(a, b)| a.distance(b) >= TAB_DRAG_START)
-                    });
-                    if !started && (press_mod.unwrap_or(self.w.tab_press_mod) || !moved) {
+                // egui がまだドラッグとみなしていなくても (ちょうど 6 点など)、動いたら始める。
+                // 離したときは (まだ始めていなければ) 動いたかどうかで、ドラッグかクリックかを決める
+                let is_started = |reorder: &Option<TabReorder>, id: u64| reorder.as_ref().is_some_and(|r| r.doc == id);
+                if let Some((id, i)) = released {
+                    if is_started(&reorder, id) {
+                        // 始めていたドラッグの終わり
+                        dragging = Some((id, i));
+                        dropped = true;
+                    } else if cancelled_press == Some(id) {
+                        // Esc で取り消した押下は、離しても何もしない
                         dragging = None;
+                    } else if moved {
+                        // 動かして離した: ドラッグ (Ctrl・Shift 付きなら何もしない)
+                        if press_ctl {
+                            dragging = None;
+                        } else {
+                            dragging = Some((id, i));
+                            dropped = true;
+                        }
+                    } else {
+                        // 動かさずに離した: クリック (長く押していても)。押したときの Ctrl・Shift で見る
+                        dragging = None;
+                        if press_cmd {
+                            acts.push(Action::ToggleTabSel(id));
+                        } else if press_ctl {
+                            acts.push(Action::RangeTabSel(id));
+                        } else {
+                            acts.push(Action::Select(i));
+                        }
+                    }
+                } else {
+                    if dragging.is_none() && !reorder_esc {
+                        if let Some((id, i)) = press {
+                            if cancelled_press != Some(id) {
+                                dragging = Some((id, i));
+                            }
+                        }
+                    }
+                    if let Some((id, _)) = dragging {
+                        if !is_started(&reorder, id) && (press_ctl || !moved) {
+                            dragging = None;
+                        }
                     }
                 }
                 match dragging {
@@ -7848,8 +7898,7 @@ impl Ctl<'_> {
                         // ドラッグの始まり (または別のタブのドラッグ): 始めたときの並びを控える
                         if reorder.as_ref().map_or(true, |r| r.doc != id) {
                             // つかんだ位置: 押し始めた位置から、そのタブの左端まで
-                            let grab_x = ui
-                                .input(|i| i.pointer.press_origin())
+                            let grab_x = press_at
                                 .zip(tab_rects.iter().find(|(d, _)| *d == id).map(|(_, r)| *r))
                                 .map_or(tab_w / 2.0, |(p, r)| (p.x - r.left()).clamp(0.0, tab_w));
                             // 複数選択の中のタブなら、選択したタブをまとめて動かす
@@ -8012,6 +8061,8 @@ impl Ctl<'_> {
         self.w.tab_press = press;
         if let Some(m) = press_mod {
             self.w.tab_press_mod = m;
+            self.w.tab_press_cmd = press_cmd;
+            self.w.tab_press_pos = press_at;
         }
         if let Some(doc) = cancel_tear {
             let wid = self.w.id;
@@ -18024,6 +18075,108 @@ x");
         let g = shared.lock().unwrap();
         assert_eq!(win(&g, w1).ui.tab_reorder, None);
         assert_eq!(win(&g, w1).ui.active, 2);
+    }
+
+    /// タブ 3 つ (a・b・c)、a・b を複数選択 (選択中 a) にして、フレームを回した状態
+    fn multi_sel_ready() -> (Mutex<Core>, egui::Context, WindowId, Vec<u64>, f64) {
+        let (mut core, _sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let mut ids = vec![win(&core, w1).tabs[0]];
+        for _ in 1..3 {
+            ids.push(add_tab(&mut core, w1));
+        }
+        {
+            let ui = &mut core.window_mut(w1).unwrap().ui;
+            ui.active = 0;
+            ui.tab_sel = vec![ids[0], ids[1]];
+        }
+        let shared = Mutex::new(core);
+        let mut t = 0.0;
+        for _ in 0..3 {
+            prod_frame(&ctx, &shared, w1, vec![], Modifiers::NONE, true, &mut t);
+        }
+        (shared, ctx, w1, ids, t)
+    }
+
+    fn press_with(p: egui::Pos2, mods: Modifiers) -> egui::Event {
+        egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: mods,
+        }
+    }
+
+    /// 押してから、ちょうど `TAB_DRAG_START` 動かして同じフレームで離した: egui はクリックとみなすが、
+    /// ドラッグとして扱う (複数選択が残り、クリックの選択にならない)
+    #[test]
+    fn release_exactly_at_drag_threshold_is_a_drag() {
+        let (shared, ctx, w1, ids, mut t) = multi_sel_ready();
+        let p = tab_center(&shared, w1, ids[1]);
+        prod_frame(&ctx, &shared, w1, vec![reorder_ptr(p), press_with(p, Modifiers::NONE)], Modifiers::NONE, true, &mut t);
+        let q = p + egui::vec2(TAB_DRAG_START, 0.0);
+        prod_frame(&ctx, &shared, w1, vec![reorder_ptr(q), reorder_press(q, false)], Modifiers::NONE, true, &mut t);
+        prod_frame(&ctx, &shared, w1, vec![], Modifiers::NONE, true, &mut t);
+        let g = shared.lock().unwrap();
+        assert_eq!(win(&g, w1).ui.tab_sel, vec![ids[0], ids[1]], "クリックの選択にならない");
+        assert_eq!(win(&g, w1).ui.active, 1, "つかんだタブは選択中になる");
+        assert_eq!(win(&g, w1).ui.tab_reorder, None, "離したら終わる");
+    }
+
+    /// 押したまま、ちょうど `TAB_DRAG_START` 動かしたら、egui がまだドラッグとみなさなくても始まる
+    #[test]
+    fn hold_exactly_at_drag_threshold_starts_a_drag() {
+        let (shared, ctx, w1, ids, mut t) = multi_sel_ready();
+        let p = tab_center(&shared, w1, ids[1]);
+        prod_frame(&ctx, &shared, w1, vec![reorder_ptr(p), press_with(p, Modifiers::NONE)], Modifiers::NONE, true, &mut t);
+        let q = p + egui::vec2(TAB_DRAG_START, 0.0);
+        prod_frame(&ctx, &shared, w1, vec![reorder_ptr(q)], Modifiers::NONE, true, &mut t);
+        prod_frame(&ctx, &shared, w1, vec![reorder_ptr(q)], Modifiers::NONE, true, &mut t);
+        let g = shared.lock().unwrap();
+        assert_eq!(win(&g, w1).ui.tab_reorder.as_ref().map(|r| r.doc), Some(ids[1]));
+        assert_eq!(win(&g, w1).ui.tab_sel, vec![ids[0], ids[1]]);
+    }
+
+    /// 5 点だけ動かして離した: クリック
+    #[test]
+    fn release_below_drag_threshold_is_a_click() {
+        let (shared, ctx, w1, ids, mut t) = multi_sel_ready();
+        let p = tab_center(&shared, w1, ids[1]);
+        prod_frame(&ctx, &shared, w1, vec![reorder_ptr(p), press_with(p, Modifiers::NONE)], Modifiers::NONE, true, &mut t);
+        let q = p + egui::vec2(5.0, 0.0);
+        prod_frame(&ctx, &shared, w1, vec![reorder_ptr(q), reorder_press(q, false)], Modifiers::NONE, true, &mut t);
+        prod_frame(&ctx, &shared, w1, vec![], Modifiers::NONE, true, &mut t);
+        let g = shared.lock().unwrap();
+        assert!(win(&g, w1).ui.tab_sel.is_empty(), "クリックで複数選択が解ける");
+        assert_eq!(win(&g, w1).ui.active, 1);
+        assert_eq!(win(&g, w1).ui.tab_reorder, None);
+    }
+
+    /// 動かさずに 1 秒以上押して離した: egui はドラッグとみなすが、クリックとして扱う
+    /// (Ctrl 付きで押していたら、複数選択の切り替え)
+    #[test]
+    fn long_press_then_release_without_moving_is_a_click() {
+        for ctrl in [false, true] {
+            let (shared, ctx, w1, ids, mut t) = multi_sel_ready();
+            let p = tab_center(&shared, w1, ids[1]);
+            let mods = if ctrl { Modifiers::COMMAND } else { Modifiers::NONE };
+            prod_frame(&ctx, &shared, w1, vec![reorder_ptr(p), press_with(p, mods)], Modifiers::NONE, true, &mut t);
+            for _ in 0..25 {
+                prod_frame(&ctx, &shared, w1, vec![], Modifiers::NONE, true, &mut t);
+            }
+            prod_frame(&ctx, &shared, w1, vec![reorder_press(p, false)], Modifiers::NONE, true, &mut t);
+            prod_frame(&ctx, &shared, w1, vec![], Modifiers::NONE, true, &mut t);
+            let g = shared.lock().unwrap();
+            assert_eq!(win(&g, w1).ui.tab_reorder, None, "ctrl={ctrl}");
+            if ctrl {
+                // ToggleTabSel: b を外す (選択中は a のまま、複数選択は解ける)
+                assert_eq!(win(&g, w1).ui.active, 0);
+                assert!(win(&g, w1).ui.tab_sel.is_empty());
+            } else {
+                assert_eq!(win(&g, w1).ui.active, 1, "Select");
+                assert!(win(&g, w1).ui.tab_sel.is_empty());
+            }
+        }
     }
 
     /// タブを (左ボタンで) 押しただけで動かさずに Esc を押し、離した: Esc は検索バーへ渡さず、
