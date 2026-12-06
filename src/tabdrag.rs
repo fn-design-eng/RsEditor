@@ -16,9 +16,11 @@ pub const STRIP_MARGIN: f32 = 24.0;
 /// 別のウィンドウの列へ入れたタブは、列の周りのこの幅 (点) の中にある間は、その列に入れたままにする
 pub const KEEP_MARGIN: f32 = 4.0;
 
-/// カーソル `p` が、タブの列 `bar` を上下左右に `margin` 広げた範囲の中にあるか (単位はどれも同じ)
+/// カーソル `p` が、タブの列 `bar` を上下左右に `margin` 広げた範囲の中にあるか (単位はどれも同じ)。
+/// 範囲は左端・上端を含み、右端・下端を含まない (PDF手書きと同じ)
 pub fn near_strip(p: Pos2, bar: Rect, margin: f32) -> bool {
-    bar.expand(margin).contains(p)
+    let r = bar.expand(margin);
+    p.x >= r.min.x && p.x < r.max.x && p.y >= r.min.y && p.y < r.max.y
 }
 
 /// ウィンドウの中の矩形 (点。ウィンドウの左上が原点) を、画面の物理ピクセルへ直す。
@@ -32,12 +34,12 @@ pub fn to_screen(inner_pts: Rect, ppp: f32, local: Rect) -> Rect {
 }
 
 /// 挿入位置: ドラッグ中のタブを除いたタブ (`others` は各タブの左右の端) のうち、
-/// 中心がカーソルより左にあるものの数。ドラッグ中のタブを入れた後のタブの位置は
+/// 中心がカーソルの位置か、それより左にあるものの数。ドラッグ中のタブを入れた後のタブの位置は
 /// 中心がカーソルの同じ側に残るので、カーソルを止めても位置が行き来しない
 pub fn insertion_index(cursor_x: f32, others: &[(f32, f32)]) -> usize {
     others
         .iter()
-        .filter(|(x0, x1)| (x0 + x1) / 2.0 < cursor_x)
+        .filter(|(x0, x1)| (x0 + x1) / 2.0 <= cursor_x)
         .count()
 }
 
@@ -1323,10 +1325,13 @@ mod tests {
         assert_eq!(insertion_index(-5.0, &others), 0);
         assert_eq!(insertion_index(49.0, &others), 0);
         assert_eq!(insertion_index(51.0, &others), 1);
-        assert_eq!(insertion_index(150.0, &others), 1);
+        assert_eq!(insertion_index(149.0, &others), 1);
         assert_eq!(insertion_index(151.0, &others), 2);
         assert_eq!(insertion_index(10_000.0, &others), 3);
         assert_eq!(insertion_index(10.0, &[]), 0, "他のタブが無ければ先頭");
+        // ちょうど中央: 通過したと数える (PDF手書きと同じ)
+        assert_eq!(insertion_index(50.0, &others), 1);
+        assert_eq!(insertion_index(250.0, &others), 3);
     }
 
     /// ドラッグ中のタブを入れた後も、同じカーソルなら同じ位置になる (行き来しない)
@@ -1398,6 +1403,11 @@ mod tests {
         assert!(near_strip(pos2(-m + 1.0, 40.0), bar, m));
         assert!(!near_strip(pos2(-m - 1.0, 40.0), bar, m), "横へ出た");
         assert!(!near_strip(pos2(800.0 + m + 1.0, 40.0), bar, m));
+        // 左端・上端は含み、右端・下端は含まない
+        assert!(near_strip(pos2(-m, 40.0), bar, m));
+        assert!(near_strip(pos2(400.0, 28.0 - m), bar, m));
+        assert!(!near_strip(pos2(800.0 + m, 40.0), bar, m));
+        assert!(!near_strip(pos2(400.0, 56.0 + m), bar, m));
     }
 
     #[test]
