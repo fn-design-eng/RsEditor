@@ -1855,6 +1855,10 @@ struct WinUi {
     maximized: bool,
     /// 運搬を取り消して元の位置へ戻した後、枠を戻してから最大化し直す (`Core::flush_chrome`)
     maximize_pending: bool,
+    /// Esc でウィンドウごとの運搬を取り消して、預かっていたこのウィンドウへタブを戻したとき、
+    /// 出し直す予約 (OS の移動ループが終わってから: `Core::serve_reshow`)。予約がある間は、
+    /// タブを持つ普通のウィンドウ (予備ではない) として数えるが、隠れたままにする
+    reshow: Option<Reshow>,
 }
 
 /// ウィンドウごと運び始めたとき、タブの列を画面上で動かさない位置から、つかんだタブが
@@ -1881,10 +1885,9 @@ struct HiddenChrome {
     offset: egui::Vec2,
 }
 
-/// 預かっていた元のウィンドウを出し直す予約 (`Shared::reshow`)
+/// 預かっていた元のウィンドウを出し直す予約 (`WinUi::reshow`)
 #[derive(Clone, Copy, Debug)]
 struct Reshow {
-    win: WindowId,
     /// 置く外枠 (画面の物理ピクセル)。`None` ならそのまま
     to: Option<egui::Rect>,
     /// 出した後で最大化し直す
@@ -2012,6 +2015,7 @@ impl WinUi {
             menu_h: 0.0,
             maximized: false,
             maximize_pending: false,
+            reshow: None,
         }
     }
 }
@@ -2118,9 +2122,6 @@ struct Shared {
     dying: Vec<Dying>,
     /// 運び終わったウィンドウの、タイトル行とメニューを戻す待ち (`Core::serve_chrome_restore`)
     chrome_restore: Vec<ChromeRestore>,
-    /// Esc でウィンドウごとの運搬を取り消したとき、預かっていた元のウィンドウを出し直す予約
-    /// (OS の移動ループが終わってから: `Core::serve_reshow`)
-    reshow: Option<Reshow>,
     /// 運搬中に、いずれかのエディタのウィンドウが Esc の押下を受け取った (`Ctl::raw_input_hook`)。
     /// `drag_tick` が一度だけ消費する。`escape_down()` は瞬間の状態しか見ないので、
     /// pump の間に押して離された Esc を取りこぼさないための記録。ドラッグの開始・終了で消す
@@ -2571,7 +2572,6 @@ impl Core {
                 pending_attach: None,
                 dying: Vec::new(),
                 chrome_restore: Vec::new(),
-                reshow: None,
                 esc_seen: false,
                 body_hover: None,
                 esc_consumed: false,
@@ -3019,42 +3019,57 @@ impl Core {
     /// (ループが位置を動かさないように。取り消しは 1 秒おきに投函し直す)。終わったら、外枠を置いて
     /// 表示し、前面へ出す (最大化していたなら最大化し直す)。終了の途中なら待たない
     fn serve_reshow(&mut self) {
-        let Some(mut r) = self.sh.reshow else {
+        let ids: Vec<WindowId> = self.windows.iter().filter(|w| w.ui.reshow.is_some()).map(|w| w.ui.id).collect();
+        for id in ids {
+            self.serve_reshow_of(id);
+        }
+    }
+
+    fn serve_reshow_of(&mut self, id: WindowId) {
+        let Some(w) = self.window(id) else {
             return;
         };
-        let ok = self.window(r.win).is_some_and(|w| !w.tabs.is_empty() && !w.ui.closing && w.ui.spare);
-        if !ok {
-            self.sh.reshow = None;
+        let Some(mut r) = w.ui.reshow else {
+            return;
+        };
+        if w.tabs.is_empty() || w.ui.closing {
+            if let Some(w) = self.window_mut(id) {
+                w.ui.reshow = None;
+            }
             return;
         }
+        let hwnd = w.ui.hwnd;
         let now = self.sh.clock();
         let ending = self.sh.exit.is_some() || self.sh.root_close_sent;
         if !ending && self.sh.sys.in_move_size() && now - r.since < DYING_TIMEOUT_SECS {
-            let hwnd = self.window(r.win).map_or(0, |w| w.ui.hwnd);
             if hwnd != 0 && now - r.last_cancel > 1.0 {
                 r.last_cancel = now;
                 self.sh.sys.cancel_move_loop(hwnd);
             }
-            self.sh.reshow = Some(r);
+            if let Some(w) = self.window_mut(id) {
+                w.ui.reshow = Some(r);
+            }
             self.sh
                 .ctx
                 .request_repaint_after_for(std::time::Duration::from_millis(30), egui::ViewportId::ROOT);
             return;
         }
-        self.sh.reshow = None;
-        self.show_spare_placed(r.win, None, None, r.to);
-        if let Some(w) = self.window_mut(r.win) {
+        if let Some(w) = self.window_mut(id) {
+            w.ui.reshow = None;
+        }
+        self.show_spare_placed(id, None, None, r.to);
+        if let Some(w) = self.window_mut(id) {
             if r.maximize {
                 w.ui.maximize_pending = true;
             }
             w.ui.focus_editor = true;
         }
-        if let Some(w) = self.window(r.win) {
+        if let Some(w) = self.window(id) {
             let (vp, hwnd) = (w.ui.viewport, w.ui.hwnd);
             let ctx = self.sh.ctx.clone();
             raise_window(&*self.sh.sys, &ctx, vp, hwnd);
         }
-        self.sh.trace(&format!("reshow: window {} shown again at {:?}", r.win, r.to));
+        self.sh.trace(&format!("reshow: window {id} shown again at {:?}", r.to));
     }
 
     /// 各ウィンドウの最終の可視状態を、winit へ 1 度だけ送る (`WinUi::vis_sync`)。
@@ -4654,16 +4669,19 @@ impl Core {
                 w.ui.active = i;
             }
         }
-        // もう預かりではない (使い回し・片付けの対象から外す)。出し直すまで、隠れたまま
+        // もう預かりではない (使い回し・片付けの対象から外す)。タブを持つ普通のウィンドウとして
+        // 数える (終了の判定・保存の確認・自動退避の対象) が、出し直すまでは隠れたまま
         self.sh.parked = None;
         let now = self.sh.clock();
-        self.sh.reshow = Some(Reshow {
-            win: o.win,
-            to: o.rect,
-            maximize: o.maximized,
-            since: now,
-            last_cancel: now,
-        });
+        if let Some(w) = self.window_mut(o.win) {
+            w.ui.spare = false;
+            w.ui.reshow = Some(Reshow {
+                to: o.rect,
+                maximize: o.maximized,
+                since: now,
+                last_cancel: now,
+            });
+        }
         // 運んでいたウィンドウ (別のウィンドウへ入れた後にもう一度切り離した) は空になったので預かる
         if let tabdrag::Phase::Carrying { win } = s.phase {
             if win != o.win {
@@ -8420,7 +8438,8 @@ impl Ctl<'_> {
     /// (作った待ち時間のぶん、カーソルは進んでいる)、そうでなければ作るときの目標 (`place_at`)。
     /// ハンドルが分からなければ、egui の `Visible(true)` で表示する (隠れたままにしない)
     fn reveal_if_hidden(&mut self, ctx: &egui::Context) {
-        if self.w.shown || !self.w.hidden_start || self.w.spare || self.docs.len() == 0 {
+        // 出し直しの予約があるウィンドウは、`Core::serve_reshow` が置いてから出す
+        if self.w.shown || !self.w.hidden_start || self.w.spare || self.w.reshow.is_some() || self.docs.len() == 0 {
             return;
         }
         // ROOT が指定なしで宣言し直すまでは表示しない (`declare_editor_windows`)。
@@ -14258,7 +14277,8 @@ x");
         core.pump(&ctx);
         assert!(core.sh.drag.is_none());
         assert_eq!(tabs_of(&core, w1), vec![a, b]);
-        assert!(win(&core, w1).ui.spare && !win(&core, w1).ui.shown, "まだ隠れたまま");
+        assert!(!win(&core, w1).ui.shown && win(&core, w1).ui.reshow.is_some(), "まだ隠れたまま");
+        assert!(!win(&core, w1).ui.spare, "タブを持つ普通のウィンドウとして数える (終了の判定・保存の確認)");
         assert!(core.sh.parked.is_none(), "使い回し・片付けの対象から外す");
         sys.0.lock().unwrap().in_move = false;
         core.pump(&ctx);
@@ -14331,6 +14351,71 @@ x");
         // カーソル − 外枠の左端 = (ウィンドウの中のタブの位置) + つかんだ位置
         assert!((to.x - ((x0 - hidden.min.x) + 10.0)).abs() < 0.01, "{to:?}");
         assert_eq!(core.sh.drag.as_ref().unwrap().tab_grab, 10.0);
+    }
+
+    /// 出し直しを待っている元のウィンドウはタブを持つ普通のウィンドウとして数える: 待つ間に
+    /// 最後に見えていたウィンドウが閉じても、予備だけが残ったとみなして終了しない (文書を失わない)
+    #[test]
+    fn window_waiting_to_be_shown_again_keeps_the_app_alive() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        core.docs.get_mut(&a).unwrap().text = "unsaved".into();
+        core.window_mut(w1).unwrap().ui.hwnd = 55;
+        publish(&mut core, w1, 0.0, 0.0);
+        publish(&mut core, w2, 1000.0, 0.0);
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(60.0, 120.0));
+            s.down = true;
+            s.window_rects = vec![(55, egui::Rect::from_min_size(egui::pos2(-8.0, -31.0), egui::vec2(816.0, 639.0)))];
+        }
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(a)));
+        core.pump(&ctx);
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(1250.0, 40.0));
+        core.pump(&ctx);
+        assert_eq!(core.sh.parked, Some(w1));
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.esc = true;
+            s.in_move = true;
+        }
+        core.pump(&ctx);
+        assert!(win(&core, w1).ui.reshow.is_some());
+        // 待つ間に、見えていたウィンドウ 2 が閉じた
+        core.window_mut(w2).unwrap().ui.closing = true;
+        let (out, alive) = host_run(&ctx, &mut core, false);
+        assert!(alive, "終了しない");
+        assert_eq!(root_close_count(&out), 0);
+        assert_eq!(tabs_of(&core, w1), vec![a]);
+        assert_eq!(core.docs[&a].text, "unsaved", "文書は残る");
+        sys.0.lock().unwrap().in_move = false;
+        core.pump(&ctx);
+        assert!(win(&core, w1).ui.shown && win(&core, w1).ui.reshow.is_none(), "出し直す");
+    }
+
+    /// 出し直しの予約はウィンドウごと: 2 つ続いても、どちらも出す
+    #[test]
+    fn two_windows_waiting_to_be_shown_again_are_both_shown() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        let w3 = core.add_window();
+        for (w, h) in [(w2, 22), (w3, 33)] {
+            let u = &mut core.window_mut(w).unwrap().ui;
+            u.hwnd = h;
+            u.shown = false;
+            u.hidden_start = true;
+            u.reshow = Some(Reshow { to: None, maximize: false, since: 0.0, last_cancel: 0.0 });
+        }
+        sys.0.lock().unwrap().in_move = true;
+        core.pump(&ctx);
+        assert!(!win(&core, w2).ui.shown && !win(&core, w3).ui.shown, "ループの間は待つ");
+        sys.0.lock().unwrap().in_move = false;
+        core.pump(&ctx);
+        assert!(win(&core, w2).ui.shown && win(&core, w3).ui.shown);
+        assert!(win(&core, w1).ui.shown);
     }
 
     /// ウィンドウごと運んでいる途中の Esc (OS の取り消し): 元の位置・大きさへ戻す
