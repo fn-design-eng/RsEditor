@@ -74,6 +74,33 @@ pub fn topmost_bar_hit(cursor: Pos2, cands: &[Cand], stack: &[isize]) -> Option<
     top.bar.contains(cursor).then_some(top.id)
 }
 
+/// 運んでいるタブを、後ろに隠れたウィンドウの本文の上でこれだけ (秒) ほぼ止めると、そのウィンドウを
+/// 前に出す (隠れていたタブの列へ入れられるようにする)
+pub const BODY_HOVER_SECS: f64 = 0.45;
+/// 「ほぼ止めている」とみなす動きの幅 (点。物理ピクセルにはウィンドウの倍率を掛ける)
+pub const BODY_HOVER_TOLERANCE: f32 = 8.0;
+
+/// カーソルの真下に見えているウィンドウ (タブの列か本文の上) を選ぶ。選び方は `topmost_bar_hit` と同じ
+pub fn topmost_body_hit(cursor: Pos2, cands: &[Cand], stack: &[isize]) -> Option<u64> {
+    let mut v: Vec<(usize, &Cand)> = Vec::new();
+    for c in cands {
+        let rank = if stack.is_empty() {
+            0
+        } else if c.hwnd == 0 {
+            usize::MAX
+        } else if let Some(r) = stack.iter().position(|h| *h == c.hwnd) {
+            r
+        } else {
+            continue;
+        };
+        v.push((rank, c));
+    }
+    v.sort_by_key(|(r, _)| *r);
+    v.iter()
+        .find(|(_, c)| c.body.contains(cursor) || c.bar.contains(cursor))
+        .map(|(_, c)| c.id)
+}
+
 /// カーソル `p` が、タブの列 `bar` から縦に `threshold` を超えて離れた、またはウィンドウ
 /// (`window`) の外に出たか (座標の単位はどれも同じ)
 pub fn tear_off_needed(p: Pos2, bar: Rect, window: Rect, threshold: f32) -> bool {
@@ -287,6 +314,40 @@ pub struct DragSession {
     pub last_attempt: f64,
     /// OS の移動ループが実際に動いたのを確かめたか
     pub native_seen: bool,
+    /// ドラッグを始めた場所 (Esc で取り消したときに戻す先)。同じドラッグの中で切り離し直しても、
+    /// 最初の場所のまま
+    pub origin: Option<Origin>,
+}
+
+/// ドラッグを始めた場所
+#[derive(Clone, Debug, PartialEq)]
+pub struct Origin {
+    /// 元のウィンドウ
+    pub win: u64,
+    /// 始めたときの、元のウィンドウのタブの並び (ウィンドウごと運んだときは空)
+    pub order: Vec<u64>,
+    /// 始めたときに選択していたタブ
+    pub active: Option<u64>,
+    /// ウィンドウごと運んだときの、元の外枠 (画面の物理ピクセル)
+    pub rect: Option<Rect>,
+}
+
+/// 文書 `doc` を、始めたときの並び `order` での位置へ戻すときの挿入位置 (`cur` は、いまの元の
+/// ウィンドウの、`doc` を除いたタブ)。`order` で `doc` の後ろにあったタブのうち、いま残っている
+/// 最初のものの前へ。無ければ、前にあったタブのうち最後のものの後ろへ。どちらも無ければ末尾へ
+pub fn restore_index(order: &[u64], doc: u64, cur: &[u64]) -> usize {
+    let Some(i) = order.iter().position(|d| *d == doc) else {
+        return cur.len();
+    };
+    let following = &order[i + 1..];
+    if let Some(k) = cur.iter().position(|d| following.contains(d)) {
+        return k;
+    }
+    let preceding = &order[..i];
+    if let Some(k) = cur.iter().rposition(|d| preceding.contains(d)) {
+        return k + 1;
+    }
+    cur.len()
 }
 
 /// OS に触れる部分。ここにはロジックを置かない
@@ -330,6 +391,11 @@ pub trait Sys: Send {
     /// アクティブなウィンドウなら Windows が次のウィンドウを自然にアクティブにする (閉じるときは
     /// それが望ましい)。eframe がウィンドウを壊すまでの間に、背景色だけの黒い画面が見えないようにする
     fn hide_closing_window(&self, hwnd: isize);
+    /// ウィンドウ (`hwnd`) を、アクティブにせず、重なり順でウィンドウ `above` のすぐ後ろへ出す
+    /// (`above` が 0 なら一番手前へ)。運んでいるウィンドウ (`above`) の後ろに隠れた結合先を、
+    /// 運んでいるウィンドウより手前には出さずに見えるようにする。アクティブにしないので、
+    /// 運んでいるウィンドウの OS の移動ループは途切れない
+    fn raise_behind(&self, hwnd: isize, above: isize);
     /// ウィンドウ (`hwnd`) が最小化されていれば元の大きさに戻す (`IsIconic` + `ShowWindow(SW_RESTORE)`)。
     /// winit の `focus_window` は最小化中のウィンドウには何もしないので、ユーザーの操作で
     /// ウィンドウを前面に出すときは、先にこれで戻してから `Focus` を送る (`Core::raise_window`)
@@ -750,6 +816,20 @@ impl Sys for WinSys {
         }
     }
 
+    fn raise_behind(&self, hwnd: isize, above: isize) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        };
+        if hwnd == 0 {
+            return;
+        }
+        let after = if above != 0 { above } else { HWND_TOP };
+        // SAFETY: 位置・大きさは変えず、アクティブにもせずに重なり順だけを変える。無効なハンドルなら失敗するだけ
+        unsafe {
+            SetWindowPos(hwnd, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+
     fn hide_closing_window(&self, hwnd: isize) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
         if hwnd == 0 {
@@ -822,6 +902,7 @@ impl Sys for WinSys {
     }
     fn show_window(&self, _: isize) {}
     fn hide_window(&self, _: isize) {}
+    fn raise_behind(&self, _: isize, _: isize) {}
     fn hide_closing_window(&self, _: isize) {}
     fn restore_window(&self, _: isize) {}
     fn start_move_loop(&self, _: isize) {}
@@ -905,6 +986,8 @@ pub mod fake {
         pub insets: Vec<(isize, Insets)>,
         /// `escape_down` が返す値
         pub esc: bool,
+        /// `raise_behind` の呼び出しの記録 (hwnd, above)
+        pub raises: Vec<(isize, isize)>,
     }
 
     #[derive(Clone, Debug, PartialEq)]
@@ -1006,6 +1089,22 @@ pub mod fake {
             let mut s = self.0.lock().unwrap();
             s.closing_hides.push(hwnd);
         }
+        fn raise_behind(&self, hwnd: isize, above: isize) {
+            let mut s = self.0.lock().unwrap();
+            s.raises.push((hwnd, above));
+            // 重なり順も合わせる (`window_stack` と `window_at` が、前に出た後の順を返す)
+            let at = |v: &Vec<isize>| v.iter().position(|h| *h == above).map_or(0, |i| i + 1);
+            if s.stack.contains(&hwnd) {
+                s.stack.retain(|h| *h != hwnd);
+                let i = at(&s.stack);
+                s.stack.insert(i, hwnd);
+            }
+            if let Some(k) = s.rects.iter().position(|(h, _)| *h == hwnd) {
+                let e = s.rects.remove(k);
+                let i = s.rects.iter().position(|(h, _)| *h == above).map_or(0, |i| i + 1);
+                s.rects.insert(i, e);
+            }
+        }
         fn restore_window(&self, hwnd: isize) {
             let mut s = self.0.lock().unwrap();
             s.restores.push(hwnd);
@@ -1057,6 +1156,22 @@ mod tests {
         // 別のモニター (DPI 100%) のウィンドウと、物理ピクセルのまま比べられる
         let other = to_screen(r(2560.0, 0.0, 3560.0, 700.0), 1.0, r(0.0, 28.0, 1000.0, 56.0));
         assert!(other.left() > bar.right());
+    }
+
+    #[test]
+    fn restore_index_puts_doc_back_between_its_old_neighbours() {
+        let order = [1, 2, 3, 4];
+        assert_eq!(restore_index(&order, 3, &[1, 2, 4]), 2);
+        assert_eq!(restore_index(&order, 1, &[2, 3, 4]), 0);
+        assert_eq!(restore_index(&order, 4, &[1, 2, 3]), 3);
+        // 後ろの隣が閉じられた: その次の後ろのタブの前へ
+        assert_eq!(restore_index(&order, 2, &[1, 4]), 1);
+        // 後ろのタブが無くなった: 前のタブの後ろへ (新しく増えたタブ 9 の前)
+        assert_eq!(restore_index(&order, 4, &[1, 2, 9]), 2);
+        // 並べ替えられていても、後ろにあったタブの前
+        assert_eq!(restore_index(&order, 2, &[4, 1, 3]), 0);
+        assert_eq!(restore_index(&order, 2, &[]), 0);
+        assert_eq!(restore_index(&order, 7, &[1, 2]), 2, "知らない文書は末尾");
     }
 
     #[test]

@@ -1856,6 +1856,8 @@ struct HiddenChrome {
 #[derive(Clone, Copy, Debug)]
 struct ChromeRestore {
     win: WindowId,
+    /// 戻す外枠 (画面の物理ピクセル)。`None` なら、タブの列をその場に残して広げる
+    to: Option<egui::Rect>,
     /// 待ち始めた時刻 (秒)。ループが終わらなくても、`DYING_TIMEOUT_SECS` で諦めて戻す
     since: f64,
     /// 最後に移動ループの取り消しを投函した時刻 (秒)
@@ -2063,6 +2065,8 @@ struct Shared {
     /// `drag_tick` が一度だけ消費する。`escape_down()` は瞬間の状態しか見ないので、
     /// pump の間に押して離された Esc を取りこぼさないための記録。ドラッグの開始・終了で消す
     esc_seen: bool,
+    /// 運んでいるタブを止めている、後ろのウィンドウの本文 (前に出すまでの時間を計る)
+    body_hover: Option<BodyHover>,
     /// ポーリング (`escape_down`) でドラッグを取り消した Esc が、まだ押されたまま
     /// (離されるまで)。同じ Esc の押下イベントが、エディタに届いて検索バーを閉じないよう、
     /// フックで取り除く (`Ctl::raw_input_hook`)
@@ -2496,6 +2500,7 @@ impl Core {
                 dying: Vec::new(),
                 chrome_restore: Vec::new(),
                 esc_seen: false,
+                body_hover: None,
                 esc_consumed: false,
                 pass_epoch: 0,
                 root_close_sent: false,
@@ -2766,13 +2771,20 @@ impl Core {
     /// 隠していなければ何もしない。OS の移動ループが終わってから、`serve_chrome_restore` が
     /// タブの列を画面上のその場に残して (上へ広げて) 戻す
     fn end_carry(&mut self, win: WindowId) {
-        if !self.window(win).is_some_and(|w| w.ui.chrome_hidden.is_some()) {
+        self.end_carry_to(win, None);
+    }
+
+    /// `end_carry` の、戻す外枠を決める版 (`to`。Esc で取り消して元の位置へ戻すとき)。
+    /// タイトル行を隠していなくても、`to` があれば、移動ループが終わってからその位置へ戻す
+    fn end_carry_to(&mut self, win: WindowId, to: Option<egui::Rect>) {
+        if to.is_none() && !self.window(win).is_some_and(|w| w.ui.chrome_hidden.is_some()) {
             return;
         }
         let now = self.sh.clock();
         self.sh.chrome_restore.retain(|r| r.win != win);
         self.sh.chrome_restore.push(ChromeRestore {
             win,
+            to,
             since: now,
             last_cancel: now,
         });
@@ -2805,9 +2817,10 @@ impl Core {
             let Some(w) = self.window(r.win) else {
                 continue; // もう無い
             };
-            let Some(h) = w.ui.chrome_hidden else {
+            let hidden = w.ui.chrome_hidden;
+            if hidden.is_none() && r.to.is_none() {
                 continue; // もう戻した
-            };
+            }
             let hwnd = w.ui.hwnd;
             if in_loop && now - r.since < DYING_TIMEOUT_SECS {
                 if hwnd != 0 && now - r.last_cancel > 1.0 {
@@ -2818,7 +2831,11 @@ impl Core {
                 continue;
             }
             let live = !w.tabs.is_empty() && !w.ui.spare && !w.ui.closing && w.ui.shown;
-            if live && hwnd != 0 {
+            if let (true, true, Some(to)) = (live, hwnd != 0, r.to) {
+                // 元の位置へ戻す (Esc で取り消した)
+                self.sh.sys.set_window_outer(hwnd, to);
+                self.sh.trace(&format!("chrome: restored to the start (window {}, outer {:?})", r.win, to));
+            } else if let (true, true, Some(h)) = (live, hwnd != 0, hidden) {
                 if let Some(cur) = self.sh.sys.window_rect(hwnd) {
                     let work = self.sh.sys.work_area(cur.center());
                     // 放した場所のモニターの DPI で、メニューの高さ・内側の大きさ・枠の太さを求める
@@ -2934,6 +2951,7 @@ impl Core {
                     native_attempts: 0,
                     last_attempt: f64::NEG_INFINITY,
                     native_seen: false,
+                    origin: None,
                 },
                 ctx,
             );
@@ -3564,6 +3582,24 @@ impl Core {
             ppp: geom.ppp,
             offset: geom.outer_offset,
         };
+        // 始めた場所 (Esc で取り消したときに戻す先)。並べ替えの途中から切り離したときは、
+        // 並べ替える前の並び
+        let origin = {
+            let w = &self.windows[fi];
+            if n_tabs <= 1 {
+                let rect = if w.ui.hwnd != 0 { self.sh.sys.window_rect(w.ui.hwnd) } else { None };
+                tabdrag::Origin { win: from, order: Vec::new(), active: None, rect }
+            } else {
+                let order = w
+                    .ui
+                    .tab_reorder
+                    .as_ref()
+                    .filter(|r| r.doc == doc && !r.cancelled)
+                    .map(|r| r.orig_order.clone())
+                    .unwrap_or_else(|| w.tabs.clone());
+                tabdrag::Origin { win: from, order, active: w.tabs.get(w.ui.active).copied(), rect: None }
+            }
+        };
         let (win, grab) = if n_tabs <= 1 {
             self.sh.trace(&format!("tear-off: begin (window {from}, doc {doc}, whole window)"));
             let (hwnd, maximized) = (self.windows[fi].ui.hwnd, self.windows[fi].ui.maximized);
@@ -3637,6 +3673,7 @@ impl Core {
             native_attempts: 0,
             last_attempt: f64::NEG_INFINITY,
             native_seen: false,
+            origin: Some(origin),
         });
         if self.sh.tear_wait == Some((from, doc)) {
             self.sh.tear_wait = None;
@@ -3987,6 +4024,12 @@ impl Core {
                 } else {
                     want_follow = true;
                 }
+                // 本文の上で止めたら、後ろに隠れたウィンドウを前に出す (タブの列に入れられるように)
+                if want_follow && down {
+                    self.body_hover_step(cursor, win, &cands, &stack, now);
+                } else {
+                    self.sh.body_hover = None;
+                }
                 if want_follow && {
                     // 結合しないなら、表示を待たせていた運搬用のウィンドウを、いま表示する
                     // (このあとの移動ループの開始は、表示の後)
@@ -4039,8 +4082,18 @@ impl Core {
                     .window(target)
                     .filter(|w| !w.ui.closing)
                     .and_then(|w| w.ui.geom.clone());
+                // Esc: ドラッグを取り消して、始めた場所へ戻す (並べ替えも切り離しもしない)
+                let esc_event = std::mem::take(&mut self.sh.esc_seen);
+                if esc_event || (down && self.sh.sys.escape_down()) {
+                    os_cancelled = true;
+                    if !esc_event {
+                        self.sh.esc_consumed = true;
+                    }
+                    self.sh.trace("drag: cancelled by Esc while inserted");
+                }
                 match geom {
                     None => keep = false,
+                    Some(_) if os_cancelled => {}
                     Some(g) => {
                         let thr = tabdrag::TEAR_OFF_THRESHOLD * g.ppp;
                         if down && tabdrag::tear_off_needed(cursor, g.bar, g.inner, thr) {
@@ -4075,8 +4128,13 @@ impl Core {
         if !down || os_cancelled {
             // 切り離しを待たせたまま離された: 普通の新しいウィンドウとして開く
             // (開いたら、結合先を選択して前面へ出す後始末は要らない: 新しいウィンドウが前面)
-            let waiting = matches!(s.phase, tabdrag::Phase::Inserted { target }
-                if self.sh.tear_wait == Some((target, s.doc)));
+            // (Esc で取り消したときは開かない: 始めた場所へ戻す)
+            let waiting = !os_cancelled
+                && matches!(s.phase, tabdrag::Phase::Inserted { target }
+                    if self.sh.tear_wait == Some((target, s.doc)));
+            if os_cancelled && self.sh.tear_wait.take().is_some() {
+                self.sh.trace("pending tear-off: cancelled by Esc");
+            }
             let opened = waiting && {
                 self.sh.tear_wait = None;
                 let target = match s.phase {
@@ -4086,7 +4144,9 @@ impl Core {
                 self.queue_open_released(target, s.doc)
             };
             if !opened {
-                self.finish_drag(&s, ctx);
+                if !(os_cancelled && self.return_to_origin(&s, ctx)) {
+                    self.finish_drag(&s, ctx);
+                }
             }
             keep = false;
         }
@@ -4094,7 +4154,67 @@ impl Core {
             self.sh.drag = Some(s);
         } else {
             self.sh.esc_seen = false;
+            self.sh.body_hover = None;
         }
+    }
+
+    /// 運んでいるタブを、ほかのウィンドウの本文の上でほぼ止めていれば、約 0.45 秒でそのウィンドウを
+    /// 運んでいるウィンドウのすぐ後ろへ出す (アクティブにはしない)。前に出せば、隠れていた
+    /// タブの列が見えるので、そこへ入れられる。出すのは、カーソルの真下に実際に見えている
+    /// (`Sys::window_at` が同じハンドルを返す) ウィンドウだけ (関係のないウィンドウを出さない)
+    fn body_hover_step(
+        &mut self,
+        cursor: egui::Pos2,
+        carried: WindowId,
+        cands: &[tabdrag::Cand],
+        stack: &[isize],
+        now: f64,
+    ) {
+        let mut carried_hwnd = self.window(carried).map_or(0, |w| w.ui.hwnd);
+        if carried_hwnd == 0 {
+            carried_hwnd = self.sh.sys.focused_hwnd();
+        }
+        let target = tabdrag::topmost_body_hit(cursor, cands, stack).filter(|t| {
+            let h = self.window(*t).map_or(0, |w| w.ui.hwnd);
+            h != 0 && self.sh.sys.window_at(cursor, carried_hwnd) == h
+        });
+        let Some(target) = target else {
+            self.sh.body_hover = None;
+            return;
+        };
+        let ppp = self
+            .window(target)
+            .and_then(|w| w.ui.geom.as_ref())
+            .map_or(1.0, |g| g.ppp);
+        let tol = tabdrag::BODY_HOVER_TOLERANCE * ppp;
+        match &mut self.sh.body_hover {
+            Some(h) if h.win == target => {
+                if h.raised {
+                    return;
+                }
+                if (cursor - h.at).length() > tol {
+                    h.at = cursor;
+                    h.since = now;
+                } else if now - h.since >= tabdrag::BODY_HOVER_SECS {
+                    h.raised = true;
+                    let hwnd = self.window(target).map_or(0, |w| w.ui.hwnd);
+                    self.sh.sys.raise_behind(hwnd, carried_hwnd);
+                    self.sh.trace(&format!("drag: raised window {target} behind the carried window"));
+                }
+            }
+            _ => {
+                self.sh.body_hover = Some(BodyHover {
+                    win: target,
+                    at: cursor,
+                    since: now,
+                    raised: false,
+                });
+            }
+        }
+        // 止めている間も時間を計れるよう、間を置いて見直す
+        self.sh
+            .ctx
+            .request_repaint_after_for(std::time::Duration::from_millis(50), egui::ViewportId::ROOT);
     }
 
     /// カーソルの真上を実際に覆っているウィンドウ (運んでいるウィンドウを除く、Z オーダーで
@@ -4116,7 +4236,9 @@ impl Core {
         // `tear_off` は新しい状態を `sh.drag` に書くので、取り出して `s` へ移す
         match self.tear_off(target, s.doc, false) {
             TearOutcome::Done => {
-                if let Some(new) = self.sh.drag.take() {
+                if let Some(mut new) = self.sh.drag.take() {
+                    // 戻す先は、ドラッグを始めた最初の場所のまま
+                    new.origin = s.origin.take().or(new.origin);
                     *s = new;
                 }
             }
@@ -4139,6 +4261,79 @@ impl Core {
         }
         if let Some(w) = self.window(win).filter(|w| w.ui.hwnd != 0) {
             self.sh.sys.cancel_move_loop(w.ui.hwnd);
+        }
+    }
+
+    /// Esc (または OS の取り消し) でドラッグを取り消した: 文書を始めた場所へ戻す。
+    /// - タブを切り離していた: 元のウィンドウの、始めたときの位置へ入れ直し、選択を始めたときの
+    ///   タブへ戻して、元のウィンドウを前面へ。空になった運搬用のウィンドウは預かる
+    /// - ウィンドウごと運んでいた: そのウィンドウを元の位置・大きさへ戻す
+    ///
+    /// 戻せない (元のウィンドウが無い・閉じる途中・確認の画面が出ているなど) ときは false
+    /// (呼び出し側が、従来の終わり方 (`finish_drag`) をする)
+    fn return_to_origin(&mut self, s: &tabdrag::DragSession, ctx: &egui::Context) -> bool {
+        let Some(o) = s.origin.clone() else {
+            return false;
+        };
+        if o.order.is_empty() {
+            // ウィンドウごと運んでいた: 同じウィンドウを運んでいる間だけ、元の位置へ戻せる
+            let tabdrag::Phase::Carrying { win } = s.phase else {
+                return false;
+            };
+            if win != o.win || o.rect.is_none() {
+                return false;
+            }
+            self.stop_move_loop(s, win);
+            self.end_carry_to(win, o.rect);
+            self.sh.trace(&format!("drag: cancelled, window {win} goes back to the start"));
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+            return true;
+        }
+        let live = self
+            .window(o.win)
+            .is_some_and(|w| !w.ui.spare && !w.ui.closing && w.ui.modals.is_empty());
+        if !live {
+            return false;
+        }
+        let cur: Vec<u64> = self
+            .window(o.win)
+            .map(|w| w.tabs.iter().copied().filter(|d| *d != s.doc).collect())
+            .unwrap_or_default();
+        let idx = tabdrag::restore_index(&o.order, s.doc, &cur);
+        if let tabdrag::Phase::Carrying { win } = s.phase {
+            self.stop_move_loop(s, win);
+        }
+        if !self.move_doc(s.doc, o.win, idx) {
+            return false;
+        }
+        if let tabdrag::Phase::Carrying { win } = s.phase {
+            if win != o.win {
+                self.park_carried(win, ctx);
+            }
+        }
+        if let Some(w) = self.window_mut(o.win) {
+            if let Some(i) = o.active.and_then(|a| w.tabs.iter().position(|&t| t == a)) {
+                w.ui.active = i;
+            }
+            w.ui.focus_editor = true;
+            let (vp, hwnd) = (w.ui.viewport, w.ui.hwnd);
+            raise_window(&*self.sh.sys, ctx, vp, hwnd);
+            ctx.request_repaint_of(vp);
+        }
+        self.sh.trace(&format!("drag: cancelled, doc {} goes back to window {}", s.doc, o.win));
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+        true
+    }
+
+    /// 運んでいるウィンドウ `win` の OS の移動ループを終わらせる (動いていれば取り消し、
+    /// 開始要求がまだ処理されていなければ、それも取り消す)
+    fn stop_move_loop(&self, s: &tabdrag::DragSession, win: WindowId) {
+        if self.sh.sys.in_move_size() {
+            if let Some(w) = self.window(win).filter(|w| w.ui.hwnd != 0) {
+                self.sh.sys.cancel_move_loop(w.ui.hwnd);
+            }
+        } else {
+            self.cancel_pending_start(s, win);
         }
     }
 
@@ -4684,6 +4879,17 @@ fn raise_window(sys: &dyn tabdrag::Sys, ctx: &egui::Context, viewport: egui::Vie
     }
     ctx.send_viewport_cmd_to(viewport, ViewportCommand::Minimized(false));
     ctx.send_viewport_cmd_to(viewport, ViewportCommand::Focus);
+}
+
+/// 運んでいるタブを、後ろのウィンドウ `win` の本文の上で止めている状態
+#[derive(Clone, Copy, Debug)]
+struct BodyHover {
+    win: WindowId,
+    /// 止め始めた位置 (画面の物理ピクセル)
+    at: egui::Pos2,
+    since: f64,
+    /// もう前に出した
+    raised: bool,
 }
 
 /// 1 つのウィンドウに対する操作。共有の状態 (`sh`・文書) と、そのウィンドウの状態 (`w`・タブ) を
@@ -12905,6 +13111,198 @@ x");
         assert!(core.windows.iter().all(|w| w.ui.closing));
     }
 
+    /// 運んでいるタブを、後ろに隠れたウィンドウの本文の上で止めると、そのウィンドウが運んでいる
+    /// ウィンドウのすぐ後ろへ出て (アクティブにはしない)、隠れていたタブの列へ入れられる
+    #[test]
+    fn drag_body_hover_raises_hidden_target_window() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        let b = add_tab(&mut core, w1);
+        add_tab(&mut core, w1);
+        let d = win(&core, w2).tabs[0];
+        core.window_mut(w2).unwrap().ui.hwnd = 22;
+        publish(&mut core, w1, 0.0, 0.0);
+        publish(&mut core, w2, 1000.0, 0.0);
+        let (mut core, w3) = ready_spare_window(core, &sys, &ctx, w1, 77);
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(150.0, 120.0));
+            s.down = true;
+            // 別のアプリのウィンドウ (99) が、ウィンドウ 2 のタブの列の辺りを覆っている
+            let w2_body = egui::Rect::from_min_max(egui::pos2(992.0, -31.0), egui::pos2(1808.0, 608.0));
+            let cover = egui::Rect::from_min_max(egui::pos2(900.0, -40.0), egui::pos2(1900.0, 70.0));
+            s.rects = vec![(99, cover), (22, w2_body)];
+            s.stack = vec![77, 99, 22];
+        }
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(b)));
+        core.pump(&ctx);
+        assert_eq!(core.sh.drag.as_ref().unwrap().phase, tabdrag::Phase::Carrying { win: w3 });
+        // 隠れたタブの列の上へ行っても、入れない (手前のウィンドウに隠れている)
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(1100.0, 40.0));
+        core.pump(&ctx);
+        assert_eq!(core.sh.drag.as_ref().unwrap().phase, tabdrag::Phase::Carrying { win: w3 });
+        // 本文の上で動かしている間は前に出さない
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(1300.0, 300.0));
+        core.pump(&ctx);
+        advance(&mut core, 0.3);
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(1330.0, 300.0));
+        core.pump(&ctx);
+        advance(&mut core, 0.3);
+        core.pump(&ctx);
+        assert!(sys.0.lock().unwrap().raises.is_empty(), "動かしたので、計り直し");
+        // 少しの揺れ (8px 以内) で止めておくと、前に出る (運んでいるウィンドウのすぐ後ろへ)
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(1334.0, 303.0));
+        advance(&mut core, 0.2);
+        core.pump(&ctx);
+        assert_eq!(sys.0.lock().unwrap().raises, vec![(22, 77)]);
+        advance(&mut core, 1.0);
+        core.pump(&ctx);
+        assert_eq!(sys.0.lock().unwrap().raises.len(), 1, "一度だけ");
+        // 見えるようになったタブの列へ入れられる
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(1100.0, 40.0));
+        core.pump(&ctx);
+        assert_eq!(core.sh.drag.as_ref().unwrap().phase, tabdrag::Phase::Inserted { target: w2 });
+        assert_eq!(tabs_of(&core, w2), vec![d, b]);
+        assert!(core.sh.body_hover.is_none());
+    }
+
+    /// 関係のないウィンドウ (カーソルの真下に見えていないもの) は前に出さない
+    #[test]
+    fn drag_body_hover_ignores_window_covered_by_another_app() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        let b = add_tab(&mut core, w1);
+        add_tab(&mut core, w1);
+        core.window_mut(w2).unwrap().ui.hwnd = 22;
+        publish(&mut core, w1, 0.0, 0.0);
+        publish(&mut core, w2, 1000.0, 0.0);
+        let (mut core, _w3) = ready_spare_window(core, &sys, &ctx, w1, 77);
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(150.0, 120.0));
+            s.down = true;
+            let w2_body = egui::Rect::from_min_max(egui::pos2(992.0, -31.0), egui::pos2(1808.0, 608.0));
+            s.rects = vec![(99, w2_body), (22, w2_body)];
+            s.stack = vec![77, 99, 22];
+        }
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(b)));
+        core.pump(&ctx);
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(1300.0, 300.0));
+        core.pump(&ctx);
+        advance(&mut core, 1.0);
+        core.pump(&ctx);
+        assert!(sys.0.lock().unwrap().raises.is_empty());
+    }
+
+    /// 切り離して運んでいる途中の Esc: タブを元のウィンドウの元の位置へ戻し、選択も始めたときの
+    /// タブへ戻す。空になった運搬用のウィンドウは預かる
+    #[test]
+    fn esc_while_carrying_returns_the_tab_to_its_origin() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        let b = add_tab(&mut core, w1);
+        let c = add_tab(&mut core, w1);
+        core.window_mut(w1).unwrap().ui.active = 2; // c を選択していた
+        publish(&mut core, w1, 0.0, 0.0);
+        let (mut core, w3) = ready_spare_window(core, &sys, &ctx, w1, 77);
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(150.0, 120.0));
+            s.down = true;
+        }
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(b)));
+        core.pump(&ctx);
+        assert_eq!(tabs_of(&core, w1), vec![a, c]);
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(500.0, 400.0));
+            s.esc = true;
+        }
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_none());
+        assert_eq!(tabs_of(&core, w1), vec![a, b, c], "元の位置へ");
+        assert_eq!(win(&core, w1).ui.active, 2, "選択は始めたときの c");
+        assert!(win(&core, w3).tabs.is_empty());
+        assert!(win(&core, w3).ui.spare && !win(&core, w3).ui.closing, "壊さずに預かり、予備に戻す");
+        assert_eq!(sys.0.lock().unwrap().hides, vec![77]);
+    }
+
+    /// 別のウィンドウのタブの列へ入れた後の Esc も、元のウィンドウの元の位置へ戻す
+    #[test]
+    fn esc_while_inserted_returns_the_tab_to_its_origin() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        let b = add_tab(&mut core, w1);
+        let c = add_tab(&mut core, w1);
+        let d = win(&core, w2).tabs[0];
+        publish(&mut core, w1, 0.0, 0.0);
+        publish(&mut core, w2, 1000.0, 0.0);
+        let (mut core, _w3) = ready_spare_window(core, &sys, &ctx, w1, 77);
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(150.0, 120.0));
+            s.down = true;
+        }
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(b)));
+        core.pump(&ctx);
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(1100.0, 40.0));
+        core.pump(&ctx);
+        assert_eq!(tabs_of(&core, w2), vec![d, b]);
+        // もう一度切り離して、また入れても、戻す先は最初の場所
+        publish(&mut core, w2, 1000.0, 0.0);
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(1100.0, 200.0));
+        core.pump(&ctx);
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(1100.0, 40.0));
+        core.pump(&ctx);
+        assert!(matches!(core.sh.drag.as_ref().unwrap().phase, tabdrag::Phase::Inserted { target } if target == w2));
+        sys.0.lock().unwrap().esc = true;
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_none());
+        assert_eq!(tabs_of(&core, w2), vec![d]);
+        assert_eq!(tabs_of(&core, w1), vec![a, b, c]);
+        assert!(core.sh.esc_consumed, "同じ Esc はエディタへ渡さない");
+    }
+
+    /// ウィンドウごと運んでいる途中の Esc (OS の取り消し): 元の位置・大きさへ戻す
+    #[test]
+    fn esc_while_carrying_a_whole_window_puts_it_back() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        publish(&mut core, w1, 0.0, 0.0);
+        core.window_mut(w1).unwrap().ui.hwnd = 55;
+        let start = egui::Rect::from_min_size(egui::pos2(-8.0, -31.0), egui::vec2(816.0, 639.0));
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(60.0, 120.0));
+            s.down = true;
+            s.window_rects = vec![(55, start)];
+        }
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(a)));
+        core.pump(&ctx);
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.in_move = true;
+            s.cursor = Some(egui::pos2(300.0, 300.0));
+        }
+        core.pump(&ctx);
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.in_move = false;
+            s.window_rects = vec![(55, egui::Rect::from_min_size(egui::pos2(240.0, 286.0), egui::vec2(800.0, 572.0)))];
+        }
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_none());
+        assert_eq!(tabs_of(&core, w1), vec![a]);
+        assert!(win(&core, w1).ui.chrome_hidden.is_none());
+        assert_eq!(sys.0.lock().unwrap().outers.last().unwrap().1, start, "元の位置・大きさへ");
+    }
+
     #[test]
     fn drag_tear_off_follow_reattach_tear_again_release() {
         let (mut core, sys, ctx) = core_with_sys();
@@ -14274,6 +14672,7 @@ x");
                     native_attempts: 0,
                     last_attempt: 0.0,
                     native_seen: false,
+                    origin: None,
                 });
             }),
             ("exit-all", |c, _| {
@@ -17316,6 +17715,7 @@ x");
             native_attempts: 0,
             last_attempt: 0.0,
             native_seen: false,
+            origin: None,
         });
         let (_, ack) = send_external_acked(&mut core, &ctx, vec![t.file("c.txt", b"ccc")]);
         assert!(ack.try_recv().is_err(), "まだ返事をしない");
