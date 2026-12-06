@@ -107,9 +107,11 @@ pub fn topmost_bar_hit(cursor: Pos2, cands: &[Cand], stack: &[isize]) -> Option<
     v.sort_by_key(|(r, _)| *r); // 安定な並べ替え: 同順位は `cands` の順
     let top = v
         .iter()
-        .find(|(_, c)| c.body.contains(cursor) || c.bar.contains(cursor))?
+        .find(|(_, c)| c.body.contains(cursor) || near_strip(cursor, c.bar, 0.0))?
         .1;
-    top.bar.contains(cursor).then_some(top.id)
+    // 列は `near_strip` と同じ範囲 (右端・下端を含まない): 戻ってきた位置と、入れた後に外れたかの
+    // 判定を食い違わせない
+    near_strip(cursor, top.bar, 0.0).then_some(top.id)
 }
 
 /// 運んでいるタブを、後ろに隠れたウィンドウの本文の上でこれだけ (秒) ほぼ止めると、そのウィンドウを
@@ -350,7 +352,7 @@ pub struct DragSession {
     /// ドラッグを始めた場所 (Esc で取り消したときに戻す先)。同じドラッグの中で切り離し直しても、
     /// 最初の場所のまま
     pub origin: Option<Origin>,
-    /// タブをつかんだ位置 (タブの左端からカーソルまで。物理ピクセル)。タブの列に入れている間は、
+    /// タブをつかんだ位置 (タブの左端からカーソルまで。点。入れたウィンドウの倍率で物理ピクセルへ直す)。タブの列に入れている間は、
     /// タブをこの位置でカーソルに付けて描き、入れる位置はタブの中央で決める
     pub tab_grab: f32,
     /// 複数選択したタブをまとめて動かしているときの、そのタブ (並びの順。`doc` を含む)。
@@ -388,6 +390,8 @@ pub struct Origin {
     pub whole: bool,
     /// 始めたときに選択していたタブ
     pub active: Option<u64>,
+    /// 始めたときの複数選択 (無ければ空)
+    pub sel: Vec<u64>,
     /// ウィンドウごと運んだときの、元の外枠 (画面の物理ピクセル)
     pub rect: Option<Rect>,
     /// ウィンドウごと運んだとき、元は最大化していた (取り消したら最大化し直す)
@@ -1379,6 +1383,11 @@ mod tests {
         assert_eq!(topmost_bar_hit(q, &cands, &[10, 20]), Some(1));
         // 取得できなければ、並びのまま
         assert_eq!(topmost_bar_hit(p, &cands, &[]), Some(1));
+        // 列の右端・下端ちょうどは、列の外 (`near_strip` と同じ)
+        let lone = [Cand { id: 9, hwnd: 0, bar: r(0.0, 30.0, 400.0, 60.0), body: r(0.0, 60.0, 400.0, 300.0) }];
+        assert_eq!(topmost_bar_hit(pos2(200.0, 59.9), &lone, &[]), Some(9));
+        assert_eq!(topmost_bar_hit(pos2(200.0, 60.0), &lone, &[]), None);
+        assert_eq!(topmost_bar_hit(pos2(400.0, 40.0), &lone, &[]), None);
         // ハンドル不明は最も奥
         let c = Cand { hwnd: 0, ..a };
         assert_eq!(topmost_bar_hit(p, &[c, b], &[20]), Some(2));
