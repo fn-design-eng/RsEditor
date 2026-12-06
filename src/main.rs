@@ -3755,7 +3755,7 @@ impl Core {
                         self.sh.trace("pending tear-off: cancelled (cursor is back in the tab bar)");
                         continue;
                     }
-                    match self.tear_off(from, doc, true) {
+                    match self.tear_off(from, doc, true, None) {
                         TearOutcome::Done => {}
                         TearOutcome::Wait => {
                             // 使えるウィンドウがまだ無い: 作って遅れて前面に出すことはせず、
@@ -3809,7 +3809,9 @@ impl Core {
     /// `press_in_from` は、`from` が (ボタンを押された側として) 離した通知を受け取れなくなるか。
     /// その場合は、`from` の egui に離した通知を差し込む (`WinUi::synth_release`)。
     /// ボタンがもう離されていたり、`from` がまだ描かれていなかったりしたら何もしない (`No`)
-    fn tear_off(&mut self, from: WindowId, doc: u64, press_in_from: bool) -> TearOutcome {
+    /// `carried_grab` は、別のウィンドウから運んで入れたタブをもう一度切り離すときの、つかんだ位置
+    /// (タブの左端から。点)。そのタブは、この位置でカーソルに付けて描いている
+    fn tear_off(&mut self, from: WindowId, doc: u64, press_in_from: bool, carried_grab: Option<f32>) -> TearOutcome {
         let Some(cursor) = self.sh.sys.cursor_pos() else {
             return TearOutcome::No;
         };
@@ -3829,11 +3831,15 @@ impl Core {
         // (タブとウィンドウの位置関係は変えない)。いまの位置 (`real_geom`) は、隠した瞬間の置き場所に使う
         let real_geom = geom.clone();
         let mut geom_whole = geom.clone();
-        if let Some(r) = self.windows[fi].ui.tab_reorder.as_ref().filter(|r| r.doc == doc && !r.cancelled) {
+        // (別のウィンドウから入れたタブも同じ: 運んでいたときのつかんだ位置で描いている)
+        let float_grab = carried_grab.or_else(|| {
+            self.windows[fi].ui.tab_reorder.as_ref().filter(|r| r.doc == doc && !r.cancelled).map(|r| r.grab_x)
+        });
+        if let Some(grab_pt) = float_grab {
             let ppp = geom.ppp;
             if let Some(t) = geom.tabs.iter_mut().find(|(id, _, _)| *id == doc) {
                 let w = t.2 - t.1;
-                let x0 = cursor.x - (r.grab_x * ppp).clamp(0.0, w.max(0.0));
+                let x0 = cursor.x - (grab_pt * ppp).clamp(0.0, w.max(0.0));
                 let dx = x0 - t.1;
                 t.1 = x0;
                 t.2 = x0 + w;
@@ -4683,7 +4689,7 @@ impl Core {
     /// `Carrying` に置き換える (失敗したら、そのまま `Inserted` を続ける)
     fn tear_off_again(&mut self, target: WindowId, s: &mut tabdrag::DragSession) {
         // `tear_off` は新しい状態を `sh.drag` に書くので、取り出して `s` へ移す
-        match self.tear_off(target, s.doc, false) {
+        match self.tear_off(target, s.doc, false, Some(s.tab_grab)) {
             TearOutcome::Done => {
                 if let Some(mut new) = self.sh.drag.take() {
                     // 戻す先は、ドラッグを始めた最初の場所のまま
@@ -7474,8 +7480,20 @@ impl Ctl<'_> {
             .map(|r| r.doc)
             .or(if reorder_esc { prev_press.map(|p| p.0) } else { None });
         let mut press: Option<(u64, usize)> = None;
-        // このフレームで押し始めたときの、Ctrl・Shift の有無
-        let mut press_mod: Option<bool> = None;
+        // このフレームで押し始めたときの、Ctrl・Shift の有無。押した入力の修飾キーで見る (押した後、
+        // 同じフレームの間に離されても)。同じフレームに何度も押したときは、いま押している最後の押下
+        // (押して離した直後の押下は、egui がタブを押したとみなさないことがあるので、タブを問わず記録する)
+        let press_mod: Option<bool> = ui.input(|i| {
+            i.events.iter().rev().find_map(|e| match e {
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => Some(modifiers.command || modifiers.shift),
+                _ => None,
+            })
+        });
         // Esc で取り消した切り離しの待ち (`Request::TearOff`) を取り下げる文書
         let mut cancel_tear: Option<u64> = None;
         let mut restore_sel: Option<Vec<u64>> = None;
@@ -7728,24 +7746,6 @@ impl Ctl<'_> {
                             // 押していることにならない)。ドラッグとみなす前の Esc の取り消しに使う
                             if r.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down()) {
                                 press = Some((d.id, i));
-                                if ui.input(|i| i.pointer.primary_pressed()) {
-                                    // 押したときの Ctrl・Shift (押した後、同じフレームの間に離されても)
-                                    let m = ui.input(|i| {
-                                        i.events
-                                            .iter()
-                                            .find_map(|e| match e {
-                                                egui::Event::PointerButton {
-                                                    button: egui::PointerButton::Primary,
-                                                    pressed: true,
-                                                    modifiers,
-                                                    ..
-                                                } => Some(*modifiers),
-                                                _ => None,
-                                            })
-                                            .unwrap_or(i.modifiers)
-                                    });
-                                    press_mod = Some(m.command || m.shift);
-                                }
                             }
                             // 並べ替え・切り離しは左ボタンのドラッグだけ (中・右ボタンでは動かさない)。
                             // どのタブをドラッグしているかは egui の判定に任せる
@@ -15002,6 +15002,11 @@ x");
         assert_eq!(core.windows.len(), 3, "同じウィンドウを使い回す");
         assert_eq!(tabs_of(&core, w3), vec![b]);
         assert_eq!(core.sh.drag.as_ref().unwrap().phase, tabdrag::Phase::Carrying { win: w3 });
+        assert_eq!(
+            core.sh.drag.as_ref().unwrap().grab.x,
+            drag.grab.x,
+            "タブの中のつかんだ位置は、最初につかんだ位置のまま (列の中の並びの位置からではない)"
+        );
         assert_eq!(core.sh.parked, None);
         assert!(win(&core, w3).ui.shown && !win(&core, w3).ui.spare);
         assert!(!win(&core, w2).ui.synth_release, "w2 はボタンを押された側ではない");
@@ -17973,7 +17978,14 @@ x");
                 pressed: true,
                 modifiers: mods,
             };
-            prod_frame(&ctx, &shared, w1, vec![reorder_ptr(p), press], Modifiers::NONE, true, &mut t);
+            // 同じフレームに、修飾キーなしで押して離した後の押下 (最後の押下の状態で見る)
+            let plain = |pressed| egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            prod_frame(&ctx, &shared, w1, vec![reorder_ptr(p), plain(true), plain(false), press], Modifiers::NONE, true, &mut t);
             for k in 1..6 {
                 let q = p + egui::vec2(k as f32 * 20.0, 0.0);
                 prod_frame(&ctx, &shared, w1, vec![reorder_ptr(q)], Modifiers::NONE, true, &mut t);
