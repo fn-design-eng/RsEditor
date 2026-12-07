@@ -9022,6 +9022,15 @@ impl Ctl<'_> {
                 && self.w.tab_title_rects.iter().any(|(_, r)| r.contains(p))
         };
         let tab_at = tab_gesture_split(&raw_input.events, self.w.tab_down.is_some(), in_tab);
+        // 文書を切り替えるショートカット (Ctrl+Tab など)・Esc で検索を閉じる操作の区切りも、同じく
+        // 整理前の入力で先に決める (後ろの IME の通知を、切り替え前の文書の変換として記録しない)。
+        // この判定は入力の種類と画面の状態だけを見るので、整理の前後で結果は変わらない
+        let esc_closes = self.w.find.open && self.w.modals.is_empty() && !self.w.ime_guard.composing;
+        let target_at = target_change_split(&raw_input.events, esc_closes).map(|(_, at)| at);
+        let tab_at = match (tab_at, target_at) {
+            (Some(t), Some(g)) => Some(t.min(g)),
+            (t, g) => t.or(g),
+        };
         let total = raw_input.events.len();
         let raw_start = total - raw_tail.min(total);
         let mut tab_tail: Vec<egui::Event> = Vec::new();
@@ -14283,6 +14292,87 @@ x");
     #[test]
     fn commit_enter_does_not_insert_newline_when_replayed_after_60ms() {
         commit_enter_after_delay(0.060);
+    }
+
+    /// 文書を切り替えるショートカット (Ctrl+Tab) と同じ入力で始めた変換は、切り替え後の文書の変換になる
+    /// (整理は区切りの後。切り替え前の文書の変換として記録しない)。後の Commit は切り替え後の文書へ入る
+    #[test]
+    fn ime_start_in_the_same_input_as_ctrl_tab_belongs_to_the_new_document() {
+        let (mut core, _sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        let b = add_tab(&mut core, w1);
+        core.window_mut(w1).unwrap().ui.active = 0;
+        let shared = Mutex::new(core);
+        let mut tm = 0.0;
+        let n = Modifiers::NONE;
+        for _ in 0..3 {
+            prod_frame(&ctx, &shared, w1, vec![], n, true, &mut tm);
+        }
+        assert_eq!(active_doc(&shared, w1), a);
+        let ime = |e: egui::ImeEvent| egui::Event::Ime(e);
+        let mods = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let ctrl_tab = egui::Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: mods };
+        prod_frame(
+            &ctx,
+            &shared,
+            w1,
+            vec![ctrl_tab, ime(egui::ImeEvent::Enabled), ime(egui::ImeEvent::Preedit("かん".into()))],
+            mods,
+            true,
+            &mut tm,
+        );
+        for _ in 0..3 {
+            prod_frame(&ctx, &shared, w1, vec![], n, true, &mut tm);
+        }
+        assert_eq!(active_doc(&shared, w1), b, "B に切り替わった");
+        prod_frame(
+            &ctx,
+            &shared,
+            w1,
+            vec![ime(egui::ImeEvent::Disabled), ime(egui::ImeEvent::Commit("漢".into()))],
+            n,
+            true,
+            &mut tm,
+        );
+        prod_frame(&ctx, &shared, w1, vec![], n, true, &mut tm);
+        assert!(shared.lock().unwrap().docs[&b].text.contains('漢'), "B の変換の確定が B に入る");
+    }
+
+    /// 持ち越しの連結: 整理済みの先頭 + 未整理の末尾 + 次のフレームの新着の入力が、順序どおりに
+    /// (未整理の分だけを一度整理して) 処理される。実際のフックを通す
+    #[test]
+    fn deferred_filtered_head_raw_tail_and_new_input_keep_their_order() {
+        let (mut core, _sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        core.docs.get_mut(&a).unwrap().text = String::new();
+        let shared = Mutex::new(core);
+        let mut tm = 0.0;
+        let n = Modifiers::NONE;
+        for _ in 0..3 {
+            prod_frame(&ctx, &shared, w1, vec![], n, true, &mut tm);
+        }
+        {
+            let mut g = shared.lock().unwrap();
+            let ui = &mut g.window_mut(w1).unwrap().ui;
+            ui.deferred_events = Some((None, vec![egui::Event::Text("p".into()), egui::Event::Ime(egui::ImeEvent::Preedit("あ".into()))]));
+            ui.deferred_raw = 1;
+        }
+        prod_frame(
+            &ctx,
+            &shared,
+            w1,
+            vec![egui::Event::Ime(egui::ImeEvent::Commit("漢".into())), egui::Event::Text("q".into())],
+            n,
+            true,
+            &mut tm,
+        );
+        prod_frame(&ctx, &shared, w1, vec![], n, true, &mut tm);
+        let g = shared.lock().unwrap();
+        assert_eq!(g.docs[&a].text, "p漢q", "先頭 (整理済み) → 末尾 (未整理) → 新着の順");
+        assert!(!win(&g, w1).ui.ime_guard.composing);
+        assert_eq!(win(&g, w1).ui.deferred_raw, 0);
     }
 
     /// 整理済みの持ち越し (`deferred_raw` が 0) は二度整理しない。タブの区切りで持ち越した未整理の分
