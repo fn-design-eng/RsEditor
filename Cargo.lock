@@ -2658,7 +2658,7 @@ dependencies = [
 
 [[package]]
 name = "rs_editor"
-version = "1.0.8-dev33"
+version = "1.0.8-dev34"
 dependencies = [
  "chardetng",
  "eframe",
