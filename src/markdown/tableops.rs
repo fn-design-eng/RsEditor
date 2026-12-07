@@ -4,13 +4,14 @@
 //! - 行・列の追加と削除、列の寄せ (`apply`)。書き換えるのは、変わる行・部分だけ
 //! - TSV (Excel などからの貼り付け) の読み取り、表の原文の作成、セルへの流し込み (`fill`)
 //! - セルの範囲への操作 (`apply_range`・`clear_cells`・`write_cells`。dev24〜)
+//! - 表の範囲のコピー (`TableClip`: セルの中身の原文。Markdown・HTML の表にする。dev25〜)
 //!
 //! 行の番号は、見出しの行が 0、本文の行が 1〜 (区切りの行は数えない)。
 //! 原文の行の番号は、見出しの行が 0、区切りの行が 1、本文の行 r が r + 1
 
 use std::ops::Range;
 
-use super::{Align, Block, BlockKind};
+use super::{Align, Block, BlockKind, Inline};
 
 /// 表の書き換えの指示
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -485,32 +486,164 @@ pub fn tsv_cell(v: &str) -> String {
 
 /// TSV から表の原文を作る (最初の行を見出しにする)。各行の先頭に `prefix` を付け、改行は `eol`。最後の改行は付けない
 pub fn table_markdown(grid: &[Vec<String>], prefix: &str, eol: &str) -> String {
-    let ncol = grid.iter().map(|r| r.len()).max().unwrap_or(0).max(1);
-    let row = |r: &[String]| {
-        let mut s = format!("{prefix}|");
-        for c in 0..ncol {
-            let v = r.get(c).map(|v| tsv_cell(v)).unwrap_or_default();
-            if v.is_empty() {
-                s.push_str("   |");
-            } else {
-                s.push_str(&format!(" {v} |"));
-            }
-        }
-        s
-    };
-    let mut out = Vec::new();
-    let empty: Vec<String> = Vec::new();
-    out.push(row(grid.first().unwrap_or(&empty)));
-    out.push(format!("{prefix}|{}", " --- |".repeat(ncol)));
-    for r in grid.iter().skip(1) {
-        out.push(row(r));
+    TableClip::from_tsv(grid).markdown(prefix, eol)
+}
+
+/// 表 (の一部) の写し。`cells` はセルの中身の原文 (最初の行が見出し)。`aligns` は列の寄せ (なければ寄せなし)
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TableClip {
+    pub aligns: Vec<Align>,
+    pub cells: Vec<Vec<String>>,
+}
+
+impl TableClip {
+    /// TSV の値から (セルの中身の原文にする)
+    pub fn from_tsv(grid: &[Vec<String>]) -> TableClip {
+        TableClip { aligns: Vec::new(), cells: grid.iter().map(|r| r.iter().map(|v| tsv_cell(v)).collect()).collect() }
     }
-    out.join(eol)
+
+    /// Markdown の表 (最初の表) から
+    pub fn from_markdown(md: &str) -> Option<TableClip> {
+        let doc = super::parse(md);
+        doc.blocks.iter().find_map(|b| match &b.kind {
+            BlockKind::Table { aligns, cells, .. } => Some(TableClip {
+                aligns: aligns.clone(),
+                cells: cells.iter().map(|r| r.iter().map(|c| md.get(c.src.clone()).unwrap_or("").to_string()).collect()).collect(),
+            }),
+            _ => None,
+        })
+    }
+
+    /// 列の数
+    pub fn ncol(&self) -> usize {
+        self.cells.iter().map(|r| r.len()).max().unwrap_or(0).max(self.aligns.len()).max(1)
+    }
+
+    /// Markdown の表の原文 (各行に `prefix` を付け、`eol` でつなぐ。最後の改行はなし)
+    pub fn markdown(&self, prefix: &str, eol: &str) -> String {
+        let ncol = self.ncol();
+        let row = |r: &[String]| {
+            let mut s = format!("{prefix}|");
+            for c in 0..ncol {
+                let v = r.get(c).map(String::as_str).unwrap_or("");
+                if v.is_empty() {
+                    s.push_str("   |");
+                } else {
+                    s.push_str(&format!(" {v} |"));
+                }
+            }
+            s
+        };
+        let mut out = Vec::new();
+        out.push(row(self.cells.first().map(Vec::as_slice).unwrap_or(&[])));
+        let sep: String = (0..ncol)
+            .map(|c| match self.aligns.get(c) {
+                Some(Align::Left) => " :--- |",
+                Some(Align::Center) => " :---: |",
+                Some(Align::Right) => " ---: |",
+                _ => " --- |",
+            })
+            .collect();
+        out.push(format!("{prefix}|{sep}"));
+        for r in self.cells.iter().skip(1) {
+            out.push(row(r));
+        }
+        out.join(eol)
+    }
+}
+
+/// 表の範囲の写し (ないセルは空)
+pub fn range_clip(text: &str, table_start: usize, rows: (usize, usize), cols: (usize, usize)) -> Option<TableClip> {
+    let doc = super::parse(text);
+    let t = find_table(&doc.blocks, table_start)?;
+    let BlockKind::Table { aligns, .. } = &t.kind else { return None };
+    let ((r0, r1), (c0, c1)) = ((rows.0.min(rows.1), rows.0.max(rows.1)), (cols.0.min(cols.1), cols.0.max(cols.1)));
+    let cells = (r0..=r1)
+        .map(|r| (c0..=c1).map(|c| cell_block(t, r, c).and_then(|cb| text.get(cb.src.clone())).unwrap_or("").to_string()).collect())
+        .collect();
+    let aligns = (c0..=c1).map(|c| aligns.get(c).copied().unwrap_or(Align::None)).collect();
+    Some(TableClip { aligns, cells })
+}
+
+/// 表の範囲を HTML の表にする (Excel・Word などに貼り付けるため)。見出しの行は `<th>`
+pub fn range_html(text: &str, table_start: usize, rows: (usize, usize), cols: (usize, usize)) -> Option<String> {
+    let doc = super::parse(text);
+    let t = find_table(&doc.blocks, table_start)?;
+    let BlockKind::Table { aligns, .. } = &t.kind else { return None };
+    let ((r0, r1), (c0, c1)) = ((rows.0.min(rows.1), rows.0.max(rows.1)), (cols.0.min(cols.1), cols.0.max(cols.1)));
+    let mut s = String::from("<table>");
+    for r in r0..=r1 {
+        s.push_str("<tr>");
+        for c in c0..=c1 {
+            let tag = if r == 0 { "th" } else { "td" };
+            let style = match aligns.get(c) {
+                Some(Align::Left) => " style=\"text-align:left\"",
+                Some(Align::Center) => " style=\"text-align:center\"",
+                Some(Align::Right) => " style=\"text-align:right\"",
+                _ => "",
+            };
+            let body = match cell_block(t, r, c).map(|cb| &cb.kind) {
+                Some(BlockKind::Paragraph { inlines }) => inlines_html(inlines),
+                _ => String::new(),
+            };
+            s.push_str(&format!("<{tag}{style}>{body}</{tag}>"));
+        }
+        s.push_str("</tr>");
+    }
+    s.push_str("</table>");
+    Some(s)
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// 行内の要素を HTML にする (太字・斜体・取り消し線・コード・リンク・改行)
+fn inlines_html(inlines: &[Inline]) -> String {
+    let mut s = String::new();
+    for i in inlines {
+        match i {
+            Inline::Text { text, style } => {
+                let mut t = html_escape(text);
+                if style.code {
+                    t = format!("<code>{t}</code>");
+                }
+                if style.strike {
+                    t = format!("<s>{t}</s>");
+                }
+                if style.emph {
+                    t = format!("<i>{t}</i>");
+                }
+                if style.strong {
+                    t = format!("<b>{t}</b>");
+                }
+                if let Some(url) = &style.link {
+                    t = format!("<a href=\"{}\">{t}</a>", html_escape(url));
+                }
+                s.push_str(&t);
+            }
+            Inline::SoftBreak => s.push(' '),
+            // セルの中の改行 (Excel では同じセルの中の改行として読む)
+            Inline::HardBreak => s.push_str("<br style=\"mso-data-placement:same-cell\">"),
+            Inline::Image { alt, .. } => s.push_str(&html_escape(alt)),
+            Inline::Math { tex, display } => {
+                let d = if *display { "$$" } else { "$" };
+                s.push_str(&html_escape(&format!("{d}{tex}{d}")));
+            }
+            Inline::Html(raw) => s.push_str(&html_escape(raw)),
+        }
+    }
+    s
 }
 
 /// TSV の値を、表のセル (`row`, `col`) から右下へ流し込む。足りない行・列は足す。
 /// 書き換えた全文と、流し込んだ最初のセルを返す
 pub fn fill(text: &str, table_start: usize, row: usize, col: usize, grid: &[Vec<String>]) -> Option<(String, (usize, usize))> {
+    fill_cells(text, table_start, row, col, &TableClip::from_tsv(grid).cells)
+}
+
+/// `fill` の、セルの中身の原文を流し込む版
+pub fn fill_cells(text: &str, table_start: usize, row: usize, col: usize, grid: &[Vec<String>]) -> Option<(String, (usize, usize))> {
     let h = grid.len();
     let w = grid.iter().map(|r| r.len()).max().unwrap_or(0);
     if h == 0 || w == 0 {
@@ -563,7 +696,7 @@ pub fn fill(text: &str, table_start: usize, row: usize, col: usize, grid: &[Vec<
     for (i, r) in grid.iter().enumerate() {
         for (j, v) in r.iter().enumerate() {
             let Some(cb) = cell_block(t, row + i, col + j) else { continue };
-            let (r, w, _) = cell_splice(&text, cb.src.clone(), &tsv_cell(v));
+            let (r, w, _) = cell_splice(&text, cb.src.clone(), v);
             edits.push((r, w));
         }
     }
@@ -757,6 +890,29 @@ mod tests {
         assert!(write_cells(t, 0, &[((1, 1), "2".into())]).is_none());
         assert_eq!(tsv_quote("a"), "a");
         assert_eq!(tsv_quote("a\"b\nc"), "\"a\"\"b\nc\"");
+    }
+
+    #[test]
+    fn clips_to_markdown_and_html() {
+        let t = "| a | **b** |\n|:-:|---:|\n| 1 | x<br>y |\n| `c\\|d` |\n";
+        let c = range_clip(t, 0, (0, 2), (0, 1)).unwrap();
+        assert_eq!(c.aligns, vec![Align::Center, Align::Right]);
+        assert_eq!(c.cells, vec![vec!["a", "**b**"], vec!["1", "x<br>y"], vec!["`c\\|d`", ""]]);
+        let md = c.markdown("", "\n");
+        assert_eq!(md, "| a | **b** |\n| :---: | ---: |\n| 1 | x<br>y |\n| `c\\|d` |   |");
+        assert_eq!(TableClip::from_markdown(&md).unwrap(), c, "Markdown から読み戻せる");
+        let h = range_html(t, 0, (0, 1), (0, 1)).unwrap();
+        assert_eq!(
+            h,
+            "<table><tr><th style=\"text-align:center\">a</th><th style=\"text-align:right\"><b>b</b></th></tr>\
+             <tr><td style=\"text-align:center\">1</td><td style=\"text-align:right\">x<br style=\"mso-data-placement:same-cell\">y</td></tr></table>"
+        );
+        // 一部だけ (見出しを含まない) は、最初の行が見出しになる
+        let c = range_clip(t, 0, (1, 2), (1, 1)).unwrap();
+        assert_eq!(c.markdown("> ", "\n"), "> | x<br>y |\n> | ---: |\n> |   |");
+        // 書式つきの値の流し込み
+        let (n, _) = fill_cells(t, 0, 1, 0, &[vec!["**z**".to_string()]]).unwrap();
+        assert!(n.contains("| **z** | x<br>y |"), "{n}");
     }
 
     #[test]
