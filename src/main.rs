@@ -1893,6 +1893,10 @@ struct WinUi {
     /// 宛先が無い (`None`) のは、タブやフォーカスを変えるショートカットの後ろの入力。
     /// 宛先は、そのショートカットを処理した後で決まるので、確かめずに戻す
     deferred_events: Option<(Option<u64>, Vec<egui::Event>)>,
+    /// `deferred_events` の終わりの、まだ `ImeGuard` を通していない入力の数 (タブの操作の区切りで
+    /// 持ち越した分)。残り (先頭側) は整理済み。次のフレームで、切り替え先の文書が決まった後に、
+    /// 未整理の分だけを一度だけ整理する (0 なら全部整理済み)
+    deferred_raw: usize,
     /// 前のフレームの終わりに、選択中の編集欄にフォーカスがあったか。
     /// `raw_input_hook` はフレームの外で呼ばれ、そのとき `ctx.memory` が指すのは
     /// 「最後に処理した viewport」のフォーカス (= 別のウィンドウかもしれない) なので、
@@ -2124,6 +2128,7 @@ impl WinUi {
             tab_down: None,
             tab_strip_w: 0.0,
             deferred_events: None,
+            deferred_raw: 0,
             editor_focused: false,
             pointer_down: false,
             in_exit_all: false,
@@ -2845,6 +2850,7 @@ impl Core {
             sw.ui.focus_editor = true;
             // 持ち越した入力は、上で確かめたとおり空 (残っているのは空の印だけ)
             sw.ui.deferred_events = None;
+            sw.ui.deferred_raw = 0;
             if sw.ui.scroll_req.is_some_and(|(d, _)| d == doc) {
                 sw.ui.scroll_req = None;
             }
@@ -2863,6 +2869,7 @@ impl Core {
             dw.ui.editor_focused = false;
             dw.ui.focus_editor = true;
             dw.ui.deferred_events = None;
+            dw.ui.deferred_raw = 0;
             (dw.ui.id, dw.ui.viewport)
         };
         // 読み込みの結果の取り込み先: 動かした文書の読み直しと、空になって閉じるウィンドウの頼み
@@ -8978,8 +8985,11 @@ impl Ctl<'_> {
             ctx.request_repaint_of(self.w.viewport);
         }
         normalize_text_events(&mut raw_input.events);
+        // このフレームで届いた入力はすべて未整理 (`ImeGuard` を通していない)。持ち越した入力のうち、
+        // タブの操作の区切りで持ち越した分 (`deferred_raw`) も未整理。それ以外 (自動インデントなどで
+        // 持ち越した分) は、届いたときに整理済み
+        let mut raw_tail = raw_input.events.len();
         // 前のフレームで持ち越した入力 (自動インデントの Enter など) を先頭へ戻す。
-        // 持ち越した入力は ImeGuard を通す前の形のまま (下で、このフレームに残る分と一緒に一度だけ通す)。
         // 宛先の文書がもう選択中・フォーカス中でなければ (タブの切り替えなど)、
         // 別の文書へ入力が流れ込むのを避けて捨てる
         if let Some((doc_id, deferred)) = self.w.deferred_events.take() {
@@ -8995,10 +9005,43 @@ impl Ctl<'_> {
                 }
                 let carried = std::mem::take(&mut self.w.deferred_marks);
                 self.w.esc_marks.splice(0..0, carried);
+                raw_tail += self.w.deferred_raw.min(deferred.len());
                 raw_input.events.splice(0..0, deferred);
             }
         }
+        self.w.deferred_raw = 0;
         self.w.deferred_marks.clear();
+        // タブの操作 (押して離すまで) の区切り: 1 つ終わった後の押下 (文書へ届く入力を含む) から後ろは、
+        // 次のフレームで処理する。宛先は持たない (タブの操作の結果で、選択中の文書が変わりうる)。
+        // 切り替え先が決まる前なので、持ち越す分は `ImeGuard` を通さない (次のフレームで、
+        // `note_active` の後に通す)。残る分は、下で (dev31 までと同じく) 整理してから、ほかの区切りを決める
+        let in_tab = |p: egui::Pos2| {
+            self.w.tab_enabled
+                && self.w.strip_vis_local.is_some_and(|v| v.contains(p))
+                && !self.w.tab_covers.iter().any(|r| r.contains(p))
+                && self.w.tab_title_rects.iter().any(|(_, r)| r.contains(p))
+        };
+        let tab_at = tab_gesture_split(&raw_input.events, self.w.tab_down.is_some(), in_tab);
+        let total = raw_input.events.len();
+        let raw_start = total - raw_tail.min(total);
+        let mut tab_tail: Vec<egui::Event> = Vec::new();
+        let mut tab_tail_raw = 0;
+        if let Some(t) = tab_at {
+            tab_tail = raw_input.events.split_off(t);
+            tab_tail_raw = total - t.max(raw_start);
+        }
+        // 残る入力のうち、未整理の分だけを整理する (整理済みの分は二度通さない)
+        {
+            let time = raw_input.time.unwrap_or(0.0);
+            let active_doc = self.docs.get(self.w.active).map(|d| d.id);
+            self.w.ime_guard.note_active(active_doc);
+            let mut raw_part = raw_input.events.split_off(raw_start.min(raw_input.events.len()));
+            self.w.ime_guard.filter(time, &mut raw_part);
+            raw_input.events.extend(raw_part);
+        }
+        // 自動インデントなどの区切りで持ち越す入力 (整理済み)
+        let mut carry_c: Vec<egui::Event> = Vec::new();
+        let mut carry_addr: Option<u64> = None;
         // 自動インデントの Enter と、それ以降の入力を次のフレームへ持ち越すかを、ここで
         // (update の中のショートカットの処理より前に) 決める。ショートカットの Ctrl+S などが
         // 改行より先に処理されて、保存やタブの切り替えが入力の順序と食い違うのを防ぐ
@@ -9027,39 +9070,25 @@ impl Ctl<'_> {
             } else {
                 target_change_split(&raw_input.events, esc_closes).map(|(_, at)| (at, false))
             };
-            // タブの操作 (押して離すまで) の区切り: 1 つ終わった後の押下から後ろは、次のフレームで処理する。
-            // 宛先は持たない (タブの操作の結果で、選択中の文書が変わりうる)
-            let in_tab = |p: egui::Pos2| {
-                self.w.tab_enabled
-                    && self.w.strip_vis_local.is_some_and(|v| v.contains(p))
-                    && !self.w.tab_covers.iter().any(|r| r.contains(p))
-                    && self.w.tab_title_rects.iter().any(|(_, r)| r.contains(p))
-            };
-            let tab_at = tab_gesture_split(&raw_input.events, self.w.tab_down.is_some(), in_tab);
-            let split = match (split, tab_at) {
-                (Some((n, _)), Some(t)) if t <= n => Some((t, false)),
-                (None, Some(t)) => Some((t, false)),
-                (s, _) => s,
-            };
             if let Some((n, addressed)) = split {
-                let rest = raw_input.events.split_off(n);
-                // 持ち越す入力に属する Esc の印は、持ち越し先の数え方にして一緒に持ち越す
-                let kept = raw_input.events.iter().filter(|e| is_primary_button(e)).count();
-                let (keep, later): (Vec<usize>, Vec<usize>) =
-                    std::mem::take(&mut self.w.esc_marks).into_iter().partition(|m| *m <= kept);
-                self.w.esc_marks = keep;
-                self.w.deferred_marks = later.into_iter().map(|m| m - kept).collect();
-                self.w.deferred_events = Some((addressed.then_some(d.id), rest));
-                ctx.request_repaint_of(self.w.viewport);
+                carry_c = raw_input.events.split_off(n);
+                carry_addr = addressed.then_some(d.id);
             }
         }
-        // IME の入力の整理 (`ImeGuard`) は、入力の区切り (持ち越し) を決めた後に、このフレームに残る分だけに
-        // 行う。持ち越した分は次のフレームで、切り替え先の文書が決まった後 (`note_active`) に一度だけ通す
-        // (区切りより前に通すと、切り替え前の文書の変換の状態で、切り替え後の入力を整えてしまう)
-        let time = raw_input.time.unwrap_or(0.0);
-        let active_doc = self.docs.get(self.w.active).map(|d| d.id);
-        self.w.ime_guard.note_active(active_doc);
-        self.w.ime_guard.filter(time, &mut raw_input.events);
+        if !carry_c.is_empty() || !tab_tail.is_empty() {
+            // 持ち越す入力に属する Esc の印は、持ち越し先の数え方にして一緒に持ち越す
+            let kept = raw_input.events.iter().filter(|e| is_primary_button(e)).count();
+            let (keep, later): (Vec<usize>, Vec<usize>) =
+                std::mem::take(&mut self.w.esc_marks).into_iter().partition(|m| *m <= kept);
+            self.w.esc_marks = keep;
+            self.w.deferred_marks = later.into_iter().map(|m| m - kept).collect();
+            // 先に持ち越す分 (整理済み) の後ろへ、タブの区切りで持ち越す分 (未整理) を続ける
+            let mut all = carry_c;
+            all.extend(tab_tail);
+            self.w.deferred_events = Some((carry_addr, all));
+            self.w.deferred_raw = tab_tail_raw;
+            ctx.request_repaint_of(self.w.viewport);
+        }
         // 戻した入力・これから処理する入力は、このフレームの描画 (`update_ui`) が終わるまで宙に浮く。
         // その間に、フレームの前の `pump` がタブを動かすと、入力が別の文書へ届く。
         // ポインタの移動だけなら、タブを動かしても入力は失われないので数えない
@@ -14212,6 +14241,83 @@ x");
     #[test]
     fn ime_start_in_the_same_input_as_the_tab_release_belongs_to_the_new_document() {
         ime_with_tab_release(2);
+    }
+
+    /// 確定に使った Enter (同じ入力で Commit の直後に届く) は、再描画が遅れても改行にならない。
+    /// 自動インデントの区切りで持ち越した Enter も、届いたときの時刻で整理される (`dt` 秒後に再生)
+    fn commit_enter_after_delay(dt: f64) {
+        let (mut core, _sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        core.docs.get_mut(&a).unwrap().text = "  a".to_string();
+        assert!(core.sh.auto_indent);
+        let shared = Mutex::new(core);
+        let mut tm = 0.0;
+        let n = Modifiers::NONE;
+        for _ in 0..3 {
+            prod_frame(&ctx, &shared, w1, vec![], n, true, &mut tm);
+        }
+        set_editor_sel(&ctx, editor_id(a), 3, 3);
+        prod_frame(&ctx, &shared, w1, vec![], n, true, &mut tm);
+        let ime = |e: egui::ImeEvent| egui::Event::Ime(e);
+        prod_frame(&ctx, &shared, w1, vec![ime(egui::ImeEvent::Enabled), ime(egui::ImeEvent::Preedit("かん".into()))], n, true, &mut tm);
+        prod_frame(&ctx, &shared, w1, vec![ime(egui::ImeEvent::Disabled)], n, true, &mut tm);
+        let enter = egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: n };
+        prod_frame(&ctx, &shared, w1, vec![ime(egui::ImeEvent::Commit("漢".into())), enter], n, true, &mut tm);
+        // 保留された Enter を、遅れて再生する (`prod_frame` は 1 フレーム 50 ms 進めるので、差を引く)
+        tm += dt - 0.05;
+        prod_frame(&ctx, &shared, w1, vec![], n, true, &mut tm);
+        for _ in 0..3 {
+            prod_frame(&ctx, &shared, w1, vec![], n, true, &mut tm);
+        }
+        let g = shared.lock().unwrap();
+        assert!(g.docs[&a].text.contains('漢'), "確定した文字が入る: {:?}", g.docs[&a].text);
+        assert!(!g.docs[&a].text.contains('\n'), "確定の Enter は改行にならない ({dt} 秒後): {:?}", g.docs[&a].text);
+    }
+
+    #[test]
+    fn commit_enter_does_not_insert_newline_when_replayed_after_16ms() {
+        commit_enter_after_delay(0.016);
+    }
+
+    #[test]
+    fn commit_enter_does_not_insert_newline_when_replayed_after_60ms() {
+        commit_enter_after_delay(0.060);
+    }
+
+    /// 整理済みの持ち越し (`deferred_raw` が 0) は二度整理しない。タブの区切りで持ち越した未整理の分
+    /// (`deferred_raw`) だけを、次のフレームで整理する (安全網が戻す入力も、整理済みとして扱う)
+    #[test]
+    fn deferred_input_is_filtered_only_when_it_is_raw() {
+        let (core, _sys, ctx) = core_with_sys();
+        let mut core = core;
+        let w1 = core.add_window();
+        let shared = Mutex::new(core);
+        let mut tm = 0.0;
+        let n = Modifiers::NONE;
+        for _ in 0..3 {
+            prod_frame(&ctx, &shared, w1, vec![], n, true, &mut tm);
+        }
+        let pre = || egui::Event::Ime(egui::ImeEvent::Preedit("あ".into()));
+        // 整理済みとして持ち越した入力は、通さない (変換中の状態にならない)
+        {
+            let mut g = shared.lock().unwrap();
+            let ui = &mut g.window_mut(w1).unwrap().ui;
+            ui.deferred_events = Some((None, vec![pre()]));
+            ui.deferred_raw = 0;
+        }
+        prod_frame(&ctx, &shared, w1, vec![], n, true, &mut tm);
+        assert!(!win(&shared.lock().unwrap(), w1).ui.ime_guard.composing, "整理済みは二度通さない");
+        // 未整理の分は、一度通す
+        {
+            let mut g = shared.lock().unwrap();
+            let ui = &mut g.window_mut(w1).unwrap().ui;
+            ui.deferred_events = Some((None, vec![pre()]));
+            ui.deferred_raw = 1;
+        }
+        prod_frame(&ctx, &shared, w1, vec![], n, true, &mut tm);
+        assert!(win(&shared.lock().unwrap(), w1).ui.ime_guard.composing, "未整理の分は通す");
+        assert_eq!(win(&shared.lock().unwrap(), w1).ui.deferred_raw, 0);
     }
 
     /// タブをクリックした直後に打った文字は、選んだ文書へ入る
