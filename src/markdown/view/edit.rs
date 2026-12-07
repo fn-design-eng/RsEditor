@@ -98,6 +98,8 @@ pub struct EditInfo {
     pub cell_head: bool,
     /// 表の列の数
     pub table_cols: usize,
+    /// 表のセルの範囲を選んでいるとき、範囲の列の数 (選んでいなければ 1)
+    pub sel_cols: usize,
 }
 
 /// `show_edit` への入力 (編集のための情報)
@@ -195,6 +197,8 @@ struct Active {
     drag_anchor: Option<usize>,
     /// 表のセルを編集しているとき、その場所
     cell: Option<CellAt>,
+    /// 表のセルの範囲の選択 (2 つ以上のセルを選んでいるときだけ)
+    tsel: Option<TSel>,
 }
 
 /// 表のセルの場所 (`table` は表の開始位置。`row` は見出しの行が 0)
@@ -203,6 +207,33 @@ pub(super) struct CellAt {
     pub table: usize,
     pub row: usize,
     pub col: usize,
+}
+
+/// 表のセルの範囲の選択。`anchor` は選び始めのセル (編集中のセル)、`focus` は反対の角 ((行, 列))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TSel {
+    /// 表の開始位置
+    pub table: usize,
+    pub anchor: (usize, usize),
+    pub focus: (usize, usize),
+}
+
+impl TSel {
+    fn at(table: usize, anchor: (usize, usize), focus: (usize, usize)) -> Option<TSel> {
+        (anchor != focus).then_some(TSel { table, anchor, focus })
+    }
+    /// 範囲の行 (上, 下)
+    fn rows(&self) -> (usize, usize) {
+        (self.anchor.0.min(self.focus.0), self.anchor.0.max(self.focus.0))
+    }
+    /// 範囲の列 (左, 右)
+    fn cols(&self) -> (usize, usize) {
+        (self.anchor.1.min(self.focus.1), self.anchor.1.max(self.focus.1))
+    }
+    fn contains(&self, r: usize, c: usize) -> bool {
+        let ((r0, r1), (c0, c1)) = (self.rows(), self.cols());
+        (r0..=r1).contains(&r) && (c0..=c1).contains(&c)
+    }
 }
 
 fn cell_of(kind: LeafKind) -> Option<CellAt> {
@@ -221,6 +252,8 @@ enum Trans {
     Deactivate,
     /// 文書の最後 (バイト位置) に空の段落を作って編集する
     Phantom(usize),
+    /// 表のセル (`idx` は葉の番号。範囲の `anchor` のセル) の編集に入り、セルの範囲を選ぶ
+    Select { idx: usize, sel: TSel },
 }
 
 /// 描画中の編集の状態 (`Cx` が持つ)
@@ -323,6 +356,7 @@ impl Active {
             link_popup: None,
             drag_anchor: None,
             cell: None,
+            tsel: None,
         }
     }
 
@@ -703,6 +737,9 @@ impl<'a> EdRt<'a> {
                         Some((i, b)) => {
                             active_leaf = Some(i);
                             a.cell = cell_of(leaves[i].kind);
+                            if a.tsel.is_some_and(|s| a.cell.map(|c| c.table) != Some(s.table)) {
+                                a.tsel = None;
+                            }
                             let is_code = matches!(b.kind, BlockKind::Code { .. });
                             if is_code != a.code.is_some() {
                                 // 種類が変わった (段落 ⇔ コードブロック): 作り直す
@@ -888,6 +925,13 @@ impl<'a> EdRt<'a> {
                 let mut a = Active::phantom(pos, None);
                 a.focus_req = true;
                 self.st = Some(a);
+                ctx.request_repaint();
+            }
+            Some(Trans::Select { idx, sel }) => {
+                self.st = self.make_active(idx, Caret::End);
+                if let Some(a) = self.st.as_mut() {
+                    a.tsel = Some(sel);
+                }
                 ctx.request_repaint();
             }
             None => {}
@@ -1257,6 +1301,190 @@ fn land_cell(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, n
     ed.set_text(new, CommitKind::Point, start);
     *st = a;
     true
+}
+
+/// 表のセルの範囲への、行・列の追加と削除・寄せ。寄せのときは範囲を選んだまま
+fn range_table(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, sel: TSel, cmd: TableCmd) -> bool {
+    let Some((new, (r, c))) = tableops::apply_range(ed.cur_text(), sel.table, sel.rows(), sel.cols(), cmd) else {
+        return false;
+    };
+    let keep = matches!(cmd, TableCmd::Align(_)).then_some(sel);
+    let (r, c) = if keep.is_some() { sel.anchor } else { (r, c) };
+    if !land_cell(ed, st, range, new, CellAt { table: sel.table, row: r, col: c }, Caret::End) {
+        return false;
+    }
+    st.tsel = keep;
+    true
+}
+
+/// 範囲を書き換えた全文 `new` で、範囲を選んだまま `anchor` のセルの編集の状態にする
+fn land_range(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, new: String, sel: TSel) -> bool {
+    let cell = CellAt { table: sel.table, row: sel.anchor.0, col: sel.anchor.1 };
+    if !land_cell(ed, st, range, new, cell, Caret::End) {
+        return false;
+    }
+    st.tsel = Some(sel);
+    true
+}
+
+/// 表のセルの範囲のすべてのセルに、書式を付ける (すべてのセルが持っていれば外す)
+fn range_format(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, sel: TSel, cmd: FormatCmd) -> bool {
+    let attr = match cmd {
+        FormatCmd::Bold => Attr::Strong,
+        FormatCmd::Italic => Attr::Emph,
+        FormatCmd::Strike => Attr::Strike,
+        FormatCmd::Code => Attr::Code,
+        _ => return false,
+    };
+    let text = ed.cur_text().to_string();
+    let doc = crate::markdown::parse(&text);
+    let Some(t) = tableops::find_table(&doc.blocks, sel.table) else { return false };
+    let ((r0, r1), (c0, c1)) = (sel.rows(), sel.cols());
+    let mut cells = Vec::new();
+    for r in r0..=r1 {
+        for c in c0..=c1 {
+            if let Some((_, rt)) = tableops::cell_block(t, r, c).and_then(block_rich) {
+                if rt.char_len() > 0 {
+                    cells.push(((r, c), rt));
+                }
+            }
+        }
+    }
+    if cells.is_empty() {
+        return false;
+    }
+    let all = cells.iter().all(|(_, rt)| rt.has(0..rt.char_len(), attr));
+    let mut conv = st.conv.clone();
+    conv.hard_break = rich::HardBreak::Backslash;
+    let items: Vec<((usize, usize), String)> = cells
+        .into_iter()
+        .filter_map(|(at, mut rt)| {
+            let n = rt.char_len();
+            if rt.has(0..n, attr) != all {
+                return None;
+            }
+            rt.toggle(0..n, attr);
+            Some((at, tableops::cell_markdown(&rt.to_markdown(&conv))))
+        })
+        .collect();
+    let Some(new) = tableops::write_cells(&text, sel.table, &items) else { return false };
+    land_range(ed, st, range, new, sel)
+}
+
+/// 表のセルの範囲の文字 (書式なし) を、TSV (Excel などに貼り付けられる形) にする
+fn range_tsv(text: &str, sel: TSel) -> Option<String> {
+    let doc = crate::markdown::parse(text);
+    let t = tableops::find_table(&doc.blocks, sel.table)?;
+    let ((r0, r1), (c0, c1)) = (sel.rows(), sel.cols());
+    let rows: Vec<String> = (r0..=r1)
+        .map(|r| {
+            (c0..=c1)
+                .map(|c| {
+                    tableops::cell_block(t, r, c)
+                        .and_then(block_rich)
+                        .map(|(_, rt)| tableops::tsv_quote(&rich_plain(&rt)))
+                        .unwrap_or_default()
+                })
+                .collect::<Vec<_>>()
+                .join("\t")
+        })
+        .collect();
+    Some(rows.join("\r\n"))
+}
+
+/// 表の (行の数, 列の数) (葉から数える)
+fn table_dims(ed: &EdRt, table: usize) -> (usize, usize) {
+    ed.leaves.iter().filter_map(|l| cell_of(l.kind)).filter(|c| c.table == table).fold((0, 0), |(r, c), x| {
+        (r.max(x.row + 1), c.max(x.col + 1))
+    })
+}
+
+/// 表の (行, 列) のセルの葉の番号
+fn cell_leaf(ed: &EdRt, table: usize, row: usize, col: usize) -> Option<usize> {
+    ed.leaves.iter().position(|l| l.editable && cell_of(l.kind) == Some(CellAt { table, row, col }))
+}
+
+/// 表のセルの編集中の、範囲の選択のキー (Shift+矢印で範囲を広げる。範囲があるときの Delete・コピー・切り取りなど)。
+/// 扱ったキーは入力から取り除く。原文を書き換えたら true
+fn range_keys(ctx: &egui::Context, ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, cell: CellAt, ctl: &Ctl) -> bool {
+    use egui::{Event, Key};
+    enum K {
+        Extend(i64, i64),
+        Clear,
+        Copy { cut: bool },
+        Collapse,
+    }
+    let multi = st.tsel.is_some();
+    let mut ks = Vec::new();
+    ctx.input_mut(|i| {
+        i.events.retain(|e| {
+            let (k, eat) = match e {
+                Event::Key { key, pressed: true, modifiers: m, .. } => {
+                    let shift = m.shift && !m.command && !m.alt;
+                    let plain = !m.shift && !m.command && !m.alt;
+                    match key {
+                        Key::ArrowUp if shift => (Some(K::Extend(-1, 0)), true),
+                        Key::ArrowDown if shift => (Some(K::Extend(1, 0)), true),
+                        Key::ArrowLeft if shift && (multi || ctl.caret == 0) => (Some(K::Extend(0, -1)), true),
+                        Key::ArrowRight if shift && (multi || ctl.caret == ctl.len) => (Some(K::Extend(0, 1)), true),
+                        Key::Delete | Key::Backspace if plain && multi => (Some(K::Clear), true),
+                        Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight | Key::Escape if plain && multi => {
+                            (Some(K::Collapse), true)
+                        }
+                        Key::Enter | Key::Tab if multi => (Some(K::Collapse), false),
+                        _ => (None, false),
+                    }
+                }
+                Event::Copy if multi => (Some(K::Copy { cut: false }), true),
+                Event::Cut if multi => (Some(K::Copy { cut: true }), true),
+                Event::Text(_) | Event::Paste(_) if multi => (Some(K::Collapse), false),
+                _ => (None, false),
+            };
+            if let Some(k) = k {
+                ks.push(k);
+            }
+            !eat
+        })
+    });
+    let mut changed = false;
+    for k in ks {
+        let sel = st.tsel;
+        match k {
+            K::Extend(dr, dc) => {
+                let (nr, nc) = table_dims(ed, cell.table);
+                let s = sel.unwrap_or(TSel { table: cell.table, anchor: (cell.row, cell.col), focus: (cell.row, cell.col) });
+                let f = (
+                    (s.focus.0 as i64 + dr).clamp(0, nr.max(1) as i64 - 1) as usize,
+                    (s.focus.1 as i64 + dc).clamp(0, nc.max(1) as i64 - 1) as usize,
+                );
+                st.tsel = TSel::at(s.table, s.anchor, f);
+            }
+            K::Clear => {
+                if let Some(s) = sel {
+                    if let Some(new) = tableops::clear_cells(ed.cur_text(), s.table, s.rows(), s.cols()) {
+                        changed |= land_range(ed, st, range, new, s);
+                    }
+                }
+            }
+            K::Copy { cut } => {
+                if let Some(s) = sel {
+                    if let Some(tsv) = range_tsv(ed.cur_text(), s) {
+                        ctx.copy_text(tsv);
+                    }
+                    if cut {
+                        if let Some(new) = tableops::clear_cells(ed.cur_text(), s.table, s.rows(), s.cols()) {
+                            changed |= land_range(ed, st, range, new, s);
+                        }
+                    }
+                }
+            }
+            K::Collapse => st.tsel = None,
+        }
+    }
+    if multi || st.tsel.is_some() {
+        ctx.request_repaint();
+    }
+    changed
 }
 
 /// 表の貼り付け。セルの中なら、タブ・改行で区切った値を、そのセルから右下へ流し込む (足りない行・列は足す)。
@@ -1891,6 +2119,14 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
             acts.push(Act::Format(cmd));
             st.focus_req = true;
         }
+        // 表のセルの範囲の選択 (Shift+矢印・範囲の Delete・コピーなど)
+        if let Some(cell) = st.cell.filter(|_| (has_focus || st.had_focus) && st.link_popup.is_none()) {
+            let ed = cx.ed.as_mut().expect("ed");
+            if range_keys(&ctx, ed, &mut st, &mut range, cell, &ctl) {
+                structural = true;
+                ctl = cursor_ctl(&ctx, te_id, &st);
+            }
+        }
         // 小窓が開いている間は、編集欄へのキーを奪わない
         if (has_focus || st.had_focus) && st.link_popup.is_none() {
             if let Some(a) = ctx.input_mut(|i| take_act(i, &ctl, !has_focus, Mode::Rich)) {
@@ -1899,6 +2135,25 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
         }
         for act in acts {
             let ed = cx.ed.as_mut().expect("ed");
+            // 表のセルの範囲を選んでいるとき: 書式・表の指示は範囲のすべてのセルに
+            if let Some(sel) = st.tsel.filter(|_| st.cell.is_some()) {
+                let done = match act {
+                    Act::Format(FormatCmd::Table(tc)) => {
+                        structural |= range_table(ed, &mut st, &mut range, sel, tc);
+                        true
+                    }
+                    Act::Format(f @ (FormatCmd::Bold | FormatCmd::Italic | FormatCmd::Strike | FormatCmd::Code)) => {
+                        structural |= range_format(ed, &mut st, &mut range, sel, f);
+                        true
+                    }
+                    Act::Format(FormatCmd::Link) => true,
+                    _ => false,
+                };
+                if done {
+                    ctl = cursor_ctl(&ctx, te_id, &st);
+                    continue;
+                }
+            }
             // 表のセル: Enter・Tab はセルの間の移動、上下は上下のセルへ。ブロックの種類を変える指示は使えない
             if let Some(cell) = st.cell {
                 let handled = match act {
@@ -2198,9 +2453,14 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
     info.list = list.map(|(ordered, _)| ordered);
     info.task = list.is_some_and(|(_, task)| task);
     info.quote = quote_leaf || st.prefix.contains('>');
+    info.sel_cols = 1;
     if let Some(c) = st.cell {
         info.cell = true;
         info.cell_head = c.row == 0;
+        if let Some(s) = st.tsel {
+            info.cell_head = s.rows().0 == 0;
+            info.sel_cols = s.cols().1 - s.cols().0 + 1;
+        }
         let ed = cx.ed.as_ref().expect("ed");
         info.table_cols = ed
             .leaves
@@ -2220,7 +2480,8 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
 }
 
 /// 表の右クリックのメニュー (書式の帯の「表」のメニューも同じ)。選んだ指示を返す
-pub fn table_menu_items(ui: &mut egui::Ui, head: bool, ncol: usize) -> Option<TableCmd> {
+/// `head`: 見出しの行を含むか (上に行を挿入・行を削除は使えない)。`sel_cols`: 対象の列の数 (すべての列なら列を削除は使えない)
+pub fn table_menu_items(ui: &mut egui::Ui, head: bool, ncol: usize, sel_cols: usize) -> Option<TableCmd> {
     let mut pick = None;
     let mut item = |ui: &mut egui::Ui, enabled: bool, label: &str, cmd: TableCmd| {
         if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
@@ -2234,7 +2495,7 @@ pub fn table_menu_items(ui: &mut egui::Ui, head: bool, ncol: usize) -> Option<Ta
     item(ui, true, "右に列を挿入", TableCmd::ColRight);
     ui.separator();
     item(ui, !head, "行を削除", TableCmd::DelRow);
-    item(ui, ncol > 1, "列を削除", TableCmd::DelCol);
+    item(ui, ncol > sel_cols, "列を削除", TableCmd::DelCol);
     ui.separator();
     item(ui, true, "左寄せ", TableCmd::Align(Align::Left));
     item(ui, true, "中央寄せ", TableCmd::Align(Align::Center));
@@ -2287,6 +2548,18 @@ pub(super) fn render_table_edit(cx: &mut Cx, ui: &mut egui::Ui, aligns: &[Align]
         }
         table.push(row);
     }
+    // 編集中のセル・セルの範囲の選択 (この表のものだけ)
+    let tstart = table
+        .iter()
+        .flatten()
+        .find_map(|c| c.li)
+        .and_then(|li| cx.ed.as_ref().and_then(|ed| cell_of(ed.leaves[li].kind)))
+        .map(|c| c.table);
+    let (cur_cell, tsel) = match cx.ed.as_ref().and_then(|ed| ed.st.as_ref()) {
+        Some(a) => (a.cell.filter(|c| Some(c.table) == tstart), a.tsel.filter(|s| Some(s.table) == tstart)),
+        None => (None, None),
+    };
+    let nrows = table.len();
     let sizes: Vec<Vec<egui::Vec2>> = table.iter().map(|r| r.iter().map(|c| c.galley.size()).collect()).collect();
     let (xs, ys) = table_grid(&sizes, TABLE_PAD, text_line_h(size));
     let total = egui::vec2(xs[xs.len() - 1], ys[ys.len() - 1]);
@@ -2295,6 +2568,11 @@ pub(super) fn render_table_edit(cx: &mut Cx, ui: &mut egui::Ui, aligns: &[Align]
     let stripe_bg = mix(panel, text, 0.055);
     let border = Stroke::new(1.0, mix(panel, text, 0.35));
     let mut menu: Option<(CellAt, TableCmd)> = None;
+    let (pressed, ctrl, shift) = ui.input(|i| (i.pointer.primary_pressed(), i.modifiers.command, i.modifiers.shift));
+    let sel_fill = ui.visuals().selection.bg_fill;
+    // Shift+クリックしたセル (範囲を広げる先)・範囲の外のクリック (範囲をやめる)
+    let mut shift_to: Option<(usize, usize)> = None;
+    let mut collapse = false;
     let shown = egui::ScrollArea::horizontal().id_salt(id.with("table_scroll")).auto_shrink([true, true]).drag_to_scroll(false).show(ui, |ui| {
         let (alloc, _) = ui.allocate_exact_size(total + egui::vec2(2.0, 2.0), egui::Sense::hover());
         let rect = alloc.shrink(1.0);
@@ -2310,6 +2588,14 @@ pub(super) fn render_table_edit(cx: &mut Cx, ui: &mut egui::Ui, aligns: &[Align]
                 p.rect_filled(egui::Rect::from_min_max(at(0.0, ys[r]), at(total.x, ys[r + 1])), 0.0, col);
             }
         }
+        // 選んだセルの範囲
+        if let Some(s) = tsel {
+            let ((r0, r1), (c0, c1)) = (s.rows(), s.cols());
+            let (r1, c1) = (r1.min(nrows - 1), c1.min(ncol - 1));
+            if r0 <= r1 && c0 <= c1 {
+                p.rect_filled(egui::Rect::from_min_max(at(xs[c0], ys[r0]), at(xs[c1 + 1], ys[r1 + 1])), 0.0, sel_fill.gamma_multiply(0.45));
+            }
+        }
         for &y in &ys[1..ys.len() - 1] {
             p.hline(rect.x_range(), rect.top() + y, border);
         }
@@ -2317,8 +2603,6 @@ pub(super) fn render_table_edit(cx: &mut Cx, ui: &mut egui::Ui, aligns: &[Align]
             p.vline(rect.left() + x, rect.y_range(), border);
         }
         p.rect_stroke(rect, 0.0, border);
-        let pressed = ui.input(|i| i.pointer.primary_pressed());
-        let ctrl = ui.input(|i| i.modifiers.command);
         for (r, line) in table.iter_mut().enumerate() {
             let base = Base { size, color: cx.th.text, bold: r == 0 };
             for (c, cell) in line.iter_mut().enumerate() {
@@ -2332,6 +2616,13 @@ pub(super) fn render_table_edit(cx: &mut Cx, ui: &mut egui::Ui, aligns: &[Align]
                 });
                 if cell.active {
                     let Some((li, b, ca)) = here else { continue };
+                    if pressed && !ctrl && ui.input(|i| i.pointer.interact_pos()).is_some_and(|pt| crect.contains(pt)) {
+                        if shift && tsel.is_some() {
+                            shift_to = Some((r, c));
+                        } else if !shift {
+                            collapse = true;
+                        }
+                    }
                     // 編集欄: 文字の位置は読み取りの表示と同じ。幅はセルの右端まで (中身が広ければ中身の幅)
                     let w = (crect.right() - TABLE_PAD.x - pos.x).max(cell.galley.size().x + 2.0);
                     let h = cell.galley.size().y.max(text_line_h(size));
@@ -2343,8 +2634,9 @@ pub(super) fn render_table_edit(cx: &mut Cx, ui: &mut egui::Ui, aligns: &[Align]
                         .inner;
                     if let Some(resp) = resp {
                         let ncol_now = ncol;
+                        let (head, sc) = menu_scope(tsel, ca);
                         resp.context_menu(|ui| {
-                            if let Some(cmd) = table_menu_items(ui, ca.row == 0, ncol_now) {
+                            if let Some(cmd) = table_menu_items(ui, head, ncol_now, sc) {
                                 menu = Some((ca, cmd));
                             }
                         });
@@ -2379,15 +2671,19 @@ pub(super) fn render_table_edit(cx: &mut Cx, ui: &mut egui::Ui, aligns: &[Align]
                     }
                 }
                 if pressed && !ctrl && resp.contains_pointer() {
-                    if let Some(pt) = ui.input(|i| i.pointer.interact_pos()) {
+                    if shift && cur_cell.is_some() {
+                        // Shift+クリック: 編集中のセルからここまでの範囲を選ぶ
+                        shift_to = Some((r, c));
+                    } else if let Some(pt) = ui.input(|i| i.pointer.interact_pos()) {
                         let i = buf_to_rich_idx(&to_buf(&cell.rich), cell.galley.cursor_from_pos(pt - pos).ccursor.index);
                         if let Some(ed) = cx.ed.as_mut() {
                             ed.trans = Some(Trans::Press { idx: li, at: i });
                         }
                     }
                 }
+                let (head, sc) = menu_scope(tsel, ca);
                 resp.context_menu(|ui| {
-                    if let Some(cmd) = table_menu_items(ui, ca.row == 0, ncol) {
+                    if let Some(cmd) = table_menu_items(ui, head, ncol, sc) {
                         menu = Some((ca, cmd));
                     }
                 });
@@ -2398,6 +2694,10 @@ pub(super) fn render_table_edit(cx: &mut Cx, ui: &mut egui::Ui, aligns: &[Align]
         }
         alloc
     });
+    if let (Some(ed), Some(ts)) = (cx.ed.as_mut(), tstart) {
+        let grid = shown.inner.shrink(1.0);
+        table_select(ui, ed, TableGeo { table: ts, grid, clip: shown.inner_rect, xs: &xs, ys: &ys, id }, cur_cell, tsel, (pressed && !ctrl, shift), shift_to, collapse);
+    }
     if let Some(ed) = cx.ed.as_mut() {
         ed.content_bottom = ed.content_bottom.max(shown.inner.bottom());
         if let Some((ca, cmd)) = menu {
@@ -2406,12 +2706,193 @@ pub(super) fn render_table_edit(cx: &mut Cx, ui: &mut egui::Ui, aligns: &[Align]
     }
 }
 
+/// 右クリックのメニューの対象 (見出しの行を含むか, 列の数)。範囲の中のセルなら範囲、外なら そのセル
+fn menu_scope(tsel: Option<TSel>, ca: CellAt) -> (bool, usize) {
+    match tsel.filter(|s| s.contains(ca.row, ca.col)) {
+        Some(s) => (s.rows().0 == 0, s.cols().1 - s.cols().0 + 1),
+        None => (ca.row == 0, 1),
+    }
+}
+
+/// 表の画面上の配置 (範囲の選択に使う)
+struct TableGeo<'g> {
+    table: usize,
+    /// 表の枠 (画面上)
+    grid: egui::Rect,
+    /// 表の見えている範囲 (横にスクロールするとき)
+    clip: egui::Rect,
+    /// 列・行の境目 (表の左上から)
+    xs: &'g [f32],
+    ys: &'g [f32],
+    id: egui::Id,
+}
+
+impl TableGeo<'_> {
+    fn nrows(&self) -> usize {
+        self.ys.len() - 1
+    }
+    fn ncol(&self) -> usize {
+        self.xs.len() - 1
+    }
+    /// 位置の行 (表の外なら近い行)
+    fn row_at(&self, y: f32) -> usize {
+        let y = y - self.grid.top();
+        (0..self.nrows()).rev().find(|&r| self.ys[r] <= y).unwrap_or(0)
+    }
+    fn col_at(&self, x: f32) -> usize {
+        let x = x - self.grid.left();
+        (0..self.ncol()).rev().find(|&c| self.xs[c] <= x).unwrap_or(0)
+    }
+    /// 行のつまみ (表の左の帯) と、列のつまみ (表の上の帯)
+    fn handles(&self) -> (egui::Rect, egui::Rect) {
+        const W: f32 = 9.0;
+        let (l, r) = (self.grid.left().max(self.clip.left()), self.grid.right().min(self.clip.right()));
+        (
+            egui::Rect::from_min_max(egui::pos2(l - W - 1.0, self.grid.top()), egui::pos2(l - 1.0, self.grid.bottom())),
+            egui::Rect::from_min_max(egui::pos2(l, self.grid.top() - W - 1.0), egui::pos2(r, self.grid.top() - 1.0)),
+        )
+    }
+}
+
+/// 表のセルの範囲の選び方: セルの上のドラッグ・Shift+クリック、行・列のつまみ (表の左・上の帯) のクリックとドラッグ
+#[allow(clippy::too_many_arguments)]
+fn table_select(
+    ui: &mut egui::Ui,
+    ed: &mut EdRt,
+    g: TableGeo,
+    cur_cell: Option<CellAt>,
+    tsel: Option<TSel>,
+    (press, shift): (bool, bool),
+    shift_to: Option<(usize, usize)>,
+    collapse: bool,
+) {
+    let ts = g.table;
+    let (nrows, ncol) = (g.nrows(), g.ncol());
+    if nrows == 0 || ncol == 0 {
+        return;
+    }
+    let (row_zone, col_zone) = g.handles();
+    let cur = cur_cell.map(|c| (c.row, c.col));
+    let mut new = tsel;
+    let mut touched = false;
+    if collapse {
+        new = None;
+        touched = true;
+    }
+    if let (Some(to), Some(cc)) = (shift_to, cur) {
+        let anchor = tsel.map_or(cc, |s| s.anchor);
+        new = TSel::at(ts, anchor, to);
+        touched = true;
+    }
+    // つまみ: 指したところに印、押したら行・列を選ぶ
+    let bar = ui.visuals().selection.bg_fill;
+    let rr = ui.interact(row_zone, g.id.with("md_row_handles"), egui::Sense::click());
+    let cr = ui.interact(col_zone, g.id.with("md_col_handles"), egui::Sense::click());
+    let row_bar = |r: usize| {
+        egui::Rect::from_min_max(
+            egui::pos2(row_zone.right() - 4.0, g.grid.top() + g.ys[r] + 1.0),
+            egui::pos2(row_zone.right() - 1.0, g.grid.top() + g.ys[r + 1] - 1.0),
+        )
+    };
+    let col_bar = |c: usize| {
+        let (l, r) = (g.grid.left() + g.xs[c] + 1.0, g.grid.left() + g.xs[c + 1] - 1.0);
+        egui::Rect::from_min_max(
+            egui::pos2(l.max(col_zone.left()), col_zone.bottom() - 4.0),
+            egui::pos2(r.min(col_zone.right()), col_zone.bottom() - 1.0),
+        )
+    };
+    let p = ui.painter().clone();
+    let hover = ui.input(|i| i.pointer.hover_pos());
+    if let Some(h) = hover.filter(|_| rr.hovered()) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        p.rect_filled(row_bar(g.row_at(h.y)), 1.0, bar.gamma_multiply(0.6));
+    }
+    if let Some(h) = hover.filter(|_| cr.hovered()) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        p.rect_filled(col_bar(g.col_at(h.x)), 1.0, bar.gamma_multiply(0.6));
+    }
+    if let Some(s) = tsel {
+        let ((r0, r1), (c0, c1)) = (s.rows(), s.cols());
+        if c0 == 0 && c1 + 1 >= ncol {
+            for r in r0..=r1.min(nrows - 1) {
+                p.rect_filled(row_bar(r), 1.0, bar);
+            }
+        }
+        if r0 == 0 && r1 + 1 >= nrows {
+            for c in c0..=c1.min(ncol - 1) {
+                p.rect_filled(col_bar(c), 1.0, bar);
+            }
+        }
+    }
+    ed.rects.push(row_zone);
+    ed.rects.push(col_zone);
+    let (down, origin, pos) = ui.input(|i| (i.pointer.primary_down(), i.pointer.press_origin(), i.pointer.interact_pos()));
+    if press {
+        if let Some(pt) = pos {
+            let pick = if rr.contains_pointer() && row_zone.contains(pt) {
+                let r = g.row_at(pt.y);
+                let ar = if shift { tsel.map(|s| s.anchor.0).or(cur.map(|c| c.0)).unwrap_or(r) } else { r };
+                Some(((ar, 0), (r, ncol - 1)))
+            } else if cr.contains_pointer() && col_zone.contains(pt) {
+                let c = g.col_at(pt.x);
+                let ac = if shift { tsel.map(|s| s.anchor.1).or(cur.map(|c| c.1)).unwrap_or(c) } else { c };
+                Some(((0, ac), (nrows - 1, c)))
+            } else {
+                None
+            };
+            if let Some((a, f)) = pick {
+                if let Some(idx) = cell_leaf(ed, ts, a.0, a.1) {
+                    ed.trans = Some(match TSel::at(ts, a, f) {
+                        Some(sel) => Trans::Select { idx, sel },
+                        None => Trans::Activate { idx, caret: Caret::End },
+                    });
+                }
+                return;
+            }
+        }
+    } else if let (true, Some(o), Some(pt), false) = (down, origin, pos, shift) {
+        // 押したまま動かす: 押したセル (つまみ) から、いまの位置のセル (行・列) まで
+        let drag = if g.grid.contains(o) && g.clip.contains(o) {
+            let a = (g.row_at(o.y), g.col_at(o.x));
+            (cur == Some(a)).then(|| TSel::at(ts, a, (g.row_at(pt.y), g.col_at(pt.x))))
+        } else if row_zone.contains(o) {
+            let a = (g.row_at(o.y), 0);
+            (cur == Some(a)).then(|| TSel::at(ts, a, (g.row_at(pt.y), ncol - 1)))
+        } else if col_zone.contains(o) {
+            let a = (0, g.col_at(o.x));
+            (cur == Some(a)).then(|| TSel::at(ts, a, (nrows - 1, g.col_at(pt.x))))
+        } else {
+            None
+        };
+        if let Some(d) = drag {
+            if d != new {
+                new = d;
+                touched = true;
+            }
+        }
+    }
+    if touched {
+        if let Some(a) = ed.st.as_mut() {
+            if a.tsel != new {
+                a.tsel = new;
+                a.focus_req = true;
+            }
+        }
+        ui.ctx().request_repaint();
+    }
+}
+
 /// 右クリックのメニューで選んだ、表の書き換え。書き換えた後のセルの編集に移る
 fn table_menu_cmd(ed: &mut EdRt, ca: CellAt, cmd: TableCmd) {
     let mut st = ed.st.take().unwrap_or_else(|| Active::blank(Anchor::Block(ca.table)));
     let mut range = None;
     let before = st.clone();
-    if table_edit(ed, &mut st, &mut range, ca, cmd) {
+    let sel = st.tsel.filter(|s| s.table == ca.table && s.contains(ca.row, ca.col));
+    let ok = match sel {
+        Some(s) => range_table(ed, &mut st, &mut range, s, cmd),
+        None => table_edit(ed, &mut st, &mut range, ca, cmd),
+    };
+    if ok {
         // このフレームの残りでは、ほかのブロックを編集中として描かない (状態は書き換えた後のセルのもの)
         ed.active_leaf = None;
         ed.st = Some(st);
@@ -3142,6 +3623,10 @@ mod tests {
         other: Option<egui::Id>,
         /// 貼り付けが表計算ソフトからのものとして扱う
         sheet: bool,
+        /// 押している修飾キー
+        mods: Modifiers,
+        /// 最後にコピーした文字列
+        copied: String,
     }
 
     impl H {
@@ -3162,6 +3647,8 @@ mod tests {
                 composing: false,
                 other: None,
                 sheet: false,
+                mods: Modifiers::NONE,
+                copied: String::new(),
             };
             h.frame(vec![], None);
             h.frame(vec![], None);
@@ -3174,6 +3661,7 @@ mod tests {
                 time: Some(self.t),
                 events,
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                modifiers: self.mods,
                 ..Default::default()
             };
             let opts = ViewOpts { font_size: 14.0, base_dir: None, scroll_to: None, set_scroll_y: None };
@@ -3182,7 +3670,7 @@ mod tests {
             let mut top = 0.0;
             let doc = &self.doc;
             let other = self.other;
-            let _ = self.ctx.run(raw, |ctx| {
+            let full = self.ctx.run(raw, |ctx| {
                 if let Some(id) = other {
                     egui::TopBottomPanel::bottom("other_panel").show(ctx, |ui| {
                         let mut s = String::new();
@@ -3194,6 +3682,9 @@ mod tests {
                     out = Some(show_edit(ui, doc, &opts, &ein, egui::Id::new("t")));
                 });
             });
+            if !full.platform_output.copied_text.is_empty() {
+                self.copied = full.platform_output.copied_text.clone();
+            }
             let out = out.unwrap();
             self.top = top;
             self.blocks = out.block_pos.clone();
@@ -3694,6 +4185,140 @@ short
         h.key(Key::ArrowDown, Modifiers::NONE);
         h.type_text("Y");
         assert_eq!(h.text, "First\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nYLast\n");
+    }
+
+    const TABLE3: &str = "First\n\n| a | b | c |\n|---|---|---|\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n\nLast\n";
+
+    /// 3 列の表の本文の最初のセル (1, 0) の編集に入る
+    fn enter_table3() -> H {
+        let mut h = H::new(TABLE3);
+        h.click_block(0);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::ArrowRight, Modifiers::NONE);
+        h.key(Key::ArrowDown, Modifiers::NONE);
+        assert!(h.info.is_some_and(|i| i.cell && !i.cell_head));
+        h
+    }
+
+    impl H {
+        /// 表 (上から 2 番目のブロック) の行 `r` の中ほどの y
+        fn table_row_y(&self, r: usize) -> f32 {
+            let (_, y0, _) = self.blocks[1].clone();
+            self.top + y0 + 1.0 + 33.0 * r as f32 + 16.0
+        }
+        fn click_at(&mut self, x: f32, y: f32) {
+            self.frame(self.ptr(x, y, None), None);
+            self.frame(self.ptr(x, y, Some(true)), None);
+            self.frame(self.ptr(x, y, Some(false)), None);
+            self.settle();
+        }
+    }
+
+    #[test]
+    fn table_range_by_shift_arrows() {
+        let mut h = enter_table3();
+        // セルの文字の末尾で Shift+→: 右のセルまでの範囲
+        h.key(Key::ArrowRight, SHIFT);
+        h.key(Key::ArrowDown, SHIFT);
+        assert_eq!(h.info.unwrap().sel_cols, 2);
+        // Delete で中身を消す (表の形はそのまま)
+        h.key(Key::Delete, Modifiers::NONE);
+        assert_eq!(h.text, "First\n\n| a | b | c |\n|---|---|---|\n|  |  | 3 |\n|  |  | 6 |\n\nLast\n");
+        assert_eq!(h.info.unwrap().sel_cols, 2, "消した後も範囲を選んだまま");
+        // 文字を打つと範囲をやめ、編集中のセルに入る
+        h.type_text("Z");
+        assert_eq!(h.text, "First\n\n| a | b | c |\n|---|---|---|\n| Z |  | 3 |\n|  |  | 6 |\n\nLast\n");
+        assert_eq!(h.info.unwrap().sel_cols, 1);
+        // 文字の途中では Shift+← は文字の選択
+        h.key(Key::ArrowLeft, SHIFT);
+        assert_eq!(h.info.unwrap().sel_cols, 1);
+    }
+
+    #[test]
+    fn table_range_copy_cut_and_format() {
+        let mut h = enter_table3();
+        h.key(Key::ArrowRight, SHIFT);
+        h.key(Key::ArrowDown, SHIFT);
+        h.frame(vec![Event::Copy], None);
+        h.settle();
+        assert_eq!(h.copied, "1\t2\r\n4\t5");
+        assert_eq!(h.text, TABLE3, "コピーでは変わらない");
+        // 書式は範囲のすべてのセルに
+        h.key(Key::B, CTRL);
+        assert_eq!(h.text, "First\n\n| a | b | c |\n|---|---|---|\n| **1** | **2** | 3 |\n| **4** | **5** | 6 |\n\nLast\n");
+        h.key(Key::B, CTRL);
+        assert_eq!(h.text, TABLE3, "すべて太字なら外す");
+        // 切り取り
+        h.frame(vec![Event::Cut], None);
+        h.settle();
+        assert_eq!(h.copied, "1\t2\r\n4\t5");
+        assert_eq!(h.text, "First\n\n| a | b | c |\n|---|---|---|\n|  |  | 3 |\n|  |  | 6 |\n\nLast\n");
+        // Esc で範囲をやめる (編集はそのまま)
+        h.key(Key::Escape, Modifiers::NONE);
+        assert!(h.info.is_some_and(|i| i.cell && i.sel_cols == 1));
+    }
+
+    #[test]
+    fn table_range_rows_and_columns() {
+        let mut h = enter_table3();
+        h.key(Key::ArrowDown, SHIFT);
+        h.frame(vec![], Some(FormatCmd::Table(TableCmd::DelRow)));
+        h.settle();
+        assert_eq!(h.text, "First\n\n| a | b | c |\n|---|---|---|\n\nLast\n");
+        let mut h = enter_table3();
+        h.key(Key::ArrowRight, SHIFT);
+        h.frame(vec![], Some(FormatCmd::Table(TableCmd::Align(Align::Center))));
+        h.settle();
+        assert_eq!(h.text, "First\n\n| a | b | c |\n| :---: | :---: |---|\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n\nLast\n");
+        assert_eq!(h.info.unwrap().sel_cols, 2, "寄せの後も範囲を選んだまま");
+        h.frame(vec![], Some(FormatCmd::Table(TableCmd::DelCol)));
+        h.settle();
+        assert_eq!(h.text, "First\n\n| c |\n|---|\n| 3 |\n| 6 |\n\nLast\n");
+        assert!(h.info.is_some_and(|i| i.cell && i.sel_cols == 1));
+    }
+
+    #[test]
+    fn table_range_by_mouse() {
+        // セルの上のドラッグ
+        let mut h = H::new(TABLE3);
+        let (y1, y2) = (h.table_row_y(1), h.table_row_y(2));
+        h.frame(h.ptr(45.0, y1, None), None);
+        h.frame(h.ptr(45.0, y1, Some(true)), None);
+        for y in [y1 + 10.0, y2] {
+            h.frame(h.ptr(45.0, y, None), None);
+        }
+        h.frame(h.ptr(45.0, y2, Some(false)), None);
+        h.settle();
+        h.frame(vec![Event::Copy], None);
+        assert_eq!(h.copied, "1\r\n4");
+        // Shift+クリック: 編集中のセルから
+        let mut h = enter_table3();
+        h.mods = SHIFT;
+        h.click_at(45.0, h.table_row_y(2));
+        h.mods = Modifiers::NONE;
+        h.frame(vec![Event::Copy], None);
+        assert_eq!(h.copied, "1\r\n4");
+        // 範囲の外 (編集中のセル) をクリックすると範囲をやめる
+        h.click_at(45.0, h.table_row_y(1));
+        assert_eq!(h.info.unwrap().sel_cols, 1);
+        // 行のつまみ (表の左の帯): 行のすべてのセル
+        let mut h = H::new(TABLE3);
+        h.click_at(15.0, h.table_row_y(2));
+        assert!(h.info.is_some_and(|i| i.cell && i.sel_cols == 3));
+        h.mods = SHIFT;
+        h.click_at(15.0, h.table_row_y(1));
+        h.mods = Modifiers::NONE;
+        h.frame(vec![Event::Copy], None);
+        assert_eq!(h.copied, "1\t2\t3\r\n4\t5\t6");
+        h.key(Key::Delete, Modifiers::NONE);
+        assert_eq!(h.text, "First\n\n| a | b | c |\n|---|---|---|\n|  |  |  |\n|  |  |  |\n\nLast\n");
+        // 列のつまみ (表の上の帯): 列のすべてのセル
+        let mut h = H::new(TABLE3);
+        let (_, y0, _) = h.blocks[1].clone();
+        h.click_at(30.0, h.top + y0 - 5.0);
+        h.frame(vec![Event::Copy], None);
+        assert_eq!(h.copied, "a\r\n1\r\n4");
+        assert!(h.info.is_some_and(|i| i.cell_head && i.sel_cols == 1));
     }
 
     #[test]

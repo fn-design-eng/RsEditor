@@ -10002,7 +10002,7 @@ impl Ctl<'_> {
                     if idx == BAR_TABLE {
                         ui.add_enabled_ui(i.cell, |ui| {
                             ui.menu_button(bar_label(idx, compact_mode), |ui| {
-                                if let Some(t) = view::table_menu_items(ui, i.cell_head, i.table_cols) {
+                                if let Some(t) = view::table_menu_items(ui, i.cell_head, i.table_cols, i.sel_cols.max(1)) {
                                     table_pick = Some(t);
                                 }
                             })
@@ -10038,7 +10038,7 @@ impl Ctl<'_> {
                             if idx == BAR_TABLE {
                                 ui.add_enabled_ui(i.cell, |ui| {
                                     ui.menu_button("表", |ui| {
-                                        if let Some(t) = view::table_menu_items(ui, i.cell_head, i.table_cols) {
+                                        if let Some(t) = view::table_menu_items(ui, i.cell_head, i.table_cols, i.sel_cols.max(1)) {
                                             table_pick = Some(t);
                                         }
                                     });
