@@ -3,6 +3,7 @@
 //! - セルの中身の書き込み (`write_cell`。`|` と改行は `\|`・`<br>` にする)
 //! - 行・列の追加と削除、列の寄せ (`apply`)。書き換えるのは、変わる行・部分だけ
 //! - TSV (Excel などからの貼り付け) の読み取り、表の原文の作成、セルへの流し込み (`fill`)
+//! - セルの範囲への操作 (`apply_range`・`clear_cells`・`write_cells`。dev24〜)
 //!
 //! 行の番号は、見出しの行が 0、本文の行が 1〜 (区切りの行は数えない)。
 //! 原文の行の番号は、見出しの行が 0、区切りの行が 1、本文の行 r が r + 1
@@ -230,6 +231,96 @@ pub fn apply(text: &str, table: &Block, row: usize, col: usize, cmd: TableCmd) -
             let new = splice(text, vec![(sp, format!(" {l}{}{r} ", "-".repeat(dashes)))]);
             Some((new, (row, col)))
         }
+    }
+}
+
+/// 表 (開始位置 `table_start`) の範囲 (行 `rows`・列 `cols`。両端を含む) への書き換え。
+/// 行・列を入れるのは範囲の端 (上・下・左・右) に 1 つ、削除は範囲の行・列をまとめて、寄せは範囲の列のすべて。
+/// 書き換えた全文と、書き換えた後に編集するセル (行, 列) を返す。できない指示 (見出しの行を消す・列をすべて消す) なら `None`
+pub fn apply_range(
+    text: &str,
+    table_start: usize,
+    rows: (usize, usize),
+    cols: (usize, usize),
+    cmd: TableCmd,
+) -> Option<(String, (usize, usize))> {
+    let ((r0, r1), (c0, c1)) = ((rows.0.min(rows.1), rows.0.max(rows.1)), (cols.0.min(cols.1), cols.0.max(cols.1)));
+    let get = |text: &str| -> Option<Block> { find_table(&super::parse(text).blocks, table_start).cloned() };
+    match cmd {
+        TableCmd::RowAbove | TableCmd::ColLeft => apply(text, &get(text)?, r0, c0, cmd),
+        TableCmd::RowBelow => apply(text, &get(text)?, r1, c0, cmd),
+        TableCmd::ColRight => apply(text, &get(text)?, r0, c1, cmd),
+        TableCmd::DelRow => {
+            if r0 == 0 {
+                return None;
+            }
+            let mut t = text.to_string();
+            for r in (r0..=r1).rev() {
+                t = apply(&t, &get(&t)?, r, c0, cmd)?.0;
+            }
+            let tb = get(&t)?;
+            let nrows = lines(&t, &tb.src).len().saturating_sub(1);
+            Some((t, (r0.min(nrows.saturating_sub(1)), c0)))
+        }
+        TableCmd::DelCol => {
+            let ncol = ncol_of(&get(text)?);
+            if c1 >= ncol || c1 - c0 + 1 >= ncol {
+                return None;
+            }
+            let mut t = text.to_string();
+            for c in (c0..=c1).rev() {
+                t = apply(&t, &get(&t)?, r0, c, cmd)?.0;
+            }
+            let left = ncol - (c1 - c0 + 1);
+            Some((t, (r0, c0.min(left - 1))))
+        }
+        TableCmd::Align(_) => {
+            let mut t = text.to_string();
+            for c in c0..=c1 {
+                t = apply(&t, &get(&t)?, r0, c, cmd)?.0;
+            }
+            Some((t, (r0, c0)))
+        }
+    }
+}
+
+/// 表の範囲のセルの中身を消す (表の形はそのまま)。消すものがなければ `None`
+pub fn clear_cells(text: &str, table_start: usize, rows: (usize, usize), cols: (usize, usize)) -> Option<String> {
+    let doc = super::parse(text);
+    let t = find_table(&doc.blocks, table_start)?;
+    let mut edits = Vec::new();
+    for r in rows.0.min(rows.1)..=rows.0.max(rows.1) {
+        for c in cols.0.min(cols.1)..=cols.0.max(cols.1) {
+            if let Some(cb) = cell_block(t, r, c).filter(|cb| !cb.src.is_empty()) {
+                edits.push((cb.src.clone(), String::new()));
+            }
+        }
+    }
+    (!edits.is_empty()).then(|| splice(text, edits))
+}
+
+/// 表のセル ((行, 列), 中身の原文) をまとめて書き換える。ないセルは飛ばす。変わらなければ `None`
+pub fn write_cells(text: &str, table_start: usize, items: &[((usize, usize), String)]) -> Option<String> {
+    let doc = super::parse(text);
+    let t = find_table(&doc.blocks, table_start)?;
+    let mut edits = Vec::new();
+    for ((r, c), body) in items {
+        let Some(cb) = cell_block(t, *r, *c) else { continue };
+        if text.get(cb.src.clone()) == Some(body.as_str()) {
+            continue;
+        }
+        let (rg, w, _) = cell_splice(text, cb.src.clone(), body);
+        edits.push((rg, w));
+    }
+    (!edits.is_empty()).then(|| splice(text, edits))
+}
+
+/// TSV の 1 つの値 (タブ・改行・引用符を含むなら引用符で囲む)
+pub fn tsv_quote(v: &str) -> String {
+    if v.contains(['\t', '\n', '\r', '"']) {
+        format!("\"{}\"", v.replace('"', "\"\""))
+    } else {
+        v.to_string()
     }
 }
 
@@ -623,6 +714,49 @@ mod tests {
         assert_eq!(table_markdown(&g, "", "\n"), "| 名前 | 値 |\n| --- | --- |\n| x\\|y | 1 |\n| 改<br>行 |   |");
         assert_eq!(cell_texts(&format!("{}\n", table_markdown(&g, "", "\n"))).len(), 3);
         assert_eq!(table_markdown(&parse_tsv("a\tb"), "> ", "\r\n"), "> | a | b |\r\n> | --- | --- |");
+    }
+
+    #[test]
+    fn range_commands() {
+        let t = "| a | b | c |\n|---|---|---|\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n| 7 | 8 | 9 |\n";
+        // 行をまとめて消す
+        let (n, at) = apply_range(t, 0, (1, 2), (0, 1), TableCmd::DelRow).unwrap();
+        assert_eq!(cell_texts(&n), vec![vec!["a", "b", "c"], vec!["7", "8", "9"]]);
+        assert_eq!(at, (1, 0));
+        let (n, at) = apply_range(t, 0, (3, 2), (0, 0), TableCmd::DelRow).unwrap();
+        assert_eq!(cell_texts(&n), vec![vec!["a", "b", "c"], vec!["1", "2", "3"]]);
+        assert_eq!(at, (1, 0));
+        assert!(apply_range(t, 0, (0, 1), (0, 0), TableCmd::DelRow).is_none(), "見出しの行は消せない");
+        // 列をまとめて消す
+        let (n, at) = apply_range(t, 0, (0, 3), (1, 2), TableCmd::DelCol).unwrap();
+        assert_eq!(cell_texts(&n), vec![vec!["a"], vec!["1"], vec!["4"], vec!["7"]]);
+        assert_eq!(at, (0, 0));
+        assert!(apply_range(t, 0, (0, 0), (0, 2), TableCmd::DelCol).is_none(), "列をすべては消せない");
+        // 寄せは範囲の列のすべて
+        let (n, _) = apply_range(t, 0, (1, 1), (0, 1), TableCmd::Align(Align::Right)).unwrap();
+        assert!(n.contains("| ---: | ---: |---|"), "{n}");
+        // 行・列を入れるのは範囲の端
+        let (n, at) = apply_range(t, 0, (1, 2), (0, 0), TableCmd::RowBelow).unwrap();
+        assert_eq!(cell_texts(&n)[3], vec!["", "", ""]);
+        assert_eq!(at, (3, 0));
+        let (n, at) = apply_range(t, 0, (1, 1), (0, 1), TableCmd::ColRight).unwrap();
+        assert_eq!(cell_texts(&n)[1], vec!["1", "2", "", "3"]);
+        assert_eq!(at, (1, 2));
+    }
+
+    #[test]
+    fn clearing_and_writing_cells() {
+        let t = "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 |\n";
+        let n = clear_cells(t, 0, (2, 1), (1, 0)).unwrap();
+        assert_eq!(cell_texts(&n)[..2], [vec!["a", "b"], vec!["", ""]]);
+        assert_eq!(cell_texts(&n)[2][0], "");
+        assert!(clear_cells(&n, 0, (1, 1), (0, 1)).is_none(), "消すものがない");
+        let n = write_cells(t, 0, &[((1, 0), "**1**".into()), ((1, 1), "2".into()), ((2, 1), "x".into())]).unwrap();
+        assert_eq!(cell_texts(&n)[..2], [vec!["a", "b"], vec!["**1**", "2"]]);
+        assert_eq!(cell_texts(&n)[2][0], "3");
+        assert!(write_cells(t, 0, &[((1, 1), "2".into())]).is_none());
+        assert_eq!(tsv_quote("a"), "a");
+        assert_eq!(tsv_quote("a\"b\nc"), "\"a\"\"b\nc\"");
     }
 
     #[test]
