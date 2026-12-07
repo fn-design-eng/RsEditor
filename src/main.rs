@@ -8966,10 +8966,6 @@ impl Ctl<'_> {
                 }
             }
         }
-        let time = raw_input.time.unwrap_or(0.0);
-        let active_doc = self.docs.get(self.w.active).map(|d| d.id);
-        self.w.ime_guard.note_active(active_doc);
-        self.w.ime_guard.filter(time, &mut raw_input.events);
         // タブを切り離すと、このウィンドウはマウスの取り込みを失い、ボタンを離した通知が
         // 来なくなる。egui の「押されたまま」の状態を、離した通知で終わらせる
         if std::mem::take(&mut self.w.synth_release) {
@@ -8983,7 +8979,7 @@ impl Ctl<'_> {
         }
         normalize_text_events(&mut raw_input.events);
         // 前のフレームで持ち越した入力 (自動インデントの Enter など) を先頭へ戻す。
-        // すでに ImeGuard を通っているので、もう一度は通さない。
+        // 持ち越した入力は ImeGuard を通す前の形のまま (下で、このフレームに残る分と一緒に一度だけ通す)。
         // 宛先の文書がもう選択中・フォーカス中でなければ (タブの切り替えなど)、
         // 別の文書へ入力が流れ込むのを避けて捨てる
         if let Some((doc_id, deferred)) = self.w.deferred_events.take() {
@@ -9057,6 +9053,13 @@ impl Ctl<'_> {
                 ctx.request_repaint_of(self.w.viewport);
             }
         }
+        // IME の入力の整理 (`ImeGuard`) は、入力の区切り (持ち越し) を決めた後に、このフレームに残る分だけに
+        // 行う。持ち越した分は次のフレームで、切り替え先の文書が決まった後 (`note_active`) に一度だけ通す
+        // (区切りより前に通すと、切り替え前の文書の変換の状態で、切り替え後の入力を整えてしまう)
+        let time = raw_input.time.unwrap_or(0.0);
+        let active_doc = self.docs.get(self.w.active).map(|d| d.id);
+        self.w.ime_guard.note_active(active_doc);
+        self.w.ime_guard.filter(time, &mut raw_input.events);
         // 戻した入力・これから処理する入力は、このフレームの描画 (`update_ui`) が終わるまで宙に浮く。
         // その間に、フレームの前の `pump` がタブを動かすと、入力が別の文書へ届く。
         // ポインタの移動だけなら、タブを動かしても入力は失われないので数えない
@@ -14144,6 +14147,71 @@ x");
         );
         prod_frame(&ctx, &shared, w1, vec![], n, true, &mut tm);
         assert!(shared.lock().unwrap().docs[&b].text.contains('い'), "新しい変換は B に入る");
+    }
+
+    /// タブの解放と同じ入力に届いた IME の通知は、切り替え後の文書の状態で整える
+    /// (入力の区切りの後に `ImeGuard` を通す)。
+    /// (1) A で変換中に「B のタブの解放 → Disabled」: A の終わりの通知が B の本文・選択を変えない
+    /// (2) A は未変換で「B のタブの解放 → Enabled → Preedit」: B の変換として扱い、後の Commit が B に入る
+    fn ime_with_tab_release(case: u8) {
+        let (mut core, _sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        let b = add_tab(&mut core, w1);
+        core.docs.get_mut(&b).unwrap().text = "bbbbb".to_string();
+        core.window_mut(w1).unwrap().ui.active = 0;
+        let shared = Mutex::new(core);
+        let mut tm = 0.0;
+        let n = Modifiers::NONE;
+        for _ in 0..3 {
+            prod_frame(&ctx, &shared, w1, vec![], n, true, &mut tm);
+        }
+        assert_eq!(active_doc(&shared, w1), a, "A から始める");
+        let ime = |e: egui::ImeEvent| egui::Event::Ime(e);
+        set_editor_sel(&ctx, editor_id(b), 1, 3);
+        if case == 1 {
+            prod_frame(&ctx, &shared, w1, vec![ime(egui::ImeEvent::Enabled), ime(egui::ImeEvent::Preedit("あ".into()))], n, true, &mut tm);
+        }
+        let pb = tab_center(&shared, w1, b);
+        prod_frame(&ctx, &shared, w1, vec![reorder_ptr(pb), press_with(pb, n)], n, true, &mut tm);
+        let late = if case == 1 {
+            vec![release_with(pb, n), ime(egui::ImeEvent::Disabled)]
+        } else {
+            vec![release_with(pb, n), ime(egui::ImeEvent::Enabled), ime(egui::ImeEvent::Preedit("かん".into()))]
+        };
+        prod_frame(&ctx, &shared, w1, late, n, true, &mut tm);
+        for _ in 0..3 {
+            prod_frame(&ctx, &shared, w1, vec![], n, true, &mut tm);
+        }
+        assert_eq!(active_doc(&shared, w1), b, "B に切り替わった");
+        if case == 1 {
+            let g = shared.lock().unwrap();
+            assert_eq!(g.docs[&b].text, "bbbbb", "B の本文は変わらない");
+            let r = TextEditState::load(&ctx, editor_id(b)).and_then(|s| s.cursor.char_range()).map(|r| r.sorted().map(|c| c.index));
+            assert_eq!(r, Some([1, 3]), "B の選択範囲は変わらない");
+        } else {
+            prod_frame(
+                &ctx,
+                &shared,
+                w1,
+                vec![ime(egui::ImeEvent::Disabled), ime(egui::ImeEvent::Commit("漢".into()))],
+                n,
+                true,
+                &mut tm,
+            );
+            prod_frame(&ctx, &shared, w1, vec![], n, true, &mut tm);
+            assert!(shared.lock().unwrap().docs[&b].text.contains('漢'), "B の変換の確定が B に入る");
+        }
+    }
+
+    #[test]
+    fn late_ime_end_in_the_same_input_as_the_tab_release_keeps_the_new_document() {
+        ime_with_tab_release(1);
+    }
+
+    #[test]
+    fn ime_start_in_the_same_input_as_the_tab_release_belongs_to_the_new_document() {
+        ime_with_tab_release(2);
     }
 
     /// タブをクリックした直後に打った文字は、選んだ文書へ入る
