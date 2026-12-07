@@ -1170,6 +1170,7 @@ fn render_blocks(cx: &mut Cx, ui: &mut egui::Ui, blocks: &[Block], id: egui::Id,
             let bottom = ui.min_rect().bottom();
             if let Some(ed) = cx.ed.as_mut() {
                 ed.note_bottom(bottom);
+                ed.note_top(i, top_y, bottom.max(top_y));
             }
         }
     }
@@ -1288,6 +1289,7 @@ fn render_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, id: egui::Id) {
                 egui::pos2(ui.min_rect().right(), top + size * 0.4),
             );
             check_dblclick(cx, ui, rect, b.src.start);
+            edit::rule_block(cx, ui, b, rect);
             ui.add_space(size * 0.4);
         }
         BlockKind::Html { raw } => {
