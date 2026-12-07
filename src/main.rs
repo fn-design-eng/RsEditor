@@ -10417,7 +10417,7 @@ const BAR_COMBO_W_COMPACT: f32 = 56.0;
 fn bar_label(idx: usize, compact: bool) -> &'static str {
     const FULL: [&str; BAR_ITEMS] =
         ["B", "I", "S", "<>", "リンク", "", "• 箇条書き", "1. 番号付き", "☑ タスク", "❝ 引用", "{ } コード", "― 水平線", "表 ▾"];
-    const SHORT: [&str; BAR_ITEMS] = ["B", "I", "S", "<>", "リンク", "", "•", "1.", "☑", "❝", "{ }", "―", "表"];
+    const SHORT: [&str; BAR_ITEMS] = ["B", "I", "S", "<>", "リンク", "", "•", "1.", "☑", "❝", "{ }", "―", "表 ▾"];
     if compact { SHORT[idx] } else { FULL[idx] }
 }
 
