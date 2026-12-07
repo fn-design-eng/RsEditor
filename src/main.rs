@@ -685,53 +685,275 @@ fn md_hard_break_indent(text: &str, pos: usize) -> Option<String> {
     Some(md_line_prefix(line).1)
 }
 
-/// Markdown の行の行頭の、段落の続きの位置までの部分: (行の先頭からのバイト数, 続きの行に付ける行頭)。
-/// 行頭の空白・引用の `>` (後ろの空白 1 つまで)・リストの印 1 つ (後ろの空白 1〜4 個まで) を数える。
-/// 続きの行の行頭では、空白と `>` はそのまま、リストの印は同じ幅の空白にする
-fn md_line_prefix(line: &str) -> (usize, String) {
+/// Markdown の行の行頭の要素 (引用・字下げ・リストの印・タスクの四角) を読んだ結果
+#[derive(Clone, Debug, PartialEq)]
+struct MdLine {
+    /// 引用の部分 (`> `・`> > ` など。前後の空白も含む)。引用でなければ空
+    quotes: String,
+    /// 引用の後ろ (または行頭) の字下げの空白
+    ws: String,
+    /// リストの印
+    marker: Option<MdMarker>,
+    /// 行頭の要素の、行の先頭からのバイト数 (この後ろが本文)
+    prefix_len: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct MdMarker {
+    /// `-`・`*`・`+`。番号付きなら `None`
+    bullet: Option<char>,
+    /// 番号付きの番号と区切り (`.`・`)`)
+    num: Option<(u64, char)>,
+    /// 印の後ろの空白
+    after: String,
+    /// タスクの四角 (`[ ]`・`[x]`) と、その後ろの空白
+    task: Option<String>,
+}
+
+impl MdLine {
+    /// 引用の深さ (`>` の数)
+    fn depth(&self) -> usize {
+        self.quotes.matches('>').count()
+    }
+    /// 字下げの幅 (タブは 4)
+    fn indent(&self) -> usize {
+        self.ws.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum()
+    }
+    /// 印 (と四角) の部分の文字列
+    fn marker_text(&self) -> String {
+        let Some(m) = &self.marker else { return String::new() };
+        let mut s = match (m.bullet, m.num) {
+            (Some(c), _) => c.to_string(),
+            (None, Some((n, d))) => format!("{n}{d}"),
+            _ => String::new(),
+        };
+        s.push_str(&m.after);
+        if let Some(t) = &m.task {
+            s.push_str(t);
+        }
+        s
+    }
+    /// 次の項目の印 (番号は 1 つ進め、タスクは未完了にする)
+    fn next_marker_text(&self) -> String {
+        let Some(m) = &self.marker else { return String::new() };
+        let mut s = match (m.bullet, m.num) {
+            (Some(c), _) => c.to_string(),
+            (None, Some((n, d))) => format!("{}{d}", n.saturating_add(1)),
+            _ => String::new(),
+        };
+        s.push_str(&m.after);
+        if let Some(t) = &m.task {
+            // `[x] ` → `[ ] ` (後ろの空白はそのまま)
+            s.push_str("[ ]");
+            s.push_str(&t[3..]);
+        }
+        s
+    }
+}
+
+/// 水平線 (`---`・`* * *`・`___`) の行か
+fn md_is_rule(line: &str) -> bool {
+    let t: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+    t.len() >= 3 && ['-', '*', '_'].iter().any(|&c| t.chars().all(|x| x == c))
+}
+
+/// Markdown の行の行頭の要素を読む。引用の `>` (前の空白と、後ろの空白 1 つまで) を繰り返し読み、
+/// 字下げの空白、リストの印 1 つ (後ろに空白 1〜4 個が要る)、タスクの四角 (`[ ]`・`[x]`・`[X]` と、後ろの空白) の順に読む
+fn md_parse_line(line: &str) -> MdLine {
+    let line = line.trim_end_matches('\r');
     let b = line.as_bytes();
-    let mut out = String::new();
+    let is_ws = |c: u8| c == b' ' || c == b'\t';
     let mut i = 0;
     loop {
-        // 行頭の空白 (タブも) はそのまま写す
-        while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
-            out.push(b[i] as char);
-            i += 1;
+        let mut j = i;
+        while j < b.len() && is_ws(b[j]) {
+            j += 1;
         }
-        if i < b.len() && b[i] == b'>' {
-            out.push('>');
-            i += 1;
+        if j < b.len() && b[j] == b'>' {
+            i = j + 1;
             if i < b.len() && b[i] == b' ' {
-                out.push(' ');
                 i += 1;
             }
             continue;
         }
-        // リストの印 (後ろに空白が要る)
-        let mut j = i;
-        if j < b.len() && matches!(b[j], b'-' | b'*' | b'+') {
-            j += 1;
-        } else {
-            while j < b.len() && j - i < 9 && b[j].is_ascii_digit() {
-                j += 1;
-            }
-            if j == i || j >= b.len() || !matches!(b[j], b'.' | b')') {
-                break;
-            }
-            j += 1;
-        }
-        if j < b.len() && b[j] == b' ' {
-            // 印の後ろの空白 (1〜4 個) まで含めた幅を空白にする
-            let mut k = j;
-            while k < b.len() && k - j < 4 && b[k] == b' ' {
-                k += 1;
-            }
-            out.extend(std::iter::repeat(' ').take(k - i));
-            i = k;
-        }
         break;
     }
-    (i, out)
+    let quotes = line[..i].to_string();
+    let mut j = i;
+    while j < b.len() && is_ws(b[j]) {
+        j += 1;
+    }
+    let ws = line[i..j].to_string();
+    let mut out = MdLine { quotes, ws, marker: None, prefix_len: j };
+    if md_is_rule(&line[j..]) {
+        return out;
+    }
+    // リストの印
+    let mut k = j;
+    let (bullet, num) = if k < b.len() && matches!(b[k], b'-' | b'*' | b'+') {
+        k += 1;
+        (Some(b[k - 1] as char), None)
+    } else {
+        while k < b.len() && k - j < 9 && b[k].is_ascii_digit() {
+            k += 1;
+        }
+        if k == j || k >= b.len() || !matches!(b[k], b'.' | b')') {
+            return out;
+        }
+        let n: u64 = line[j..k].parse().unwrap_or(1);
+        k += 1;
+        (None, Some((n, b[k - 1] as char)))
+    };
+    if k >= b.len() || b[k] != b' ' {
+        return out;
+    }
+    let mut e = k;
+    while e < b.len() && e - k < 4 && b[e] == b' ' {
+        e += 1;
+    }
+    let after = line[k..e].to_string();
+    // タスクの四角
+    let mut task = None;
+    if line[e..].len() >= 3 && matches!(&line[e..e + 3], "[ ]" | "[x]" | "[X]") {
+        let mut f = e + 3;
+        if f == b.len() || b[f] == b' ' {
+            while f < b.len() && f - (e + 3) < 4 && b[f] == b' ' {
+                f += 1;
+            }
+            task = Some(line[e..f].to_string());
+            e = f;
+        }
+    }
+    out.marker = Some(MdMarker { bullet, num, after, task });
+    out.prefix_len = e;
+    out
+}
+
+/// Markdown の行の行頭の、段落の続きの位置までの部分: (行の先頭からのバイト数, 続きの行に付ける行頭)。
+/// 続きの行の行頭では、引用の `>` と字下げはそのまま、リストの印とタスクの四角は同じ幅の空白にする
+fn md_line_prefix(line: &str) -> (usize, String) {
+    let m = md_parse_line(line);
+    let pad = m.marker_text().chars().count();
+    (m.prefix_len, format!("{}{}{}", m.quotes, m.ws, " ".repeat(pad)))
+}
+
+/// Markdown の行で Enter・BackSpace を押したときの書き換え
+#[derive(Clone, Debug, PartialEq)]
+enum MdEdit {
+    /// 改行して、次の行の行頭にこれを入れる
+    Newline(String),
+    /// 行全体 (バイトの範囲。改行は含まない) をこれに置き換える (空の項目を 1 つ上の階層へ戻す・印を消す)
+    ReplaceLine(std::ops::Range<usize>, String),
+}
+
+/// 空の項目 (行頭の要素だけの行) を 1 つ上の階層へ戻した行。入れ子の項目は親の項目の次の項目にし、
+/// 一番上の項目は印を消す。引用だけの行は、引用を 1 段外す。戻すものが無ければ `None`
+fn md_outdent_empty(text: &str, line_start: usize, cur: &MdLine) -> Option<String> {
+    if cur.marker.is_some() {
+        if cur.indent() > 0 {
+            // 上の行から、同じ引用の深さで、字下げが浅い項目 (親) を探す
+            let mut end = line_start;
+            while end > 0 {
+                let s = text[..end - 1].rfind('\n').map_or(0, |p| p + 1);
+                let lt = text[s..end - 1].trim_end_matches('\r');
+                end = s;
+                let l = md_parse_line(lt);
+                if l.depth() != cur.depth() {
+                    break;
+                }
+                if l.marker.is_some() && l.indent() < cur.indent() {
+                    return Some(format!("{}{}{}", cur.quotes, l.ws, l.next_marker_text()));
+                }
+                if l.marker.is_none() && l.indent() == 0 && !lt[l.prefix_len.min(lt.len())..].trim().is_empty() {
+                    break; // リストの外の段落
+                }
+            }
+            // 親が見つからなければ、字下げだけ外す
+            return Some(format!("{}{}", cur.quotes, cur.marker_text()));
+        }
+        return Some(cur.quotes.clone());
+    }
+    if cur.depth() > 0 {
+        // 最後の `>` (と後ろの空白) を外す
+        let p = cur.quotes.rfind('>')?;
+        return Some(cur.quotes[..p].to_string());
+    }
+    None
+}
+
+/// Markdown の文書で、キャレット (`caret`。バイト) のある行で Enter を押したときの書き換え。
+/// - 強制改行 (行末の空白 2 つ以上・`\`) の行: 同じ段落の続きの位置から始める (印は付けない)
+/// - リスト・引用の行: 同じ要素で次の行を始める (番号は 1 つ進め、タスクは未完了で)
+/// - 空の項目 (行頭の要素だけで、キャレットが行末): 1 つ上の階層へ戻す (改行はしない)
+/// どれでもなければ `None` (今までどおり、行頭の空白を写す)
+fn md_enter_edit(text: &str, caret: usize) -> Option<MdEdit> {
+    let caret = caret.min(text.len());
+    let line_start = text[..caret].rfind('\n').map_or(0, |p| p + 1);
+    let line_end = text[caret..].find('\n').map_or(text.len(), |p| caret + p);
+    if md_in_code_fence(text, line_start) {
+        return None;
+    }
+    let line_full = text[line_start..line_end].trim_end_matches('\r');
+    let cur = md_parse_line(line_full);
+    if caret < line_start + cur.prefix_len {
+        return None; // 行頭の要素の中では、今までどおり
+    }
+    let empty = line_full[cur.prefix_len.min(line_full.len())..].trim().is_empty();
+    if empty && (cur.marker.is_some() || cur.depth() > 0) && caret >= line_start + line_full.trim_end().len() {
+        let with = md_outdent_empty(text, line_start, &cur)?;
+        return Some(MdEdit::ReplaceLine(line_start..line_start + line_full.len(), with));
+    }
+    if let Some(indent) = md_hard_break_indent(text, caret) {
+        return Some(MdEdit::Newline(indent));
+    }
+    if cur.marker.is_some() || cur.depth() > 0 {
+        return Some(MdEdit::Newline(format!("{}{}{}", cur.quotes, cur.ws, cur.next_marker_text())));
+    }
+    None
+}
+
+/// Markdown の文書で、BackSpace を押したときの書き換え。空の項目 (行頭の要素だけの行) の行末で押したら、
+/// 1 つ上の階層へ戻す (一番上の項目なら印を消して行頭まで消す)。それ以外は `None`
+fn md_backspace_edit(text: &str, caret: usize) -> Option<MdEdit> {
+    let caret = caret.min(text.len());
+    let line_start = text[..caret].rfind('\n').map_or(0, |p| p + 1);
+    let line_end = text[caret..].find('\n').map_or(text.len(), |p| caret + p);
+    if md_in_code_fence(text, line_start) {
+        return None;
+    }
+    let line_full = text[line_start..line_end].trim_end_matches('\r');
+    let cur = md_parse_line(line_full);
+    if cur.marker.is_none() && cur.depth() == 0 {
+        return None;
+    }
+    if caret != line_start + line_full.len() || cur.prefix_len < line_full.len() {
+        return None;
+    }
+    let with = md_outdent_empty(text, line_start, &cur)?;
+    Some(MdEdit::ReplaceLine(line_start..line_start + line_full.len(), with))
+}
+
+/// 行 (`line_start` から始まる) が、フェンス (```` ``` ````・`~~~`) で囲んだコードブロックの中か
+fn md_in_code_fence(text: &str, line_start: usize) -> bool {
+    let mut open: Option<(char, usize)> = None;
+    for l in text[..line_start.min(text.len())].lines() {
+        let t = l.trim_start();
+        let t = t.trim_start_matches(|c| c == '>' || c == ' ');
+        let ch = match t.chars().next() {
+            Some(c @ ('`' | '~')) => c,
+            _ => continue,
+        };
+        let n = t.chars().take_while(|&c| c == ch).count();
+        if n < 3 {
+            continue;
+        }
+        match open {
+            None => open = Some((ch, n)),
+            Some((c, m)) if c == ch && n >= m && t[n..].trim().is_empty() => open = None,
+            _ => {}
+        }
+    }
+    open.is_some()
 }
 
 /// キャレットや選択範囲を動かす入力か (この入力の後ろにある Enter は、動いた後の位置で
@@ -804,21 +1026,41 @@ fn apply_auto_indent(
         return Vec::new();
     }
     let is_enter = is_auto_indent_enter;
-    if !ctx.input(|i| i.events.iter().any(is_enter)) {
+    let is_bs = |e: &egui::Event| {
+        matches!(e, egui::Event::Key { key: Key::Backspace, pressed: true, modifiers, .. } if modifiers.is_none())
+    };
+    if !ctx.input(|i| i.events.iter().any(|e| is_enter(e) || (markdown && is_bs(e)))) {
         return Vec::new();
     }
     let Some(range) = TextEditState::load(ctx, id).and_then(|s| s.cursor.char_range()) else {
         return Vec::new(); // 状態がまだ無いときは egui の通常の改行に任せる
     };
-    let caret = search::char_to_byte(text, range.sorted()[0].index);
-    // Markdown の強制改行の行では、同じ段落の続きの位置から始める
-    let indent = markdown
-        .then(|| md_hard_break_indent(text, caret))
-        .flatten()
-        .unwrap_or_else(|| line_indent(text, caret, fullwidth).to_string());
-    let newline = format!("\n{indent}");
-    let has_indent = newline.len() > 1;
-    ctx.input_mut(|i| {
+    let [r0, r1] = range.sorted();
+    let caret = search::char_to_byte(text, r0.index);
+    let sel_empty = r0.index == r1.index;
+    let plain_indent = || line_indent(text, caret, fullwidth).to_string();
+    // Enter: Markdown のリスト・引用の行では同じ要素で続け、空の項目では 1 つ上の階層へ戻す。
+    // Shift+Enter は、印を付けずに同じ段落の続きの位置から始める
+    let enter_edit = |shift: bool| -> MdEdit {
+        if markdown {
+            if shift {
+                let ls = text[..caret].rfind('\n').map_or(0, |p| p + 1);
+                let (n, pre) = md_line_prefix(&text[ls..caret]);
+                if n > 0 && !md_in_code_fence(text, ls) {
+                    return MdEdit::Newline(pre);
+                }
+            } else if let Some(e) = md_enter_edit(text, caret) {
+                if sel_empty || matches!(e, MdEdit::Newline(_)) {
+                    return e;
+                }
+            }
+        }
+        MdEdit::Newline(plain_indent())
+    };
+    let bs_edit = (markdown && sel_empty).then(|| md_backspace_edit(text, caret)).flatten();
+    // 行を置き換えるときに選ぶ範囲 (文字)
+    let mut select: Option<(usize, usize)> = None;
+    let deferred = ctx.input_mut(|i| {
         let dragging = i.pointer.any_down();
         let mut mutated = false;
         let mut defer_from = None;
@@ -828,8 +1070,23 @@ fn apply_auto_indent(
                     defer_from = Some(n);
                     break;
                 }
-                if has_indent {
-                    *e = egui::Event::Text(newline.clone());
+                let shift = matches!(e, egui::Event::Key { modifiers, .. } if modifiers.shift);
+                match enter_edit(shift) {
+                    MdEdit::Newline(indent) => {
+                        if !indent.is_empty() {
+                            *e = egui::Event::Text(format!("\n{indent}"));
+                        }
+                    }
+                    MdEdit::ReplaceLine(r, with) => {
+                        select = Some((search::byte_to_char(text, r.start), search::byte_to_char(text, r.end)));
+                        *e = replace_event(e, with);
+                    }
+                }
+                mutated = true;
+            } else if is_bs(e) && !mutated {
+                if let Some(MdEdit::ReplaceLine(r, with)) = &bs_edit {
+                    select = Some((search::byte_to_char(text, r.start), search::byte_to_char(text, r.end)));
+                    *e = replace_event(e, with.clone());
                 }
                 mutated = true;
             } else if mutates_text(e) || moves_caret(e, dragging) {
@@ -839,7 +1096,25 @@ fn apply_auto_indent(
         defer_from
             .map(|n| i.events.split_off(n))
             .unwrap_or_default()
-    })
+    });
+    if let Some((a, b)) = select {
+        // 選んだ範囲を、置き換えた入力 (文字の入力、空なら BackSpace) で書き換える
+        set_editor_sel(ctx, id, a, b);
+    }
+    deferred
+}
+
+/// 選んだ範囲を `with` で書き換える入力 (空なら BackSpace で消す)
+fn replace_event(e: &egui::Event, with: String) -> egui::Event {
+    if with.is_empty() {
+        let physical_key = match e {
+            egui::Event::Key { physical_key, .. } => *physical_key,
+            _ => None,
+        };
+        egui::Event::Key { key: Key::Backspace, physical_key, pressed: true, repeat: false, modifiers: Modifiers::NONE }
+    } else {
+        egui::Event::Text(with)
+    }
 }
 
 /// 自動インデントの対象になる Enter (Ctrl/Alt なしの押下) か
@@ -12304,7 +12579,8 @@ mod undo_tests {
         assert_eq!(at_end("> 引用  ").as_deref(), Some("> "));
         assert_eq!(at_end("> - 引用の項目\\").as_deref(), Some(">   "));
         assert_eq!(at_end("    続きの行  ").as_deref(), Some("    "));
-        assert_eq!(at_end("- [ ] タスク  ").as_deref(), Some("  "));
+        assert_eq!(at_end("- [ ] タスク  ").as_deref(), Some("      "), "タスクは四角の後ろの本文にそろえる");
+        assert_eq!(at_end("1. [x] 済み\\").as_deref(), Some("       "));
         assert_eq!(at_end("x\r\n- a  ").as_deref(), Some("  "));
         assert_eq!(at_end("- 2024. 年  ").as_deref(), Some("  "), "項目の本文の数字は印にしない");
         // 強制改行でない行
@@ -12316,6 +12592,100 @@ mod undo_tests {
         assert_eq!(md_hard_break_indent("- a  b", 5).as_deref(), Some("  "));
     }
 
+    /// Markdown のリスト・引用の行での Enter・BackSpace の書き換え
+    #[test]
+    fn md_enter_and_backspace_rules() {
+        let nl = |t: &str| md_enter_edit(t, t.len());
+        let line = |s: &str| Some(MdEdit::Newline(s.to_string()));
+        // 同じ要素で続ける (番号は進め、タスクは未完了に)
+        assert_eq!(nl("- a"), line("- "));
+        assert_eq!(nl("* a"), line("* "));
+        assert_eq!(nl("+ a"), line("+ "));
+        assert_eq!(nl("9. a"), line("10. "));
+        assert_eq!(nl("3) a"), line("4) "));
+        assert_eq!(nl("- [ ] a"), line("- [ ] "));
+        assert_eq!(nl("- [x] a"), line("- [ ] "));
+        assert_eq!(nl("2. [X] a"), line("3. [ ] "));
+        assert_eq!(nl("  - a"), line("  - "));
+        assert_eq!(nl("> a"), line("> "));
+        assert_eq!(nl("> - a"), line("> - "));
+        assert_eq!(nl("> > a"), line("> > "));
+        // 強制改行は印を付けない
+        assert_eq!(nl("- [ ] a  "), line("      "));
+        // 対象でない行
+        assert_eq!(nl("a"), None);
+        assert_eq!(nl("    a"), None, "字下げだけの行は今までどおり (行頭の空白を写す)");
+        assert_eq!(nl("---"), None, "水平線");
+        assert_eq!(nl("* * *"), None, "水平線");
+        assert_eq!(nl("-a"), None);
+        assert_eq!(nl("```\n- a"), None, "コードブロックの中");
+        assert_eq!(nl("```\nx\n```\n- a"), line("- "), "閉じたコードブロックの後");
+        // 行頭の要素の中にキャレットがあるときは今までどおり
+        assert_eq!(md_enter_edit("- a", 1), None);
+        // 空の項目: 一番上は印を消し、入れ子は親の次の項目へ戻す
+        let rep = |r: std::ops::Range<usize>, s: &str| Some(MdEdit::ReplaceLine(r, s.to_string()));
+        assert_eq!(nl("- "), rep(0..2, ""));
+        assert_eq!(nl("- a\n- "), rep(4..6, ""));
+        assert_eq!(nl("- a\n  - b\n  - "), rep(10..14, "- "));
+        assert_eq!(nl("1. a\n   - b\n   - "), rep(12..17, "2. "));
+        assert_eq!(nl("- a\n  - b\n    - c\n    - "), rep(18..24, "  - "));
+        assert_eq!(nl("> - a\n> - "), rep(6..10, "> "));
+        assert_eq!(nl("> "), rep(0..2, ""));
+        assert_eq!(nl("> > "), rep(0..4, "> "));
+        assert_eq!(nl("- [ ] "), rep(0..6, ""));
+        assert_eq!(nl("- a\n\n  - "), rep(5..9, "- "), "空行をはさんでも親を探す");
+        // BackSpace: 空の項目の行末だけ
+        let bs = |t: &str| md_backspace_edit(t, t.len());
+        assert_eq!(bs("- "), rep(0..2, ""));
+        assert_eq!(bs("- a\n  - "), rep(4..8, "- "));
+        assert_eq!(bs("- a"), None);
+        assert_eq!(md_backspace_edit("- ", 1), None);
+        assert_eq!(bs("a"), None);
+        assert_eq!(bs("> "), rep(0..2, ""));
+        // 折り返しの字下げ・強制改行の行頭
+        assert_eq!(md_line_prefix("- [ ] 本文"), (6, "      ".to_string()));
+        assert_eq!(md_line_prefix("> 1. [x] 本文"), (9, ">        ".to_string()));
+        assert_eq!(md_line_prefix("  本文"), (2, "  ".to_string()));
+    }
+
+    /// 編集欄で: Enter で同じ要素を続け、何も打たずに BackSpace で行頭まで消す。入れ子は 1 つ上の階層へ。
+    /// Shift+Enter は印を付けずに続ける。空の項目で Enter は 1 つ上へ戻す
+    #[test]
+    fn md_list_continuation_in_editor() {
+        let bs = || egui::Event::Key { key: Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let shift_enter = || egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::SHIFT };
+        let run = |src: &str, keys: Vec<egui::Event>| {
+            let mut h = Harness::with_indent(src);
+            h.markdown = true;
+            let n = src.chars().count();
+            h.select(n, n);
+            for k in keys {
+                h.frame(0.05, vec![k]);
+                h.frame(0.05, vec![]);
+            }
+            let caret = editor_sel(&h.ctx, ed());
+            (h.text, caret)
+        };
+        assert_eq!(run("- a", vec![enter()]).0, "- a\n- ");
+        assert_eq!(run("1. a", vec![enter()]).0, "1. a\n2. ");
+        assert_eq!(run("- [x] a", vec![enter()]).0, "- [x] a\n- [ ] ");
+        assert_eq!(run("- a", vec![enter(), bs()]), ("- a\n".to_string(), Some((4, 4))));
+        assert_eq!(run("- a\n  - b", vec![enter(), bs()]).0, "- a\n  - b\n- ");
+        assert_eq!(run("- a\n  - b", vec![enter(), bs(), bs()]).0, "- a\n  - b\n");
+        assert_eq!(run("- a", vec![enter(), enter()]).0, "- a\n");
+        assert_eq!(run("- a\n  - b", vec![enter(), enter()]).0, "- a\n  - b\n- ");
+        assert_eq!(run("- a", vec![shift_enter()]).0, "- a\n  ");
+        assert_eq!(run("> a", vec![enter(), enter()]).0, "> a\n");
+        // 打った後の BackSpace は普通に 1 文字消す
+        assert_eq!(run("- a", vec![enter(), egui::Event::Text("x".into()), bs()]).0, "- a\n- ");
+        // Markdown でない文書は今までどおり
+        let mut h = Harness::with_indent("- a");
+        h.select(3, 3);
+        h.frame(0.05, vec![enter()]);
+        h.frame(0.05, vec![]);
+        assert_eq!(h.text, "- a\n");
+    }
+
     /// Markdown では、強制改行の行で Enter を押すと、同じ項目の続きの位置から始める。
     /// Markdown でない文書と、強制改行でない行は今までどおり
     #[test]
@@ -12323,7 +12693,7 @@ mod undo_tests {
         for (md, src, want) in [
             (true, "- 項目  ", "- 項目  \n  "),
             (true, "> 引用  ", "> 引用  \n> "),
-            (true, "- 項目", "- 項目\n"),
+            (true, "- 項目", "- 項目\n- "),
             (false, "- 項目  ", "- 項目  \n"),
         ] {
             let mut h = Harness::with_indent(src);
