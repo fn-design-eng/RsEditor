@@ -255,16 +255,17 @@ impl MdSync {
             Side::Source => {
                 let top = preview_y_to_src(&rows, src.off - src.gy0);
                 let byte = char_to_byte(text, top);
-                let mut t = src_to_preview_y(&prev.blocks, byte);
+                let t = src_to_preview_y(&prev.blocks, byte);
+                let mut tt = follower_target(src.off, src_max, t, prev_max);
                 // ソースで見えているカーソルは、プレビューでも見えるようにする
+                // (ソースが先頭・末尾にある (スクロールできない場合も) ときも、先頭・末尾に合わせるより優先する)
                 let cy = src_to_preview_y(&rows, src.caret) + src.gy0;
                 if cy >= src.off && cy <= src.off + src.view_h {
                     let cp = src_to_preview_y(&prev.blocks, char_to_byte(text, src.caret));
-                    if cp < t || cp > t + prev.view_h * 0.9 {
-                        t = cp - prev.view_h * 0.3;
+                    if cp < tt || cp > tt + prev.view_h * 0.9 {
+                        tt = (cp - prev.view_h * 0.3).clamp(0.0, prev_max);
                     }
                 }
-                let tt = follower_target(src.off, src_max, t, prev_max);
                 if should_apply(prev.off, tt) {
                     self.prev_set = Some(tt);
                     return true;
@@ -441,6 +442,42 @@ mod tests {
         s.note_prev(1, prev(prev_h - prev_view), false);
         assert!(s.step(&text, 7, true));
         assert!((s.take_src_set(1).unwrap() - (gh - 100.0)).abs() < 0.01);
+    }
+
+    /// ソースがスクロールできない (全部見えている) ときも、下の方のカーソルがプレビューで見えるようにする
+    #[test]
+    fn caret_visible_when_source_fits() {
+        let text: String = (0..60).map(|i| format!("line {i}\n")).collect();
+        let galley = galley_of(&text);
+        let gh = galley.size().y;
+        let blocks: Vec<BlockPos> = {
+            let mut b = 0;
+            text.lines()
+                .enumerate()
+                .map(|(i, l)| {
+                    let r = (b..b + l.len(), 24.0 * i as f32 + 2.0, 24.0 * i as f32 + 22.0);
+                    b += l.len() + 1;
+                    r
+                })
+                .collect()
+        };
+        let (prev_h, prev_view) = (60.0 * 24.0, 200.0);
+        let caret = text.find("line 50").unwrap(); // ASCII なので文字位置 = バイト位置
+        let src = SrcSnap { galley: galley.clone(), gy0: 0.0, off: 0.0, view_h: gh + 10.0, content_h: gh, caret };
+        let prev = PrevSnap { blocks, off: 0.0, view_h: prev_view, content_h: prev_h, rev: 7 };
+        let mut s = MdSync::default();
+        s.note_src(1, src, false, true);
+        s.note_prev(1, prev, false);
+        assert!(s.step(&text, 7, true));
+        let y = s.take_prev_set(1).unwrap();
+        let cp = 24.0 * 50.0 + 2.0;
+        assert!(y <= cp && cp <= y + prev_view * 0.9, "y = {y}");
+        // 先頭の近くのカーソルなら先頭のまま
+        let mut s = MdSync::default();
+        let src = SrcSnap { galley, gy0: 0.0, off: 0.0, view_h: gh + 10.0, content_h: gh, caret: 3 };
+        s.note_src(1, src, false, true);
+        s.note_prev(1, PrevSnap { blocks: vec![(0..6, 2.0, 22.0)], off: 0.0, view_h: prev_view, content_h: prev_h, rev: 7 }, false);
+        assert!(!s.step(&text, 7, true));
     }
 
     #[test]
