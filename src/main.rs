@@ -764,8 +764,8 @@ fn target_change_split(events: &[egui::Event], esc_closes: bool) -> Option<(usiz
 }
 
 /// タブの操作 (押して離すまで) の区切りで切る位置。タブの列にかかわる押下が 1 つ終わった
-/// (主ボタンを離した) 後に、次の主ボタンの押下があれば、その押下とそれ以降のすべてを次のフレームへ
-/// 持ち越す (`tab_bar` は 1 フレームに 1 つの押下だけを処理する。後の押下の選択・並べ替えが、
+/// (主ボタンを離した) 後に、次の主ボタンの押下か、文書へ届く入力 (キーの押下・文字・貼り付け・
+/// コピー・切り取り・IME) があれば、その入力とそれ以降のすべてを次のフレームへ持ち越す (`tab_bar` は 1 フレームに 1 つの押下だけを処理する。後の押下の選択・並べ替えが、
 /// 先の押下の結果の並びや選択の上で行われる)。`None` なら切らない
 ///
 /// `carried` は、前のフレームから持ち越した押下 (`WinUi::tab_down`) がある。`in_strip` は、押した位置が
@@ -779,6 +779,22 @@ fn tab_gesture_split(
     let mut open = carried;
     let mut ended = false;
     for (n, e) in events.iter().enumerate() {
+        // 終わった後のキー・文字・貼り付け・コピー・IME は、選択中の文書へ届く入力 (ショートカットを含む)。
+        // タブの操作の結果 (選んだ文書) が決まる前に処理しないよう、その手前から次のフレームへ持ち越す
+        // (ポインタの移動・ホイール・キーを離す通知などは、文書に無関係なので切らない)
+        if ended
+            && matches!(
+                e,
+                egui::Event::Key { pressed: true, .. }
+                    | egui::Event::Text(_)
+                    | egui::Event::Paste(_)
+                    | egui::Event::Copy
+                    | egui::Event::Cut
+                    | egui::Event::Ime(_)
+            )
+        {
+            return Some(n);
+        }
         if let egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, pos, .. } = e {
             if *pressed {
                 if ended {
@@ -13843,7 +13859,7 @@ x");
         let in_tab = |p: egui::Pos2| p.x < 100.0;
         // 押す・離す・(キー)・押す: 2 つ目の押下から
         let ev = vec![btn(10.0, true), btn(10.0, false), key.clone(), btn(20.0, true), btn(20.0, false)];
-        assert_eq!(tab_gesture_split(&ev, false, in_tab), Some(3));
+        assert_eq!(tab_gesture_split(&ev, false, in_tab), Some(2), "離した後の文字から切る");
         // 押して離すだけなら切らない
         assert_eq!(tab_gesture_split(&ev[..2], false, in_tab), None);
         // 押したままの押下 (まだ終わらない) の後は切らない
@@ -13857,6 +13873,31 @@ x");
         assert_eq!(tab_gesture_split(&ev, false, in_tab), None);
         // 編集欄でクリックした後のタブの押下は、まだ終わっていなければ切らない
         let ev = vec![btn(300.0, true), btn(300.0, false), btn(10.0, true)];
+        assert_eq!(tab_gesture_split(&ev, false, in_tab), None);
+        // 離した後のキー・文字・貼り付けなどは、その手前から (Ctrl+S が選択の前に処理されない)
+        let ctrl_s = egui::Event::Key {
+            key: Key::S,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        let ev = vec![btn(10.0, true), btn(10.0, false), ctrl_s.clone()];
+        assert_eq!(tab_gesture_split(&ev, false, in_tab), Some(2));
+        assert_eq!(tab_gesture_split(&[btn(10.0, false), ctrl_s.clone()], true, in_tab), Some(1));
+        assert_eq!(tab_gesture_split(&[btn(10.0, true), btn(10.0, false), key.clone()], false, in_tab), Some(2));
+        assert_eq!(
+            tab_gesture_split(&[btn(10.0, true), btn(10.0, false), egui::Event::Paste("p".into())], false, in_tab),
+            Some(2)
+        );
+        // 押している途中 (解放より前) のキー・Esc は切らない
+        assert_eq!(tab_gesture_split(&[btn(10.0, true), ctrl_s.clone(), key.clone(), btn(10.0, false)], false, in_tab), None);
+        // ポインタの移動・キーを離す通知は切らない
+        let mut up = ctrl_s.clone();
+        if let egui::Event::Key { pressed, .. } = &mut up {
+            *pressed = false;
+        }
+        let ev = vec![btn(10.0, true), btn(10.0, false), egui::Event::PointerMoved(egui::pos2(5.0, 5.0)), up];
         assert_eq!(tab_gesture_split(&ev, false, in_tab), None);
         // 3 つの操作: 最初の切れ目だけ (続きは次のフレームでまた切る)
         let ev = vec![btn(10.0, true), btn(10.0, false), btn(20.0, true), btn(20.0, false), btn(30.0, true), btn(30.0, false)];
@@ -13905,6 +13946,76 @@ x");
         let e = egui::pos2(300.0, 300.0);
         prod_frame(&ctx, &shared, w1, vec![press_with(e, n), release_with(e, n), press_with(e, n), release_with(e, n)], n, true, &mut t);
         assert!(win(&shared.lock().unwrap(), w1).ui.deferred_events.is_none(), "編集欄のクリックは持ち越さない");
+    }
+
+    /// 名前付きの A・B を、どちらも未保存の変更ありにして A を選んだ状態
+    fn two_dirty_named_tabs(t: &Tmp) -> (Mutex<Core>, egui::Context, WindowId, Vec<u64>, f64, Vec<PathBuf>) {
+        let (mut core, _sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let pa = t.file("a.txt", b"aaa");
+        let pb = t.file("b.txt", b"bbb");
+        core_open(&mut core, w1, &pa);
+        core_open(&mut core, w1, &pb);
+        let ids = win(&core, w1).tabs.clone();
+        assert_eq!(ids.len(), 2);
+        for (k, tag) in [(0usize, "A2"), (1, "B2")] {
+            let d = core.docs.get_mut(&ids[k]).unwrap();
+            d.text = tag.to_string();
+            d.dirty = true;
+        }
+        core.window_mut(w1).unwrap().ui.active = 0;
+        let shared = Mutex::new(core);
+        let mut t0 = 0.0;
+        for _ in 0..3 {
+            prod_frame(&ctx, &shared, w1, vec![], Modifiers::NONE, true, &mut t0);
+        }
+        (shared, ctx, w1, ids, t0, vec![pa, pb])
+    }
+
+    /// タブをクリックしてすぐ Ctrl+S: 選んだ (B の) 文書が保存され、A は未保存のまま
+    /// (ショートカットは、タブの選択が終わった後の次のフレームで、選んだ文書へ届く)
+    #[test]
+    fn ctrl_s_right_after_a_tab_click_saves_the_clicked_document() {
+        let t = Tmp::new();
+        let (shared, ctx, w1, ids, mut tm, paths) = two_dirty_named_tabs(&t);
+        let n = Modifiers::NONE;
+        let pb = tab_center(&shared, w1, ids[1]);
+        prod_frame(&ctx, &shared, w1, vec![reorder_ptr(pb), press_with(pb, n)], n, true, &mut tm);
+        let ctrl_s = egui::Event::Key {
+            key: Key::S,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        prod_frame(&ctx, &shared, w1, vec![release_with(pb, n), ctrl_s], Modifiers::COMMAND, true, &mut tm);
+        for _ in 0..4 {
+            prod_frame(&ctx, &shared, w1, vec![], n, true, &mut tm);
+        }
+        let g = shared.lock().unwrap();
+        assert_eq!(win(&g, w1).tabs[win(&g, w1).ui.active], ids[1], "B が選択中");
+        assert!(String::from_utf8_lossy(&std::fs::read(&paths[1]).unwrap()).contains("B2"), "B のファイルに保存される");
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), b"aaa", "A は保存されない");
+        assert!(g.docs[&ids[0]].dirty, "A は未保存のまま");
+        assert!(!g.docs[&ids[1]].dirty);
+    }
+
+    /// タブをクリックした直後に打った文字は、選んだ文書へ入る
+    #[test]
+    fn text_right_after_a_tab_click_goes_to_the_clicked_document() {
+        let t = Tmp::new();
+        let (shared, ctx, w1, ids, mut tm, _paths) = two_dirty_named_tabs(&t);
+        let n = Modifiers::NONE;
+        let pb = tab_center(&shared, w1, ids[1]);
+        prod_frame(&ctx, &shared, w1, vec![reorder_ptr(pb), press_with(pb, n)], n, true, &mut tm);
+        prod_frame(&ctx, &shared, w1, vec![release_with(pb, n), egui::Event::Text("z".into())], n, true, &mut tm);
+        for _ in 0..4 {
+            prod_frame(&ctx, &shared, w1, vec![], n, true, &mut tm);
+        }
+        let g = shared.lock().unwrap();
+        assert_eq!(win(&g, w1).tabs[win(&g, w1).ui.active], ids[1]);
+        assert!(g.docs[&ids[1]].text.contains('z'), "B に入る: {:?}", g.docs[&ids[1]].text);
+        assert_eq!(g.docs[&ids[0]].text, "A2", "A には入らない");
     }
 
     /// 並べ替え → Shift+クリック → 範囲内のタブのドラッグを同じ入力に並べても、1 つずつ処理されて、
