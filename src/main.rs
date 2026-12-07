@@ -915,6 +915,103 @@ fn md_continuation_to_item(text: &str, line_start: usize, cur: &MdLine) -> Optio
     None
 }
 
+/// クリップボードに、表計算ソフト (Excel・LibreOffice Calc) の表の形式があるか
+#[cfg(windows)]
+fn clipboard_is_spreadsheet() -> bool {
+    use windows_sys::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
+    ["XML Spreadsheet", "Biff12", "Biff8", "Biff5"].iter().any(|name| {
+        let w: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: 終わりに 0 のある UTF-16 の文字列を渡す。クリップボードを開かずに形式の有無だけを調べる
+        unsafe {
+            let f = RegisterClipboardFormatW(w.as_ptr());
+            f != 0 && IsClipboardFormatAvailable(f) != 0
+        }
+    })
+}
+
+#[cfg(not(windows))]
+fn clipboard_is_spreadsheet() -> bool {
+    false
+}
+
+/// ソースの編集欄への貼り付けが表計算ソフトからのもので、表として読めるなら、貼り付ける文字列を表の原文にする
+fn md_paste_table_in_source(ctx: &egui::Context, id: egui::Id, text: &str) {
+    if !ctx.memory(|m| m.has_focus(id)) {
+        return;
+    }
+    let has_tsv = ctx.input(|i| {
+        i.events.iter().any(|e| matches!(e, egui::Event::Paste(s) if markdown::tableops::tsv_table(s).is_some()))
+    });
+    if !has_tsv || !clipboard_is_spreadsheet() {
+        return;
+    }
+    let Some(range) = TextEditState::load(ctx, id).and_then(|s| s.cursor.char_range()) else { return };
+    let [r0, r1] = range.sorted();
+    let (a, b) = (search::char_to_byte(text, r0.index), search::char_to_byte(text, r1.index));
+    ctx.input_mut(|i| {
+        for e in i.events.iter_mut() {
+            if let egui::Event::Paste(s) = e {
+                if let Some(t) = md_table_paste(text, a, b, s) {
+                    *s = t;
+                }
+            }
+        }
+    });
+}
+
+/// 表計算ソフトから貼り付けた TSV (`pasted`) を、ソースの選択範囲 (`a..b`。バイト) に入れる表の原文にする。
+/// 表の前後には空行をはさむ (行の途中なら改行する)。引用の中なら各行に `>` を付ける。コードブロックの中・表として読めなければ `None`
+fn md_table_paste(text: &str, a: usize, b: usize, pasted: &str) -> Option<String> {
+    let grid = markdown::tableops::tsv_table(pasted)?;
+    let ls = text[..a].rfind('\n').map_or(0, |p| p + 1);
+    if md_in_code_fence(text, ls) {
+        return None;
+    }
+    let le = text[b..].find('\n').map_or(text.len(), |p| b + p);
+    let before = text[ls..a].trim_end_matches('\r');
+    let after = text[b..le].trim_end_matches('\r');
+    let quotes = md_parse_line(before).quotes;
+    let blank = quotes.trim_end().to_string();
+    let body = markdown::tableops::table_markdown(&grid, &quotes, "\n");
+    let mut out = String::new();
+    if !before[quotes.len().min(before.len())..].trim().is_empty() {
+        // 行の途中: 改行して空行をはさむ
+        out.push('\n');
+        out.push_str(&blank);
+        out.push('\n');
+        out.push_str(&body);
+    } else {
+        // 行頭 (引用の `>` の後ろ): 前の行が空でなければ空行をはさむ
+        let prev_text = ls > 0 && {
+            let pe = ls - 1;
+            let ps = text[..pe].rfind('\n').map_or(0, |p| p + 1);
+            let l = text[ps..pe].trim_end_matches('\r');
+            !l[md_parse_line(l).quotes.len().min(l.len())..].trim().is_empty()
+        };
+        if prev_text {
+            out.push('\n');
+            out.push_str(&quotes);
+        }
+        out.push_str(&body[quotes.len()..]);
+    }
+    let next_text = le < text.len() && {
+        let ns = le + 1;
+        let ne = text[ns..].find('\n').map_or(text.len(), |p| ns + p);
+        let l = text[ns..ne].trim_end_matches('\r');
+        !l[md_parse_line(l).quotes.len().min(l.len())..].trim().is_empty()
+    };
+    if !after.trim().is_empty() {
+        out.push('\n');
+        out.push_str(&blank);
+        out.push('\n');
+        out.push_str(&quotes);
+    } else if next_text {
+        out.push('\n');
+        out.push_str(&blank);
+    }
+    Some(out)
+}
+
 /// Markdown の文書で、キャレット (`caret`。バイト) のある行で Enter を押したときの書き換え。
 /// - 強制改行 (行末の空白 2 つ以上・`\`) の行: 同じ段落の続きの位置から始める (印は付けない)
 /// - リスト・引用の行: 同じ要素で次の行を始める (番号は 1 つ進め、タスクは未完了で)
@@ -9687,6 +9784,8 @@ impl Ctl<'_> {
         let composing = self.w.ime_guard.composing;
         let segs = self.w.ime_guard.segs.clone();
         let format_cmd = self.w.format_cmd.take();
+        // 貼り付けがあるフレームだけ、クリップボードが表計算ソフトのものかを調べる
+        let sheet = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))) && clipboard_is_spreadsheet();
         let d = &mut self.docs[self.w.active];
         let opts = view::ViewOpts {
             font_size: self.sh.font_size,
@@ -9708,6 +9807,7 @@ impl Ctl<'_> {
             composing,
             segs: &segs,
             format_cmd,
+            sheet,
         };
         let out = view::show_edit(ui, &md.doc, &opts, &edit_in, salt);
         self.w.md_sync.note_prev(
@@ -9841,6 +9941,7 @@ impl Ctl<'_> {
         let doc_id = self.docs[self.w.active].id;
         let info = self.w.md_edit_info.filter(|(id, _)| *id == doc_id).map(|(_, i)| i);
         let mut pick: Option<u8> = None;
+        let mut table_pick = None;
         let mut cmd = None;
         let i = info.unwrap_or_default();
         let cur = i.level.unwrap_or(0);
@@ -9898,13 +9999,26 @@ impl Ctl<'_> {
                     if idx == BAR_HEADING + 1 {
                         ui.separator();
                     }
+                    if idx == BAR_TABLE {
+                        ui.add_enabled_ui(i.cell, |ui| {
+                            ui.menu_button(bar_label(idx, compact_mode), |ui| {
+                                if let Some(t) = view::table_menu_items(ui, i.cell_head, i.table_cols) {
+                                    table_pick = Some(t);
+                                }
+                            })
+                            .response
+                            .on_hover_text("表の行・列の追加と削除、列の寄せ (表のセルを編集しているとき)");
+                        });
+                        continue;
+                    }
                     let label = bar_rich(idx, bar_label(idx, compact_mode));
                     let (on, tip, c) = bar_item(idx, &i);
                     if idx < BAR_HEADING {
                         // コードブロックの編集中は、文字の書式は使えない
                         ui.add_enabled_ui(!i.code_block, |ui| btn(ui, label, on, tip, c));
                     } else {
-                        btn(ui, label, on, tip, c);
+                        // 表のセルでは、ブロックの種類を変える指示は使えない
+                        ui.add_enabled_ui(!i.cell, |ui| btn(ui, label, on, tip, c));
                     }
                 }
                 if visible < BAR_ITEMS {
@@ -9921,8 +10035,18 @@ impl Ctl<'_> {
                                 });
                                 continue;
                             }
+                            if idx == BAR_TABLE {
+                                ui.add_enabled_ui(i.cell, |ui| {
+                                    ui.menu_button("表", |ui| {
+                                        if let Some(t) = view::table_menu_items(ui, i.cell_head, i.table_cols) {
+                                            table_pick = Some(t);
+                                        }
+                                    });
+                                });
+                                continue;
+                            }
                             let (on, tip, c) = bar_item(idx, &i);
-                            let enabled = idx >= BAR_HEADING || !i.code_block;
+                            let enabled = if idx < BAR_HEADING { !i.code_block } else { !i.cell };
                             let r = ui
                                 .add_enabled(enabled, egui::SelectableLabel::new(on, bar_label(idx, false)))
                                 .on_hover_text(tip);
@@ -9937,6 +10061,9 @@ impl Ctl<'_> {
         });
         if let Some(n) = pick {
             cmd = Some(view::FormatCmd::Heading(n));
+        }
+        if let Some(t) = table_pick {
+            cmd = Some(view::FormatCmd::Table(t));
         }
         if let Some(c) = cmd {
             self.w.format_cmd = Some(c);
@@ -10030,6 +10157,10 @@ impl Ctl<'_> {
         let indent_fullwidth = self.sh.indent_fullwidth;
         let d = &mut self.docs[self.w.active];
         let id = editor_id(d.id);
+        // Markdown の文書へ表計算ソフト (Excel など) から貼り付けたら、表の原文にする
+        if !composing && markdown::is_markdown(d.path.as_deref()) {
+            md_paste_table_in_source(ui.ctx(), id, &d.text);
+        }
         // 自動インデント付きの改行 (egui の TextEdit が処理する前に Enter を取り除いて挿入する)
         if auto_indent && !composing {
             let deferred = apply_auto_indent(ui.ctx(), id, &d.text, indent_fullwidth, markdown::is_markdown(d.path.as_deref()));
@@ -10275,16 +10406,18 @@ impl Ctl<'_> {
 }
 
 /// 書式の帯の項目の数。0..=4 が文字の書式 (B / I / S / <> / リンク)、5 が見出しのコンボ、6.. がブロックのボタン
-const BAR_ITEMS: usize = 12;
+const BAR_ITEMS: usize = 13;
 const BAR_HEADING: usize = 5;
+/// 「表」のメニュー (表のセルを編集しているときだけ使える)
+const BAR_TABLE: usize = 12;
 const BAR_COMBO_W_FULL: f32 = 80.0;
 const BAR_COMBO_W_COMPACT: f32 = 56.0;
 
 /// 書式の帯の項目の表記。`compact` は記号だけの表記
 fn bar_label(idx: usize, compact: bool) -> &'static str {
     const FULL: [&str; BAR_ITEMS] =
-        ["B", "I", "S", "<>", "リンク", "", "• 箇条書き", "1. 番号付き", "☑ タスク", "❝ 引用", "{ } コード", "― 水平線"];
-    const SHORT: [&str; BAR_ITEMS] = ["B", "I", "S", "<>", "リンク", "", "•", "1.", "☑", "❝", "{ }", "―"];
+        ["B", "I", "S", "<>", "リンク", "", "• 箇条書き", "1. 番号付き", "☑ タスク", "❝ 引用", "{ } コード", "― 水平線", "表 ▾"];
+    const SHORT: [&str; BAR_ITEMS] = ["B", "I", "S", "<>", "リンク", "", "•", "1.", "☑", "❝", "{ }", "―", "表"];
     if compact { SHORT[idx] } else { FULL[idx] }
 }
 
@@ -12701,6 +12834,32 @@ mod undo_tests {
         assert_eq!(md_line_prefix("- [ ] 本文"), (6, "      ".to_string()));
         assert_eq!(md_line_prefix("> 1. [x] 本文"), (9, ">        ".to_string()));
         assert_eq!(md_line_prefix("  本文"), (2, "  ".to_string()));
+    }
+
+    /// 表計算ソフトからの貼り付けを、ソースでは表の原文にする (前後に空行、引用の中は `>` 付き)
+    #[test]
+    fn md_table_paste_rules() {
+        let tsv = "名前\t値\r\nx\t1\r\n";
+        let table = "| 名前 | 値 |\n| --- | --- |\n| x | 1 |";
+        let at_end = |t: &str| md_table_paste(t, t.len(), t.len(), tsv);
+        assert_eq!(at_end(""), Some(table.to_string()));
+        assert_eq!(at_end("前の段落\n"), Some(format!("\n{table}")), "前の行が空でなければ空行をはさむ");
+        assert_eq!(at_end("前の段落\n\n"), Some(table.to_string()));
+        assert_eq!(at_end("行の途中"), Some(format!("\n\n{table}")));
+        assert_eq!(at_end("> 引用\n> "), Some(format!("\n> {}", table.replace('\n', "\n> "))));
+        // 後ろに文字があれば、空行をはさんで続ける
+        let t = "ab";
+        assert_eq!(md_table_paste(t, 1, 1, tsv), Some(format!("\n\n{table}\n\n")));
+        // 次の行が空でなければ、空行をはさむ
+        let t = "\n次";
+        assert_eq!(md_table_paste(t, 0, 0, tsv), Some(format!("{table}\n")));
+        // 表でない・コードブロックの中は、そのまま
+        assert_eq!(md_table_paste("", 0, 0, "abc"), None);
+        assert_eq!(md_table_paste("```\n", 4, 4, tsv), None);
+        // 書いた結果は表として読める
+        let t = "前\n";
+        let new = format!("{t}{}", md_table_paste(t, t.len(), t.len(), tsv).unwrap());
+        assert!(markdown::parse(&new).blocks.iter().any(|b| matches!(b.kind, markdown::BlockKind::Table { .. })));
     }
 
     /// 編集欄で: Enter で同じ要素を続け、何も打たずに BackSpace で行頭まで消す。入れ子は 1 つ上の階層へ。

@@ -11,7 +11,7 @@ use eframe::egui::{
 use std::path::PathBuf;
 
 mod edit;
-pub use edit::{CommitKind, EditCommit, EditIn, EditInfo, FormatCmd, UndoReq};
+pub use edit::{table_menu_items, CommitKind, EditCommit, EditIn, EditInfo, FormatCmd, UndoReq};
 use egui::text_edit::TextEditState;
 
 /// 太字に使うフォントの家族名。`setup_fonts` が Windows の太字フォント (meiryob.ttc など) を
@@ -1240,8 +1240,8 @@ fn render_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, id: egui::Id) {
         BlockKind::List { ordered, start, items } => {
             render_list(cx, ui, *ordered, *start, items, id);
         }
-        BlockKind::Table { aligns, head, rows } => {
-            render_table(cx, ui, aligns, head, rows, id, b.src.start);
+        BlockKind::Table { aligns, head, rows, cells } => {
+            render_table(cx, ui, aligns, head, rows, cells, id, b.src.start);
         }
         BlockKind::Math { tex } => {
             let r = math::display_math(ui, &mut *cx.math, tex, size);
@@ -1516,9 +1516,15 @@ fn render_table(
     aligns: &[Align],
     head: &[Vec<Inline>],
     rows: &[Vec<Vec<Inline>>],
+    cells: &[Vec<Block>],
     id: egui::Id,
     src_start: usize,
 ) {
+    // 編集できるときは、セルを編集できる形で描く
+    if cx.ed.is_some() && !cells.is_empty() {
+        edit::render_table_edit(cx, ui, aligns, cells, id);
+        return;
+    }
     let size = cx.th.size;
     let ncol = rows.iter().map(|r| r.len()).chain([head.len(), aligns.len()]).max().unwrap_or(0);
     if ncol == 0 {
@@ -1686,6 +1692,7 @@ mod tests {
                     vec![vec![t("1")], vec![t("2")], vec![t("3")], vec![t("4")]],
                     vec![vec![t("短")]],
                 ],
+                cells: vec![],
             }),
             blk(BlockKind::Rule),
             blk(BlockKind::Html { raw: "<div>x</div>\n".into() }),
@@ -1848,6 +1855,7 @@ mod tests {
                     aligns: vec![Align::None],
                     head: vec![vec![Inline::Text { text: "表".into(), style: link_style("b.md") }]],
                     rows: vec![vec![vec![t("1")]]],
+                    cells: vec![],
                 }),
             ],
         }
@@ -2189,6 +2197,7 @@ mod tests {
                 aligns: vec![Align::Left, Align::Right],
                 head: vec![vec![t("a")], vec![t("b")]],
                 rows: vec![vec![vec![t("1")], vec![t("2")]], vec![vec![t("3")], vec![t("4")]]],
+                cells: vec![],
             })
         };
         let mut blocks: Vec<Block> = (0..30).map(|i| para(vec![t(&format!("段落 {i}"))])).collect();

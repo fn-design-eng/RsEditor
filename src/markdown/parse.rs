@@ -19,7 +19,55 @@ pub fn parse(text: &str) -> MdDoc {
     for (ev, range) in Parser::new_ext(text, options).into_offset_iter() {
         b.handle(ev, range);
     }
-    b.finish()
+    let mut doc = b.finish();
+    trim_cells(&mut doc.blocks, text);
+    doc
+}
+
+/// 表のセルの範囲 (pulldown-cmark では区切りの `|` の間) を、前後の空白を除いた中身の範囲にする。
+/// 空のセルは、最初の空白の後ろ (空白がなければ区切りの直後) の長さ 0 の範囲にする
+fn trim_cells(blocks: &mut [Block], text: &str) {
+    for b in blocks {
+        match &mut b.kind {
+            BlockKind::Table { cells, .. } => {
+                for c in cells.iter_mut().flatten() {
+                    let s = &text[c.src.clone()];
+                    let lead = s.len() - s.trim_start_matches([' ', '\t']).len();
+                    let body = s.trim_matches([' ', '\t']);
+                    c.src = if body.is_empty() {
+                        let p = c.src.start + usize::from(!s.is_empty());
+                        p..p
+                    } else {
+                        c.src.start + lead..c.src.start + lead + body.len()
+                    };
+                }
+            }
+            BlockKind::Quote { blocks } => trim_cells(blocks, text),
+            BlockKind::List { items, .. } => {
+                for it in items {
+                    trim_cells(&mut it.blocks, text);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 表のセルの中の `<br>` (`<br/>`・`<br />`) を強制改行にする (セルの中の改行の書き方)
+fn cell_breaks(inlines: Vec<Inline>) -> Vec<Inline> {
+    inlines
+        .into_iter()
+        .map(|i| match &i {
+            Inline::Html(h) if is_br(h) => Inline::HardBreak,
+            _ => i,
+        })
+        .collect()
+}
+
+/// `<br>` の書き方か
+pub fn is_br(h: &str) -> bool {
+    let t: String = h.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+    t == "<br>" || t == "<br/>"
 }
 
 /// 段落の行内要素から、ブロックの種類を決める。
@@ -65,6 +113,8 @@ enum Frame {
         rows: Vec<Vec<Vec<Inline>>>,
         cur_row: Vec<Vec<Inline>>,
         in_head: bool,
+        cells: Vec<Vec<Block>>,
+        cur_cells: Vec<Block>,
     },
     Code { src: Range<usize>, lang: String, text: String },
     Html { src: Range<usize>, raw: String },
@@ -324,6 +374,8 @@ impl Builder {
                     rows: Vec::new(),
                     cur_row: Vec::new(),
                     in_head: false,
+                    cells: Vec::new(),
+                    cur_cells: Vec::new(),
                 });
             }
             Tag::TableHead => {
@@ -410,9 +462,10 @@ impl Builder {
             }
             TagEnd::TableCell => {
                 self.html_style = [0; 3];
-                if let Some(Frame::Inl { inlines, .. }) = self.pop_if(|f| matches!(f, Frame::Inl { .. })) {
-                    let cell = linkify(inlines);
-                    if let Some(Frame::Table { head, cur_row, in_head, .. }) = self.stack.last_mut() {
+                if let Some(Frame::Inl { src, inlines, .. }) = self.pop_if(|f| matches!(f, Frame::Inl { .. })) {
+                    let cell = cell_breaks(linkify(inlines));
+                    if let Some(Frame::Table { head, cur_row, in_head, cur_cells, .. }) = self.stack.last_mut() {
+                        cur_cells.push(Block { src, kind: BlockKind::Paragraph { inlines: cell.clone() } });
                         if *in_head {
                             head.push(cell);
                         } else {
@@ -422,20 +475,22 @@ impl Builder {
                 }
             }
             TagEnd::TableRow => {
-                if let Some(Frame::Table { rows, cur_row, .. }) = self.stack.last_mut() {
+                if let Some(Frame::Table { rows, cur_row, cells, cur_cells, .. }) = self.stack.last_mut() {
                     rows.push(std::mem::take(cur_row));
+                    cells.push(std::mem::take(cur_cells));
                 }
             }
             TagEnd::TableHead => {
-                if let Some(Frame::Table { in_head, .. }) = self.stack.last_mut() {
+                if let Some(Frame::Table { in_head, cells, cur_cells, .. }) = self.stack.last_mut() {
                     *in_head = false;
+                    cells.push(std::mem::take(cur_cells));
                 }
             }
             TagEnd::Table => {
-                if let Some(Frame::Table { src, aligns, head, rows, .. }) =
+                if let Some(Frame::Table { src, aligns, head, rows, cells, .. }) =
                     self.pop_if(|f| matches!(f, Frame::Table { .. }))
                 {
-                    self.push_block(Block { src, kind: BlockKind::Table { aligns, head, rows } });
+                    self.push_block(Block { src, kind: BlockKind::Table { aligns, head, rows, cells } });
                 }
             }
             TagEnd::Emphasis => self.emph = self.emph.saturating_sub(1),
@@ -821,7 +876,7 @@ mod tests {
         let text = "| 左 | 中 | 右 | 既定 |\n|:---|:---:|---:|---|\n| a | **b** | c | d |\n| e | f | g | h |\n";
         let doc = parse(text);
         assert_eq!(doc.blocks.len(), 1);
-        let BlockKind::Table { aligns, head, rows } = &doc.blocks[0].kind else { panic!() };
+        let BlockKind::Table { aligns, head, rows, .. } = &doc.blocks[0].kind else { panic!() };
         assert_eq!(aligns, &vec![Align::Left, Align::Center, Align::Right, Align::None]);
         assert_eq!(head.len(), 4);
         assert_eq!(head[0], vec![t("左")]);

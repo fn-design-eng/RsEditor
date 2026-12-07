@@ -1,0 +1,642 @@
+//! 表 (GFM) の原文の書き換え (dev22〜)。
+//!
+//! - セルの中身の書き込み (`write_cell`。`|` と改行は `\|`・`<br>` にする)
+//! - 行・列の追加と削除、列の寄せ (`apply`)。書き換えるのは、変わる行・部分だけ
+//! - TSV (Excel などからの貼り付け) の読み取り、表の原文の作成、セルへの流し込み (`fill`)
+//!
+//! 行の番号は、見出しの行が 0、本文の行が 1〜 (区切りの行は数えない)。
+//! 原文の行の番号は、見出しの行が 0、区切りの行が 1、本文の行 r が r + 1
+
+use std::ops::Range;
+
+use super::{Align, Block, BlockKind};
+
+/// 表の書き換えの指示
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableCmd {
+    /// 上に行を入れる (見出しの行では使えない)
+    RowAbove,
+    /// 下に行を入れる
+    RowBelow,
+    /// 左に列を入れる
+    ColLeft,
+    /// 右に列を入れる
+    ColRight,
+    /// 行を消す (見出しの行は消せない)
+    DelRow,
+    /// 列を消す (列が 1 つなら消せない)
+    DelCol,
+    /// 列の寄せ
+    Align(Align),
+}
+
+/// 表の原文の 1 行
+#[derive(Clone, Debug, PartialEq)]
+struct Line {
+    /// 行の先頭 (接頭辞を含む)
+    full_start: usize,
+    /// 接頭辞 (引用の `>`・字下げ。見出しの行では表の開始位置まで) の後ろ
+    start: usize,
+    /// 行の終わり (改行・`\r` を除く)
+    end: usize,
+}
+
+fn eol_of(text: &str) -> &'static str {
+    if text.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+/// 表の原文の行
+fn lines(text: &str, src: &Range<usize>) -> Vec<Line> {
+    let end = src.end.min(text.len());
+    let mut out = Vec::new();
+    let mut pos = src.start.min(end);
+    let mut first = true;
+    while pos < end {
+        let le = text[pos..end].find('\n').map_or(end, |i| pos + i);
+        let full_start = if first { text[..pos].rfind('\n').map_or(0, |i| i + 1) } else { pos };
+        let content = text[pos..le].trim_end_matches('\r');
+        if content.trim().is_empty() {
+            break;
+        }
+        let start = if first {
+            pos
+        } else {
+            pos + content.len() - content.trim_start_matches([' ', '\t', '>']).len()
+        };
+        out.push(Line { full_start, start, end: pos + content.len() });
+        first = false;
+        pos = le + 1;
+    }
+    out
+}
+
+/// 行のセルの範囲 (区切りの `|` の間。絶対位置)。`\|` は区切りにしない
+fn split(text: &str, l: &Line) -> Vec<Range<usize>> {
+    let s = &text[l.start..l.end];
+    let b = s.as_bytes();
+    let mut cells = Vec::new();
+    let mut cell_start = usize::from(b.first() == Some(&b'|'));
+    let mut k = cell_start;
+    let mut esc = false;
+    while k < b.len() {
+        match b[k] {
+            b'\\' if !esc => {
+                esc = true;
+                k += 1;
+                continue;
+            }
+            b'|' if !esc => {
+                cells.push(cell_start..k);
+                cell_start = k + 1;
+            }
+            _ => {}
+        }
+        esc = false;
+        k += 1;
+    }
+    if cell_start <= b.len() && (!s[cell_start..].trim().is_empty() || cells.is_empty()) {
+        cells.push(cell_start..b.len());
+    }
+    cells.into_iter().map(|r| l.start + r.start..l.start + r.end).collect()
+}
+
+/// 表の行 `row` (見出しが 0) の、原文の行の番号
+fn line_of(row: usize) -> usize {
+    if row == 0 {
+        0
+    } else {
+        row + 1
+    }
+}
+
+/// 文字列の `edits` (範囲, 入れる文字列) をまとめて適用する (範囲は重ならないこと)
+fn splice(text: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
+    edits.sort_by_key(|e| std::cmp::Reverse(e.0.start));
+    let mut s = text.to_string();
+    for (r, w) in edits {
+        s.replace_range(r, &w);
+    }
+    s
+}
+
+/// 空の行 (`ncol` 列)
+fn empty_row(prefix: &str, ncol: usize) -> String {
+    format!("{prefix}|{}", "   |".repeat(ncol.max(1)))
+}
+
+/// 表の列の数 (区切りの行のセルの数)
+fn ncol_of(table: &Block) -> usize {
+    match &table.kind {
+        BlockKind::Table { aligns, .. } => aligns.len(),
+        _ => 0,
+    }
+}
+
+/// 表を書き換える。書き換えた全文と、書き換えた後に編集するセル (行, 列) を返す。できない指示なら `None`
+pub fn apply(text: &str, table: &Block, row: usize, col: usize, cmd: TableCmd) -> Option<(String, (usize, usize))> {
+    let ls = lines(text, &table.src);
+    if ls.len() < 2 {
+        return None;
+    }
+    let nrows = ls.len() - 1; // 見出し + 本文
+    let ncol = ncol_of(table);
+    let eol = eol_of(text);
+    let prefix = &text[ls[1].full_start..ls[1].start];
+    match cmd {
+        TableCmd::RowAbove => {
+            if row == 0 || row >= nrows {
+                return None;
+            }
+            let at = ls[line_of(row)].full_start;
+            let new = splice(text, vec![(at..at, format!("{}{eol}", empty_row(prefix, ncol)))]);
+            Some((new, (row, col)))
+        }
+        TableCmd::RowBelow => {
+            let l = ls.get(line_of(row).max(1))?;
+            let new = splice(text, vec![(l.end..l.end, format!("{eol}{}", empty_row(prefix, ncol)))]);
+            Some((new, (row + 1, col)))
+        }
+        TableCmd::DelRow => {
+            if row == 0 || row >= nrows {
+                return None;
+            }
+            let k = line_of(row);
+            let r = match ls.get(k + 1) {
+                Some(next) => ls[k].full_start..next.full_start,
+                None => ls[k - 1].end..ls[k].end,
+            };
+            let new = splice(text, vec![(r, String::new())]);
+            let left = nrows - 1;
+            Some((new, (row.min(left.saturating_sub(1)), col)))
+        }
+        TableCmd::ColLeft | TableCmd::ColRight => {
+            let k = if cmd == TableCmd::ColLeft { col } else { col + 1 };
+            let mut edits = Vec::new();
+            for (i, l) in ls.iter().enumerate() {
+                let spans = split(text, l);
+                let cell = if i == 1 { " --- " } else { "   " };
+                if k < spans.len() {
+                    let at = spans[k].start;
+                    // 行頭の `|` がない行の先頭に足すときは、行頭の `|` も付ける (付けないと、行頭の `|` として読まれる)
+                    let open = k > 0 || text[l.start..].starts_with('|');
+                    edits.push((at..at, if open { format!("{cell}|") } else { format!("|{cell}|") }));
+                } else if k == spans.len() {
+                    // 行末の `|` がなければ付ける (付けないと、足した列は行末の空白として読まれる)
+                    let at = spans.last()?.end;
+                    let closed = text[at..l.end].trim_start().starts_with('|');
+                    edits.push((at..at, if closed { format!("|{cell}") } else { format!("|{cell}|") }));
+                }
+            }
+            Some((splice(text, edits), (row, k)))
+        }
+        TableCmd::DelCol => {
+            if ncol <= 1 || col >= ncol {
+                return None;
+            }
+            let mut edits = Vec::new();
+            for l in &ls {
+                let spans = split(text, l);
+                if col >= spans.len() {
+                    continue;
+                }
+                // 行頭・行末の `|` がない行では、消した側に `|` を残す (1 列になっても表として読めるように)
+                let (r, keep) = if col + 1 < spans.len() {
+                    let open = col > 0 || text[l.start..].starts_with('|');
+                    (spans[col].start..spans[col + 1].start, if open { "" } else { "|" })
+                } else if col > 0 {
+                    let closed = text[spans[col].end..l.end].trim_start().starts_with('|');
+                    (spans[col - 1].end..spans[col].end, if closed { "" } else { "|" })
+                } else {
+                    continue;
+                };
+                edits.push((r, keep.to_string()));
+            }
+            Some((splice(text, edits), (row, col.min(ncol - 2))))
+        }
+        TableCmd::Align(a) => {
+            let spans = split(text, &ls[1]);
+            let sp = spans.get(col)?.clone();
+            let dashes = text[sp.clone()].matches('-').count().max(3);
+            let (l, r) = match a {
+                Align::Left => (":", ""),
+                Align::Center => (":", ":"),
+                Align::Right => ("", ":"),
+                Align::None => ("", ""),
+            };
+            let new = splice(text, vec![(sp, format!(" {l}{}{r} ", "-".repeat(dashes)))]);
+            Some((new, (row, col)))
+        }
+    }
+}
+
+/// 段落の原文 (書式つきテキストから作ったもの) を、セルの中身の原文にする。
+/// 強制改行は `<br>` に、区切りにならないよう `|` は `\|` にする
+pub fn cell_markdown(md: &str) -> String {
+    let md = md.replace("\r\n", "\n").replace("\\\n", "<br>").replace("  \n", "<br>").replace('\n', "<br>");
+    escape_pipes(&md)
+}
+
+/// エスケープされていない `|` を `\|` にする
+fn escape_pipes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut bs = 0usize;
+    for c in s.chars() {
+        if c == '|' && bs % 2 == 0 {
+            out.push('\\');
+        }
+        bs = if c == '\\' { bs + 1 } else { 0 };
+        out.push(c);
+    }
+    out
+}
+
+/// セルの中身 (範囲 `inner`。空のセルは長さ 0) を `body` に書き換える。書き換えた全文と、中身の新しい範囲を返す。
+/// 空のセルに書くときは、区切りの `|` との間に空白を入れる
+pub fn write_cell(text: &str, inner: Range<usize>, body: &str) -> (String, Range<usize>) {
+    let (r, w, off) = cell_splice(text, inner, body);
+    let start = r.start + off;
+    let mut new = String::with_capacity(text.len() + w.len());
+    new.push_str(&text[..r.start]);
+    new.push_str(&w);
+    new.push_str(&text[r.end..]);
+    (new, start..start + body.len())
+}
+
+/// セルの中身を `body` にするために書き換える (範囲, 入れる文字列, 文字列の中の `body` の開始位置)。
+/// 空のセルに書くときは、区切りの `|` までの空白を `" body "` の形にそろえる
+fn cell_splice(text: &str, inner: Range<usize>, body: &str) -> (Range<usize>, String, usize) {
+    let (s, e) = (inner.start.min(text.len()), inner.end.min(text.len()));
+    if s != e || body.is_empty() {
+        return (s..e, body.to_string(), 0);
+    }
+    let line_end = text[s..].find('\n').map_or(text.len(), |i| s + i);
+    let pipe = text[s..line_end].find('|').filter(|&i| text[s..s + i].trim().is_empty());
+    let end = pipe.map_or(s, |i| s + i);
+    let pre = if text[..s].ends_with('|') { " " } else { "" };
+    let post = if pipe.is_some() { " " } else { "" };
+    (s..end, format!("{pre}{body}{post}"), pre.len())
+}
+
+/// 開始位置が `start` の表を探す (引用・リストの中も)
+pub fn find_table(blocks: &[Block], start: usize) -> Option<&Block> {
+    for b in blocks {
+        match &b.kind {
+            BlockKind::Table { .. } if b.src.start == start => return Some(b),
+            BlockKind::Quote { blocks } => {
+                if let Some(t) = find_table(blocks, start) {
+                    return Some(t);
+                }
+            }
+            BlockKind::List { items, .. } => {
+                for it in items {
+                    if let Some(t) = find_table(&it.blocks, start) {
+                        return Some(t);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 表のセル (行, 列) の段落
+pub fn cell_block(table: &Block, row: usize, col: usize) -> Option<&Block> {
+    match &table.kind {
+        BlockKind::Table { cells, .. } => cells.get(row)?.get(col),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TSV (Excel などからの貼り付け)
+// ---------------------------------------------------------------------------
+
+/// TSV を読む。`"` で囲んだ値 (中の改行・タブ・`""`) も読む。最後の改行は除く。
+/// 閉じの `"` (後ろが区切り・行末・終わり) がない `"` は、ただの文字として読む
+pub fn parse_tsv(s: &str) -> Vec<Vec<String>> {
+    let s = s.replace("\r\n", "\n");
+    let s = s.strip_suffix('\n').unwrap_or(&s);
+    let ch: Vec<char> = s.chars().collect();
+    let mut rows = vec![Vec::new()];
+    let mut cur = String::new();
+    let mut i = 0;
+    let mut at_start = true;
+    // `"` で囲んだ値の閉じの位置 (`open` は開きの `"` の位置)
+    let close_of = |open: usize| -> Option<usize> {
+        let mut k = open + 1;
+        while k < ch.len() {
+            if ch[k] == '"' {
+                if ch.get(k + 1) == Some(&'"') {
+                    k += 2;
+                    continue;
+                }
+                return matches!(ch.get(k + 1), None | Some('\t') | Some('\n')).then_some(k);
+            }
+            k += 1;
+        }
+        None
+    };
+    while i < ch.len() {
+        let c = ch[i];
+        if at_start && c == '"' {
+            if let Some(end) = close_of(i) {
+                let mut k = i + 1;
+                while k < end {
+                    cur.push(ch[k]);
+                    k += if ch[k] == '"' { 2 } else { 1 };
+                }
+                i = end + 1;
+                at_start = false;
+                continue;
+            }
+        }
+        match c {
+            '\t' => {
+                rows.last_mut().expect("row").push(std::mem::take(&mut cur));
+                at_start = true;
+            }
+            '\n' => {
+                rows.last_mut().expect("row").push(std::mem::take(&mut cur));
+                rows.push(Vec::new());
+                at_start = true;
+            }
+            _ => {
+                cur.push(c);
+                at_start = false;
+            }
+        }
+        i += 1;
+    }
+    rows.last_mut().expect("row").push(cur);
+    rows
+}
+
+/// 貼り付けた文字列が、表 (2 列以上か 2 行以上の TSV) として扱えるか。表なら読んだ結果
+pub fn tsv_table(s: &str) -> Option<Vec<Vec<String>>> {
+    if !s.contains('\t') {
+        return None;
+    }
+    let g = parse_tsv(s);
+    (g.iter().any(|r| r.len() >= 2)).then_some(g)
+}
+
+/// TSV の値を、セルの中身の原文にする (前後の空白を除き、改行は `<br>`、`|` は `\|`)
+pub fn tsv_cell(v: &str) -> String {
+    let v = v.replace("\r\n", "\n");
+    let v = v.trim().split('\n').map(str::trim).collect::<Vec<_>>().join("<br>");
+    escape_pipes(&v)
+}
+
+/// TSV から表の原文を作る (最初の行を見出しにする)。各行の先頭に `prefix` を付け、改行は `eol`。最後の改行は付けない
+pub fn table_markdown(grid: &[Vec<String>], prefix: &str, eol: &str) -> String {
+    let ncol = grid.iter().map(|r| r.len()).max().unwrap_or(0).max(1);
+    let row = |r: &[String]| {
+        let mut s = format!("{prefix}|");
+        for c in 0..ncol {
+            let v = r.get(c).map(|v| tsv_cell(v)).unwrap_or_default();
+            if v.is_empty() {
+                s.push_str("   |");
+            } else {
+                s.push_str(&format!(" {v} |"));
+            }
+        }
+        s
+    };
+    let mut out = Vec::new();
+    let empty: Vec<String> = Vec::new();
+    out.push(row(grid.first().unwrap_or(&empty)));
+    out.push(format!("{prefix}|{}", " --- |".repeat(ncol)));
+    for r in grid.iter().skip(1) {
+        out.push(row(r));
+    }
+    out.join(eol)
+}
+
+/// TSV の値を、表のセル (`row`, `col`) から右下へ流し込む。足りない行・列は足す。
+/// 書き換えた全文と、流し込んだ最初のセルを返す
+pub fn fill(text: &str, table_start: usize, row: usize, col: usize, grid: &[Vec<String>]) -> Option<(String, (usize, usize))> {
+    let h = grid.len();
+    let w = grid.iter().map(|r| r.len()).max().unwrap_or(0);
+    if h == 0 || w == 0 {
+        return None;
+    }
+    let mut text = text.to_string();
+    // 列を足す (右端に)
+    loop {
+        let doc = super::parse(&text);
+        let t = find_table(&doc.blocks, table_start)?;
+        let ncol = ncol_of(t);
+        if ncol >= col + w {
+            break;
+        }
+        text = apply(&text, t, 0, ncol - 1, TableCmd::ColRight)?.0;
+    }
+    // 行を足す (下端に)
+    loop {
+        let doc = super::parse(&text);
+        let t = find_table(&doc.blocks, table_start)?;
+        let ls = lines(&text, &t.src);
+        let nrows = ls.len() - 1;
+        if nrows >= row + h {
+            break;
+        }
+        text = apply(&text, t, nrows - 1, 0, TableCmd::RowBelow)?.0;
+    }
+    // 書いていないセル (行が短い) を埋める
+    {
+        let doc = super::parse(&text);
+        let t = find_table(&doc.blocks, table_start)?;
+        let ncol = ncol_of(t);
+        let ls = lines(&text, &t.src);
+        let mut edits = Vec::new();
+        for (i, l) in ls.iter().enumerate() {
+            let spans = split(&text, l);
+            if spans.len() < ncol {
+                let cell = if i == 1 { " --- |" } else { "   |" };
+                let tail = &text[l.start..l.end];
+                let lead = if tail.trim_end().ends_with('|') && !tail.trim_end().ends_with("\\|") { "" } else { "|" };
+                edits.push((l.end..l.end, format!("{lead}{}", cell.repeat(ncol - spans.len()))));
+            }
+        }
+        text = splice(&text, edits);
+    }
+    // 値を書く (後ろのセルから)
+    let doc = super::parse(&text);
+    let t = find_table(&doc.blocks, table_start)?;
+    let mut edits = Vec::new();
+    for (i, r) in grid.iter().enumerate() {
+        for (j, v) in r.iter().enumerate() {
+            let Some(cb) = cell_block(t, row + i, col + j) else { continue };
+            let (r, w, _) = cell_splice(&text, cb.src.clone(), &tsv_cell(v));
+            edits.push((r, w));
+        }
+    }
+    Some((splice(&text, edits), (row, col)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::markdown::parse;
+
+    fn table(text: &str) -> Block {
+        fn go(bs: &[Block]) -> Option<Block> {
+            bs.iter().find_map(|b| match &b.kind {
+                BlockKind::Table { .. } => Some(b.clone()),
+                BlockKind::Quote { blocks } => go(blocks),
+                BlockKind::List { items, .. } => items.iter().find_map(|it| go(&it.blocks)),
+                _ => None,
+            })
+        }
+        go(&parse(text).blocks).unwrap_or_else(|| panic!("no table: {text:?}"))
+    }
+
+    fn cell_texts(text: &str) -> Vec<Vec<String>> {
+        let t = table(text);
+        let BlockKind::Table { cells, .. } = &t.kind else { unreachable!() };
+        cells.iter().map(|r| r.iter().map(|c| text[c.src.clone()].to_string()).collect()).collect()
+    }
+
+    #[test]
+    fn cell_ranges_are_trimmed_contents() {
+        let t = "| a | b |\n|---|:-:|\n| x |  |\n|| y |\n";
+        assert_eq!(cell_texts(t), vec![vec!["a", "b"], vec!["x", ""], vec!["", "y"]]);
+        let tb = table(t);
+        let BlockKind::Table { cells, .. } = &tb.kind else { unreachable!() };
+        assert_eq!(cells[1][1].src, 26..26, "空のセルは最初の空白の後ろ");
+        assert_eq!(cells[2][0].src, 30..30, "空白もないセルは区切りの直後");
+        let q = "> | a | b |\n> |---|---|\n> | `c\\|d` | **e** |\n";
+        assert_eq!(cell_texts(q), vec![vec!["a", "b"], vec!["`c\\|d`", "**e**"]]);
+        let n = "a | b\n--|--\n1 | 2";
+        assert_eq!(cell_texts(n), vec![vec!["a", "b"], vec!["1", "2"]]);
+    }
+
+    #[test]
+    fn br_in_cell_is_hard_break() {
+        let tb = table("| a |\n|---|\n| x<br>y |\n");
+        let BlockKind::Table { rows, cells, .. } = &tb.kind else { unreachable!() };
+        assert!(rows[0][0].contains(&crate::markdown::Inline::HardBreak));
+        assert!(matches!(&cells[1][0].kind, BlockKind::Paragraph { inlines } if inlines.contains(&crate::markdown::Inline::HardBreak)));
+    }
+
+    #[test]
+    fn split_matches_parser_spans() {
+        for t in ["| a | b |\n|---|---|\n| 1 | 2 |\n", "a | b\n--|--\n1 | 2\n", "> | a | b |\n> |---|---|\n> | 1 \\| x | 2 |\n", "- | a | b |\n  |---|---|\n  | 1 | 2 |\n"] {
+            let tb = table(t);
+            let ls = lines(t, &tb.src);
+            assert_eq!(ls.len(), 3, "{t:?}");
+            let BlockKind::Table { cells, .. } = &tb.kind else { unreachable!() };
+            for (row, k) in [(0usize, 0usize), (1, 2)] {
+                let spans = split(t, &ls[k]);
+                let trimmed: Vec<String> = spans.iter().map(|s| t[s.clone()].trim().to_string()).collect();
+                let want: Vec<String> = cells[row].iter().map(|c| t[c.src.clone()].to_string()).collect();
+                assert_eq!(trimmed, want, "{t:?}");
+            }
+        }
+    }
+
+    fn run(t: &str, row: usize, col: usize, cmd: TableCmd) -> Option<(String, (usize, usize))> {
+        apply(t, &table(t), row, col, cmd)
+    }
+
+    #[test]
+    fn rows_are_added_and_removed() {
+        let t = "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n";
+        assert_eq!(run(t, 1, 1, TableCmd::RowAbove), Some(("| a | b |\n|---|---|\n|   |   |\n| 1 | 2 |\n| 3 | 4 |\n".into(), (1, 1))));
+        assert_eq!(run(t, 2, 0, TableCmd::RowBelow), Some(("| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n|   |   |\n".into(), (3, 0))));
+        assert_eq!(run(t, 0, 0, TableCmd::RowBelow).unwrap().0, "| a | b |\n|---|---|\n|   |   |\n| 1 | 2 |\n| 3 | 4 |\n");
+        assert_eq!(run(t, 0, 0, TableCmd::RowAbove), None, "見出しの上には入れない");
+        assert_eq!(run(t, 1, 0, TableCmd::DelRow), Some(("| a | b |\n|---|---|\n| 3 | 4 |\n".into(), (1, 0))));
+        assert_eq!(run(t, 2, 0, TableCmd::DelRow), Some(("| a | b |\n|---|---|\n| 1 | 2 |\n".into(), (1, 0))));
+        assert_eq!(run(t, 0, 0, TableCmd::DelRow), None, "見出しは消せない");
+        // 最後の行に改行がない・CRLF・引用の中
+        let n = "| a |\n|---|\n| 1 |";
+        assert_eq!(run(n, 1, 0, TableCmd::RowBelow).unwrap().0, "| a |\n|---|\n| 1 |\n|   |");
+        assert_eq!(run(n, 1, 0, TableCmd::DelRow).unwrap().0, "| a |\n|---|");
+        let c = "| a |\r\n|---|\r\n| 1 |\r\n";
+        assert_eq!(run(c, 1, 0, TableCmd::RowBelow).unwrap().0, "| a |\r\n|---|\r\n| 1 |\r\n|   |\r\n");
+        let q = "> | a |\n> |---|\n> | 1 |\n";
+        assert_eq!(run(q, 1, 0, TableCmd::RowAbove).unwrap().0, "> | a |\n> |---|\n> |   |\n> | 1 |\n");
+        // 書き換えた後も表として読める
+        for (s, _) in [run(q, 1, 0, TableCmd::RowAbove).unwrap()] {
+            assert_eq!(cell_texts(&s).len(), 3);
+        }
+    }
+
+    #[test]
+    fn columns_are_added_and_removed() {
+        let t = "| a | b |\n|:--|--:|\n| 1 | 2 |\n";
+        assert_eq!(run(t, 1, 0, TableCmd::ColLeft), Some(("|   | a | b |\n| --- |:--|--:|\n|   | 1 | 2 |\n".into(), (1, 0))));
+        assert_eq!(run(t, 1, 0, TableCmd::ColRight), Some(("| a |   | b |\n|:--| --- |--:|\n| 1 |   | 2 |\n".into(), (1, 1))));
+        assert_eq!(run(t, 1, 1, TableCmd::ColRight), Some(("| a | b |   |\n|:--|--:| --- |\n| 1 | 2 |   |\n".into(), (1, 2))));
+        assert_eq!(run(t, 1, 0, TableCmd::DelCol), Some(("| b |\n|--:|\n| 2 |\n".into(), (1, 0))));
+        assert_eq!(run(t, 1, 1, TableCmd::DelCol), Some(("| a |\n|:--|\n| 1 |\n".into(), (1, 0))));
+        assert_eq!(run("| a |\n|---|\n| 1 |\n", 1, 0, TableCmd::DelCol), None, "最後の 1 列は消せない");
+        let n = "a | b\n--|--\n1 | 2";
+        assert_eq!(cell_texts(&run(n, 1, 1, TableCmd::ColRight).unwrap().0), vec![vec!["a", "b", ""], vec!["1", "2", ""]]);
+        assert_eq!(cell_texts(&run(n, 1, 0, TableCmd::ColLeft).unwrap().0), vec![vec!["", "a", "b"], vec!["", "1", "2"]]);
+        assert_eq!(cell_texts(&run(n, 1, 0, TableCmd::DelCol).unwrap().0), vec![vec!["b"], vec!["2"]]);
+        // 列が足りない行 (書いていないセル) は、そのまま
+        let s = "| a | b |\n|---|---|\n| 1 |\n";
+        assert_eq!(run(s, 0, 1, TableCmd::ColRight).unwrap().0, "| a | b |   |\n|---|---| --- |\n| 1 |\n");
+    }
+
+    #[test]
+    fn alignment_rewrites_only_the_delimiter_cell() {
+        let t = "| a | b |\n|---|-----|\n| 1 | 2 |\n";
+        assert_eq!(run(t, 1, 1, TableCmd::Align(Align::Center)).unwrap().0, "| a | b |\n|---| :-----: |\n| 1 | 2 |\n");
+        assert_eq!(run(t, 0, 0, TableCmd::Align(Align::Right)).unwrap().0, "| a | b |\n| ---: |-----|\n| 1 | 2 |\n");
+        let tb = table(&run(t, 0, 0, TableCmd::Align(Align::Left)).unwrap().0);
+        let BlockKind::Table { aligns, .. } = &tb.kind else { unreachable!() };
+        assert_eq!(aligns, &vec![Align::Left, Align::None]);
+    }
+
+    #[test]
+    fn writing_cells() {
+        let t = "| a | b |\n|---|---|\n| x |  |\n||y|\n";
+        let tb = table(t);
+        let c = |r: usize, k: usize| cell_block(&tb, r, k).unwrap().src.clone();
+        assert_eq!(write_cell(t, c(1, 0), "xyz").0, "| a | b |\n|---|---|\n| xyz |  |\n||y|\n");
+        assert_eq!(write_cell(t, c(1, 1), "z"), ("| a | b |\n|---|---|\n| x | z |\n||y|\n".into(), 26..27));
+        assert_eq!(write_cell(t, c(2, 0), "z"), ("| a | b |\n|---|---|\n| x |  |\n| z |y|\n".into(), 31..32));
+        assert_eq!(write_cell(t, c(1, 0), "").0, "| a | b |\n|---|---|\n|  |  |\n||y|\n");
+        // 書いた後の範囲は、解析し直したセルの範囲と同じ
+        let (n, r) = write_cell(t, c(2, 0), "z");
+        assert_eq!(cell_block(&table(&n), 2, 0).unwrap().src, r);
+        assert_eq!(cell_markdown("a\\\nb  \nc|d\\|e"), "a<br>b<br>c\\|d\\|e");
+        assert_eq!(cell_markdown("a\\\\|b"), "a\\\\\\|b");
+    }
+
+    #[test]
+    fn tsv_reading_and_tables() {
+        assert_eq!(parse_tsv("a\tb\r\n1\t2\r\n"), vec![vec!["a", "b"], vec!["1", "2"]]);
+        assert_eq!(parse_tsv("\"x\ny\"\t\"q\"\"q\"\n3\t"), vec![vec!["x\ny", "q\"q"], vec!["3", ""]]);
+        assert_eq!(parse_tsv("\"a\tb"), vec![vec!["\"a", "b"]], "閉じていない引用符は文字のまま");
+        assert!(tsv_table("abc").is_none());
+        assert!(tsv_table("a\tb").is_some());
+        let g = parse_tsv("名前\t値\nx|y\t1\n\"改\n行\"\t");
+        assert_eq!(table_markdown(&g, "", "\n"), "| 名前 | 値 |\n| --- | --- |\n| x\\|y | 1 |\n| 改<br>行 |   |");
+        assert_eq!(cell_texts(&format!("{}\n", table_markdown(&g, "", "\n"))).len(), 3);
+        assert_eq!(table_markdown(&parse_tsv("a\tb"), "> ", "\r\n"), "> | a | b |\r\n> | --- | --- |");
+    }
+
+    #[test]
+    fn fill_grows_the_table() {
+        let t = "前\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n後\n";
+        let start = table(t).src.start;
+        let g = parse_tsv("x\ty\tz\np\tq\tr");
+        let (n, at) = fill(t, start, 1, 1, &g).unwrap();
+        assert_eq!(at, (1, 1));
+        assert_eq!(cell_texts(&n), vec![vec!["a", "b", "", ""], vec!["1", "x", "y", "z"], vec!["", "p", "q", "r"]]);
+        assert!(n.starts_with("前\n\n") && n.ends_with("\n\n後\n"));
+        // 行の短い表も埋める
+        let s = "| a | b |\n|---|---|\n| 1 |\n";
+        let (n, _) = fill(s, 0, 1, 1, &parse_tsv("v")).unwrap();
+        assert_eq!(cell_texts(&n), vec![vec!["a", "b"], vec!["1", "v"]]);
+    }
+}

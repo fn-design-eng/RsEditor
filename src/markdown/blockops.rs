@@ -174,6 +174,8 @@ pub enum LeafKind {
     Code,
     /// 本文のない項目 (`- ` だけの行)
     EmptyItem,
+    /// 表のセル (`table` は表の開始位置。`row` は見出しが 0)
+    Cell { table: usize, row: usize, col: usize },
 }
 
 /// リストの項目の情報
@@ -279,6 +281,27 @@ impl Walk<'_> {
                     self.out.push(leaf(LeafKind::Heading(*level), e));
                 }
                 BlockKind::Code { .. } => self.out.push(leaf(LeafKind::Code, true)),
+                BlockKind::Table { cells, .. } => {
+                    // セルは 1 つの入れ物に、行の順・列の順に並べる
+                    self.next_container += 1;
+                    let id = self.next_container;
+                    let mut k = 0;
+                    for (row, line) in cells.iter().enumerate() {
+                        for (col, c) in line.iter().enumerate() {
+                            self.out.push(Leaf {
+                                src: c.src.clone(),
+                                kind: LeafKind::Cell { table: b.src.start, row, col },
+                                top: top_idx,
+                                container: id,
+                                blk_idx: k,
+                                editable: (self.eligible)(c),
+                                item: None,
+                                quote: None,
+                            });
+                            k += 1;
+                        }
+                    }
+                }
                 BlockKind::Quote { blocks } => {
                     self.next_container += 1;
                     let id = self.next_container;
@@ -339,6 +362,11 @@ pub fn find_block(blocks: &[Block], start: usize) -> Option<&Block> {
             match &b.kind {
                 BlockKind::Paragraph { .. } | BlockKind::Heading { .. } | BlockKind::Code { .. } if b.src.start == start => {
                     return Some(b)
+                }
+                BlockKind::Table { cells, .. } => {
+                    if let Some(c) = cells.iter().flatten().find(|c| c.src.start == start) {
+                        return Some(c);
+                    }
                 }
                 BlockKind::Quote { blocks } => {
                     if let Some(f) = go(blocks, start, depth + 1) {

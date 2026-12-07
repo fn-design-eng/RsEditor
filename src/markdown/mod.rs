@@ -17,6 +17,7 @@ pub mod parse;
 pub mod rich;
 pub mod source_hl;
 pub mod sync;
+pub mod tableops;
 pub mod view;
 
 pub use parse::parse;
@@ -107,7 +108,10 @@ pub enum BlockKind {
     Quote { blocks: Vec<Block> },
     /// リスト。`start` は番号付きのときの最初の番号
     List { ordered: bool, start: u64, items: Vec<Item> },
-    Table { aligns: Vec<Align>, head: Vec<Vec<Inline>>, rows: Vec<Vec<Vec<Inline>>> },
+    /// 表。`cells` は見出しの行 (0) と本文の行のセルを、プレビューで編集するための段落にしたもの
+    /// (`src` はセルの中身の範囲 (前後の空白を除く。空のセルは長さ 0)、中身は `head`・`rows` と同じ)。
+    /// 行の中に書いていないセル (GFM では空として扱う) は入らない
+    Table { aligns: Vec<Align>, head: Vec<Vec<Inline>>, rows: Vec<Vec<Vec<Inline>>>, cells: Vec<Vec<Block>> },
     Rule,
     /// ブロックの数式 (`$$...$$` だけの段落)。`tex` は `$$` の中の LaTeX
     Math { tex: String },

@@ -1,6 +1,6 @@
 [package]
 name = "rs_editor"
-version = "2.0.0-dev21"
+version = "2.0.0-dev22"
 edition = "2021"
 description = "Tabbed text editor with character encoding conversion"
 license = "MIT"
@@ -50,6 +50,7 @@ features = [
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_DataExchange",
     "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_RemoteDesktop",
