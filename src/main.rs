@@ -5755,6 +5755,24 @@ fn editor_window_frame(core: &Mutex<Core>, id: WindowId, ctx: &egui::Context) {
     }
 }
 
+/// このフレームで実際に描かれたメニュー・ポップアップなど (`Middle`・`Foreground` の層) の範囲。
+/// egui 0.29 の `visible_layer_ids()` は前のフレームと今のフレームの可視の層の和で、閉じたばかりの
+/// 層も 1 フレーム残る (今のフレームだけの集合は公開されていない)。そのため、フレームの最後に、
+/// 今のパスで描いた図形のある層 (`ctx.graphics`) だけに絞る: 閉じた層は描かれない
+fn overlay_layer_rects(ctx: &egui::Context) -> Vec<egui::Rect> {
+    // `ctx.memory` と `ctx.graphics` は同じ錠を使うので、入れ子にしない
+    let layers: Vec<egui::LayerId> = ctx.memory(|m| {
+        m.areas()
+            .visible_layer_ids()
+            .into_iter()
+            .filter(|l| matches!(l.order, egui::Order::Middle | egui::Order::Foreground))
+            .collect()
+    });
+    let painted: Vec<egui::LayerId> =
+        ctx.graphics(|g| layers.iter().copied().filter(|l| g.get(*l).is_some_and(|p| !p.is_empty())).collect());
+    ctx.memory(|m| painted.iter().filter_map(|l| m.area_rect(l.id)).collect())
+}
+
 /// 予備を使う新しいウィンドウの置き場所 (`InitGeom` の外枠の左上。元の場所が不明なら None = 動かさない)
 fn spare_place(init: Option<InitGeom>) -> Option<(i32, i32)> {
     init.map(|g| (g.outer_min.x.round() as i32, g.outer_min.y.round() as i32))
@@ -7574,15 +7592,6 @@ impl Ctl<'_> {
         // 確認の画面が出ているなどで、列が無効のとき: 描画と位置の記録だけ行い、入力から操作を作らない
         let enabled = ui.is_enabled();
         let mut reorder = self.w.tab_reorder.clone();
-        let prev_press = self.w.tab_press;
-        // Esc で取り消した (またはこのフレームで取り消す) 押下のタブ
-        let cancelled_press = self
-            .w
-            .tab_reorder
-            .as_ref()
-            .filter(|r| r.cancelled)
-            .map(|r| r.doc)
-            .or(if reorder_esc { prev_press.map(|p| p.0) } else { None });
         let mut press: Option<(u64, usize)> = None;
         // このフレームの主ボタンとポインタの入力を、届いた順に控える (下で順に処理する:
         // 離した後に押し直しても、前の操作に後の押下の修飾・位置を使わない)
@@ -7916,6 +7925,19 @@ impl Ctl<'_> {
                 // 主ボタンの押下・解放・ポインタの動きを、届いた順に処理する。
                 // 解放でいまの押下を終え、押下で新しい押下を記録する (前の押下を終えてから)
                 let mut down = self.w.tab_down.take().filter(|d| self.docs.iter().any(|x| x.id == d.doc));
+                // Esc の取り消しは、その Esc の時点で押されていた押下 (前のフレームから持ち越した `down`) にだけ付ける。
+                // 文書 id では持たない: 取り消した後に同じタブを押し直した新しい押下は、取り消し扱いにしない
+                if reorder_esc {
+                    if let Some(d) = down.as_mut() {
+                        d.esc = true;
+                        d.esc_new = true;
+                    }
+                }
+                if let Some(d) = down.as_mut() {
+                    if reorder.as_ref().is_some_and(|r| r.cancelled && r.doc == d.doc) {
+                        d.esc = true;
+                    }
+                }
                 let mut finished: Vec<(TabDown, egui::Pos2, bool, bool)> = Vec::new();
                 let mut button_events = 0usize;
                 let no_events: Vec<TabEv> = Vec::new();
@@ -7940,11 +7962,18 @@ impl Ctl<'_> {
                         TabEv::Release { pos, cmd, shift } => {
                             if let Some(mut d) = down.take() {
                                 d.moved |= d.pos.distance(pos) >= TAB_DRAG_START;
+                                // 取り消した押下の状態は、その押下を離したら終わり (後の押下に残さない)
+                                if reorder.as_ref().is_some_and(|r| r.cancelled && r.doc == d.doc) {
+                                    reorder = None;
+                                }
                                 finished.push((d, pos, cmd, shift));
                             }
                         }
                         TabEv::Press { pos, cmd, shift } => {
                             // メニューなど上の層の下・列の外のタブは押したことにしない
+                            if reorder.as_ref().is_some_and(|r| r.cancelled) {
+                                reorder = None;
+                            }
                             let top = ui.ctx().layer_id_at(pos).map_or(true, |l| l == ui.layer_id());
                             down = title_rects
                                 .iter()
@@ -7973,9 +8002,7 @@ impl Ctl<'_> {
                 // Esc は、取り消した押下ごとに見る (後の押下への Esc で、先に確定した操作を取り消さない)。
                 // 前のフレームから押していたタブへの Esc は `reorder_esc`
                 // (文書 id ではなく、押下 (`TabDown`) ごとに決める: 同じタブを押し直しても区別できる)
-                let esc_of = |d: &TabDown| -> bool {
-                    d.esc_new || (reorder_esc && prev_press.map_or(true, |p| p.0 == d.doc))
-                };
+                let esc_of = |d: &TabDown| -> bool { d.esc_new };
                 let mut drag_esc = false;
                 if let Some(d) = down.as_mut() {
                     if !ui.input(|i| i.pointer.primary_down()) {
@@ -7992,6 +8019,8 @@ impl Ctl<'_> {
                 // 離したときは (まだ始めていなければ) 動いたかどうかで、ドラッグかクリックかを決める
                 let is_started = |reorder: &Option<TabReorder>, id: u64| reorder.as_ref().is_some_and(|r| r.doc == id);
                 let mut drop_pos: Option<egui::Pos2> = None;
+                // 完了した操作の選択は、入力の順に積む (後のクリックが、先のドラッグの選択に負けない)
+                let mut pre_selected: Option<u64> = None;
                 for (d, rel, rcmd, rshift) in &finished {
                     let Some(i) = index_of_doc(d.doc) else { continue };
                     let id = d.doc;
@@ -8001,7 +8030,7 @@ impl Ctl<'_> {
                         dropped = true;
                         drag_esc = esc_of(d);
                         drop_pos = Some(*rel);
-                    } else if cancelled_press == Some(id) || d.esc {
+                    } else if d.esc {
                         // Esc で取り消した押下は、離しても何もしない
                     } else if d.moved {
                         // 動かして離した: ドラッグ (Ctrl・Shift 付きで押したなら何もしない)
@@ -8010,6 +8039,10 @@ impl Ctl<'_> {
                             dropped = true;
                             drag_esc = esc_of(d);
                             drop_pos = Some(*rel);
+                            if !is_started(&reorder, id) && active_id != id {
+                                acts.push(Action::SelectDoc(id));
+                                pre_selected = Some(id);
+                            }
                         }
                     } else if *rcmd {
                         // 動かさずに離した: クリック (長く押していても)。Ctrl・Shift は離したときの状態で見る
@@ -8039,7 +8072,7 @@ impl Ctl<'_> {
                     if let Some(i) = index_of_doc(d.doc) {
                         press = Some((d.doc, i));
                         // 完了した操作 (上で `dragging` に入れたもの) とは別に、いま押している操作を扱う
-                        if dragging.is_none() && (!d.esc || esc_of(&d)) && (esc_of(&d) || cancelled_press != Some(d.doc)) {
+                        if dragging.is_none() && (!d.esc || esc_of(&d)) {
                             if is_started(&reorder, d.doc) || (!d.ctl && d.moved) {
                                 dragging = Some((d.doc, i));
                                 drag_esc = esc_of(&d);
@@ -8081,7 +8114,7 @@ impl Ctl<'_> {
                                 orig_sel: self.w.tab_sel.clone(),
                             });
                             // ドラッグを始めたら、つかんだタブを選択中にする (複数選択は解かない)
-                            if orig_active != Some(id) {
+                            if orig_active != Some(id) && pre_selected != Some(id) {
                                 acts.push(Action::SelectDoc(id));
                             }
                         }
@@ -8169,7 +8202,7 @@ impl Ctl<'_> {
                             // egui がまだドラッグとみなす前 (押しただけ) の Esc: このタブのドラッグを
                             // 取り消したことにする (この後で動かしても並べ替えない)
                             // (同じ入力でボタンも離されたときは、そのクリックを止めるだけで、状態は残さない:
-                            // `cancelled_press`)
+                            // `TabDown::esc`)
                             if let Some((id, _)) = press {
                                 reorder = Some(TabReorder {
                                     doc: id,
@@ -8233,18 +8266,6 @@ impl Ctl<'_> {
         self.w.bar_local = Some(bar);
         self.w.tab_rects_local = tab_rects_out;
         self.w.tab_title_rects = title_rects_out;
-        // 列より上にある層 (メニュー・ポップアップなど、押下を受ける層) の範囲。`raw_input_hook` は
-        // 別のウィンドウの層を見てしまうので、そのウィンドウを描いている間にここで控える
-        let own = ui.layer_id();
-        self.w.tab_covers = ui.ctx().memory(|m| {
-            let areas = m.areas();
-            areas
-                .visible_layer_ids()
-                .into_iter()
-                .filter(|l| *l != own && matches!(l.order, egui::Order::Middle | egui::Order::Foreground))
-                .filter_map(|l| m.area_rect(l.id))
-                .collect()
-        });
         self.w.tab_enabled = enabled;
         self.w.strip_vis_local = strip_vis_out;
         // 列の外へ動かして同じ入力で離した: 切り離しの途中を経ていないので、離した位置で新しい
@@ -8954,6 +8975,9 @@ impl Ctl<'_> {
             .docs
             .get(self.w.active)
             .is_some_and(|d| ctx.memory(|m| m.has_focus(editor_id(d.id))));
+        // 列より上にある層 (メニュー・ポップアップなど、押下を受ける層) の範囲。`raw_input_hook` は
+        // 別のウィンドウの層を見てしまうので、そのウィンドウのフレームの最後に控える
+        self.w.tab_covers = overlay_layer_rects(ctx);
         self.w.pointer_down = ctx.input(|i| i.pointer.any_down());
         if let Some(p) = ctx.input(|i| i.pointer.latest_pos()) {
             self.w.pointer_pos = Some(p);
@@ -18703,6 +18727,14 @@ x");
             modifiers: Modifiers::NONE,
         };
         prod_frame(&ctx, &shared, w1, vec![enter, reorder_ptr(p), press_with(p, Modifiers::NONE)], Modifiers::NONE, true, &mut t);
+        {
+            let g = shared.lock().unwrap();
+            let carried = win(&g, w1).ui.deferred_events.as_ref().expect("押下は持ち越されている");
+            assert!(
+                carried.1.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. })),
+                "持ち越した入力に押下が残っている"
+            );
+        }
         prod_frame(&ctx, &shared, w1, vec![esc_key(true), esc_key(false), release_with(p, Modifiers::NONE)], Modifiers::NONE, true, &mut t);
         prod_frame(&ctx, &shared, w1, vec![], Modifiers::NONE, true, &mut t);
         prod_frame(&ctx, &shared, w1, vec![], Modifiers::NONE, true, &mut t);
@@ -18742,6 +18774,30 @@ x");
         assert_eq!(win(&g, w1).ui.tab_down, None);
     }
 
+    /// 同じ入力の「B をドラッグして放す → C をクリック」は、最後にクリックした C が選ばれる
+    #[test]
+    fn click_after_a_drag_in_one_frame_wins_the_selection() {
+        let (shared, ctx, w1, ids, mut t) = multi_sel_ready();
+        shared.lock().unwrap().window_mut(w1).unwrap().ui.tab_sel.clear();
+        let pb = tab_center(&shared, w1, ids[1]);
+        let pc = tab_center(&shared, w1, ids[2]);
+        prod_frame(&ctx, &shared, w1, vec![reorder_ptr(pb), press_with(pb, Modifiers::NONE)], Modifiers::NONE, true, &mut t);
+        let q = pb + egui::vec2(7.0, 0.0);
+        prod_frame(
+            &ctx,
+            &shared,
+            w1,
+            vec![reorder_ptr(q), release_with(q, Modifiers::NONE), reorder_ptr(pc), press_with(pc, Modifiers::NONE), release_with(pc, Modifiers::NONE)],
+            Modifiers::NONE,
+            true,
+            &mut t,
+        );
+        prod_frame(&ctx, &shared, w1, vec![], Modifiers::NONE, true, &mut t);
+        let g = shared.lock().unwrap();
+        assert_eq!(win(&g, w1).tabs[win(&g, w1).ui.active], ids[2], "最後にクリックした C が選択中");
+        assert_eq!(win(&g, w1).ui.tab_down, None);
+    }
+
     /// 後の押下への Esc は、同じ入力で先に確定したドラッグを取り消さない
     #[test]
     fn esc_for_a_later_press_does_not_undo_an_earlier_drop() {
@@ -18772,6 +18828,172 @@ x");
         assert_eq!(tabs_of(&g, w1), moved_order, "B の並べ替えは確定したまま");
         assert_eq!(win(&g, w1).tabs[win(&g, w1).ui.active], ids[1], "後の押下 (取り消し) は選択を変えない");
         assert_eq!(win(&g, w1).ui.tab_down, None);
+    }
+
+    /// 「押す → Esc → 離す」の後に、同じタブを動かさずに押して離すと、そのクリックは選択になる
+    /// (Esc の取り消しは、その Esc のときの押下だけ。後の押下へ持ち越さない)
+    fn esc_then_click_again(scenario: u8) {
+        let (shared, ctx, w1, ids, mut t) = multi_sel_ready();
+        shared.lock().unwrap().window_mut(w1).unwrap().ui.tab_sel.clear();
+        let p = tab_center(&shared, w1, ids[1]);
+        let n = Modifiers::NONE;
+        let mut fr = |ev: Vec<egui::Event>| prod_frame(&ctx, &shared, w1, ev, n, true, &mut t);
+        match scenario {
+            // 先の押下に Esc が届くのは次のフレーム。離しと押し直しを同じフレームに並べる
+            0 => {
+                fr(vec![reorder_ptr(p), press_with(p, n)]);
+                fr(vec![esc_key(true), esc_key(false)]);
+                fr(vec![release_with(p, n), press_with(p, n), release_with(p, n)]);
+            }
+            // 離しは次のフレーム、押し直しの解放はさらに次のフレーム
+            1 => {
+                fr(vec![reorder_ptr(p), press_with(p, n)]);
+                fr(vec![esc_key(true), esc_key(false)]);
+                fr(vec![release_with(p, n), press_with(p, n)]);
+                fr(vec![release_with(p, n)]);
+            }
+            // Esc が同じフレームの入力で、離しと押し直しも同じ入力
+            2 => {
+                fr(vec![reorder_ptr(p), press_with(p, n)]);
+                fr(vec![esc_key(true), esc_key(false), release_with(p, n), press_with(p, n), release_with(p, n)]);
+            }
+            // 動かして並べ替えを始めてから Esc。離しと押し直しは同じフレーム、押し直しの解放は次のフレーム
+            4 => {
+                fr(vec![reorder_ptr(p), press_with(p, n)]);
+                fr(vec![reorder_ptr(p + egui::vec2(12.0, 0.0))]);
+                fr(vec![esc_key(true), esc_key(false)]);
+                fr(vec![release_with(p, n), press_with(p, n)]);
+                fr(vec![release_with(p, n)]);
+            }
+            // 押した入力と同じ入力の Esc。離した後、次のフレームで押し直す
+            _ => {
+                fr(vec![reorder_ptr(p), press_with(p, n), esc_key(true), esc_key(false), release_with(p, n)]);
+                fr(vec![press_with(p, n)]);
+                fr(vec![release_with(p, n)]);
+            }
+        }
+        fr(vec![]);
+        let g = shared.lock().unwrap();
+        assert_eq!(win(&g, w1).tabs[win(&g, w1).ui.active], ids[1], "2 回目のクリックは選択になる (場合 {scenario})");
+        assert_eq!(win(&g, w1).ui.tab_down, None);
+    }
+
+    #[test]
+    fn click_after_esc_cancel_selects_in_one_frame() {
+        esc_then_click_again(0);
+        esc_then_click_again(2);
+    }
+
+    #[test]
+    fn click_after_esc_cancel_selects_across_frames() {
+        esc_then_click_again(1);
+        esc_then_click_again(3);
+        esc_then_click_again(4);
+    }
+
+    /// 取り消した押下そのものの離しは、これまで通り何もしない
+    #[test]
+    fn esc_cancelled_press_alone_still_selects_nothing() {
+        let (shared, ctx, w1, ids, mut t) = multi_sel_ready();
+        shared.lock().unwrap().window_mut(w1).unwrap().ui.tab_sel.clear();
+        let p = tab_center(&shared, w1, ids[1]);
+        let n = Modifiers::NONE;
+        prod_frame(&ctx, &shared, w1, vec![reorder_ptr(p), press_with(p, n)], n, true, &mut t);
+        prod_frame(&ctx, &shared, w1, vec![esc_key(true), esc_key(false)], n, true, &mut t);
+        prod_frame(&ctx, &shared, w1, vec![release_with(p, n)], n, true, &mut t);
+        prod_frame(&ctx, &shared, w1, vec![], n, true, &mut t);
+        let g = shared.lock().unwrap();
+        assert_eq!(win(&g, w1).ui.active, 0, "取り消した押下の離しでは選択しない");
+    }
+
+    /// 1 フレーム: 入力のフック → (`show_overlay` なら、タブの上にメニューのような層を出して) → ウィンドウのフレーム
+    fn overlay_frame(
+        ctx: &egui::Context,
+        shared: &Mutex<Core>,
+        wid: WindowId,
+        events: Vec<egui::Event>,
+        overlay: Option<egui::Pos2>,
+        t: &mut f64,
+    ) {
+        *t += 0.05;
+        let vid = window_viewport_id(wid);
+        let mut raw = egui::RawInput {
+            viewport_id: vid,
+            time: Some(*t),
+            events,
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        raw.viewports.clear();
+        raw.viewports.insert(vid, egui::ViewportInfo { focused: Some(true), ..Default::default() });
+        core_raw_input_hook(shared, ctx, &mut raw);
+        let _ = ctx.run(raw, |ctx| {
+            if let Some(at) = overlay {
+                egui::Area::new(egui::Id::new("test_overlay"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(at)
+                    .show(ctx, |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| ui.label("overlay overlay overlay"));
+                    });
+            }
+            editor_window_frame(shared, wid, ctx)
+        });
+    }
+
+    /// メニューなどを閉じた次のフレームでは、その範囲を押下の遮りとして使わない
+    /// (egui の `visible_layer_ids()` は前のフレームも含むので、閉じたばかりの層が 1 フレーム残る)
+    #[test]
+    fn closed_overlay_does_not_block_esc_cancel_next_frame() {
+        let (shared, ctx, w1, ids, mut t) = multi_sel_ready();
+        shared.lock().unwrap().window_mut(w1).unwrap().ui.tab_sel.clear();
+        let p = tab_center(&shared, w1, ids[1]);
+        let n = Modifiers::NONE;
+        // 出している間は、その範囲が遮りとして控えられる
+        for _ in 0..2 {
+            overlay_frame(&ctx, &shared, w1, vec![], Some(p - egui::vec2(5.0, 5.0)), &mut t);
+        }
+        assert!(shared.lock().unwrap().window(w1).unwrap().ui.tab_covers.iter().any(|r| r.contains(p)));
+        // 閉じたフレーム
+        overlay_frame(&ctx, &shared, w1, vec![], None, &mut t);
+        assert!(
+            shared.lock().unwrap().window(w1).unwrap().ui.tab_covers.iter().all(|r| !r.contains(p)),
+            "閉じたら遮りに残さない"
+        );
+        // その次のフレームで、タブを押して Esc: 取り消しが効いて、選択は変わらない
+        overlay_frame(&ctx, &shared, w1, vec![reorder_ptr(p), press_with(p, n), esc_key(true), esc_key(false), release_with(p, n)], None, &mut t);
+        overlay_frame(&ctx, &shared, w1, vec![], None, &mut t);
+        let g = shared.lock().unwrap();
+        assert_eq!(win(&g, w1).ui.active, 0, "Esc で取り消したので選択は A のまま");
+    }
+
+    /// 遮りの範囲はウィンドウごとに分かれる (別のウィンドウのメニューは混ざらない)
+    #[test]
+    fn overlay_covers_are_kept_per_window() {
+        let (mut core, _sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        add_tab(&mut core, w1);
+        add_tab(&mut core, w2);
+        let shared = Mutex::new(core);
+        let mut t = 0.0;
+        for _ in 0..2 {
+            overlay_frame(&ctx, &shared, w1, vec![], None, &mut t);
+            overlay_frame(&ctx, &shared, w2, vec![], None, &mut t);
+        }
+        let at = egui::pos2(100.0, 20.0);
+        overlay_frame(&ctx, &shared, w1, vec![], Some(at), &mut t);
+        overlay_frame(&ctx, &shared, w2, vec![], None, &mut t);
+        {
+            let g = shared.lock().unwrap();
+            assert!(win(&g, w1).ui.tab_covers.iter().any(|r| r.contains(at + egui::vec2(3.0, 3.0))));
+            assert!(win(&g, w2).ui.tab_covers.is_empty(), "w2 には w1 のメニューが混ざらない");
+        }
+        // w2 の側で出して、w1 の側は閉じる
+        overlay_frame(&ctx, &shared, w1, vec![], None, &mut t);
+        overlay_frame(&ctx, &shared, w2, vec![], Some(at), &mut t);
+        let g = shared.lock().unwrap();
+        assert!(win(&g, w1).ui.tab_covers.is_empty());
+        assert!(!win(&g, w2).ui.tab_covers.is_empty());
     }
 
     /// 複数選択の 2 枚目をつかんで横へ動かして離しても、新しいウィンドウの置く位置は、タブの間隔に
