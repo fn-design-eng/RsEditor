@@ -273,6 +273,10 @@ enum Trans {
     Phantom(usize),
     /// 表のセル (`idx` は葉の番号。範囲の `anchor` のセル) の編集に入り、セルの範囲を選ぶ
     Select { idx: usize, sel: TSel },
+    /// 水平線 (開始位置) を選ぶ
+    Rule(usize),
+    /// 水平線 (開始位置) を消す
+    DeleteRule(usize),
 }
 
 /// 描画中の編集の状態 (`Cx` が持つ)
@@ -310,6 +314,10 @@ pub(super) struct EdRt<'a> {
     caret_rect: Option<egui::Rect>,
     /// このフレームで編集に入った・打った・カーソルを動かした (カーソルが見えるようにスクロールする)
     caret_follow: bool,
+    /// 最上位のブロックの画面上の上端と下端 (番号, 上, 下)
+    tops: Vec<(usize, f32, f32)>,
+    /// 選んでいる水平線 (開始位置)
+    rule_sel: Option<usize>,
     /// 表のセルの範囲のコピー
     copy: Option<TableCopy>,
 }
@@ -844,6 +852,11 @@ impl<'a> EdRt<'a> {
             content_bottom: f32::MIN,
             caret_rect: None,
             caret_follow: false,
+            tops: Vec::new(),
+            rule_sel: ctx
+                .data(|d| d.get_temp::<Option<usize>>(key.with("rule_sel")))
+                .flatten()
+                .filter(|&p| find_rule(&doc.blocks, p).is_some()),
             copy: None,
         }
     }
@@ -867,6 +880,41 @@ impl<'a> EdRt<'a> {
 
     pub(super) fn note_bottom(&mut self, y: f32) {
         self.content_bottom = self.content_bottom.max(y);
+    }
+
+    /// 最上位のブロック `i` を描いた範囲 (画面上)
+    pub(super) fn note_top(&mut self, i: usize, y0: f32, y1: f32) {
+        self.tops.push((i, y0, y1));
+    }
+
+    /// 固いブロック同士の間・文書の先頭の固いブロックの上の、クリックで段落を入れられる帯
+    /// (縦の範囲, 線を引く y, 段落を作る位置)。いま空の段落を作っているすき間は除く
+    fn gap_zones(&self) -> Vec<(egui::Rangef, f32, usize)> {
+        const H: f32 = 5.0;
+        let open = self.st.as_ref().and_then(|a| match a.anchor {
+            Anchor::New(p) => Some(p),
+            _ => None,
+        });
+        let mut zones = Vec::new();
+        if let Some(&(k, t0, _)) = self.tops.first().filter(|t| t.0 == 0) {
+            if self.is_solid(k) && open != Some(0) {
+                let mid = t0 - 2.0;
+                zones.push((egui::Rangef::new(mid - H, t0 + 1.0), mid, 0));
+            }
+        }
+        for w in self.tops.windows(2) {
+            let ((k, _, b0), (k2, t1, _)) = (w[0], w[1]);
+            if k2 != k + 1 || !self.is_solid(k) || !self.is_solid(k2) {
+                continue;
+            }
+            let pos = self.blocks[k].src.end;
+            if open == Some(pos) {
+                continue;
+            }
+            let mid = (b0 + t1) / 2.0;
+            zones.push((egui::Rangef::new(b0.min(mid - H), t1.max(mid + H)), mid, pos));
+        }
+        zones
     }
 
     fn cur_text(&self) -> &str {
@@ -894,6 +942,103 @@ impl<'a> EdRt<'a> {
         None
     }
 
+    /// 最上位のブロック `k` が、前後に段落を入れられない「固い」ブロック (表・水平線・コード・数式・HTML・
+    /// 画像だけの段落など、編集できる段落でないもの) か
+    fn is_solid(&self, k: usize) -> bool {
+        match self.blocks.get(k).map(|b| &b.kind) {
+            Some(BlockKind::Heading { .. } | BlockKind::List { .. } | BlockKind::Quote { .. }) => false,
+            Some(BlockKind::Paragraph { .. }) => !self.leaves.iter().any(|l| l.top == k && l.editable),
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    /// 矢印キーで葉 `target` (なければ文書の端) へ移る途中にある、段落のない「すき間」の位置 (そこに空の段落を作る)。
+    /// すき間は、固いブロック同士の間と、固いブロックと文書の端の間。
+    /// `from`: いまいる最上位のブロック (まだ原文にない段落なら None)、`pos`: まだ原文にない段落の位置、`step`: 1 (下)・-1 (上)
+    fn gap_toward(&self, from: Option<usize>, pos: usize, target: Option<usize>, step: i32) -> Option<usize> {
+        let n = self.blocks.len();
+        let tgt = target.map(|t| self.leaves[t].top);
+        if from.is_some() && tgt == from {
+            return None;
+        }
+        let mut prev_solid = from.is_some_and(|t| self.is_solid(t));
+        if step > 0 {
+            let start = match from {
+                Some(t) => t + 1,
+                None => self.blocks.iter().take_while(|b| b.src.start < pos).count(),
+            };
+            let mut prev_end = from.and_then(|t| self.blocks.get(t)).map(|b| b.src.end);
+            for k in start..tgt.unwrap_or(n).max(start) {
+                if prev_solid && self.is_solid(k) {
+                    return prev_end;
+                }
+                prev_solid = self.is_solid(k);
+                prev_end = Some(self.blocks[k].src.end);
+            }
+            match tgt {
+                Some(t) => prev_end.filter(|_| prev_solid && self.is_solid(t)),
+                None => prev_end.filter(|_| prev_solid),
+            }
+        } else {
+            let start = match from {
+                Some(t) => t,
+                None => self.blocks.iter().filter(|b| b.src.end <= pos).count(),
+            };
+            let low = tgt.map_or(0, |t| t + 1);
+            for k in (low..start.max(low)).rev() {
+                if prev_solid && self.is_solid(k) {
+                    return Some(self.blocks[k].src.end);
+                }
+                prev_solid = self.is_solid(k);
+            }
+            match tgt {
+                Some(t) => (prev_solid && self.is_solid(t)).then(|| self.blocks[t].src.end),
+                None => prev_solid.then_some(0),
+            }
+        }
+    }
+
+    /// 矢印キーで上下 (`step`) に移る: 途中にすき間があればそこに空の段落を作り、なければ葉 `target` に入る
+    fn arrow_to(&mut self, from: Option<usize>, pos: usize, target: Option<usize>, step: i32) {
+        if let Some(p) = self.gap_toward(from, pos, target, step) {
+            self.trans = Some(Trans::Phantom(p));
+        } else if let Some(j) = target {
+            self.trans = Some(Trans::Activate { idx: j, caret: if step > 0 { Caret::Start } else { Caret::End } });
+        }
+    }
+
+    /// 選んでいる水平線から矢印キーで上下 (`step`) に移る
+    fn rule_arrow(&mut self, pos: usize, step: i32) {
+        let top = self.blocks.iter().position(|b| b.src.start == pos);
+        let n = self.leaves.iter().filter(|l| l.src.start < pos).count();
+        let j = if step > 0 { self.find_editable(Some(n), 1) } else { self.find_editable(n.checked_sub(1), -1) };
+        self.arrow_to(top, pos, j, step);
+    }
+
+    /// 水平線 (開始位置 `pos`) を消し、その場所 (後ろが段落・見出しならその先頭、それ以外は空の段落) で編集を始める
+    fn delete_rule(&mut self, pos: usize) -> Option<Active> {
+        let b = find_rule(self.blocks, pos)?;
+        let top = self.blocks.iter().any(|t| t.src.start == pos);
+        let (new, p) = rich::remove_block_source(self.cur_text(), b.src.clone());
+        let doc = crate::markdown::parse(&new);
+        let next = if top {
+            match doc.blocks.iter().find(|x| x.src.start == p) {
+                Some(x) if matches!(x.kind, BlockKind::Paragraph { .. } | BlockKind::Heading { .. }) => {
+                    Active::from_block(x, &new, Caret::Start)
+                }
+                _ => Some(Active::phantom(p, None)),
+            }
+        } else {
+            None
+        };
+        self.set_text(new, CommitKind::Point, p);
+        next.map(|mut a| {
+            a.focus_req = true;
+            a
+        })
+    }
+
     /// 葉 `idx` の編集を始める状態を作る
     fn make_active(&self, idx: usize, caret: Caret) -> Option<Active> {
         let l = self.leaves.get(idx)?;
@@ -919,7 +1064,10 @@ impl<'a> EdRt<'a> {
             };
             if let Some(p) = pos.filter(|p| pane.contains(*p) && !on_popup(*p)) {
                 if !self.rects.iter().any(|r| r.contains(p)) {
-                    if p.y > self.content_bottom + 4.0 {
+                    if let Some(&(_, _, at)) = self.gap_zones().iter().find(|z| z.0.contains(p.y)) {
+                        // 固いブロック同士の間のクリック: そこに空の段落を作る
+                        self.trans = Some(Trans::Phantom(at));
+                    } else if p.y > self.content_bottom + 4.0 {
                         // 内容より下の空きをクリック: 最後が段落・見出しならその末尾 (なければ最後に空の段落)
                         let last = self
                             .blocks
@@ -939,7 +1087,37 @@ impl<'a> EdRt<'a> {
                 }
             }
         }
-        match self.trans.take() {
+        // 段落を入れられるすき間の上: 横線を引いて知らせる
+        if self.trans.is_none() && !popup_open {
+            let hover = ctx.input(|i| i.pointer.hover_pos());
+            if let Some(p) = hover.filter(|p| pane.contains(*p) && !self.rects.iter().any(|r| r.contains(*p))) {
+                if let Some(&(_, y, _)) = self.gap_zones().iter().find(|z| z.0.contains(p.y)) {
+                    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("md_gap_line"))).with_clip_rect(pane);
+                    let c = ctx.style().visuals.selection.stroke.color;
+                    painter.hline(pane.left() + 8.0..=pane.right() - 8.0, y, egui::Stroke::new(2.0, c));
+                    painter.circle_filled(egui::pos2(pane.left() + 8.0, y), 3.5, c);
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    egui::show_tooltip_at_pointer(ctx, egui::LayerId::background(), egui::Id::new("md_gap_tip"), |ui| {
+                        ui.label("クリックで段落を挿入");
+                    });
+                }
+            }
+        }
+        let trans = self.trans.take();
+        if trans.is_some() && !matches!(trans, Some(Trans::Rule(_))) {
+            self.rule_sel = None;
+        }
+        match trans {
+            Some(Trans::Rule(pos)) => {
+                self.st = None;
+                self.rule_sel = Some(pos);
+                ctx.memory_mut(|m| m.request_focus(self.key.with(("rule", pos))));
+                ctx.request_repaint();
+            }
+            Some(Trans::DeleteRule(pos)) => {
+                self.st = self.delete_rule(pos);
+                ctx.request_repaint();
+            }
             Some(Trans::Activate { idx, caret }) => {
                 self.st = self.make_active(idx, caret);
                 ctx.request_repaint();
@@ -987,7 +1165,10 @@ impl<'a> EdRt<'a> {
             }
         });
         let st = self.st.take();
-        ctx.data_mut(|d| d.insert_temp::<Option<Active>>(self.key, st));
+        ctx.data_mut(|d| {
+            d.insert_temp::<Option<Active>>(self.key, st);
+            d.insert_temp::<Option<usize>>(self.key.with("rule_sel"), self.rule_sel);
+        });
     }
 }
 
@@ -1657,7 +1838,8 @@ fn cell_move(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, c
         CellMove::Up if cell.row > 0 => go(ed, at(cell.row - 1, cell.col), Caret::End),
         CellMove::Up => {
             let j = first.and_then(|f| f.checked_sub(1)).and_then(|f| ed.find_editable(Some(f), -1));
-            go(ed, j, Caret::End)
+            let top = first.map(|f| ed.leaves[f].top);
+            ed.arrow_to(top, 0, j, -1);
         }
         CellMove::Down { .. } if cell.row < last_row => go(ed, at(cell.row + 1, cell.col), Caret::End),
         CellMove::Down { add: true } => {
@@ -1665,16 +1847,10 @@ fn cell_move(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, c
             let _ = table_edit(ed, st, range, CellAt { row, ..cell }, TableCmd::RowBelow);
         }
         CellMove::Down { add: false } => {
-            match last.and_then(|l| ed.find_editable(Some(l + 1), 1)) {
-                Some(j) => go(ed, Some(j), Caret::Start),
-                None => {
-                    // 表の後ろに編集できる段落がない: 表 (を含む最上位のブロック) の後ろに空の段落を作る
-                    let top = last.map(|l| ed.leaves[l].top);
-                    if let Some(b) = top.and_then(|t| ed.blocks.get(t)) {
-                        ed.trans = Some(Trans::Phantom(b.src.end));
-                    }
-                }
-            }
+            // 表の後ろに編集できる段落がない・すぐ後ろが固いブロック: 表 (を含む最上位のブロック) の後ろに空の段落を作る
+            let j = last.and_then(|l| ed.find_editable(Some(l + 1), 1));
+            let top = last.map(|l| ed.leaves[l].top);
+            ed.arrow_to(top, 0, j, 1);
         }
         CellMove::Next => match cur.filter(|&c| Some(c) != last) {
             Some(c) => go(ed, Some(c + 1), Caret::End),
@@ -2043,6 +2219,69 @@ fn render_ghost(cx: &mut Cx, ui: &mut egui::Ui, g: &Ghost) {
 }
 
 /// 空の段落 (まだ原文にない) を、挿入位置に描く
+/// 開始位置が `start` の水平線 (入れ物の中も探す)
+fn find_rule(blocks: &[Block], start: usize) -> Option<&Block> {
+    blocks.iter().find_map(|b| match &b.kind {
+        BlockKind::Rule if b.src.start == start => Some(b),
+        BlockKind::Quote { blocks } if b.src.contains(&start) => find_rule(blocks, start),
+        BlockKind::List { items, .. } if b.src.contains(&start) => items.iter().find_map(|it| find_rule(&it.blocks, start)),
+        _ => None,
+    })
+}
+
+/// 水平線 (`rect` はクリックを受ける範囲): クリックで選び、選んでいれば Delete・BackSpace で消す。右クリックのメニューからも消せる
+pub(super) fn rule_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, rect: egui::Rect) {
+    let Some(ed) = cx.ed.as_mut() else { return };
+    if !ed.input.editable {
+        return;
+    }
+    let pos = b.src.start;
+    let id = ed.key.with(("rule", pos));
+    let resp = ui.interact(rect, id, egui::Sense::click());
+    ed.rects.push(rect);
+    // (egui はクリックを少し外側でも受けるので、すき間のクリックと取り合わないように、範囲の中だけ)
+    let inside = resp.interact_pointer_pos().is_some_and(|p| rect.contains(p));
+    if (resp.clicked() || resp.secondary_clicked()) && inside {
+        ed.trans = Some(Trans::Rule(pos));
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if ed.rule_sel == Some(pos) {
+        let v = &ui.visuals().selection;
+        ui.painter().rect(rect, 3.0, v.bg_fill.gamma_multiply(0.45), egui::Stroke::new(1.5, v.stroke.color));
+        if resp.has_focus() {
+            use egui::Key;
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    id,
+                    egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true },
+                )
+            });
+            let key = ui.input_mut(|i| {
+                [Key::Delete, Key::Backspace, Key::Escape, Key::ArrowUp, Key::ArrowLeft, Key::ArrowDown, Key::ArrowRight, Key::Enter]
+                    .into_iter()
+                    .find(|&k| i.consume_key(egui::Modifiers::NONE, k))
+            });
+            match key {
+                Some(Key::Delete | Key::Backspace) => ed.trans = Some(Trans::DeleteRule(pos)),
+                Some(Key::Escape) => ed.trans = Some(Trans::Deactivate),
+                Some(Key::ArrowUp | Key::ArrowLeft) => ed.rule_arrow(pos, -1),
+                Some(Key::ArrowDown | Key::ArrowRight) => ed.rule_arrow(pos, 1),
+                // Enter: 水平線の後ろに空の段落
+                Some(_) => ed.trans = Some(Trans::Phantom(b.src.end)),
+                None => {}
+            }
+        }
+    }
+    resp.on_hover_text("クリックで選択 (Delete で削除)・ダブルクリックでソースへ").context_menu(|ui| {
+        if ui.button("水平線を削除").clicked() {
+            ed.trans = Some(Trans::DeleteRule(pos));
+            ui.close_menu();
+        }
+    });
+}
+
 pub(super) fn render_phantom(cx: &mut Cx, ui: &mut egui::Ui) {
     let size = cx.th.size;
     let Some(ed) = cx.ed.as_ref() else { return };
@@ -2187,13 +2426,14 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
         _ => None,
     };
     // 隣の編集できる葉 (矢印キーの移動先)
-    let (prev_i, next_i, is_top, list, quote_leaf) = {
+    // (`from_top`: いまいる最上位のブロック。まだ原文にない最上位の段落なら None、`slot_pos`: その位置)
+    let (prev_i, next_i, is_top, list, quote_leaf, from_top, slot_pos) = {
         let ed = cx.ed.as_ref().expect("ed");
         match &at {
             At::Leaf { li, .. } | At::Empty { li } => {
                 let l = &ed.leaves[*li];
                 let list = l.item.as_ref().filter(|_| l.blk_idx == 0).map(|c| (c.ordered, c.task.is_some()));
-                (li.checked_sub(1), Some(li + 1), l.is_top() && !matches!(at, At::Empty { .. }), list, l.quote.is_some())
+                (li.checked_sub(1), Some(li + 1), l.is_top() && !matches!(at, At::Empty { .. }), list, l.quote.is_some(), Some(l.top), 0)
             }
             At::Slot => {
                 let pos = match st.anchor {
@@ -2201,7 +2441,11 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
                     _ => 0,
                 };
                 let n = ed.leaves.iter().filter(|l| l.src.start < pos).count();
-                (n.checked_sub(1), Some(n), matches!(st.anchor, Anchor::New(_)), None, false)
+                let top = match st.anchor {
+                    Anchor::NewIn { .. } => ed.blocks.iter().position(|b| b.src.start <= pos && pos <= b.src.end),
+                    _ => None,
+                };
+                (n.checked_sub(1), Some(n), matches!(st.anchor, Anchor::New(_)), None, false, top, pos)
             }
         }
     };
@@ -2360,14 +2604,12 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
                 }
                 Act::CodeTab => {}
                 Act::Up | Act::Left => {
-                    if let Some(j) = ed.find_editable(prev_i, -1) {
-                        ed.trans = Some(Trans::Activate { idx: j, caret: Caret::End });
-                    }
+                    let j = ed.find_editable(prev_i, -1);
+                    ed.arrow_to(from_top, slot_pos, j, -1);
                 }
                 Act::Down | Act::Right => {
-                    if let Some(j) = ed.find_editable(next_i, 1) {
-                        ed.trans = Some(Trans::Activate { idx: j, caret: Caret::Start });
-                    }
+                    let j = ed.find_editable(next_i, 1);
+                    ed.arrow_to(from_top, slot_pos, j, 1);
                 }
             }
             ctl = cursor_ctl(&ctx, te_id, &st);
@@ -2527,6 +2769,9 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
     if !structural {
         st.shown_anchor = Some(st.anchor);
     }
+    // 打って欄が高くなった (Shift+Enter・折り返し): このフレームは前の高さで場所を取っているので、
+    // 次のフレームでもカーソルが見えるようにする
+    let grew = out.response.changed() && st.galley.as_ref().is_some_and(|g| out.galley.rect.height() > g.rect.height() + 0.5);
     st.galley = Some(out.galley.clone());
     st.had_focus = out.response.has_focus();
     // カーソルが見えるようにスクロールする (編集に入った・打った・カーソルを動かしたフレームだけ)
@@ -2537,6 +2782,10 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
         let ed = cx.ed.as_mut().expect("ed");
         ed.caret_rect = Some(rect);
         ed.caret_follow |= std::mem::take(&mut st.show_caret) || out.response.changed() || idx != prev_caret_buf;
+    }
+    if grew {
+        st.show_caret = true;
+        ctx.request_repaint();
     }
     // 押したまま動かしている間は、押した位置からポインターの位置までを選択する
     if let Some(anchor) = st.drag_anchor {
@@ -2676,6 +2925,19 @@ pub fn table_menu_items(ui: &mut egui::Ui, head: bool, ncol: usize, sel_cols: us
     item(ui, true, "中央寄せ", TableCmd::Align(Align::Center));
     item(ui, true, "右寄せ", TableCmd::Align(Align::Right));
     item(ui, true, "寄せなし", TableCmd::Align(Align::None));
+    ui.separator();
+    // 範囲の選び方の案内
+    ui.label(
+        egui::RichText::new(
+            "セルの範囲を選ぶ:
+・セルからセルへドラッグ
+・セルを編集中に、別のセルを Shift+クリック
+・Shift+矢印キー
+・表の左の帯で行、上の帯で列、左上の角で表全体",
+        )
+        .small()
+        .weak(),
+    );
     pick
 }
 
@@ -3000,6 +3262,9 @@ fn table_select(
             egui::pos2(r.min(col_zone.right()), col_zone.bottom() - 1.0),
         )
     };
+    let rr = rr.on_hover_text("クリックで行を選択 (ドラッグ・Shift+クリックで複数の行)");
+    let cr = cr.on_hover_text("クリックで列を選択 (ドラッグ・Shift+クリックで複数の列)");
+    let kr = kr.on_hover_text("クリックで表全体を選択 (Ctrl+C でコピー、BackSpace で表を削除)");
     let p = ui.painter().clone();
     let hover = ui.input(|i| i.pointer.hover_pos());
     if let Some(h) = hover.filter(|_| rr.hovered()) {
@@ -3257,17 +3522,13 @@ fn active_code(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, li: usize, id: egui::I
                 Act::Redo => ed.undo_req = Some(UndoReq::Redo),
                 Act::Escape => ed.trans = Some(Trans::Deactivate),
                 Act::Up => {
-                    if let Some(j) = ed.find_editable(prev_i, -1) {
-                        ed.trans = Some(Trans::Activate { idx: j, caret: Caret::End });
-                    }
+                    let j = ed.find_editable(prev_i, -1);
+                    ed.arrow_to(Some(ed.leaves[li].top), 0, j, -1);
                 }
                 Act::Down => {
-                    if let Some(j) = ed.find_editable(next_i, 1) {
-                        ed.trans = Some(Trans::Activate { idx: j, caret: Caret::Start });
-                    } else if ed.leaves[li].is_top() && ed.blocks.last().is_some_and(|l| l.src.start == b.src.start) {
-                        // 文書の最後のコードブロックの下: 後ろに空の段落を作る
-                        ed.trans = Some(Trans::Phantom(ed.cur_text().len()));
-                    }
+                    // 後ろが固いブロック・文書の終わり: コードブロックの後ろに空の段落を作る
+                    let j = ed.find_editable(next_i, 1);
+                    ed.arrow_to(Some(ed.leaves[li].top), 0, j, 1);
                 }
                 Act::CodeTab => {
                     // 選択を空白 4 つに置き換える (Tab 文字は入れない)
@@ -3576,6 +3837,9 @@ fn do_backspace(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>
             });
             if let Some(j) = prev {
                 ed.trans = Some(Trans::Activate { idx: j, caret: Caret::End });
+            } else if let Some(t) = ed.phantom_idx.and_then(|p| p.checked_sub(1)) {
+                // 前が水平線なら消す。表・コードなら、その最後へ移る (空の段落は消える)
+                back_into_solid(ed, st, range, t, pos);
             }
             return;
         }
@@ -3618,9 +3882,63 @@ fn do_backspace(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>
         // 引用の最初の段落: 引用から出る
         Some(ops::leave_quote(&text, &q, &rg, &md_cur, Caret::Start))
     } else {
-        range.clone().and_then(|rg| merge_prev_sibling(&fr, &text, &rg, st))
+        let merged = range.clone().and_then(|rg| merge_prev_sibling(&fr, &text, &rg, st));
+        if merged.is_none() && leaf.is_top() {
+            if let Some(t) = leaf.top.checked_sub(1) {
+                let start = leaf.src.start;
+                back_into_solid(ed, st, range, t, start);
+                return;
+            }
+        }
+        merged
     };
     apply_res(ed, st, range, res);
+}
+
+/// 最上位の段落 (まだ原文にない空の段落を含む。`pos` はその位置) の先頭の BackSpace で、前の最上位のブロック `t` が
+/// 水平線ならそれを消し (段落はそのまま)、表・コードならその最後へ移る
+fn back_into_solid(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, t: usize, pos: usize) {
+    let Some(b) = ed.blocks.get(t) else { return };
+    match b.kind {
+        BlockKind::Rule => {
+            let (new, p) = rich::remove_block_source(ed.cur_text(), b.src.clone());
+            let landing = match st.anchor {
+                Anchor::New(_) => Landing::Phantom { pos: p },
+                _ => Landing::Block { start: p, caret: Caret::Start },
+            };
+            land(ed, st, range, new, landing);
+        }
+        BlockKind::Table { .. } | BlockKind::Code { .. } => {
+            let _ = pos;
+            if let Some(j) = ed.leaves.iter().rposition(|l| l.top == t && l.editable) {
+                ed.trans = Some(Trans::Activate { idx: j, caret: Caret::End });
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 最上位の段落 (`pos` はまだ原文にない空の段落の位置) の末尾の Delete で、次の最上位のブロック `t` が
+/// 水平線ならそれを消し、表・コードなら (空の段落のときだけ) その最初へ移る
+fn delete_into_solid(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, t: usize, cur_start: Option<usize>) {
+    let Some(b) = ed.blocks.get(t) else { return };
+    match b.kind {
+        BlockKind::Rule => {
+            let (new, _) = rich::remove_block_source(ed.cur_text(), b.src.clone());
+            let landing = match (st.anchor, cur_start) {
+                (Anchor::New(p), _) => Landing::Phantom { pos: p },
+                (_, Some(s)) => Landing::Block { start: s, caret: Caret::End },
+                _ => return,
+            };
+            land(ed, st, range, new, landing);
+        }
+        BlockKind::Table { .. } | BlockKind::Code { .. } if matches!(st.anchor, Anchor::New(_)) => {
+            if let Some(j) = ed.leaves.iter().position(|l| l.top == t && l.editable) {
+                ed.trans = Some(Trans::Activate { idx: j, caret: Caret::Start });
+            }
+        }
+        _ => {}
+    }
 }
 
 /// 直前の兄弟のブロック (段落・見出し) の末尾に、いまの段落をつなぐ
@@ -3662,12 +3980,24 @@ fn merge_into_prev_item(fr: &Fresh, text: &str, c: &ops::ItemCtx, st: &Active) -
 
 /// 行末の Delete: 次の兄弟の段落・見出しをつなぐ
 fn do_delete(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>) {
+    if let Anchor::New(_) = st.anchor {
+        // 空の段落: 次が水平線なら消す、表・コードならその最初へ
+        if let Some(t) = ed.phantom_idx {
+            delete_into_solid(ed, st, range, t, None);
+        }
+        return;
+    }
     if !matches!(st.anchor, Anchor::Block(_)) || st.code.is_some() {
         return;
     }
     let Some(rg) = range.clone() else { return };
     let Some(fr) = fresh(ed, st) else { return };
     let leaf = fr.leaf().clone();
+    // 最上位の段落・見出しの次が水平線: 水平線を消す
+    if leaf.is_top() && ed.blocks.get(leaf.top + 1).is_some_and(|b| matches!(b.kind, BlockKind::Rule)) {
+        delete_into_solid(ed, st, range, leaf.top + 1, Some(rg.start));
+        return;
+    }
     let Some(nl) = fr.leaves.get(fr.i + 1) else { return };
     if nl.container != leaf.container
         || nl.blk_idx != leaf.blk_idx + 1
@@ -3841,6 +4171,8 @@ mod tests {
         copy: Option<TableCopy>,
         /// 貼り付けを、RsEditor でコピーした表として扱う
         clip: Option<tableops::TableClip>,
+        /// 次のフレームで、このスクロール量にする
+        scroll: Option<f32>,
     }
 
     impl H {
@@ -3865,6 +4197,7 @@ mod tests {
                 copied: String::new(),
                 copy: None,
                 clip: None,
+                scroll: None,
             };
             h.frame(vec![], None);
             h.frame(vec![], None);
@@ -3880,7 +4213,7 @@ mod tests {
                 modifiers: self.mods,
                 ..Default::default()
             };
-            let opts = ViewOpts { font_size: 14.0, base_dir: None, scroll_to: None, set_scroll_y: None };
+            let opts = ViewOpts { font_size: 14.0, base_dir: None, scroll_to: None, set_scroll_y: self.scroll.take() };
             let ein = EditIn {
                 text: &self.text,
                 editable: true,
@@ -4032,6 +4365,53 @@ x"), "{:?}", &h.text[h.text.len() - 80..]);
         h.settle();
         let y2 = h.frame(vec![], None).scroll_y;
         assert!(y2 > y, "{y} -> {y2}");
+    }
+
+    #[test]
+    fn shift_enter_at_the_bottom_scrolls_to_the_caret() {
+        // 最後の段落で、打たずに Shift+Enter (段落の中の改行) を続ける
+        let long: String = (0..60).map(|i| format!("段落 {i} の文字です。
+
+")).collect();
+        let mut h = H::new(&long);
+        // 画面の下の端にある段落
+        let i = (0..h.blocks.len()).rev().find(|&i| h.top + h.blocks[i].2 < 590.0).unwrap();
+        h.click_block(i);
+        h.key(Key::End, Modifiers::NONE);
+        let mut ys = Vec::new();
+        for _ in 0..6 {
+            h.key(Key::Enter, Modifiers::SHIFT);
+            h.frame(vec![], None);
+            ys.push(h.frame(vec![], None).scroll_y);
+        }
+        assert!(ys.windows(2).all(|w| w[1] > w[0] + 1.0), "改行のたびに下へスクロールする: {ys:?}");
+    }
+
+    #[test]
+    fn shift_enter_in_the_last_paragraph_scrolls_to_the_caret() {
+        // 文書の最後の段落 (下に何もない) を、いちばん下までスクロールしてから編集する
+        let long: String = (0..60).map(|i| format!("段落 {i} の文字です。\n\n")).collect();
+        let mut h = H::new(&long);
+        h.scroll = Some(100000.0);
+        h.frame(vec![], None);
+        h.settle();
+        let y0 = h.frame(vec![], None).scroll_y;
+        assert!(y0 > 0.0);
+        // 最後の段落をクリック (位置はスクロールした分だけ上にある)
+        let (_, b0, b1) = h.blocks[h.blocks.len() - 1].clone();
+        let y = h.top + (b0 + b1) / 2.0 - y0;
+        assert!(y < 600.0, "{y}");
+        h.frame(h.ptr(70.0, y, None), None);
+        h.frame(h.ptr(70.0, y, Some(true)), None);
+        h.frame(h.ptr(70.0, y, Some(false)), None);
+        h.settle();
+        h.key(Key::End, Modifiers::NONE);
+        let mut ys = vec![h.frame(vec![], None).scroll_y];
+        for _ in 0..4 {
+            h.key(Key::Enter, Modifiers::SHIFT);
+            ys.push(h.frame(vec![], None).scroll_y);
+        }
+        assert!(ys.windows(2).all(|w| w[1] > w[0] + 1.0), "改行のたびに下へスクロールする: {ys:?}");
     }
 
     #[test]
@@ -4445,6 +4825,182 @@ short
         h.key(Key::ArrowDown, Modifiers::NONE);
         h.type_text("Y");
         assert_eq!(h.text, "First\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nYLast\n");
+    }
+
+    #[test]
+    fn arrows_stop_in_gaps_between_solid_blocks() {
+        // 表と表の間
+        let two = "First\n\n| a |\n|---|\n| 1 |\n\n| b |\n|---|\n| 2 |\n\nLast\n";
+        let mut h = H::new(two);
+        h.click_block(0);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::ArrowRight, Modifiers::NONE);
+        h.key(Key::ArrowDown, Modifiers::NONE);
+        h.key(Key::ArrowDown, Modifiers::NONE);
+        assert!(h.info.is_some_and(|i| !i.cell), "表と表の間の空の段落に止まる");
+        assert_eq!(h.text, two, "打つまで原文は変えない");
+        // そのまま ↓ で次の表へ、↑ で戻ると、また間に止まる
+        h.key(Key::ArrowDown, Modifiers::NONE);
+        assert!(h.info.is_some_and(|i| i.cell && i.cell_head));
+        h.key(Key::ArrowUp, Modifiers::NONE);
+        assert!(h.info.is_some_and(|i| !i.cell));
+        h.type_text("X");
+        assert_eq!(h.text, "First\n\n| a |\n|---|\n| 1 |\n\nX\n\n| b |\n|---|\n| 2 |\n\nLast\n");
+
+        // 表と水平線、水平線と水平線の間
+        let rules = "First\n\n| a |\n|---|\n| 1 |\n\n---\n\n---\n\nLast\n";
+        let mut h = H::new(rules);
+        h.click_block(0);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::ArrowRight, Modifiers::NONE);
+        h.key(Key::ArrowDown, Modifiers::NONE);
+        h.key(Key::ArrowDown, Modifiers::NONE);
+        h.type_text("X");
+        assert_eq!(h.text, "First\n\n| a |\n|---|\n| 1 |\n\nX\n\n---\n\n---\n\nLast\n");
+        h.key(Key::ArrowDown, Modifiers::NONE);
+        h.type_text("Y");
+        assert_eq!(h.text, "First\n\n| a |\n|---|\n| 1 |\n\nX\n\n---\n\nY\n\n---\n\nLast\n");
+        // 段落・水平線・段落は、今までどおり水平線を飛び越す
+        h.key(Key::ArrowDown, Modifiers::NONE);
+        h.type_text("Z");
+        assert!(h.text.ends_with("---\n\nZLast\n"), "{:?}", h.text);
+    }
+
+    #[test]
+    fn clicking_a_gap_between_solid_blocks_makes_a_paragraph() {
+        let two = "First\n\n| a |\n|---|\n| 1 |\n\n| b |\n|---|\n| 2 |\n\n---\n\nLast\n";
+        let mut h = H::new(two);
+        assert_eq!(h.blocks.len(), 5, "{:?}", h.blocks);
+        let click = |h: &mut H, y: f32| {
+            h.frame(h.ptr(300.0, y, None), None);
+            h.frame(h.ptr(300.0, y, Some(true)), None);
+            h.frame(h.ptr(300.0, y, Some(false)), None);
+            h.settle();
+        };
+        // 表と表の間
+        let y = h.top + (h.blocks[1].2 + h.blocks[2].1) / 2.0;
+        click(&mut h, y);
+        assert!(h.info.is_some_and(|i| !i.cell), "空の段落の編集に入る");
+        h.type_text("X");
+        assert_eq!(h.text, "First\n\n| a |\n|---|\n| 1 |\n\nX\n\n| b |\n|---|\n| 2 |\n\n---\n\nLast\n");
+        // 表と水平線の間 (X を入れたので 1 つずれる)
+        let y = h.top + (h.blocks[3].2 + h.blocks[4].1) / 2.0;
+        click(&mut h, y);
+        h.type_text("Y");
+        assert_eq!(h.text, "First\n\n| a |\n|---|\n| 1 |\n\nX\n\n| b |\n|---|\n| 2 |\n\nY\n\n---\n\nLast\n");
+        // 段落と表の間のクリックでは、空の段落を作らない
+        let y = h.top + (h.blocks[0].2 + h.blocks[1].1) / 2.0;
+        click(&mut h, y);
+        h.type_text("Q");
+        assert!(!h.text.contains("\n\nQ\n\n| a"), "{:?}", h.text);
+        // 文書の先頭の表の上
+        let mut h = H::new("| a |\n|---|\n| 1 |\n\nLast\n");
+        let y = h.top + h.blocks[0].1 - 2.0;
+        click(&mut h, y);
+        h.type_text("S");
+        assert_eq!(h.text, "S\n\n| a |\n|---|\n| 1 |\n\nLast\n");
+    }
+
+    #[test]
+    fn rules_are_selected_and_deleted() {
+        let doc = "First\n\n---\n\nLast\n";
+        // クリックで選び、Delete で消す (後ろの段落の先頭で編集を続ける)
+        let mut h = H::new(doc);
+        h.click_block(1);
+        assert!(h.info.is_none(), "水平線を選んでいる間は段落の編集はない");
+        h.key(Key::Delete, Modifiers::NONE);
+        assert_eq!(h.text, "First\n\nLast\n");
+        h.type_text("Z");
+        assert_eq!(h.text, "First\n\nZLast\n");
+        // BackSpace でも消える。Esc で選択をやめると消えない
+        let mut h = H::new(doc);
+        h.click_block(1);
+        h.key(Key::Escape, Modifiers::NONE);
+        h.key(Key::Backspace, Modifiers::NONE);
+        assert_eq!(h.text, doc);
+        h.click_block(1);
+        h.key(Key::Backspace, Modifiers::NONE);
+        assert_eq!(h.text, "First\n\nLast\n");
+        // 選んだ水平線から ↓ で次の段落へ
+        let mut h = H::new(doc);
+        h.click_block(1);
+        h.key(Key::ArrowDown, Modifiers::NONE);
+        h.type_text("D");
+        assert_eq!(h.text, "First\n\n---\n\nDLast\n");
+    }
+
+    #[test]
+    fn backspace_and_delete_next_to_rules_and_tables() {
+        let doc = "First\n\n---\n\nLast\n";
+        // 水平線の後ろの段落の先頭で BackSpace: 水平線を消す
+        let mut h = H::new(doc);
+        h.click_block(2);
+        h.key(Key::Home, Modifiers::NONE);
+        h.key(Key::Backspace, Modifiers::NONE);
+        assert_eq!(h.text, "First\n\nLast\n");
+        h.type_text("Q");
+        assert_eq!(h.text, "First\n\nQLast\n");
+        // 水平線の前の段落の末尾で Delete: 水平線を消す
+        let mut h = H::new(doc);
+        h.click_block(0);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::Delete, Modifiers::NONE);
+        assert_eq!(h.text, "First\n\nLast\n");
+        h.type_text("Q");
+        assert_eq!(h.text, "FirstQ\n\nLast\n");
+        // 水平線と水平線の間の空の段落で BackSpace: 前の水平線を消す
+        let mut h = H::new("A\n\n---\n\n---\n\nB\n");
+        h.click_block(0);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::ArrowDown, Modifiers::NONE);
+        h.key(Key::Backspace, Modifiers::NONE);
+        assert_eq!(h.text, "A\n\n---\n\nB\n");
+        // 表の後ろの段落の先頭で BackSpace: 表の最後のセルへ (段落は変えない)
+        let mut h = H::new("| a |\n|---|\n| 1 |\n\nLast\n");
+        h.click_block(1);
+        h.key(Key::Home, Modifiers::NONE);
+        h.key(Key::Backspace, Modifiers::NONE);
+        assert!(h.info.is_some_and(|i| i.cell && !i.cell_head));
+        h.type_text("Q");
+        assert_eq!(h.text, "| a |\n|---|\n| 1Q |\n\nLast\n");
+        // 表と表の間の空の段落で Delete: 次の表の最初のセルへ
+        let mut h = H::new("First\n\n| a |\n|---|\n| 1 |\n\n| b |\n|---|\n| 2 |\n");
+        h.click_block(0);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::ArrowRight, Modifiers::NONE);
+        h.key(Key::ArrowDown, Modifiers::NONE);
+        h.key(Key::ArrowDown, Modifiers::NONE);
+        h.key(Key::Delete, Modifiers::NONE);
+        assert!(h.info.is_some_and(|i| i.cell && i.cell_head));
+        h.type_text("Q");
+        assert!(h.text.contains("| Qb |"), "{:?}", h.text);
+    }
+
+    #[test]
+    fn arrows_reach_the_ends_of_the_document() {
+        // 文書の先頭の表の上
+        let mut h = H::new("| a |\n|---|\n| 1 |\n\nLast\n");
+        h.click_block(1);
+        h.key(Key::Home, Modifiers::NONE);
+        h.key(Key::ArrowUp, Modifiers::NONE);
+        assert!(h.info.is_some_and(|i| i.cell && !i.cell_head));
+        h.key(Key::ArrowUp, Modifiers::NONE);
+        h.key(Key::ArrowUp, Modifiers::NONE);
+        assert!(h.info.is_some_and(|i| !i.cell), "表の上の空の段落に止まる");
+        h.type_text("X");
+        assert_eq!(h.text, "X\n\n| a |\n|---|\n| 1 |\n\nLast\n");
+        // 文書の最後の水平線の下・最初の水平線の上
+        let mut h = H::new("---\n\nMid\n\n---\n");
+        h.click_block(1);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::ArrowDown, Modifiers::NONE);
+        h.type_text("E");
+        assert_eq!(h.text, "---\n\nMid\n\n---\n\nE\n");
+        h.key(Key::ArrowUp, Modifiers::NONE);
+        h.key(Key::Home, Modifiers::NONE);
+        h.key(Key::ArrowUp, Modifiers::NONE);
+        h.type_text("S");
+        assert_eq!(h.text, "S\n\n---\n\nMid\n\n---\n\nE\n");
     }
 
     const TABLE3: &str = "First\n\n| a | b | c |\n|---|---|---|\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n\nLast\n";
