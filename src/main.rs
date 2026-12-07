@@ -1435,6 +1435,12 @@ struct ImeGuard {
     enter_held_since: Option<f64>,
     /// 今の変換の間に Enter の押下を取り除いたか
     dropped_enter_in_composition: bool,
+    /// 変換を始めたときの選択中の文書 (変換の途中でタブが切り替わったかを見る)
+    doc: Option<u64>,
+    /// 変換の途中でタブが切り替わったので、その変換は確定したものとして終えた。切り替え前の変換に
+    /// 属する遅れた IME の通知 (Preedit / Commit / Disabled) は、次の変換の開始 (Enabled) まで捨てる
+    /// (切り替え先の文書の本文や選択を変えないため)
+    stale: bool,
 }
 
 impl ImeGuard {
@@ -1458,12 +1464,38 @@ impl ImeGuard {
     /// 空の Preedit を挿入し、egui に未確定文字列を消させる。後から本物の Commit が来ても、
     /// egui は消した位置 (カーソルが元の位置と同じ) へ確定文字列を挿入するので影響しない。
     /// この挿入した空の Preedit は、上の偽の確定の判定には数えない。
+    /// 入力を整える前に呼ぶ。選択中の文書が `active` で、変換の途中に切り替わっていたら、その変換を
+    /// 確定したものとして終える (未確定文字列の扱いは egui に任せる。保持はしない)
+    fn note_active(&mut self, active: Option<u64>) {
+        if self.composing && self.doc != active {
+            self.composing = false;
+            self.preedit.clear();
+            self.segs.clear();
+            self.ends_since_preedit = None;
+            self.stale = true;
+        }
+        if !self.composing {
+            self.doc = active;
+        }
+    }
+
     fn filter(&mut self, time: f64, events: &mut Vec<egui::Event>) {
         let mut out = Vec::with_capacity(events.len() + 1);
         for e in events.drain(..) {
+            if self.stale
+                && matches!(
+                    &e,
+                    egui::Event::Ime(
+                        egui::ImeEvent::Preedit(_) | egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled
+                    )
+                )
+            {
+                continue;
+            }
             match &e {
                 // 新しい変換の開始: 前の変換の数え上げを持ち越さない
                 egui::Event::Ime(egui::ImeEvent::Enabled) => {
+                    self.stale = false;
                     self.ends_since_preedit = None;
                     self.dropped_enter_in_composition = false;
                     out.push(e);
@@ -8935,6 +8967,8 @@ impl Ctl<'_> {
             }
         }
         let time = raw_input.time.unwrap_or(0.0);
+        let active_doc = self.docs.get(self.w.active).map(|d| d.id);
+        self.w.ime_guard.note_active(active_doc);
         self.w.ime_guard.filter(time, &mut raw_input.events);
         // タブを切り離すと、このウィンドウはマウスの取り込みを失い、ボタンを離した通知が
         // 来なくなる。egui の「押されたまま」の状態を、離した通知で終わらせる
@@ -9007,7 +9041,7 @@ impl Ctl<'_> {
             };
             let tab_at = tab_gesture_split(&raw_input.events, self.w.tab_down.is_some(), in_tab);
             let split = match (split, tab_at) {
-                (Some((n, _)), Some(t)) if t < n => Some((t, false)),
+                (Some((n, _)), Some(t)) if t <= n => Some((t, false)),
                 (None, Some(t)) => Some((t, false)),
                 (s, _) => s,
             };
@@ -13998,6 +14032,118 @@ x");
         assert_eq!(std::fs::read(&paths[0]).unwrap(), b"aaa", "A は保存されない");
         assert!(g.docs[&ids[0]].dirty, "A は未保存のまま");
         assert!(!g.docs[&ids[1]].dirty);
+    }
+
+    /// 自動インデントが有効で、タブを切り替えてすぐ Enter を押しても、改行・インデント・後続の文字は
+    /// 選んだ文書へ届く (区切りの位置が自動インデントの Enter と同じでも、宛先は切り替え後の文書)
+    #[test]
+    fn enter_right_after_a_tab_click_with_auto_indent_goes_to_the_clicked_document() {
+        let (mut core, _sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        let b = add_tab(&mut core, w1);
+        assert!(core.sh.auto_indent);
+        core.docs.get_mut(&a).unwrap().text = "  a".to_string();
+        core.docs.get_mut(&b).unwrap().text = "  b".to_string();
+        core.window_mut(w1).unwrap().ui.active = 0;
+        let shared = Mutex::new(core);
+        let mut tm = 0.0;
+        let n = Modifiers::NONE;
+        for _ in 0..3 {
+            prod_frame(&ctx, &shared, w1, vec![], n, true, &mut tm);
+        }
+        set_editor_sel(&ctx, editor_id(a), 3, 3);
+        set_editor_sel(&ctx, editor_id(b), 3, 3);
+        prod_frame(&ctx, &shared, w1, vec![], n, true, &mut tm);
+        assert!(win(&shared.lock().unwrap(), w1).ui.editor_focused, "編集欄にフォーカスがある");
+        let pb = tab_center(&shared, w1, b);
+        let enter = egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        prod_frame(
+            &ctx,
+            &shared,
+            w1,
+            vec![reorder_ptr(pb), press_with(pb, n), release_with(pb, n), enter, egui::Event::Text("x".into())],
+            n,
+            true,
+            &mut tm,
+        );
+        assert!(matches!(&win(&shared.lock().unwrap(), w1).ui.deferred_events, Some((None, _))), "宛先なしで持ち越す");
+        for _ in 0..4 {
+            prod_frame(&ctx, &shared, w1, vec![], n, true, &mut tm);
+        }
+        let g = shared.lock().unwrap();
+        assert_eq!(win(&g, w1).tabs[win(&g, w1).ui.active], b, "B が選択中");
+        assert_eq!(g.docs[&b].text, "  b
+  x", "B に改行・インデント・文字が一度ずつ入る");
+        assert_eq!(g.docs[&a].text, "  a", "A は変わらない");
+    }
+
+    /// 変換中にタブを切り替えたら、その変換は確定したものとして終える。切り替え前の変換に属する遅れた
+    /// IME の通知 (空の Preedit・Disabled) は、切り替え先の文書の本文・選択を変えない。
+    /// 切り替え先で新しく始めた変換は、その文書へ入る
+    #[test]
+    fn late_ime_end_after_tab_switch_does_not_touch_the_new_document() {
+        let (mut core, _sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let a = win(&core, w1).tabs[0];
+        let b = add_tab(&mut core, w1);
+        core.docs.get_mut(&b).unwrap().text = "bbbbb".to_string();
+        core.window_mut(w1).unwrap().ui.active = 0;
+        let shared = Mutex::new(core);
+        let mut tm = 0.0;
+        let n = Modifiers::NONE;
+        for _ in 0..3 {
+            prod_frame(&ctx, &shared, w1, vec![], n, true, &mut tm);
+        }
+        assert_eq!(active_doc(&shared, w1), a, "A から始める");
+        let ime = |e: egui::ImeEvent| egui::Event::Ime(e);
+        // A で変換を始める
+        prod_frame(&ctx, &shared, w1, vec![ime(egui::ImeEvent::Enabled), ime(egui::ImeEvent::Preedit("あ".into()))], n, true, &mut tm);
+        assert!(win(&shared.lock().unwrap(), w1).ui.ime_guard.composing);
+        // 変換中に B のタブをクリックして切り替える
+        let pb = tab_center(&shared, w1, b);
+        prod_frame(&ctx, &shared, w1, vec![reorder_ptr(pb), press_with(pb, n), release_with(pb, n)], n, true, &mut tm);
+        for _ in 0..3 {
+            prod_frame(&ctx, &shared, w1, vec![], n, true, &mut tm);
+        }
+        assert_eq!(active_doc(&shared, w1), b, "B に切り替わった");
+        set_editor_sel(&ctx, editor_id(b), 1, 3);
+        prod_frame(&ctx, &shared, w1, vec![], n, true, &mut tm);
+        let before = shared.lock().unwrap().docs[&b].text.clone();
+        // 遅れた変換の終了の通知
+        prod_frame(
+            &ctx,
+            &shared,
+            w1,
+            vec![ime(egui::ImeEvent::Preedit(String::new())), ime(egui::ImeEvent::Disabled)],
+            n,
+            true,
+            &mut tm,
+        );
+        prod_frame(&ctx, &shared, w1, vec![], n, true, &mut tm);
+        let g = shared.lock().unwrap();
+        assert_eq!(g.docs[&b].text, before, "B の本文は変わらない");
+        let r = TextEditState::load(&ctx, editor_id(b)).and_then(|s| s.cursor.char_range()).map(|r| r.sorted().map(|c| c.index));
+        assert_eq!(r, Some([1, 3]), "B の選択範囲は変わらない");
+        drop(g);
+        // B で新しく始めた変換は、B へ入る
+        prod_frame(
+            &ctx,
+            &shared,
+            w1,
+            vec![ime(egui::ImeEvent::Enabled), ime(egui::ImeEvent::Preedit("い".into())), ime(egui::ImeEvent::Disabled), ime(egui::ImeEvent::Commit("い".into()))],
+            n,
+            true,
+            &mut tm,
+        );
+        prod_frame(&ctx, &shared, w1, vec![], n, true, &mut tm);
+        assert!(shared.lock().unwrap().docs[&b].text.contains('い'), "新しい変換は B に入る");
     }
 
     /// タブをクリックした直後に打った文字は、選んだ文書へ入る
