@@ -669,6 +669,71 @@ fn line_indent(text: &str, pos: usize, fullwidth: bool) -> &str {
     &text[line_start..end]
 }
 
+/// Markdown の強制改行 (行末の空白 2 つ以上、または `\`) の行で Enter を押したときの、次の行の行頭。
+/// 同じ段落の続きになるよう、引用の `>` は残し、リストの印 (`-`・`*`・`+`・`1.`・`1)`) は同じ幅の空白にする
+/// (新しい項目は作らない)。強制改行の行でなければ `None`
+fn md_hard_break_indent(text: &str, pos: usize) -> Option<String> {
+    let pos = pos.min(text.len());
+    let line_start = text[..pos].rfind('\n').map_or(0, |p| p + 1);
+    let line = text[line_start..pos].trim_end_matches('\r');
+    let body = line.trim_end_matches(' ');
+    let hard = (line.len() - body.len() >= 2 || (line == body && body.ends_with('\\') && !body.ends_with("\\\\")))
+        && !body.trim().is_empty();
+    if !hard {
+        return None;
+    }
+    Some(md_line_prefix(line).1)
+}
+
+/// Markdown の行の行頭の、段落の続きの位置までの部分: (行の先頭からのバイト数, 続きの行に付ける行頭)。
+/// 行頭の空白・引用の `>` (後ろの空白 1 つまで)・リストの印 1 つ (後ろの空白 1〜4 個まで) を数える。
+/// 続きの行の行頭では、空白と `>` はそのまま、リストの印は同じ幅の空白にする
+fn md_line_prefix(line: &str) -> (usize, String) {
+    let b = line.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    loop {
+        // 行頭の空白 (タブも) はそのまま写す
+        while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
+            out.push(b[i] as char);
+            i += 1;
+        }
+        if i < b.len() && b[i] == b'>' {
+            out.push('>');
+            i += 1;
+            if i < b.len() && b[i] == b' ' {
+                out.push(' ');
+                i += 1;
+            }
+            continue;
+        }
+        // リストの印 (後ろに空白が要る)
+        let mut j = i;
+        if j < b.len() && matches!(b[j], b'-' | b'*' | b'+') {
+            j += 1;
+        } else {
+            while j < b.len() && j - i < 9 && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j == i || j >= b.len() || !matches!(b[j], b'.' | b')') {
+                break;
+            }
+            j += 1;
+        }
+        if j < b.len() && b[j] == b' ' {
+            // 印の後ろの空白 (1〜4 個) まで含めた幅を空白にする
+            let mut k = j;
+            while k < b.len() && k - j < 4 && b[k] == b' ' {
+                k += 1;
+            }
+            out.extend(std::iter::repeat(' ').take(k - i));
+            i = k;
+        }
+        break;
+    }
+    (i, out)
+}
+
 /// キャレットや選択範囲を動かす入力か (この入力の後ろにある Enter は、動いた後の位置で
 /// インデントを求める必要がある)。Enter 以外のキー (矢印・Home/End・PageUp/Down・Ctrl+A など)、
 /// マウスのボタン、ドラッグ中のマウスの移動が該当する。
@@ -733,6 +798,7 @@ fn apply_auto_indent(
     id: egui::Id,
     text: &str,
     fullwidth: bool,
+    markdown: bool,
 ) -> Vec<egui::Event> {
     if !ctx.memory(|m| m.has_focus(id)) {
         return Vec::new();
@@ -745,7 +811,12 @@ fn apply_auto_indent(
         return Vec::new(); // 状態がまだ無いときは egui の通常の改行に任せる
     };
     let caret = search::char_to_byte(text, range.sorted()[0].index);
-    let newline = format!("\n{}", line_indent(text, caret, fullwidth));
+    // Markdown の強制改行の行では、同じ段落の続きの位置から始める
+    let indent = markdown
+        .then(|| md_hard_break_indent(text, caret))
+        .flatten()
+        .unwrap_or_else(|| line_indent(text, caret, fullwidth).to_string());
+    let newline = format!("\n{indent}");
     let has_indent = newline.len() > 1;
     ctx.input_mut(|i| {
         let dragging = i.pointer.any_down();
@@ -937,6 +1008,273 @@ fn md_source_colors(
         *cached = Some(MdSrcColor { doc_id, rev, dark, hl_loaded, len: text.len(), colors: colors.clone() });
     }
     Some(colors)
+}
+
+/// 折り返しの 2 行目以降を行頭のインデントの幅だけ右へずらす (ぶら下げインデント) 処理の対象にする
+/// 本文の大きさの上限 (バイト)。これを超える文書は、毎フレームの作り直しが重いので、ずらさない
+const HANG_MAX_BYTES: usize = 128 * 1024;
+
+/// 1 行の、ぶら下げインデントの幅にあたる行頭の部分のバイト数。
+/// 全ての文書: 行頭の空白 (半角空白・タブ・全角空白)。
+/// Markdown: それに加えて、引用の `>`・リストの印と後ろの空白まで (`- abc` の `abc` の位置)。
+/// 行頭の部分の後ろに何もない行は、折り返しがないので 0
+fn hang_prefix_len(line: &str, markdown: bool) -> usize {
+    let ws = line
+        .char_indices()
+        .find(|&(_, c)| !matches!(c, ' ' | '\t' | '\u{3000}'))
+        .map_or(line.len(), |(i, _)| i);
+    let n = if markdown { ws + md_line_prefix(&line[ws..]).0 } else { ws };
+    if n >= line.trim_end_matches('\r').len() {
+        0
+    } else {
+        n
+    }
+}
+
+/// `job` の本文の `a..b` の部分だけの LayoutJob (折り返しの幅は `wrap`) と、
+/// 新しいセクションの番号から元のセクションの番号への対応を作る。
+/// セクションは本文の順に並んでいるものとする。部分が空でもセクションを 1 つは持たせる
+/// (空の行の高さをフォントから決めるため)
+fn hang_slice_job(job: &egui::text::LayoutJob, a: usize, b: usize, wrap: f32) -> (egui::text::LayoutJob, Vec<u32>) {
+    let mut sections = Vec::new();
+    let mut map = Vec::new();
+    let first = job.sections.partition_point(|s| s.byte_range.end <= a);
+    for (i, s) in job.sections.iter().enumerate().skip(first) {
+        if s.byte_range.start >= b {
+            break;
+        }
+        let (st, en) = (s.byte_range.start.max(a), s.byte_range.end.min(b));
+        if st >= en {
+            continue;
+        }
+        sections.push(egui::text::LayoutSection {
+            leading_space: 0.0,
+            byte_range: st - a..en - a,
+            format: s.format.clone(),
+        });
+        map.push(i as u32);
+    }
+    if sections.is_empty() {
+        let i = first.min(job.sections.len().saturating_sub(1));
+        sections.push(egui::text::LayoutSection {
+            leading_space: 0.0,
+            byte_range: 0..0,
+            format: job.sections.get(i).map(|s| s.format.clone()).unwrap_or_default(),
+        });
+        map.push(i as u32);
+    }
+    let mut j = egui::text::LayoutJob::default();
+    j.text = job.text[a..b].to_owned();
+    j.sections = sections;
+    j.wrap = job.wrap.clone();
+    j.wrap.max_width = wrap;
+    j.first_row_min_height = job.first_row_min_height;
+    j.break_on_newline = job.break_on_newline;
+    j.halign = job.halign;
+    j.justify = job.justify;
+    j.round_output_size_to_nearest_ui_point = job.round_output_size_to_nearest_ui_point;
+    (j, map)
+}
+
+/// 行を (dx, dy) だけ動かす (文字の位置・行の枠・描画用のメッシュ)
+fn hang_shift_row(row: &mut egui::epaint::text::Row, d: egui::Vec2) {
+    row.rect = row.rect.translate(d);
+    for g in &mut row.glyphs {
+        g.pos += d;
+    }
+    row.visuals.mesh.translate(d);
+    row.visuals.mesh_bounds = row.visuals.mesh_bounds.translate(d);
+}
+
+/// 描画用のメッシュを `a` の後ろに `b` を続ける形でまとめる。
+/// メッシュは [背景][文字][下線など] の順に並んでいる (選択範囲の塗りは文字の手前に差し込まれる)。
+/// 背景どうし・文字どうし・下線どうしをそれぞれ続けて、この順を保つ
+fn hang_merge_visuals(a: egui::epaint::text::RowVisuals, b: egui::epaint::text::RowVisuals) -> egui::epaint::text::RowVisuals {
+    // メッシュを [背景][文字][下線] の頂点と番号の 3 区間に分ける
+    fn parts(v: &egui::epaint::text::RowVisuals) -> [(std::ops::Range<usize>, std::ops::Range<usize>); 3] {
+        let m = &v.mesh;
+        let (gs, ge) = (v.glyph_vertex_range.start.min(m.vertices.len()), v.glyph_vertex_range.end.min(m.vertices.len()));
+        let gis = v.glyph_index_start.min(m.indices.len());
+        // 文字の三角形の番号は全て ge より小さい。下線の番号は ge 以上
+        let gie = m.indices[gis..].iter().position(|&i| i as usize >= ge).map_or(m.indices.len(), |p| gis + p);
+        [(0..gs, 0..gis), (gs..ge, gis..gie), (ge..m.vertices.len(), gie..m.indices.len())]
+    }
+    let (pa, pb) = (parts(&a), parts(&b));
+    let mut mesh = egui::epaint::Mesh::default();
+    mesh.texture_id = if a.mesh.vertices.is_empty() { b.mesh.texture_id } else { a.mesh.texture_id };
+    let mut out_gi = 0;
+    let mut out_gv = 0..0;
+    for k in 0..3 {
+        if k == 1 {
+            out_gi = mesh.indices.len();
+            out_gv.start = mesh.vertices.len();
+        }
+        for (v, p) in [(&a, &pa[k]), (&b, &pb[k])] {
+            let base = mesh.vertices.len() as u32;
+            mesh.vertices.extend_from_slice(&v.mesh.vertices[p.0.clone()]);
+            let off = p.0.start as u32;
+            mesh.indices.extend(v.mesh.indices[p.1.clone()].iter().map(|&i| i - off + base));
+        }
+        if k == 1 {
+            out_gv.end = mesh.vertices.len();
+        }
+    }
+    egui::epaint::text::RowVisuals {
+        mesh_bounds: mesh.calc_bounds(),
+        mesh,
+        glyph_index_start: out_gi,
+        glyph_vertex_range: out_gv,
+    }
+}
+
+/// `job` を配置して Galley にする。折り返しがあるとき、論理行の 2 行目以降を、その行の行頭の
+/// インデントの幅だけ右へずらす (ぶら下げインデント。見た目だけで、本文は変えない)。
+/// インデントは、全ての文書で行頭の空白、Markdown ではさらに引用の `>`・リストの印まで。
+/// ずらす行がない・折り返しなし・本文が大きいときは、`Fonts::layout_job` の結果をそのまま返す。
+///
+/// ずらす行は、行頭の部分 (1 行に収める) と残りの部分 (折り返しの幅を行頭の部分の幅だけ狭める) を
+/// 別々に配置し、残りの 1 行目に行頭の部分の文字を左から付け足す。ずらさない行は、続く行とまとめて
+/// 1 つの塊として配置する。塊ごとの Galley の行を縦に並べて、1 つの Galley にまとめる。
+/// 色のセクションの番号は元の job のものに付け替える
+fn hang_wrapped_lines(fonts: &egui::epaint::text::Fonts, job: egui::text::LayoutJob, markdown: bool) -> Arc<egui::epaint::text::Galley> {
+    let wrap = job.wrap.max_width;
+    if !wrap.is_finite() || job.text.len() > HANG_MAX_BYTES || job.sections.is_empty() {
+        return fonts.layout_job(job);
+    }
+    let ppp = fonts.pixels_per_point();
+    let round = |x: f32| (x * ppp).round() / ppp;
+    // 塊の一覧: ずらさない範囲 (本文の範囲) か、ずらす行
+    enum Seg {
+        Plain(usize, usize),
+        Hang { ls: usize, pl: usize, le: usize, w: f32, prefix: Arc<egui::epaint::text::Galley> },
+    }
+    let mut segs: Vec<Seg> = Vec::new();
+    let mut plain: Option<(usize, usize)> = None;
+    let mut any = false;
+    let mut pos = 0;
+    for line in job.text.split('\n') {
+        let (ls, le) = (pos, pos + line.len());
+        pos = le + 1;
+        let pl = hang_prefix_len(line, markdown);
+        let mut hang = None;
+        if pl > 0 {
+            let (pj, _) = hang_slice_job(&job, ls, ls + pl, f32::INFINITY);
+            let prefix = fonts.layout_job(pj);
+            let w = prefix.rows.first().and_then(|r| r.glyphs.last()).map_or(0.0, |g| round(g.max_x()));
+            // インデントが折り返しの幅の半分を超える行は、ずらさない
+            if w > 0.0 && w * 2.0 <= wrap {
+                hang = Some((w, prefix));
+            }
+        }
+        if let Some((w, prefix)) = hang {
+            if let Some((a, b)) = plain.take() {
+                segs.push(Seg::Plain(a, b));
+            }
+            segs.push(Seg::Hang { ls, pl, le, w, prefix });
+            any = true;
+        } else {
+            plain = Some((plain.map_or(ls, |p| p.0), le));
+        }
+    }
+    if !any {
+        return fonts.layout_job(job);
+    }
+    if let Some((a, b)) = plain.take() {
+        segs.push(Seg::Plain(a, b));
+    }
+
+    let mut rows: Vec<egui::epaint::text::Row> = Vec::new();
+    let mut y = 0.0f32;
+    let n = segs.len();
+    for (si, seg) in segs.iter().enumerate() {
+        let last_seg = si + 1 == n;
+        let first_new = rows.len();
+        let remap = |row: &mut egui::epaint::text::Row, map: &[u32]| {
+            row.section_index_at_start = map[(row.section_index_at_start as usize).min(map.len() - 1)];
+            for g in &mut row.glyphs {
+                g.section_index = map[(g.section_index as usize).min(map.len() - 1)];
+            }
+        };
+        let piece_end;
+        match seg {
+            Seg::Plain(a, b) => {
+                let (pj, map) = hang_slice_job(&job, *a, *b, wrap);
+                let g = fonts.layout_job(pj);
+                for r in &g.rows {
+                    let mut r = r.clone();
+                    remap(&mut r, &map);
+                    hang_shift_row(&mut r, egui::vec2(0.0, y));
+                    rows.push(r);
+                }
+                piece_end = g.rows.last().map_or(0.0, |r| r.rect.max.y);
+            }
+            Seg::Hang { ls, pl, le, w, prefix } => {
+                let (_, pmap) = hang_slice_job(&job, *ls, *ls + *pl, f32::INFINITY);
+                let (rj, rmap) = hang_slice_job(&job, *ls + *pl, *le, wrap - *w);
+                let g = fonts.layout_job(rj);
+                let mut head = prefix.rows[0].clone();
+                remap(&mut head, &pmap);
+                hang_shift_row(&mut head, egui::vec2(0.0, y));
+                for (i, r) in g.rows.iter().enumerate() {
+                    let mut r = r.clone();
+                    remap(&mut r, &rmap);
+                    hang_shift_row(&mut r, egui::vec2(*w, y));
+                    if i == 0 {
+                        // 行頭の部分と残りの 1 行目を 1 行にまとめる
+                        let mut glyphs = std::mem::take(&mut head.glyphs);
+                        glyphs.append(&mut r.glyphs);
+                        r.glyphs = glyphs;
+                        r.rect = egui::Rect::from_min_max(
+                            egui::pos2(head.rect.min.x, r.rect.min.y.min(head.rect.min.y)),
+                            egui::pos2(r.rect.max.x.max(head.rect.max.x), r.rect.max.y.max(head.rect.max.y)),
+                        );
+                        r.section_index_at_start = head.section_index_at_start;
+                        r.visuals = hang_merge_visuals(std::mem::take(&mut head.visuals), std::mem::take(&mut r.visuals));
+                    }
+                    rows.push(r);
+                }
+                piece_end = g.rows.last().map_or(0.0, |r| r.rect.max.y).max(prefix.rows[0].rect.max.y);
+            }
+        }
+        y += piece_end;
+        // 塊の最後の行は、次の塊があるときだけ改行で終わる
+        if rows.len() > first_new {
+            if let Some(r) = rows.last_mut() {
+                r.ends_with_newline = !last_seg;
+            }
+        }
+    }
+
+    let (mut min_x, mut max_x) = (0.0f32, 0.0f32);
+    let mut mesh_bounds = egui::Rect::NOTHING;
+    let (mut num_vertices, mut num_indices) = (0, 0);
+    for r in &rows {
+        min_x = min_x.min(r.rect.min.x);
+        max_x = max_x.max(r.rect.max.x);
+        mesh_bounds = mesh_bounds.union(r.visuals.mesh_bounds);
+        num_vertices += r.visuals.mesh.vertices.len();
+        num_indices += r.visuals.mesh.indices.len();
+    }
+    let mut rect = egui::Rect::from_min_max(egui::pos2(min_x, 0.0), egui::pos2(max_x, y));
+    if job.round_output_size_to_nearest_ui_point {
+        // egui の Galley と同じく、大きさを整数にそろえる (折り返しの幅は超えない)
+        let exceed = rect.width() > wrap + 1.0;
+        rect.min = rect.min.round();
+        rect.max = rect.max.round();
+        if !exceed {
+            rect.max.x = rect.max.x.min(rect.min.x + wrap).floor();
+        }
+    }
+    Arc::new(egui::epaint::text::Galley {
+        job: Arc::new(job),
+        rows,
+        elided: false,
+        rect,
+        mesh_bounds,
+        num_vertices,
+        num_indices,
+        pixels_per_point: ppp,
+    })
 }
 
 /// 前景色の範囲 (`fg`, Markdown の色) と背景色の範囲 (`bg`, 検索の一致) を重ね、
@@ -9310,6 +9648,8 @@ impl Ctl<'_> {
             }
             Link::Local(p) => {
                 if p.exists() {
+                    // 相対パスの `/` 区切りが残ると、フォルダーを開けないことがあるので `\` にそろえる
+                    let p = std::path::PathBuf::from(p.to_string_lossy().replace('/', "\\"));
                     self.shell_open_link(p.as_os_str());
                 } else {
                     self.w.status = missing(&p);
@@ -9375,7 +9715,7 @@ impl Ctl<'_> {
         let id = editor_id(d.id);
         // 自動インデント付きの改行 (egui の TextEdit が処理する前に Enter を取り除いて挿入する)
         if auto_indent && !composing {
-            let deferred = apply_auto_indent(ui.ctx(), id, &d.text, indent_fullwidth);
+            let deferred = apply_auto_indent(ui.ctx(), id, &d.text, indent_fullwidth, markdown::is_markdown(d.path.as_deref()));
             if !deferred.is_empty() {
                 // 本文を書き換える入力の後ろの Enter は、次のフレームで (更新後の本文で) 処理する。
                 // (`raw_input_hook` がすでに持ち越していれば、その前に処理する分として前へ足す)
@@ -9409,6 +9749,7 @@ impl Ctl<'_> {
         let doc_rev = *doc_rev;
         // Markdown のソースの色分け (設定が有効な Markdown のタブだけ)
         let md_color_on = self.sh.markdown_source_color && markdown::is_markdown(doc_path.as_deref());
+        let is_md = markdown::is_markdown(doc_path.as_deref());
         let md_cache = &mut self.w.md_src_color;
         let find_cache = if find_on { find_cache.as_ref() } else { None };
         let byte_ranges: &[(usize, usize)] = find_cache.map_or(&[], |c| c.byte_ranges.as_slice());
@@ -9506,7 +9847,8 @@ impl Ctl<'_> {
                                 job.sections = sections;
                             }
                         }
-                        ui.fonts(|f| f.layout_job(job))
+                        // 折り返しの 2 行目以降は、行頭のインデントの幅だけ右へずらして描く
+                        ui.fonts(|f| if wrap { hang_wrapped_lines(f, job, is_md) } else { f.layout_job(job) })
                     };
                     let old_fill = hide_selection_fill(ui, composing);
                     let fill_slot = reserve_preedit_slot(ui);
@@ -11283,6 +11625,8 @@ mod undo_tests {
         auto_indent: bool,
         /// 全角スペースも引き継ぐか (アプリの `indent_fullwidth` と同じ)
         indent_fullwidth: bool,
+        /// Markdown の文書として扱うか (強制改行の行の続きの字下げ)
+        markdown: bool,
         /// 自動インデントが次のフレームへ持ち越した入力 (アプリの `deferred_events` と同じ)
         deferred: Vec<egui::Event>,
     }
@@ -11312,6 +11656,7 @@ mod undo_tests {
                 t: 0.0,
                 auto_indent: false,
                 indent_fullwidth: false,
+                markdown: false,
                 deferred: Vec::new(),
             }
         }
@@ -11340,18 +11685,19 @@ mod undo_tests {
                 )),
                 ..Default::default()
             };
-            let (text, fld, ai, fw) = (
+            let (text, fld, ai, fw, md) = (
                 &mut self.text,
                 &mut self.field,
                 self.auto_indent,
                 self.indent_fullwidth,
+                self.markdown,
             );
             let deferred = &mut self.deferred;
             let _ = self.ctx.run(raw, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.add(egui::TextEdit::singleline(fld).id(field()));
                     if ai {
-                        *deferred = apply_auto_indent(ctx, ed(), text, fw);
+                        *deferred = apply_auto_indent(ctx, ed(), text, fw, md);
                     }
                     ui.add(egui::TextEdit::multiline(text).id(ed()));
                 });
@@ -11945,6 +12291,49 @@ mod undo_tests {
         assert_eq!(line_indent("\u{3000}", 2, true), "", "全角スペースの途中では止まる");
         assert_eq!(line_indent("\u{3000}a", 3, false), "", "切のときは全角スペースを引き継がない");
         assert_eq!(line_indent(" \u{3000}x", 4, false), " ");
+    }
+
+    /// Markdown の強制改行の行の、次の行の行頭 (同じ段落の続き)
+    #[test]
+    fn md_hard_break_indent_rules() {
+        let at_end = |t: &str| md_hard_break_indent(t, t.len());
+        assert_eq!(at_end("- 項目  ").as_deref(), Some("  "));
+        assert_eq!(at_end("  * abc   ").as_deref(), Some("    "));
+        assert_eq!(at_end("12. abc  ").as_deref(), Some("    "));
+        assert_eq!(at_end("1)  abc  ").as_deref(), Some("    "), "印の後ろの空白の数も幅に入れる");
+        assert_eq!(at_end("> 引用  ").as_deref(), Some("> "));
+        assert_eq!(at_end("> - 引用の項目\\").as_deref(), Some(">   "));
+        assert_eq!(at_end("    続きの行  ").as_deref(), Some("    "));
+        assert_eq!(at_end("- [ ] タスク  ").as_deref(), Some("  "));
+        assert_eq!(at_end("x\r\n- a  ").as_deref(), Some("  "));
+        assert_eq!(at_end("- 2024. 年  ").as_deref(), Some("  "), "項目の本文の数字は印にしない");
+        // 強制改行でない行
+        assert_eq!(at_end("- 項目 "), None, "空白 1 つは強制改行ではない");
+        assert_eq!(at_end("- 項目"), None);
+        assert_eq!(at_end("a\\\\"), None, "`\\\\` は文字の `\\`");
+        assert_eq!(at_end("    "), None, "空白だけの行");
+        // キャレットより後ろは見ない
+        assert_eq!(md_hard_break_indent("- a  b", 5).as_deref(), Some("  "));
+    }
+
+    /// Markdown では、強制改行の行で Enter を押すと、同じ項目の続きの位置から始める。
+    /// Markdown でない文書と、強制改行でない行は今までどおり
+    #[test]
+    fn auto_indent_after_md_hard_break() {
+        for (md, src, want) in [
+            (true, "- 項目  ", "- 項目  \n  "),
+            (true, "> 引用  ", "> 引用  \n> "),
+            (true, "- 項目", "- 項目\n"),
+            (false, "- 項目  ", "- 項目  \n"),
+        ] {
+            let mut h = Harness::with_indent(src);
+            h.markdown = md;
+            let n = src.chars().count();
+            h.select(n, n);
+            h.frame(0.05, vec![enter()]);
+            h.frame(0.05, vec![]);
+            assert_eq!(h.text, want, "md = {md}, {src:?}");
+        }
     }
 
     /// 全角スペースのインデントも、改行後に引き継ぐ
@@ -24294,5 +24683,253 @@ x");
         assert!(app.write_doc(&ctx, 0, p.clone(), Then::None, Confirmed::default()));
         rec_tick(&mut app, 2.0);
         assert!(!file.exists());
+    }
+}
+
+/// 折り返しの 2 行目以降をインデントの幅だけ右へずらす処理 (`hang_wrapped_lines`) の検査
+#[cfg(test)]
+mod hang_tests {
+    use super::*;
+    use egui::epaint::text::{Fonts, Galley};
+
+    fn fonts() -> Fonts {
+        Fonts::new(1.0, 4096, egui::FontDefinitions::default())
+    }
+
+    fn job(text: &str, wrap: f32) -> egui::text::LayoutJob {
+        egui::text::LayoutJob::simple(
+            text.to_owned(),
+            egui::FontId::monospace(14.0),
+            egui::Color32::WHITE,
+            wrap,
+        )
+    }
+
+    /// 大きな文書での 1 回の組み直しの時間 (手で測る: `cargo test --release hang_timing -- --ignored --nocapture`)
+    #[test]
+    #[ignore]
+    fn hang_timing() {
+        let f = fonts();
+        for kb in [32usize, 64, 128, 256] {
+            let mut text = String::new();
+            let mut n = 0;
+            while text.len() < kb * 1024 - 200 {
+                text.push_str(&format!("- 項目 {n} の本文はここに書く。長い行は折り返して、2 行目以降は本文の位置にそろえる。\n"));
+                n += 1;
+            }
+            let _ = hang_wrapped_lines(&f, job(&text, 400.0), true);
+            let t = std::time::Instant::now();
+            for _ in 0..5 {
+                let _ = hang_wrapped_lines(&f, job(&text, 400.0), true);
+            }
+            let hang = t.elapsed().as_secs_f64() * 1000.0 / 5.0;
+            let t = std::time::Instant::now();
+            for _ in 0..5 {
+                let _ = f.layout_job(job(&text, 400.0));
+            }
+            let plain = t.elapsed().as_secs_f64() * 1000.0 / 5.0;
+            println!("{kb} KB: ずらす {hang:.2} ms / 普通 {plain:.2} ms");
+        }
+    }
+
+    /// どの galley でも成り立つ条件: 文字が全て 1 回ずつ並ぶ・改行の印が本文と合う・行が縦に隙間なく並ぶ・
+    /// どの文字の位置からも同じ文字の位置に戻れる・メッシュの範囲が正しい
+    fn check(g: &Galley, text: &str) {
+        let mut rebuilt = String::new();
+        for r in &g.rows {
+            rebuilt.extend(r.glyphs.iter().map(|g| g.chr));
+            if r.ends_with_newline {
+                rebuilt.push('\n');
+            }
+        }
+        assert_eq!(rebuilt, text);
+        assert!(!g.rows.last().unwrap().ends_with_newline);
+        assert_eq!(g.text(), text);
+        let mut y = 0.0;
+        for r in &g.rows {
+            assert!((r.rect.min.y - y).abs() < 0.01, "行の縦位置");
+            y = r.rect.max.y;
+            let m = &r.visuals.mesh;
+            assert!(m.indices.iter().all(|&i| (i as usize) < m.vertices.len()));
+            assert!(r.visuals.glyph_vertex_range.end <= m.vertices.len());
+            assert!(r.visuals.glyph_index_start <= m.indices.len());
+            let quads = r.glyphs.iter().filter(|g| !g.uv_rect.is_nothing()).count();
+            assert_eq!(r.visuals.glyph_vertex_range.len(), quads * 4);
+        }
+        assert!((g.rect.max.y - y).abs() <= 0.5);
+        let n = text.chars().count();
+        for c in 0..=n {
+            let p = g.pos_from_ccursor(egui::text::CCursor::new(c)).center();
+            let back = g.cursor_from_pos(p.to_vec2());
+            assert_eq!(back.ccursor.index, c, "文字 {c} の位置から戻れない");
+        }
+    }
+
+    /// 論理行 `line` (0 始まり) の表示行の一覧
+    fn rows_of(g: &Galley, line: usize) -> Vec<&egui::epaint::text::Row> {
+        let mut cur = 0;
+        let mut out = Vec::new();
+        for r in &g.rows {
+            if cur == line {
+                out.push(r);
+            }
+            if r.ends_with_newline {
+                cur += 1;
+            }
+        }
+        out
+    }
+
+    const LONG: &str = "abcd abcd abcd abcd abcd abcd abcd abcd abcd abcd";
+
+    #[test]
+    fn hang_plain_indent_follows_leading_spaces() {
+        let f = fonts();
+        let text = format!("    {LONG}\nxx");
+        let g = hang_wrapped_lines(&f, job(&text, 200.0), false);
+        check(&g, &text);
+        let rows = rows_of(&g, 0);
+        assert!(rows.len() >= 3);
+        let indent_x = rows[0].glyphs[4].pos.x;
+        assert!(indent_x > 0.0);
+        for r in &rows[1..] {
+            assert!((r.glyphs[0].pos.x - indent_x).abs() < 0.6, "{} {}", r.glyphs[0].pos.x, indent_x);
+            assert!((r.rect.min.x - indent_x).abs() < 0.6);
+            assert!(r.rect.max.x <= 200.5);
+        }
+        assert!(rows[0].rect.min.x.abs() < 0.01);
+        // 次の行は元の位置
+        assert_eq!(rows_of(&g, 1).len(), 1);
+        assert!(rows_of(&g, 1)[0].glyphs[0].pos.x.abs() < 0.01);
+    }
+
+    #[test]
+    fn hang_tabs_and_ideographic_spaces_count() {
+        let f = fonts();
+        let text = format!("\t\u{3000}{LONG}");
+        let g = hang_wrapped_lines(&f, job(&text, 300.0), false);
+        check(&g, &text);
+        let rows = rows_of(&g, 0);
+        assert!(rows.len() >= 2);
+        let indent_x = rows[0].glyphs[2].pos.x;
+        assert!(indent_x > 0.0);
+        assert!((rows[1].glyphs[0].pos.x - indent_x).abs() < 0.6);
+    }
+
+    #[test]
+    fn hang_markdown_list_and_quote_follow_text_start() {
+        let f = fonts();
+        for (text, at) in [(format!("- {LONG}"), 2usize), (format!("  > {LONG}"), 4), (format!("1. {LONG}"), 3), (format!("> - {LONG}"), 4)] {
+            let g = hang_wrapped_lines(&f, job(&text, 200.0), true);
+            check(&g, &text);
+            let rows = rows_of(&g, 0);
+            assert!(rows.len() >= 2, "{text}");
+            let x = rows[0].glyphs[at].pos.x;
+            for r in &rows[1..] {
+                assert!((r.glyphs[0].pos.x - x).abs() < 0.6, "{text}");
+            }
+            // Markdown でない文書では、行頭の空白がなければずらさない
+            if !text.starts_with(' ') {
+                let g = hang_wrapped_lines(&f, job(&text, 200.0), false);
+                check(&g, &text);
+                for r in &rows_of(&g, 0)[1..] {
+                    assert!(r.glyphs[0].pos.x.abs() < 0.01);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hang_skipped_when_indent_over_half_of_wrap() {
+        let f = fonts();
+        let text = format!("{}{LONG}", " ".repeat(30));
+        let j = job(&text, 200.0);
+        let plain = f.layout_job(j.clone());
+        let g = hang_wrapped_lines(&f, j, false);
+        check(&g, &text);
+        assert_eq!(g.rows.len(), plain.rows.len());
+        assert_eq!(g.rect, plain.rect);
+        for (a, b) in g.rows.iter().zip(&plain.rows) {
+            assert_eq!(a.rect, b.rect);
+        }
+    }
+
+    #[test]
+    fn hang_mixed_document_with_trailing_newline() {
+        let f = fonts();
+        let text = format!("title\n    {LONG}\n\n- {LONG}\n\t{LONG}\nend\n");
+        for md in [false, true] {
+            let g = hang_wrapped_lines(&f, job(&text, 180.0), md);
+            check(&g, &text);
+            let last = g.rows.last().unwrap();
+            assert!(last.glyphs.is_empty() && !last.ends_with_newline);
+            // 空の行は 1 行のまま
+            assert_eq!(rows_of(&g, 2).len(), 1);
+            assert!(rows_of(&g, 1).len() >= 2);
+        }
+    }
+
+    #[test]
+    fn hang_keeps_section_colors() {
+        let f = fonts();
+        let text = format!("    {LONG}\nzz yy");
+        let red = egui::Color32::RED;
+        let blue = egui::Color32::BLUE;
+        let mut j = job(&text, 200.0);
+        let split = 30;
+        let fmt = |c| egui::TextFormat::simple(egui::FontId::monospace(14.0), c);
+        j.sections = vec![
+            egui::text::LayoutSection { leading_space: 0.0, byte_range: 0..split, format: fmt(red) },
+            egui::text::LayoutSection { leading_space: 0.0, byte_range: split..text.len(), format: fmt(blue) },
+        ];
+        let g = hang_wrapped_lines(&f, j, false);
+        check(&g, &text);
+        // 文字ごとの色が元の位置どおり
+        let bytes: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+        let mut ci = 0;
+        let (mut want_red, mut want_blue) = (0, 0);
+        for r in &g.rows {
+            for gl in &r.glyphs {
+                // 改行を数えない文字の番号 → 本文の位置
+                while text.as_bytes()[bytes[ci]] == b'\n' {
+                    ci += 1;
+                }
+                let want = if bytes[ci] < split { red } else { blue };
+                assert_eq!(g.job.sections[gl.section_index as usize].format.color, want);
+                if !gl.uv_rect.is_nothing() {
+                    if want == red { want_red += 4 } else { want_blue += 4 }
+                }
+                ci += 1;
+            }
+        }
+        let (mut got_red, mut got_blue) = (0, 0);
+        for r in &g.rows {
+            for v in &r.visuals.mesh.vertices {
+                if v.color == red { got_red += 1 } else if v.color == blue { got_blue += 1 }
+            }
+        }
+        assert_eq!((got_red, got_blue), (want_red, want_blue));
+    }
+
+    #[test]
+    fn hang_not_applied_without_indent_or_wrap() {
+        let f = fonts();
+        let text = format!("{LONG}\nabc\n");
+        let j = job(&text, 200.0);
+        let plain = f.layout_job(j.clone());
+        let g = hang_wrapped_lines(&f, j, true);
+        assert_eq!(g.rows.len(), plain.rows.len());
+        assert_eq!(g.rect, plain.rect);
+        // 折り返しなし
+        let text = format!("    {LONG}\n");
+        let j = job(&text, f32::INFINITY);
+        let plain = f.layout_job(j.clone());
+        let g = hang_wrapped_lines(&f, j, false);
+        assert_eq!(g.rows.len(), plain.rows.len());
+        assert_eq!(g.rect, plain.rect);
+        // 行頭の部分だけの行は何もしない
+        let text = "    \n- \n".to_string();
+        let g = hang_wrapped_lines(&f, job(&text, 200.0), true);
+        check(&g, &text);
     }
 }

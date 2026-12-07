@@ -184,6 +184,15 @@ struct LinkSpan {
     url: String,
 }
 
+/// 行き先が空のリンク (`[D:\x\a.txt]()` など) は、リンクの文字を行き先にする
+/// (パスや URL をリンクの文字にだけ書いたときも開けるように)
+fn fill_empty_link_urls(text: &str, links: &mut [LinkSpan]) {
+    for l in links.iter_mut().filter(|l| l.url.trim().is_empty()) {
+        let t: String = text.chars().skip(l.start).take(l.end.saturating_sub(l.start)).collect();
+        l.url = t.trim().to_string();
+    }
+}
+
 /// 文字の範囲に自分で引く装飾の種類
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum MarkKind {
@@ -626,6 +635,7 @@ fn build_job_math(
             }
         }
     }
+    fill_empty_link_urls(&job.text, &mut links);
     (job, links, marks, maths)
 }
 
@@ -1596,6 +1606,17 @@ fn render_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 行き先が空のリンクは、リンクの文字を行き先にする (行き先があるものは変えない)
+    #[test]
+    fn empty_link_destination_uses_link_text() {
+        let th = test_theme();
+        let doc = crate::markdown::parse::parse("見る [D:\\x\\folder]() と [a](b.txt) と [ D:\\y ]()");
+        let BlockKind::Paragraph { inlines } = &doc.blocks[0].kind else { panic!() };
+        let (_, links, _, _) = build_job_math(inlines, Base { size: 16.0, color: Color32::WHITE, bold: false }, &th, None);
+        let urls: Vec<&str> = links.iter().map(|l| l.url.as_str()).collect();
+        assert_eq!(urls, vec!["D:\\x\\folder", "b.txt", "D:\\y"]);
+    }
     use crate::markdown::Style;
 
     fn t(s: &str) -> Inline {
