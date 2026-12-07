@@ -1,7 +1,7 @@
 //! タブをウィンドウの間で動かすドラッグ (Chrome 風) のための、画面の座標の計算と、
 //! Win32 への薄い橋渡し。
 //!
-//! - 座標の計算 (`to_screen` `insertion_index` `topmost_bar_hit` `tear_off_needed` `tear_placement` ...) は
+//! - 座標の計算 (`to_screen` `insertion_index` `topmost_bar_hit` `near_strip` `tear_placement` ...) は
 //!   純粋な関数で、OS に触れない (単体テストできる)。座標はすべて「画面の物理ピクセル」
 //!   (egui の点 × `pixels_per_point`)。モニターごとの DPI が違っても、物理ピクセルなら比べられる。
 //! - OS に触れる部分は `Sys` に閉じ込めてある (カーソル位置・ボタンの状態・ウィンドウの移動・
@@ -10,8 +10,18 @@
 
 use eframe::egui::{Pos2, Rect, Vec2};
 
-/// タブの列から縦にこれだけ (点) 離れたら、ウィンドウから切り離す
-pub const TEAR_OFF_THRESHOLD: f32 = 30.0;
+/// タブの列の周りのこの幅 (点) の外へ出たら、ウィンドウから切り離す (元のウィンドウの列へは、
+/// この幅の中まで来れば戻す)
+pub const STRIP_MARGIN: f32 = 24.0;
+/// 別のウィンドウの列へ入れたタブは、列の周りのこの幅 (点) の中にある間は、その列に入れたままにする
+pub const KEEP_MARGIN: f32 = 4.0;
+
+/// カーソル `p` が、タブの列 `bar` を上下左右に `margin` 広げた範囲の中にあるか (単位はどれも同じ)。
+/// 範囲は左端・上端を含み、右端・下端を含まない (PDF手書きと同じ)
+pub fn near_strip(p: Pos2, bar: Rect, margin: f32) -> bool {
+    let r = bar.expand(margin);
+    p.x >= r.min.x && p.x < r.max.x && p.y >= r.min.y && p.y < r.max.y
+}
 
 /// ウィンドウの中の矩形 (点。ウィンドウの左上が原点) を、画面の物理ピクセルへ直す。
 /// `inner_pts` はウィンドウの内側 (クライアント領域) の画面上の位置 (点。egui の
@@ -24,13 +34,41 @@ pub fn to_screen(inner_pts: Rect, ppp: f32, local: Rect) -> Rect {
 }
 
 /// 挿入位置: ドラッグ中のタブを除いたタブ (`others` は各タブの左右の端) のうち、
-/// 中心がカーソルより左にあるものの数。ドラッグ中のタブを入れた後のタブの位置は
+/// 中心がカーソルの位置か、それより左にあるものの数。ドラッグ中のタブを入れた後のタブの位置は
 /// 中心がカーソルの同じ側に残るので、カーソルを止めても位置が行き来しない
 pub fn insertion_index(cursor_x: f32, others: &[(f32, f32)]) -> usize {
     others
         .iter()
-        .filter(|(x0, x1)| (x0 + x1) / 2.0 < cursor_x)
+        .filter(|(x0, x1)| (x0 + x1) / 2.0 <= cursor_x)
         .count()
+}
+
+/// タブ 1 つを並べ替えるときの行き先 (ほかのタブの間の位置)。`slots` はドラッグ中のタブも含めた
+/// いまの並びの各タブの左右の端、`from` はドラッグ中のタブの位置、`left` はポインタに付けて描いている
+/// ドラッグ中のタブの左端 (列の中に収めた位置)、`width` はその幅。
+/// 右へは、ドラッグ中のタブの右端が隣のタブの左端からその幅の 6 割まで入ったら、左へは、左端が隣の
+/// タブの右端からその幅の 6 割まで入ったら入れ替わる (半分より深く入るので、入れ替わった直後に
+/// 同じ位置で元へ戻らない)
+pub fn overlap_reorder_index(left: f32, width: f32, slots: &[(f32, f32)], from: usize) -> usize {
+    let right = left + width;
+    let others: Vec<(f32, f32)> = slots
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != from)
+        .map(|(_, s)| *s)
+        .collect();
+    others
+        .iter()
+        .enumerate()
+        .position(|(i, (x0, x1))| {
+            let overlap = (x1 - x0) * 0.6;
+            if i < from {
+                left <= x1 - overlap
+            } else {
+                right < x0 + overlap
+            }
+        })
+        .unwrap_or(others.len())
 }
 
 /// 重なり順 (Z オーダー) を考えた、タブの列の候補 1 つ分
@@ -69,15 +107,38 @@ pub fn topmost_bar_hit(cursor: Pos2, cands: &[Cand], stack: &[isize]) -> Option<
     v.sort_by_key(|(r, _)| *r); // 安定な並べ替え: 同順位は `cands` の順
     let top = v
         .iter()
-        .find(|(_, c)| c.body.contains(cursor) || c.bar.contains(cursor))?
+        .find(|(_, c)| c.body.contains(cursor) || near_strip(cursor, c.bar, 0.0))?
         .1;
-    top.bar.contains(cursor).then_some(top.id)
+    // 列は `near_strip` と同じ範囲 (右端・下端を含まない): 戻ってきた位置と、入れた後に外れたかの
+    // 判定を食い違わせない
+    near_strip(cursor, top.bar, 0.0).then_some(top.id)
 }
 
-/// カーソル `p` が、タブの列 `bar` から縦に `threshold` を超えて離れた、またはウィンドウ
-/// (`window`) の外に出たか (座標の単位はどれも同じ)
-pub fn tear_off_needed(p: Pos2, bar: Rect, window: Rect, threshold: f32) -> bool {
-    !window.contains(p) || p.y > bar.bottom() + threshold || p.y < bar.top() - threshold
+/// 運んでいるタブを、後ろに隠れたウィンドウの本文の上でこれだけ (秒) ほぼ止めると、そのウィンドウを
+/// 前に出す (隠れていたタブの列へ入れられるようにする)
+pub const BODY_HOVER_SECS: f64 = 0.45;
+/// 「ほぼ止めている」とみなす動きの幅 (点。物理ピクセルにはウィンドウの倍率を掛ける)
+pub const BODY_HOVER_TOLERANCE: f32 = 8.0;
+
+/// カーソルの真下に見えているウィンドウ (タブの列か本文の上) を選ぶ。選び方は `topmost_bar_hit` と同じ
+pub fn topmost_body_hit(cursor: Pos2, cands: &[Cand], stack: &[isize]) -> Option<u64> {
+    let mut v: Vec<(usize, &Cand)> = Vec::new();
+    for c in cands {
+        let rank = if stack.is_empty() {
+            0
+        } else if c.hwnd == 0 {
+            usize::MAX
+        } else if let Some(r) = stack.iter().position(|h| *h == c.hwnd) {
+            r
+        } else {
+            continue;
+        };
+        v.push((rank, c));
+    }
+    v.sort_by_key(|(r, _)| *r);
+    v.iter()
+        .find(|(_, c)| c.body.contains(cursor) || c.bar.contains(cursor))
+        .map(|(_, c)| c.id)
 }
 
 /// 1 つのウィンドウの、画面上の位置の情報 (毎フレーム、そのウィンドウが公開する)
@@ -101,6 +162,7 @@ impl WinGeom {
     }
 
     /// ドラッグ中の文書 `doc` を除いたタブの左右の端
+    #[cfg(test)]
     pub fn other_tabs(&self, doc: u64) -> Vec<(f32, f32)> {
         self.tabs
             .iter()
@@ -287,6 +349,71 @@ pub struct DragSession {
     pub last_attempt: f64,
     /// OS の移動ループが実際に動いたのを確かめたか
     pub native_seen: bool,
+    /// ドラッグを始めた場所 (Esc で取り消したときに戻す先)。同じドラッグの中で切り離し直しても、
+    /// 最初の場所のまま
+    pub origin: Option<Origin>,
+    /// タブをつかんだ位置 (タブの左端からカーソルまで。点。入れたウィンドウの倍率で物理ピクセルへ直す)。タブの列に入れている間は、
+    /// タブをこの位置でカーソルに付けて描き、入れる位置はタブの中央で決める
+    pub tab_grab: f32,
+    /// 複数選択したタブをまとめて動かしているときの、そのタブ (並びの順。`doc` を含む)。
+    /// 1 つだけなら空
+    pub group: Vec<u64>,
+}
+
+impl DragSession {
+    /// 動かしているタブ (並びの順)
+    pub fn members(&self) -> Vec<u64> {
+        if self.group.len() > 1 {
+            self.group.clone()
+        } else {
+            vec![self.doc]
+        }
+    }
+}
+
+/// ドラッグしているタブを、つかんだ位置 `grab` のままカーソル `cursor_x` に付けたときの、タブの
+/// 中央の x (`tab_w` はタブの幅。`grab` はタブの幅に収める)。入れる位置 (`insertion_index`) は、
+/// カーソルではなくタブの中央で決める: タブが隣のタブの中央を越えたら入れ替わる
+#[cfg(test)]
+pub fn dragged_center(cursor_x: f32, grab: f32, tab_w: f32) -> f32 {
+    cursor_x - grab.clamp(0.0, tab_w.max(0.0)) + tab_w / 2.0
+}
+
+/// ドラッグを始めた場所
+#[derive(Clone, Debug, PartialEq)]
+pub struct Origin {
+    /// 元のウィンドウ
+    pub win: u64,
+    /// 始めたときの、元のウィンドウのタブの並び
+    pub order: Vec<u64>,
+    /// ウィンドウごと運んだ (タブを全部)
+    pub whole: bool,
+    /// 始めたときに選択していたタブ
+    pub active: Option<u64>,
+    /// 始めたときの複数選択 (無ければ空)
+    pub sel: Vec<u64>,
+    /// ウィンドウごと運んだときの、元の外枠 (画面の物理ピクセル)
+    pub rect: Option<Rect>,
+    /// ウィンドウごと運んだとき、元は最大化していた (取り消したら最大化し直す)
+    pub maximized: bool,
+}
+
+/// 文書 `doc` を、始めたときの並び `order` での位置へ戻すときの挿入位置 (`cur` は、いまの元の
+/// ウィンドウの、`doc` を除いたタブ)。`order` で `doc` の後ろにあったタブのうち、いま残っている
+/// 最初のものの前へ。無ければ、前にあったタブのうち最後のものの後ろへ。どちらも無ければ末尾へ
+pub fn restore_index(order: &[u64], doc: u64, cur: &[u64]) -> usize {
+    let Some(i) = order.iter().position(|d| *d == doc) else {
+        return cur.len();
+    };
+    let following = &order[i + 1..];
+    if let Some(k) = cur.iter().position(|d| following.contains(d)) {
+        return k;
+    }
+    let preceding = &order[..i];
+    if let Some(k) = cur.iter().rposition(|d| preceding.contains(d)) {
+        return k + 1;
+    }
+    cur.len()
 }
 
 /// OS に触れる部分。ここにはロジックを置かない
@@ -330,6 +457,11 @@ pub trait Sys: Send {
     /// アクティブなウィンドウなら Windows が次のウィンドウを自然にアクティブにする (閉じるときは
     /// それが望ましい)。eframe がウィンドウを壊すまでの間に、背景色だけの黒い画面が見えないようにする
     fn hide_closing_window(&self, hwnd: isize);
+    /// ウィンドウ (`hwnd`) を、アクティブにせず、重なり順でウィンドウ `above` のすぐ後ろへ出す
+    /// (`above` が 0 なら一番手前へ)。運んでいるウィンドウ (`above`) の後ろに隠れた結合先を、
+    /// 運んでいるウィンドウより手前には出さずに見えるようにする。アクティブにしないので、
+    /// 運んでいるウィンドウの OS の移動ループは途切れない
+    fn raise_behind(&self, hwnd: isize, above: isize);
     /// ウィンドウ (`hwnd`) が最小化されていれば元の大きさに戻す (`IsIconic` + `ShowWindow(SW_RESTORE)`)。
     /// winit の `focus_window` は最小化中のウィンドウには何もしないので、ユーザーの操作で
     /// ウィンドウを前面に出すときは、先にこれで戻してから `Focus` を送る (`Core::raise_window`)
@@ -366,6 +498,12 @@ pub trait Sys: Send {
     /// Esc キーがいま押されているか (`GetAsyncKeyState`)。運び始めの補間の間は、まだ OS の
     /// 移動ループが無く、OS による取り消しが届かないので、ドラッグ側で Esc を受け取るのに使う
     fn escape_down(&self) -> bool;
+    /// 最大化しているウィンドウ (`hwnd`) の、元に戻したときの外枠 (`GetWindowPlacement` の
+    /// `rcNormalPosition` を、画面の座標に直したもの)。取得できなければ None
+    fn normal_rect(&self, hwnd: isize) -> Option<Rect>;
+    /// 最大化しているウィンドウ (`hwnd`) を、元の大きさへ戻す (`ShowWindow(SW_RESTORE)`)。
+    /// 最大化から運び出すときに使う (この後で `set_window_outer` で置き直す)
+    fn unmaximize(&self, hwnd: isize);
 }
 
 /// タブの列の当たり (`topmost_bar_hit`) が決まった後の最終確認: カーソルの真上を実際に覆っている
@@ -750,6 +888,20 @@ impl Sys for WinSys {
         }
     }
 
+    fn raise_behind(&self, hwnd: isize, above: isize) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        };
+        if hwnd == 0 {
+            return;
+        }
+        let after = if above != 0 { above } else { HWND_TOP };
+        // SAFETY: 位置・大きさは変えず、アクティブにもせずに重なり順だけを変える。無効なハンドルなら失敗するだけ
+        unsafe {
+            SetWindowPos(hwnd, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+
     fn hide_closing_window(&self, hwnd: isize) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
         if hwnd == 0 {
@@ -758,6 +910,57 @@ impl Sys for WinSys {
         // SAFETY: 隠すだけ。無効なハンドルなら失敗するだけ
         unsafe {
             ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+
+    fn normal_rect(&self, hwnd: isize) -> Option<Rect> {
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, WINDOWPLACEMENT};
+        if hwnd == 0 {
+            return None;
+        }
+        // SAFETY: 長さを設定した WINDOWPLACEMENT へ書き込ませるだけ (無効なハンドルなら失敗する)
+        unsafe {
+            let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+            wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+            if GetWindowPlacement(hwnd, &mut wp) == 0 {
+                return None;
+            }
+            let r = wp.rcNormalPosition;
+            if r.right <= r.left || r.bottom <= r.top {
+                return None;
+            }
+            // 位置は作業領域の座標 (タスクバーが上・左にあると、その分ずれる): ウィンドウのある
+            // モニターの、作業領域とモニターの左上の差を足して、画面の座標にする
+            let (mut dx, mut dy) = (0, 0);
+            let m = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if m != 0 {
+                let mut info: MONITORINFO = std::mem::zeroed();
+                info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                if GetMonitorInfoW(m, &mut info) != 0 {
+                    dx = info.rcWork.left - info.rcMonitor.left;
+                    dy = info.rcWork.top - info.rcMonitor.top;
+                }
+            }
+            Some(Rect::from_min_max(
+                Pos2::new((r.left + dx) as f32, (r.top + dy) as f32),
+                Pos2::new((r.right + dx) as f32, (r.bottom + dy) as f32),
+            ))
+        }
+    }
+
+    fn unmaximize(&self, hwnd: isize) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsZoomed, ShowWindow, SW_RESTORE};
+        if hwnd == 0 {
+            return;
+        }
+        // SAFETY: 最大化しているときだけ元に戻す。無効なハンドルなら IsZoomed が 0 を返して何もしない
+        unsafe {
+            if IsZoomed(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
         }
     }
 
@@ -822,6 +1025,11 @@ impl Sys for WinSys {
     }
     fn show_window(&self, _: isize) {}
     fn hide_window(&self, _: isize) {}
+    fn raise_behind(&self, _: isize, _: isize) {}
+    fn normal_rect(&self, _: isize) -> Option<Rect> {
+        None
+    }
+    fn unmaximize(&self, _: isize) {}
     fn hide_closing_window(&self, _: isize) {}
     fn restore_window(&self, _: isize) {}
     fn start_move_loop(&self, _: isize) {}
@@ -905,6 +1113,12 @@ pub mod fake {
         pub insets: Vec<(isize, Insets)>,
         /// `escape_down` が返す値
         pub esc: bool,
+        /// `raise_behind` の呼び出しの記録 (hwnd, above)
+        pub raises: Vec<(isize, isize)>,
+        /// `normal_rect` が返す外枠 (ハンドルごと)
+        pub normal_rects: Vec<(isize, Rect)>,
+        /// `unmaximize` の呼び出しの記録
+        pub unmaximized: Vec<isize>,
     }
 
     #[derive(Clone, Debug, PartialEq)]
@@ -920,6 +1134,8 @@ pub mod fake {
         Title(isize),
         /// `restore_window`
         Restore(isize),
+        /// `unmaximize`
+        Unmaximize(isize),
     }
 
     #[derive(Clone, Default)]
@@ -1006,6 +1222,31 @@ pub mod fake {
             let mut s = self.0.lock().unwrap();
             s.closing_hides.push(hwnd);
         }
+        fn normal_rect(&self, hwnd: isize) -> Option<Rect> {
+            let s = self.0.lock().unwrap();
+            s.normal_rects.iter().find(|(h, _)| *h == hwnd).map(|(_, r)| *r)
+        }
+        fn unmaximize(&self, hwnd: isize) {
+            let mut s = self.0.lock().unwrap();
+            s.unmaximized.push(hwnd);
+            s.ops.push(Op::Unmaximize(hwnd));
+        }
+        fn raise_behind(&self, hwnd: isize, above: isize) {
+            let mut s = self.0.lock().unwrap();
+            s.raises.push((hwnd, above));
+            // 重なり順も合わせる (`window_stack` と `window_at` が、前に出た後の順を返す)
+            let at = |v: &Vec<isize>| v.iter().position(|h| *h == above).map_or(0, |i| i + 1);
+            if s.stack.contains(&hwnd) {
+                s.stack.retain(|h| *h != hwnd);
+                let i = at(&s.stack);
+                s.stack.insert(i, hwnd);
+            }
+            if let Some(k) = s.rects.iter().position(|(h, _)| *h == hwnd) {
+                let e = s.rects.remove(k);
+                let i = s.rects.iter().position(|(h, _)| *h == above).map_or(0, |i| i + 1);
+                s.rects.insert(i, e);
+            }
+        }
         fn restore_window(&self, hwnd: isize) {
             let mut s = self.0.lock().unwrap();
             s.restores.push(hwnd);
@@ -1060,15 +1301,41 @@ mod tests {
     }
 
     #[test]
+    fn dragged_center_uses_the_grab_position() {
+        assert_eq!(dragged_center(150.0, 46.0, 100.0), 154.0);
+        assert_eq!(dragged_center(150.0, 0.0, 100.0), 200.0);
+        assert_eq!(dragged_center(150.0, 300.0, 100.0), 100.0, "つかんだ位置はタブの幅に収める");
+    }
+
+    #[test]
+    fn restore_index_puts_doc_back_between_its_old_neighbours() {
+        let order = [1, 2, 3, 4];
+        assert_eq!(restore_index(&order, 3, &[1, 2, 4]), 2);
+        assert_eq!(restore_index(&order, 1, &[2, 3, 4]), 0);
+        assert_eq!(restore_index(&order, 4, &[1, 2, 3]), 3);
+        // 後ろの隣が閉じられた: その次の後ろのタブの前へ
+        assert_eq!(restore_index(&order, 2, &[1, 4]), 1);
+        // 後ろのタブが無くなった: 前のタブの後ろへ (新しく増えたタブ 9 の前)
+        assert_eq!(restore_index(&order, 4, &[1, 2, 9]), 2);
+        // 並べ替えられていても、後ろにあったタブの前
+        assert_eq!(restore_index(&order, 2, &[4, 1, 3]), 0);
+        assert_eq!(restore_index(&order, 2, &[]), 0);
+        assert_eq!(restore_index(&order, 7, &[1, 2]), 2, "知らない文書は末尾");
+    }
+
+    #[test]
     fn insertion_index_counts_other_tab_centers_left_of_cursor() {
         let others = [(0.0, 100.0), (100.0, 200.0), (200.0, 300.0)];
         assert_eq!(insertion_index(-5.0, &others), 0);
         assert_eq!(insertion_index(49.0, &others), 0);
         assert_eq!(insertion_index(51.0, &others), 1);
-        assert_eq!(insertion_index(150.0, &others), 1);
+        assert_eq!(insertion_index(149.0, &others), 1);
         assert_eq!(insertion_index(151.0, &others), 2);
         assert_eq!(insertion_index(10_000.0, &others), 3);
         assert_eq!(insertion_index(10.0, &[]), 0, "他のタブが無ければ先頭");
+        // ちょうど中央: 通過したと数える (PDF手書きと同じ)
+        assert_eq!(insertion_index(50.0, &others), 1);
+        assert_eq!(insertion_index(250.0, &others), 3);
     }
 
     /// ドラッグ中のタブを入れた後も、同じカーソルなら同じ位置になる (行き来しない)
@@ -1116,6 +1383,11 @@ mod tests {
         assert_eq!(topmost_bar_hit(q, &cands, &[10, 20]), Some(1));
         // 取得できなければ、並びのまま
         assert_eq!(topmost_bar_hit(p, &cands, &[]), Some(1));
+        // 列の右端・下端ちょうどは、列の外 (`near_strip` と同じ)
+        let lone = [Cand { id: 9, hwnd: 0, bar: r(0.0, 30.0, 400.0, 60.0), body: r(0.0, 60.0, 400.0, 300.0) }];
+        assert_eq!(topmost_bar_hit(pos2(200.0, 59.9), &lone, &[]), Some(9));
+        assert_eq!(topmost_bar_hit(pos2(200.0, 60.0), &lone, &[]), None);
+        assert_eq!(topmost_bar_hit(pos2(400.0, 40.0), &lone, &[]), None);
         // ハンドル不明は最も奥
         let c = Cand { hwnd: 0, ..a };
         assert_eq!(topmost_bar_hit(p, &[c, b], &[20]), Some(2));
@@ -1130,17 +1402,37 @@ mod tests {
     }
 
     #[test]
-    fn tear_off_needed_by_distance_or_leaving_window() {
+    fn near_strip_is_the_bar_widened_on_every_side() {
         let bar = r(0.0, 28.0, 800.0, 56.0);
-        let win = r(0.0, 0.0, 800.0, 600.0);
-        let t = TEAR_OFF_THRESHOLD;
-        assert!(!tear_off_needed(pos2(400.0, 40.0), bar, win, t));
-        assert!(!tear_off_needed(pos2(400.0, 56.0 + t - 1.0), bar, win, t));
-        assert!(tear_off_needed(pos2(400.0, 56.0 + t + 1.0), bar, win, t));
-        assert!(!tear_off_needed(pos2(400.0, 1.0), bar, win, t));
-        assert!(tear_off_needed(pos2(-3.0, 40.0), bar, win, t), "横に出た");
-        assert!(tear_off_needed(pos2(900.0, 40.0), bar, win, t));
-        assert!(tear_off_needed(pos2(400.0, -4.0), bar, win, t), "上に出た");
+        let m = STRIP_MARGIN;
+        assert!(near_strip(pos2(400.0, 40.0), bar, m));
+        assert!(near_strip(pos2(400.0, 56.0 + m - 1.0), bar, m));
+        assert!(!near_strip(pos2(400.0, 56.0 + m + 1.0), bar, m), "下へ出た");
+        assert!(!near_strip(pos2(400.0, 28.0 - m - 1.0), bar, m), "上へ出た");
+        assert!(near_strip(pos2(-m + 1.0, 40.0), bar, m));
+        assert!(!near_strip(pos2(-m - 1.0, 40.0), bar, m), "横へ出た");
+        assert!(!near_strip(pos2(800.0 + m + 1.0, 40.0), bar, m));
+        // 左端・上端は含み、右端・下端は含まない
+        assert!(near_strip(pos2(-m, 40.0), bar, m));
+        assert!(near_strip(pos2(400.0, 28.0 - m), bar, m));
+        assert!(!near_strip(pos2(800.0 + m, 40.0), bar, m));
+        assert!(!near_strip(pos2(400.0, 56.0 + m), bar, m));
+    }
+
+    #[test]
+    fn overlap_reorder_index_swaps_at_sixty_percent_of_the_neighbour() {
+        // 幅 100 のタブ 3 つ (0..100, 100..200, 200..300)。真ん中 (1) をドラッグ
+        let slots = [(0.0, 100.0), (100.0, 200.0), (200.0, 300.0)];
+        assert_eq!(overlap_reorder_index(100.0, 100.0, &slots, 1), 1, "動かしていない");
+        // 右へ: 右端が右隣 (200..300) の 6 割 (260) まで入ったら入れ替わる
+        assert_eq!(overlap_reorder_index(159.5, 100.0, &slots, 1), 1);
+        assert_eq!(overlap_reorder_index(160.5, 100.0, &slots, 1), 2);
+        // 左へ: 左端が左隣 (0..100) の右端から 6 割 (40) まで入ったら入れ替わる
+        assert_eq!(overlap_reorder_index(40.5, 100.0, &slots, 1), 1);
+        assert_eq!(overlap_reorder_index(39.5, 100.0, &slots, 1), 0);
+        // 入れ替わった直後 (中央を少し越えただけ) は戻らない: 位置 2 にいるタブが 150 にある
+        let after = [(0.0, 100.0), (100.0, 200.0), (200.0, 300.0)];
+        assert_eq!(overlap_reorder_index(150.0, 100.0, &after, 2), 2);
     }
 
     #[test]

@@ -95,6 +95,62 @@ fn file_id(_f: &std::fs::File) -> Option<FileId> {
 }
 
 impl Fingerprint {
+    /// 自動退避のファイルに書く形 (空白区切りの 1 行)。分からない値は `-`
+    pub fn to_record(&self) -> String {
+        let opt = |v: Option<String>| v.unwrap_or_else(|| "-".into());
+        let modified = self
+            .modified
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|d| format!("{}.{}", d.as_secs(), d.subsec_nanos()));
+        format!(
+            "{} {} {} {}",
+            self.len,
+            opt(modified),
+            opt(self.digest.map(|d| d.to_string())),
+            opt(self.id.map(|(v, i)| format!("{v}:{i}")))
+        )
+    }
+
+    /// `to_record` の形から読み戻す。形が違えば `None`
+    pub fn from_record(s: &str) -> Option<Self> {
+        let mut it = s.split(' ');
+        let len = it.next()?.parse().ok()?;
+        let field = |v: &str| (v != "-").then(|| v.to_owned());
+        let modified = match field(it.next()?) {
+            None => None,
+            Some(v) => {
+                let (secs, nanos) = v.split_once('.')?;
+                let nanos: u32 = nanos.parse().ok()?;
+                // 10 億以上のナノ秒は、`Duration::new` の桁上がりであふれる (パニック) ので受け付けない
+                if nanos >= 1_000_000_000 {
+                    return None;
+                }
+                let d = std::time::Duration::new(secs.parse().ok()?, nanos);
+                Some(SystemTime::UNIX_EPOCH.checked_add(d)?)
+            }
+        };
+        let digest = match field(it.next()?) {
+            None => None,
+            Some(v) => Some(v.parse().ok()?),
+        };
+        let id = match field(it.next()?) {
+            None => None,
+            Some(v) => {
+                let (vol, idx) = v.split_once(':')?;
+                Some((vol.parse().ok()?, idx.parse().ok()?))
+            }
+        };
+        if it.next().is_some() {
+            return None;
+        }
+        Some(Fingerprint {
+            len,
+            modified,
+            digest,
+            id,
+        })
+    }
+
     /// 開いているファイルから取る (読み込み中のファイルと指紋が確実に同じ実体になる)
     fn from_file(f: &std::fs::File) -> Option<Self> {
         let m = f.metadata().ok()?;
@@ -1026,6 +1082,32 @@ pub fn load_with(
 
 #[cfg(test)]
 mod tests {
+
+    /// 自動退避に書く指紋の形: 読み戻すと同じ。壊れた値は `None` (パニックしない)
+    #[test]
+    fn fingerprint_record_roundtrip_and_rejects_garbage() {
+        let d = std::env::temp_dir().join(format!("rs_editor_fp_{}", std::process::id()));
+        std::fs::write(&d, b"abc").unwrap();
+        let fp = fingerprint_digested(&d).unwrap();
+        let back = Fingerprint::from_record(&fp.to_record()).unwrap();
+        assert_eq!(back, fp);
+        assert_eq!(back.digest, fp.digest);
+        let _ = std::fs::remove_file(&d);
+        assert!(Fingerprint::from_record("3 - - -").is_some());
+        for bad in [
+            "",
+            "x - - -",
+            "3 - - - extra",
+            "3 18446744073709551615.1000000000 - -",
+            "3 1.99999999999 - -",
+            "3 1 - -",
+            "3 - x -",
+            "3 - - 1",
+            "3 - - a:b",
+        ] {
+            assert!(Fingerprint::from_record(bad).is_none(), "{bad}");
+        }
+    }
     use super::*;
 
     /// テストごとの作業フォルダ (終わると削除)
