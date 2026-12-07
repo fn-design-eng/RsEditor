@@ -616,6 +616,7 @@ pub(super) fn rich_job(
             }
         }
     }
+    fill_empty_link_urls(&acc.job.text, &mut acc.links);
     RichJob { job: acc.job, links: acc.links, marks: acc.marks, maths, labels }
 }
 
