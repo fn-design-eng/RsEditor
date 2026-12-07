@@ -11,7 +11,7 @@ use eframe::egui::{
 use std::path::PathBuf;
 
 mod edit;
-pub use edit::{table_menu_items, CommitKind, EditCommit, EditIn, EditInfo, FormatCmd, UndoReq};
+pub use edit::{table_menu_items, table_size_picker, CommitKind, EditCommit, EditIn, EditInfo, FormatCmd, TableCopy, UndoReq};
 use egui::text_edit::TextEditState;
 
 /// 太字に使うフォントの家族名。`setup_fonts` が Windows の太字フォント (meiryob.ttc など) を
@@ -58,6 +58,10 @@ pub struct PreviewOutput {
     pub content_h: f32,
     /// 見えている範囲の高さ
     pub view_h: f32,
+    /// 編集中のカーソルが見えるように、このフレームでスクロールした
+    pub caret_scrolled: bool,
+    /// 表のセルの範囲のコピー (クリップボードに入れる)
+    pub table_copy: Option<TableCopy>,
     /// 描いた画像の範囲 (テスト用)
     #[cfg(test)]
     pub image_rects: Vec<egui::Rect>,
@@ -705,6 +709,34 @@ pub fn show_edit(ui: &mut egui::Ui, doc: &MdDoc, opts: &ViewOpts, edit: &EditIn,
         shown.state.offset.y = (y - 8.0).clamp(0.0, max);
         shown.state.store(ui.ctx(), shown.id);
         ui.ctx().request_repaint();
+    }
+    // 編集中のカーソルが見えるようにする (編集に入った・打った・カーソルを動かしたとき)。
+    // 見出しへのスクロールと同じく、スクロール量を直接決める
+    if let Some(r) = cx.ed.as_ref().and_then(|e| e.caret_to_show()).filter(|_| target_y.is_none()) {
+        // カーソルの位置 (内容の上端から)。描いたときのスクロール量で求める (egui の編集欄が
+        // このフレームで自分でスクロールしていても、二重に動かさないように)
+        let drawn_off = shown.inner_rect.top() - cx.content_top;
+        let (top, bottom) = (r.top() - cx.content_top, r.bottom() - cx.content_top);
+        let view_h = shown.inner_rect.height();
+        const M: f32 = 6.0;
+        let mut y = shown.state.offset.y;
+        if bottom - y > view_h - M {
+            y = bottom - view_h + M;
+        }
+        if top - y < M {
+            y = top - M;
+        }
+        let max = (shown.content_size.y - view_h).max(0.0);
+        let y = y.clamp(0.0, max);
+        if (y - shown.state.offset.y).abs() > 0.5 {
+            shown.state.offset.y = y;
+            shown.state.store(ui.ctx(), shown.id);
+            ui.ctx().request_repaint();
+        }
+        // 編集欄・ここでカーソルのためにスクロールした: 分割の表示では、プレビューを主にする
+        if (y - drawn_off).abs() > 0.5 {
+            cx.out.caret_scrolled = true;
+        }
     }
     if let Some(ed) = cx.ed.take() {
         ed.finish(ui.ctx(), cx.out, shown.inner_rect);

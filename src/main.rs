@@ -934,24 +934,144 @@ fn clipboard_is_spreadsheet() -> bool {
     false
 }
 
+/// RsEditor でコピーした表 (Markdown の表の原文) のクリップボードの形式の名前
+#[cfg(windows)]
+const TABLE_CLIP_FORMAT: &str = "RsEditor Markdown Table";
+
+#[cfg(windows)]
+fn clipboard_format(name: &str) -> u32 {
+    use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
+    let w: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // SAFETY: 終わりに 0 のある UTF-16 の文字列を渡す
+    unsafe { RegisterClipboardFormatW(w.as_ptr()) }
+}
+
+/// HTML をクリップボードの HTML 形式 (CF_HTML。位置を書いた見出しつき) にする
+fn cf_html(fragment: &str) -> String {
+    const PRE: &str = "<html><head><meta charset=\"utf-8\"></head><body>\r\n<!--StartFragment-->";
+    const POST: &str = "<!--EndFragment-->\r\n</body></html>";
+    let head = |a: usize, b: usize, c: usize, d: usize| {
+        format!("Version:0.9\r\nStartHTML:{a:010}\r\nEndHTML:{b:010}\r\nStartFragment:{c:010}\r\nEndFragment:{d:010}\r\n")
+    };
+    let hl = head(0, 0, 0, 0).len();
+    let start_frag = hl + PRE.len();
+    let end_frag = start_frag + fragment.len();
+    let end_html = end_frag + POST.len();
+    format!("{}{PRE}{fragment}{POST}", head(hl, end_html, start_frag, end_frag))
+}
+
+/// 表のコピーを、クリップボードに 3 つの形 (文字・HTML・RsEditor の表) で入れる。入れられたら true
+#[cfg(windows)]
+fn clipboard_set_table(c: &view::TableCopy) -> bool {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    const CF_UNICODETEXT: u32 = 13;
+    // SAFETY: クリップボードを開いている間だけ使い、確保したメモリは渡せなかったときに解放する
+    unsafe fn put(fmt: u32, bytes: &[u8]) -> bool {
+        if fmt == 0 {
+            return false;
+        }
+        let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+        if h.is_null() {
+            return false;
+        }
+        let p = GlobalLock(h) as *mut u8;
+        if p.is_null() {
+            GlobalFree(h);
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+        GlobalUnlock(h);
+        if SetClipboardData(fmt, h as isize) == 0 {
+            GlobalFree(h);
+            return false;
+        }
+        true
+    }
+    let text: Vec<u8> = c.tsv.encode_utf16().chain([0]).flat_map(|u| u.to_le_bytes()).collect();
+    let html: Vec<u8> = cf_html(&c.html).into_bytes().into_iter().chain([0]).collect();
+    let md: Vec<u8> = c.md.as_bytes().iter().copied().chain([0]).collect();
+    // SAFETY: 開けたときだけ書き、必ず閉じる
+    unsafe {
+        if OpenClipboard(0) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let ok = put(CF_UNICODETEXT, &text);
+        put(clipboard_format("HTML Format"), &html);
+        put(clipboard_format(TABLE_CLIP_FORMAT), &md);
+        CloseClipboard();
+        ok
+    }
+}
+
+#[cfg(not(windows))]
+fn clipboard_set_table(_c: &view::TableCopy) -> bool {
+    false
+}
+
+/// クリップボードに RsEditor でコピーした表があれば、その写し
+#[cfg(windows)]
+fn clipboard_table() -> Option<markdown::tableops::TableClip> {
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard};
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    let fmt = clipboard_format(TABLE_CLIP_FORMAT);
+    // SAFETY: 開けたときだけ読み、読んだ範囲は確保された大きさの中。必ず閉じる
+    let md = unsafe {
+        if fmt == 0 || IsClipboardFormatAvailable(fmt) == 0 || OpenClipboard(0) == 0 {
+            return None;
+        }
+        let h = GetClipboardData(fmt);
+        let mut out = None;
+        if h != 0 {
+            let h = h as *mut std::ffi::c_void;
+            let p = GlobalLock(h) as *const u8;
+            if !p.is_null() {
+                let bytes = std::slice::from_raw_parts(p, GlobalSize(h));
+                let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                out = Some(String::from_utf8_lossy(&bytes[..end]).into_owned());
+                GlobalUnlock(h);
+            }
+        }
+        CloseClipboard();
+        out
+    }?;
+    markdown::tableops::TableClip::from_markdown(&md)
+}
+
+#[cfg(not(windows))]
+fn clipboard_table() -> Option<markdown::tableops::TableClip> {
+    None
+}
+
 /// ソースの編集欄への貼り付けが表計算ソフトからのもので、表として読めるなら、貼り付ける文字列を表の原文にする
 fn md_paste_table_in_source(ctx: &egui::Context, id: egui::Id, text: &str) {
     if !ctx.memory(|m| m.has_focus(id)) {
         return;
     }
-    let has_tsv = ctx.input(|i| {
-        i.events.iter().any(|e| matches!(e, egui::Event::Paste(s) if markdown::tableops::tsv_table(s).is_some()))
-    });
-    if !has_tsv || !clipboard_is_spreadsheet() {
+    let has_paste = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+    if !has_paste {
         return;
     }
+    // RsEditor でコピーした表なら、書式を保った表に。表計算ソフトの表なら、表に
+    let clip = clipboard_table().or_else(|| {
+        let tsv = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Paste(s) => markdown::tableops::tsv_table(s),
+                _ => None,
+            })
+        })?;
+        clipboard_is_spreadsheet().then(|| markdown::tableops::TableClip::from_tsv(&tsv))
+    });
+    let Some(clip) = clip else { return };
     let Some(range) = TextEditState::load(ctx, id).and_then(|s| s.cursor.char_range()) else { return };
     let [r0, r1] = range.sorted();
     let (a, b) = (search::char_to_byte(text, r0.index), search::char_to_byte(text, r1.index));
     ctx.input_mut(|i| {
         for e in i.events.iter_mut() {
             if let egui::Event::Paste(s) = e {
-                if let Some(t) = md_table_paste(text, a, b, s) {
+                if let Some(t) = md_table_paste_clip(text, a, b, &clip) {
                     *s = t;
                 }
             }
@@ -961,8 +1081,14 @@ fn md_paste_table_in_source(ctx: &egui::Context, id: egui::Id, text: &str) {
 
 /// 表計算ソフトから貼り付けた TSV (`pasted`) を、ソースの選択範囲 (`a..b`。バイト) に入れる表の原文にする。
 /// 表の前後には空行をはさむ (行の途中なら改行する)。引用の中なら各行に `>` を付ける。コードブロックの中・表として読めなければ `None`
+#[cfg(test)]
 fn md_table_paste(text: &str, a: usize, b: usize, pasted: &str) -> Option<String> {
     let grid = markdown::tableops::tsv_table(pasted)?;
+    md_table_paste_clip(text, a, b, &markdown::tableops::TableClip::from_tsv(&grid))
+}
+
+/// 表の写し (`clip`) を、ソースの選択範囲 (`a..b`。バイト) に入れる表の原文にする (`md_table_paste` と同じ決まり)
+fn md_table_paste_clip(text: &str, a: usize, b: usize, clip: &markdown::tableops::TableClip) -> Option<String> {
     let ls = text[..a].rfind('\n').map_or(0, |p| p + 1);
     if md_in_code_fence(text, ls) {
         return None;
@@ -972,7 +1098,7 @@ fn md_table_paste(text: &str, a: usize, b: usize, pasted: &str) -> Option<String
     let after = text[b..le].trim_end_matches('\r');
     let quotes = md_parse_line(before).quotes;
     let blank = quotes.trim_end().to_string();
-    let body = markdown::tableops::table_markdown(&grid, &quotes, "\n");
+    let body = clip.markdown(&quotes, "\n");
     let mut out = String::new();
     if !before[quotes.len().min(before.len())..].trim().is_empty() {
         // 行の途中: 改行して空行をはさむ
@@ -9785,7 +9911,10 @@ impl Ctl<'_> {
         let segs = self.w.ime_guard.segs.clone();
         let format_cmd = self.w.format_cmd.take();
         // 貼り付けがあるフレームだけ、クリップボードが表計算ソフトのものかを調べる
-        let sheet = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))) && clipboard_is_spreadsheet();
+        let pasting = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+        let sheet = pasting && clipboard_is_spreadsheet();
+        // RsEditor でコピーした表の貼り付け
+        let clip = if pasting { clipboard_table() } else { None };
         let d = &mut self.docs[self.w.active];
         let opts = view::ViewOpts {
             font_size: self.sh.font_size,
@@ -9808,8 +9937,15 @@ impl Ctl<'_> {
             segs: &segs,
             format_cmd,
             sheet,
+            clip: clip.as_ref(),
         };
         let out = view::show_edit(ui, &md.doc, &opts, &edit_in, salt);
+        // 表のコピー: 文字・HTML・RsEditor の表の 3 つの形で (入れられなければ文字だけ)
+        if let Some(c) = &out.table_copy {
+            if !clipboard_set_table(c) {
+                ui.ctx().copy_text(c.tsv.clone());
+            }
+        }
         self.w.md_sync.note_prev(
             d.id,
             markdown::sync::PrevSnap {
@@ -9819,7 +9955,8 @@ impl Ctl<'_> {
                 content_h: out.content_h,
                 rev: md.rev,
             },
-            opts.set_scroll_y.is_some() && scroll_to.is_none(),
+            // カーソルを見せるために自分でスクロールしたときは、プレビューを主にする
+            opts.set_scroll_y.is_some() && scroll_to.is_none() && !out.caret_scrolled,
         );
         let doc_id = d.id;
         self.w.md_edit_info = out.edit_info.map(|i| (doc_id, i));
@@ -9942,6 +10079,7 @@ impl Ctl<'_> {
         let info = self.w.md_edit_info.filter(|(id, _)| *id == doc_id).map(|(_, i)| i);
         let mut pick: Option<u8> = None;
         let mut table_pick = None;
+        let mut table_new: Option<(usize, usize)> = None;
         let mut cmd = None;
         let i = info.unwrap_or_default();
         let cur = i.level.unwrap_or(0);
@@ -10000,14 +10138,18 @@ impl Ctl<'_> {
                         ui.separator();
                     }
                     if idx == BAR_TABLE {
-                        ui.add_enabled_ui(i.cell, |ui| {
+                        ui.add_enabled_ui(!i.code_block, |ui| {
                             ui.menu_button(bar_label(idx, compact_mode), |ui| {
-                                if let Some(t) = view::table_menu_items(ui, i.cell_head, i.table_cols, i.sel_cols.max(1)) {
-                                    table_pick = Some(t);
+                                if i.cell {
+                                    if let Some(t) = view::table_menu_items(ui, i.cell_head, i.table_cols, i.sel_cols.max(1)) {
+                                        table_pick = Some(t);
+                                    }
+                                } else if let Some(rc) = view::table_size_picker(ui) {
+                                    table_new = Some(rc);
                                 }
                             })
                             .response
-                            .on_hover_text("表の行・列の追加と削除、列の寄せ (表のセルを編集しているとき)");
+                            .on_hover_text("表を挿入 (表のセルでは、行・列の追加と削除、列の寄せ)");
                         });
                         continue;
                     }
@@ -10036,10 +10178,14 @@ impl Ctl<'_> {
                                 continue;
                             }
                             if idx == BAR_TABLE {
-                                ui.add_enabled_ui(i.cell, |ui| {
+                                ui.add_enabled_ui(!i.code_block, |ui| {
                                     ui.menu_button("表", |ui| {
-                                        if let Some(t) = view::table_menu_items(ui, i.cell_head, i.table_cols, i.sel_cols.max(1)) {
-                                            table_pick = Some(t);
+                                        if i.cell {
+                                            if let Some(t) = view::table_menu_items(ui, i.cell_head, i.table_cols, i.sel_cols.max(1)) {
+                                                table_pick = Some(t);
+                                            }
+                                        } else if let Some(rc) = view::table_size_picker(ui) {
+                                            table_new = Some(rc);
                                         }
                                     });
                                 });
@@ -10064,6 +10210,9 @@ impl Ctl<'_> {
         }
         if let Some(t) = table_pick {
             cmd = Some(view::FormatCmd::Table(t));
+        }
+        if let Some((rows, cols)) = table_new {
+            cmd = Some(view::FormatCmd::InsertTable { rows, cols });
         }
         if let Some(c) = cmd {
             self.w.format_cmd = Some(c);
@@ -10318,7 +10467,9 @@ impl Ctl<'_> {
                     let gy0 = out.galley_pos.y - ui.max_rect().min.y;
                     if let Some(cr) = out.cursor_range {
                         let idx = cr.primary.ccursor.index;
-                        caret_state = (idx, idx != *cursor_idx || changed);
+                        // ソースを主にするのは、ソースでの操作でカーソルが動いたときだけ
+                        // (プレビューでの編集でカーソルを動かしたときは、プレビューが主のまま)
+                        caret_state = (idx, (idx != *cursor_idx || changed) && out.response.has_focus());
                         if idx != *cursor_idx || changed {
                             *cursor_idx = idx;
                             *line_col_pos = line_col(text, idx);
