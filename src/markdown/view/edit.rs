@@ -840,7 +840,12 @@ impl<'a> EdRt<'a> {
         let (pressed, pos) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.interact_pos()));
         let popup_open = self.st.as_ref().is_some_and(|a| a.link_popup.is_some());
         if self.trans.is_none() && pressed && !popup_open {
-            if let Some(p) = pos.filter(|p| pane.contains(*p)) {
+            // メニュー・ポップアップ (前面の層) の上で押したときは、編集をやめない
+            // (押した時点で編集をやめると、離したときのメニューの項目が届かない)
+            let on_popup = |p: egui::Pos2| {
+                ctx.layer_id_at(p).is_some_and(|l| !matches!(l.order, egui::Order::Background | egui::Order::Middle))
+            };
+            if let Some(p) = pos.filter(|p| pane.contains(*p) && !on_popup(*p)) {
                 if !self.rects.iter().any(|r| r.contains(p)) {
                     if p.y > self.content_bottom + 4.0 {
                         // 内容より下の空きをクリック: 最後が段落・見出しならその末尾 (なければ最後に空の段落)
@@ -1331,8 +1336,16 @@ fn cell_move(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, c
             let _ = table_edit(ed, st, range, CellAt { row, ..cell }, TableCmd::RowBelow);
         }
         CellMove::Down { add: false } => {
-            let j = last.and_then(|l| ed.find_editable(Some(l + 1), 1));
-            go(ed, j, Caret::Start)
+            match last.and_then(|l| ed.find_editable(Some(l + 1), 1)) {
+                Some(j) => go(ed, Some(j), Caret::Start),
+                None => {
+                    // 表の後ろに編集できる段落がない: 表 (を含む最上位のブロック) の後ろに空の段落を作る
+                    let top = last.map(|l| ed.leaves[l].top);
+                    if let Some(b) = top.and_then(|t| ed.blocks.get(t)) {
+                        ed.trans = Some(Trans::Phantom(b.src.end));
+                    }
+                }
+            }
         }
         CellMove::Next => match cur.filter(|&c| Some(c) != last) {
             Some(c) => go(ed, Some(c + 1), Caret::End),
@@ -3659,6 +3672,28 @@ short
         h.frame(vec![Event::Paste("a\tb".into())], None);
         h.settle();
         assert!(!h.text.contains("| a |"), "{}", h.text);
+    }
+
+    #[test]
+    fn down_from_last_table_row_makes_paragraph_below() {
+        let mut h = H::new("First\n\n| a |\n|---|\n| 1 |\n");
+        h.click_block(0);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::ArrowRight, Modifiers::NONE);
+        h.key(Key::ArrowDown, Modifiers::NONE);
+        assert!(h.info.is_some_and(|i| i.cell && !i.cell_head));
+        // 最後の行で ↓: 表の下の空の段落へ (打つまで原文は変えない)
+        h.key(Key::ArrowDown, Modifiers::NONE);
+        assert!(h.info.is_some_and(|i| !i.cell));
+        assert_eq!(h.text, "First\n\n| a |\n|---|\n| 1 |\n");
+        h.type_text("X");
+        assert_eq!(h.text, "First\n\n| a |\n|---|\n| 1 |\n\nX\n");
+        // 表の後ろに段落があれば、そこへ移る (段落は作らない)
+        let mut h = enter_table();
+        h.key(Key::ArrowDown, Modifiers::NONE);
+        h.key(Key::ArrowDown, Modifiers::NONE);
+        h.type_text("Y");
+        assert_eq!(h.text, "First\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nYLast\n");
     }
 
     #[test]
