@@ -881,6 +881,40 @@ fn md_outdent_empty(text: &str, line_start: usize, cur: &MdLine) -> Option<Strin
     None
 }
 
+/// 強制改行 (または Shift+Enter) で入った、項目の続きの字下げだけの行を、その項目と同じ階層の次の項目にした行。
+/// 上の行から、続きの位置 (字下げ + 印の幅) がこの行の字下げと同じ項目を探す。見つからなければ `None`
+fn md_continuation_to_item(text: &str, line_start: usize, cur: &MdLine) -> Option<String> {
+    if cur.marker.is_some() || cur.ws.is_empty() {
+        return None;
+    }
+    let width = cur.indent();
+    let mut end = line_start;
+    while end > 0 {
+        let s = text[..end - 1].rfind('\n').map_or(0, |p| p + 1);
+        let lt = text[s..end - 1].trim_end_matches('\r');
+        end = s;
+        let l = md_parse_line(lt);
+        if l.depth() != cur.depth() {
+            return None;
+        }
+        if l.marker.is_some() {
+            let w = l.indent() + l.marker_text().chars().count();
+            if w == width {
+                return Some(format!("{}{}{}", cur.quotes, l.ws, l.next_marker_text()));
+            }
+            if w < width {
+                return None;
+            }
+            continue; // もっと深い項目は飛ばす
+        }
+        // 印の無い行: 同じか深い字下げの続きの行なら、さらに上を見る
+        if l.indent() < width || lt[l.prefix_len.min(lt.len())..].trim().is_empty() {
+            return None;
+        }
+    }
+    None
+}
+
 /// Markdown の文書で、キャレット (`caret`。バイト) のある行で Enter を押したときの書き換え。
 /// - 強制改行 (行末の空白 2 つ以上・`\`) の行: 同じ段落の続きの位置から始める (印は付けない)
 /// - リスト・引用の行: 同じ要素で次の行を始める (番号は 1 つ進め、タスクは未完了で)
@@ -899,6 +933,11 @@ fn md_enter_edit(text: &str, caret: usize) -> Option<MdEdit> {
         return None; // 行頭の要素の中では、今までどおり
     }
     let empty = line_full[cur.prefix_len.min(line_full.len())..].trim().is_empty();
+    if empty && caret >= line_start + line_full.trim_end().len() {
+        if let Some(with) = md_continuation_to_item(text, line_start, &cur) {
+            return Some(MdEdit::ReplaceLine(line_start..line_start + line_full.len(), with));
+        }
+    }
     if empty && (cur.marker.is_some() || cur.depth() > 0) && caret >= line_start + line_full.trim_end().len() {
         let with = md_outdent_empty(text, line_start, &cur)?;
         return Some(MdEdit::ReplaceLine(line_start..line_start + line_full.len(), with));
@@ -923,10 +962,13 @@ fn md_backspace_edit(text: &str, caret: usize) -> Option<MdEdit> {
     }
     let line_full = text[line_start..line_end].trim_end_matches('\r');
     let cur = md_parse_line(line_full);
-    if cur.marker.is_none() && cur.depth() == 0 {
+    if caret != line_start + line_full.len() || cur.prefix_len < line_full.len() {
         return None;
     }
-    if caret != line_start + line_full.len() || cur.prefix_len < line_full.len() {
+    if let Some(with) = md_continuation_to_item(text, line_start, &cur) {
+        return Some(MdEdit::ReplaceLine(line_start..line_start + line_full.len(), with));
+    }
+    if cur.marker.is_none() && cur.depth() == 0 {
         return None;
     }
     let with = md_outdent_empty(text, line_start, &cur)?;
@@ -12642,6 +12684,19 @@ mod undo_tests {
         assert_eq!(md_backspace_edit("- ", 1), None);
         assert_eq!(bs("a"), None);
         assert_eq!(bs("> "), rep(0..2, ""));
+        // 強制改行で入った字下げだけの行: Enter・BackSpace で同じ階層の次の項目にする
+        let fs: [fn(&str) -> Option<MdEdit>; 2] = [nl, bs];
+        for f in fs {
+            assert_eq!(f("- a  \n  "), rep(6..8, "- "));
+            assert_eq!(f("1. a  \n   "), rep(7..10, "2. "));
+            assert_eq!(f("- [x] a  \n      "), rep(10..16, "- [ ] "));
+            assert_eq!(f("- a\n  - b  \n    "), rep(12..16, "  - "));
+            assert_eq!(f("- a  \n  b  \n  "), rep(12..14, "- "), "続きの行が 2 行目以降でも");
+            assert_eq!(f("> - a  \n>   "), rep(8..12, "> - "));
+            assert_eq!(f("a  \n  "), None, "リストの外は今までどおり");
+            assert_eq!(f("- a  \n "), None, "字下げの幅が違う");
+        }
+        assert_eq!(md_backspace_edit("- a  \n  ", 7), None, "行末でなければ今までどおり");
         // 折り返しの字下げ・強制改行の行頭
         assert_eq!(md_line_prefix("- [ ] 本文"), (6, "      ".to_string()));
         assert_eq!(md_line_prefix("> 1. [x] 本文"), (9, ">        ".to_string()));
@@ -12676,6 +12731,11 @@ mod undo_tests {
         assert_eq!(run("- a\n  - b", vec![enter(), enter()]).0, "- a\n  - b\n- ");
         assert_eq!(run("- a", vec![shift_enter()]).0, "- a\n  ");
         assert_eq!(run("> a", vec![enter(), enter()]).0, "> a\n");
+        // 強制改行・Shift+Enter の字下げだけの行: 次の項目にし、もう一度で 1 つ上へ戻す
+        assert_eq!(run("- a  ", vec![enter(), bs()]).0, "- a  \n- ");
+        assert_eq!(run("- a  ", vec![enter(), enter()]).0, "- a  \n- ");
+        assert_eq!(run("- a  ", vec![enter(), bs(), bs()]).0, "- a  \n");
+        assert_eq!(run("1. a", vec![shift_enter(), enter()]).0, "1. a\n2. ");
         // 打った後の BackSpace は普通に 1 文字消す
         assert_eq!(run("- a", vec![enter(), egui::Event::Text("x".into()), bs()]).0, "- a\n- ");
         // Markdown でない文書は今までどおり
