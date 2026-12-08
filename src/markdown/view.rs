@@ -11,7 +11,7 @@ use eframe::egui::{
 use std::path::PathBuf;
 
 mod edit;
-pub use edit::{table_menu_items, table_size_picker, CommitKind, EditCommit, EditIn, EditInfo, FormatCmd, TableCopy, UndoReq};
+pub use edit::{table_menu_items, table_size_picker, BlocksCopy, CommitKind, EditCommit, EditIn, EditInfo, FormatCmd, TableCopy, UndoReq};
 use egui::text_edit::TextEditState;
 
 /// 太字に使うフォントの家族名。`setup_fonts` が Windows の太字フォント (meiryob.ttc など) を
@@ -62,6 +62,8 @@ pub struct PreviewOutput {
     pub caret_scrolled: bool,
     /// 表のセルの範囲のコピー (クリップボードに入れる)
     pub table_copy: Option<TableCopy>,
+    /// 段落 (の一部・複数) のコピー (クリップボードに入れる)
+    pub blocks_copy: Option<BlocksCopy>,
     /// 描いた画像の範囲 (テスト用)
     #[cfg(test)]
     pub image_rects: Vec<egui::Rect>,
@@ -739,6 +741,7 @@ pub fn show_edit(ui: &mut egui::Ui, doc: &MdDoc, opts: &ViewOpts, edit: &EditIn,
         }
     }
     if let Some(ed) = cx.ed.take() {
+        ed.msel_focus_widget(ui);
         ed.finish(ui.ctx(), cx.out, shown.inner_rect);
     }
     out.scroll_y = shown.state.offset.y;
@@ -1164,6 +1167,7 @@ fn render_blocks(cx: &mut Cx, ui: &mut egui::Ui, blocks: &[Block], id: egui::Id,
         }
         if leaf {
             let bottom = ui.min_rect().bottom().max(top_y);
+            edit::paint_msel_block(cx, ui, b, egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top_y..=bottom));
             cx.out.block_pos.push((b.src.clone(), top_y - cx.content_top, bottom - cx.content_top));
         }
         if top {

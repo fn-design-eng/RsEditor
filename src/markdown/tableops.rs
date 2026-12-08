@@ -594,7 +594,7 @@ pub fn range_html(text: &str, table_start: usize, rows: (usize, usize), cols: (u
     Some(s)
 }
 
-fn html_escape(s: &str) -> String {
+pub(crate) fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
