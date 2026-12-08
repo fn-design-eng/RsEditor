@@ -1829,6 +1829,9 @@ fn pending_close_step(
 /// 1 つのウィンドウの状態のうち、タブの並び以外
 struct WinUi {
     id: WindowId,
+    /// 運ぶ専用のウィンドウで最後に描いた図形 (描いた順)。離した後の入れ替えの間に、空になった
+    /// このウィンドウが描かれるとき、同じ絵を描き直す (着地先が描き終えるまで、中身を消さない)
+    ghost: Option<std::sync::Arc<Vec<egui::epaint::ClippedShape>>>,
     viewport: egui::ViewportId,
     /// 選択中のタブの番号 (`WindowState::tabs` の添字)
     active: usize,
@@ -2113,6 +2116,7 @@ impl WinUi {
     fn new(id: WindowId) -> Self {
         WinUi {
             id,
+            ghost: None,
             viewport: window_viewport_id(id),
             active: 0,
             modals: VecDeque::new(),
@@ -2335,6 +2339,8 @@ struct Shared {
     hide_after_show: Vec<isize>,
     /// 最大化を解除して動かしたウィンドウの、タブの位置の補正の予約 (`Core::serve_align`)
     align_after: Option<AlignTab>,
+    /// 運ぶ専用のウィンドウから、クロークして表示した着地先への入れ替えの途中 (`Core::finish_handoff`)
+    handoffs: Vec<Handoff>,
     /// 預かったウィンドウの移動ループの取り消しを最後に投函した時刻 (秒)
     parked_cancel: f64,
     /// 終了の途中に、出し直しを待っていたウィンドウを出した: 表示の命令を送った後で、
@@ -2379,6 +2385,21 @@ struct Shared {
     /// 起動時に別のスレッドで探している、復元できる文書の一覧の受け口
     offer_rx: Option<mpsc::Receiver<(Vec<recovery::Claimed>, Vec<PathBuf>)>>,
 }
+
+/// 着地の入れ替えの途中: 着地先 `target` は、クロークしたまま表示して描かせている。
+/// 新しい大きさで 1 回描き終えたら (次の描画の始まりで) クロークを解き、同時に運ぶ専用の
+/// ウィンドウ `carrier` を隠す (白い一瞬や、古い大きさの絵を見せない)
+#[derive(Clone, Debug)]
+struct Handoff {
+    target: WindowId,
+    carrier: WindowId,
+    /// 着地先の描画が始まった回数
+    frames: u8,
+    since: f64,
+}
+
+/// 入れ替えを待つ長さの上限 (秒)。着地先が描かれなくても、これを過ぎたら入れ替える
+const HANDOFF_TIMEOUT_SECS: f64 = 0.25;
 
 /// 最大化を解除して動かしたウィンドウで、解除後の実際のタブの並びが分かったときに、
 /// つかんだタブが離した位置に来るよう横にずらす予約 (解除後のタブの幅は、先に見積もれないため)
@@ -2803,6 +2824,7 @@ impl Core {
                 held: None,
                 hide_after_show: Vec::new(),
                 align_after: None,
+                handoffs: Vec::new(),
                 parked_cancel: 0.0,
                 reraise_asking: false,
                 reraise_asking_at: None,
@@ -3100,6 +3122,7 @@ impl Core {
         self.drag_tick(ctx);
         self.serve_pending_attach(ctx);
         self.serve_chrome_restore();
+        self.serve_handoffs();
         self.serve_reshow();
         self.serve_pending_open();
         self.settle_parked();
@@ -3528,13 +3551,93 @@ impl Core {
             };
             self.show_spare_placed(nid, None, None, rect);
         }
-        self.stow_carrier(cid);
+        if !fresh && target_hwnd != 0 && chwnd != 0 && self.sh.exit.is_none() && !self.sh.root_close_sent {
+            // 着地先はクロークしたまま表示し、新しい大きさで描き終えてから映す。運ぶ専用の
+            // ウィンドウは、それまで見せておく (`finish_handoff` が隠す)
+            self.sh.sys.cloak(target_hwnd, true);
+            self.sh.handoffs.retain(|h| h.target != nid && h.carrier != cid);
+            self.sh.handoffs.push(Handoff { target: nid, carrier: cid, frames: 0, since: self.sh.clock() });
+        } else {
+            self.stow_carrier(cid);
+        }
         self.sh.trace(&format!(
             "carrier: landed (window {cid} -> window {nid}{}, outer {:?})",
             if fresh { ", new" } else { "" },
             placed.map(|p| p.0)
         ));
         true
+    }
+
+    /// 着地の入れ替え (`Handoff`) を済ませる: 着地先のクロークを解き、運ぶ専用のウィンドウを
+    /// すぐに隠して (この描画の絵を見せない) 予備に戻す
+    fn finish_handoff(&mut self, target: WindowId) {
+        let Some(i) = self.sh.handoffs.iter().position(|h| h.target == target) else {
+            return;
+        };
+        let h = self.sh.handoffs.remove(i);
+        let thwnd = self.window(h.target).map_or(0, |w| w.ui.hwnd);
+        if thwnd != 0 {
+            self.sh.sys.cloak(thwnd, false);
+        }
+        let chwnd = self.window(h.carrier).map_or(0, |w| w.ui.hwnd);
+        if chwnd != 0 && self.window(h.carrier).is_some_and(|w| w.tabs.is_empty()) {
+            self.sh.sys.hide_window(chwnd);
+        }
+        self.stow_carrier(h.carrier);
+        self.sh.trace(&format!(
+            "carrier: handoff done (window {} -> window {}, {} frames, {:.0} ms)",
+            h.carrier,
+            h.target,
+            h.frames,
+            (self.sh.clock() - h.since) * 1000.0
+        ));
+    }
+
+    /// ウィンドウ `id` の描画の始まり: 入れ替えの途中の着地先なら、描画の回数を数え、1 回描き
+    /// 終えていれば入れ替える。運ぶ専用のウィンドウ (もう空) が描かれるなら、空の絵を見せる前に入れ替える
+    fn note_handoff_frame(&mut self, id: WindowId) {
+        if let Some(h) = self.sh.handoffs.iter_mut().find(|h| h.target == id) {
+            h.frames = h.frames.saturating_add(1);
+            if h.frames >= 2 {
+                self.finish_handoff(id);
+            } else if let Some(vp) = self.window(id).map(|w| w.ui.viewport) {
+                self.sh.ctx.request_repaint_of(vp);
+            }
+            return;
+        }
+        // 運ぶ専用のウィンドウが描かれる: 最後の絵を控えていれば、描き直して待つ
+        // (`editor_window_frame`)。控えが無ければ、空の絵を見せる前に入れ替える
+        let has_ghost = self.window(id).is_some_and(|w| w.ui.ghost.is_some());
+        if let Some(t) = self.sh.handoffs.iter().find(|h| h.carrier == id).map(|h| h.target) {
+            if !has_ghost {
+                self.finish_handoff(t);
+            }
+        }
+    }
+
+    /// 毎回の `pump`: 入れ替えが長引いた (着地先が描かれない)・別のドラッグが始まった・終了する
+    /// ときは、すぐに入れ替える
+    fn serve_handoffs(&mut self) {
+        if self.sh.handoffs.is_empty() {
+            return;
+        }
+        let now = self.sh.clock();
+        let force = self.sh.drag.is_some() || self.sh.exit.is_some() || self.sh.root_close_sent;
+        let due: Vec<WindowId> = self
+            .sh
+            .handoffs
+            .iter()
+            .filter(|h| force || now - h.since >= HANDOFF_TIMEOUT_SECS)
+            .map(|h| h.target)
+            .collect();
+        for t in due {
+            self.finish_handoff(t);
+        }
+        if !self.sh.handoffs.is_empty() {
+            self.sh
+                .ctx
+                .request_repaint_after_for(std::time::Duration::from_millis(30), egui::ViewportId::ROOT);
+        }
     }
 
     /// 運び終えた運ぶ専用のウィンドウ `cid` (空) を隠して、次に運ぶときの予備にする
@@ -3860,6 +3963,8 @@ impl Core {
         let slot = if carrier { self.sh.carrier_spare } else { self.sh.spare };
         if slot.is_some()
             || self.parked_is_carrier(carrier)
+            // 入れ替えの途中の運ぶ専用のウィンドウは、済めば予備に戻る
+            || (carrier && !self.sh.handoffs.is_empty())
             || self.sh.exit.is_some()
             || self.sh.root_close_sent
         {
@@ -6489,6 +6594,7 @@ fn editor_window_frame(core: &Mutex<Core>, id: WindowId, ctx: &egui::Context) {
     // ハンドルは、作った直後の最初の描画で、タイトルの印から分かる (隠れていてフォーカスが
     // 無くても)。フォーカスを得たときの `GetFocus` は、その控えとして使う
     core.note_frame(id, focus_hwnd);
+    core.note_handoff_frame(id);
     if core
         .window(id)
         .is_some_and(|w| !w.ui.closing && !w.tabs.is_empty())
@@ -6506,8 +6612,25 @@ fn editor_window_frame(core: &Mutex<Core>, id: WindowId, ctx: &egui::Context) {
             c.publish_geom(ctx);
             // 隠して作ったウィンドウは、最初の描画 (中身が入った状態) の後に、置いてから表示する
             c.reveal_if_hidden(ctx);
+            // 運ぶ専用のウィンドウは、描いた絵を控える (離した後の入れ替えの間に描き直す)
+            if c.w.carrier {
+                c.w.ghost = Some(std::sync::Arc::new(frame_shapes(ctx)));
+            }
         });
         core.serve_align(id);
+    } else if let Some(ghost) = core
+        .window(id)
+        .filter(|w| w.ui.carrier && core.sh.handoffs.iter().any(|h| h.carrier == id))
+        .and_then(|w| w.ui.ghost.clone())
+    {
+        // 入れ替えの途中の運ぶ専用のウィンドウ (タブはもう着地先へ移った): 着地先が描き終えて
+        // 入れ替わるまで、最後の絵をそのまま描き直す (空の絵や消えた中身を見せない)
+        ctx.graphics_mut(|g| {
+            let list = g.entry(egui::LayerId::background());
+            for c in ghost.iter() {
+                list.add(c.clip_rect, c.shape.clone());
+            }
+        });
     } else {
         // タブの無い (予備の) ウィンドウ: 作った直後の 1 回だけ描かれる (隠れたウィンドウは
         // 再描画されない)。eframe の消去色 (濃い灰色) でなく、ふだんの背景で塗っておく。
@@ -6534,6 +6657,31 @@ fn editor_window_frame(core: &Mutex<Core>, id: WindowId, ctx: &egui::Context) {
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
     }
+}
+
+/// このフレームでここまでに描いた図形を、描かれる順 (`GraphicLayers::drain` と同じ: 層の種類ごとに、
+/// 背景の層、重なりの順の層) に写し取る。層の変換 (拡大など) は使っていないので見ない
+fn frame_shapes(ctx: &egui::Context) -> Vec<egui::epaint::ClippedShape> {
+    // `ctx.memory` と `ctx.graphics` は同じ錠を使うので、入れ子にしない
+    let order: Vec<egui::LayerId> = ctx.memory(|m| m.layer_ids().collect());
+    ctx.graphics(|g| {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        use egui::Order;
+        for o in [Order::Background, Order::PanelResizeLine, Order::Middle, Order::Foreground, Order::Tooltip, Order::Debug] {
+            let bg = egui::LayerId::background();
+            let ids = (o == bg.order).then_some(bg).into_iter().chain(order.iter().copied().filter(|l| l.order == o));
+            for l in ids {
+                if !seen.insert(l) {
+                    continue;
+                }
+                if let Some(list) = g.get(l) {
+                    out.extend(list.all_entries().cloned());
+                }
+            }
+        }
+        out
+    })
 }
 
 /// このフレームで実際に描かれたメニュー・ポップアップなど (`Middle`・`Foreground` の層) の範囲。
@@ -16826,6 +16974,7 @@ x");
         }
         core.pump(&ctx);
         core.pump(&ctx);
+        settle_handoffs(&mut core);
         assert!(core.sh.drag.is_none());
         // タブは、枠のある普通の予備へ移って、そこに残る。運んだウィンドウは隠して、運ぶ専用の予備にする
         assert_eq!(tabs_of(&core, fresh), vec![b]);
@@ -16897,6 +17046,7 @@ x");
         }
         core.pump(&ctx);
         core.pump(&ctx);
+        settle_handoffs(&mut core);
         assert!(core.sh.drag.is_none());
         // タブは、枠のある普通の予備へ移る。運んだウィンドウは枠を触らずに隠れて、次の運ぶ専用の予備になる
         assert!(win(&core, sp).ui.chrome_hidden.is_none());
@@ -16958,6 +17108,7 @@ x");
         sys.0.lock().unwrap().in_move = false;
         core.pump(&ctx);
         core.pump(&ctx);
+        settle_handoffs(&mut core);
         // タブは、預かっていた元のウィンドウ (枠は付け外ししていない) へ戻って、そこに置かれる
         assert!(win(&core, cr).ui.chrome_hidden.is_none() && !win(&core, cr).ui.deco_sent);
         assert_eq!(tabs_of(&core, w1), vec![a]);
@@ -17052,6 +17203,7 @@ x");
         }
         core.pump(&ctx);
         core.pump(&ctx);
+        settle_handoffs(&mut core);
         assert!(core.sh.drag.is_none() && win(&core, cr).ui.chrome_hidden.is_none());
         assert_eq!(tabs_of(&core, w1), vec![a]);
         // 内側 1200x900、メニュー 42: 内側の上端 258、外枠の上端 212。高さは 46 + 900 + 12
@@ -17199,6 +17351,7 @@ x");
             s.down = false;
         }
         core.pump(&ctx);
+        settle_handoffs(&mut core);
         core.pump(&ctx);
         assert!(core.sh.drag.is_none());
         assert!(win(&core, cr).ui.chrome_hidden.is_none() && win(&core, cr).ui.glide.is_none());
@@ -18954,6 +19107,14 @@ x");
     const SPARE_HWND_OFFSET: isize = 0x10000;
 
     /// 運ぶ専用の予備 (タブを運ぶのに使う、作るときから枠なしのウィンドウ)
+    /// 着地の入れ替え (クロークした着地先の描画待ち) を、描画を待たずに済ませる
+    fn settle_handoffs(core: &mut Core) {
+        let ts: Vec<WindowId> = core.sh.handoffs.iter().map(|h| h.target).collect();
+        for t in ts {
+            core.finish_handoff(t);
+        }
+    }
+
     fn carrier_of(core: &Core) -> Option<WindowId> {
         core.windows.iter().find(|w| w.ui.spare && w.ui.carrier).map(|w| w.ui.id)
     }
@@ -19234,6 +19395,7 @@ x");
         }
         core.pump(&ctx);
         core.pump(&ctx);
+        settle_handoffs(&mut core);
         assert!(core.sh.drag.is_none());
         let next = carrier_of(&core).expect("次の運ぶ専用の予備");
         assert_eq!(core.sh.carrier_spare, Some(next));
@@ -19241,6 +19403,61 @@ x");
         assert_eq!(next, sp, "運び終えたウィンドウは、隠して次の運ぶ専用の予備にする");
         assert_eq!(tabs_of(&core, fresh), vec![ids[1]], "タブは枠のある普通のウィンドウへ移る");
         assert!(!win(&core, fresh).ui.spare && win(&core, fresh).ui.shown);
+    }
+
+    /// 離したときの入れ替え: 着地先 (普通の予備) はクロークしたまま表示し、運ぶ専用のウィンドウは
+    /// 見せたまま。着地先が新しい大きさで 1 回描き終えたら (次の描画の始まり)、クロークを解いてから
+    /// 運ぶ専用のウィンドウを隠す。運ぶ専用のウィンドウ (空) が先に描かれるなら、その前に入れ替える
+    #[test]
+    fn landing_shows_the_target_cloaked_and_swaps_after_its_first_frame() {
+        for carrier_first in [false, true] {
+            let (core, sys, ctx, w1, ids) = drag_ready(3);
+            let (mut core, sp) = ready_spare_window(core, &sys, &ctx, w1, 88);
+            let fresh = spare_of(&core).unwrap();
+            let fh = win(&core, fresh).ui.hwnd;
+            sys.0.lock().unwrap().cursor = Some(egui::pos2(150.0, 120.0));
+            core.with_window(w1, |c| c.run(&ctx, Action::TearOff(ids[1])));
+            core.pump(&ctx);
+            core.sh.pass_epoch += 1;
+            core.pump(&ctx);
+            {
+                let mut s = sys.0.lock().unwrap();
+                s.down = false;
+                s.cursor = Some(egui::pos2(500.0, 900.0));
+                s.ops.clear();
+            }
+            core.pump(&ctx);
+            core.pump(&ctx);
+            assert_eq!(tabs_of(&core, fresh), vec![ids[1]]);
+            {
+                let s = sys.0.lock().unwrap();
+                assert!(s.ops.contains(&Op::Cloak(fh, true)), "{:?}", s.ops);
+                assert!(!s.ops.contains(&Op::Cloak(fh, false)) && !s.ops.contains(&Op::Hide(88)), "{:?}", s.ops);
+            }
+            assert_eq!(core.sh.handoffs.len(), 1);
+            assert!(carrier_of(&core).is_none(), "入れ替えの途中は、次の運ぶ専用の予備を作らない");
+            if carrier_first {
+                // 最後の絵を控えていれば、運ぶ専用のウィンドウが描かれても入れ替えない (描き直して待つ)
+                core.window_mut(sp).unwrap().ui.ghost = Some(std::sync::Arc::new(Vec::new()));
+                core.note_handoff_frame(sp);
+                assert_eq!(core.sh.handoffs.len(), 1, "控えた絵を描き直して、着地先を待つ");
+                assert!(!sys.0.lock().unwrap().ops.contains(&Op::Cloak(fh, false)));
+                // 控えが無ければ、空の絵を見せる前に入れ替える
+                core.window_mut(sp).unwrap().ui.ghost = None;
+                core.note_handoff_frame(sp);
+            } else {
+                core.note_handoff_frame(fresh);
+                assert!(!sys.0.lock().unwrap().ops.contains(&Op::Cloak(fh, false)), "1 回目の描画はまだ映さない");
+                core.note_handoff_frame(fresh);
+            }
+            let s = sys.0.lock().unwrap();
+            let un = s.ops.iter().position(|o| *o == Op::Cloak(fh, false)).expect("クロークを解く");
+            let hide = s.ops.iter().position(|o| *o == Op::Hide(88)).expect("運ぶ専用のウィンドウを隠す");
+            assert!(un < hide, "映してから隠す: {:?}", s.ops);
+            drop(s);
+            assert!(core.sh.handoffs.is_empty());
+            assert_eq!(core.sh.carrier_spare, Some(sp));
+        }
     }
 
     /// 表示された最初のフレームから、毎回カーソルに付ける (フォーカスを待たない)。
