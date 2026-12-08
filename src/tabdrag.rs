@@ -468,8 +468,13 @@ pub trait Sys: Send {
     fn restore_window(&self, hwnd: isize);
     /// OS のウィンドウ移動ループを始める (`ReleaseCapture` + `WM_NCLBUTTONDOWN(HTCAPTION)` の投函。
     /// winit の `drag_window` と同じ中身だが、フォーカスを待たず、egui の命令の往復も要らない)。
-    /// 投函するだけなので、ループは外側のメッセージポンプから動く
-    fn start_move_loop(&self, hwnd: isize);
+    /// 投函するだけなので、ループは外側のメッセージポンプから動く。
+    /// OS は、投函したときのカーソルの位置を基準にして、そこからの動きの分だけウィンドウを動かす。
+    /// そのため、同じカーソルの位置で、ウィンドウの外枠の左上を (カーソル - `grab`) に置いてから
+    /// 投函する (別々に読むと、その間の動きの分だけ、ウィンドウがずれたまま運ばれる)。
+    /// 投函できたら true。カーソルが読めない・置けないときは、何もせず false。
+    /// 置いた後で投函に失敗したときも false (ウィンドウは置いた位置のまま)
+    fn start_move_loop(&self, hwnd: isize, grab: Vec2) -> bool;
     /// ウィンドウ (`hwnd`) が実在し、表示されているか (`IsWindowVisible`。最小化中も true)。
     /// 無効なハンドルは false。ホストの見張り (`Core::watchdog_tick`) が使う
     fn is_visible(&self, hwnd: isize) -> bool;
@@ -1029,21 +1034,29 @@ impl Sys for WinSys {
         }
     }
 
-    fn start_move_loop(&self, hwnd: isize) {
+    fn start_move_loop(&self, hwnd: isize, grab: Vec2) -> bool {
         use windows_sys::Win32::Foundation::POINT;
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetCursorPos, PostMessageW, HTCAPTION, WM_NCLBUTTONDOWN,
+            GetCursorPos, PostMessageW, SetWindowPos, HTCAPTION, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+            WM_NCLBUTTONDOWN,
         };
-        // SAFETY: 有効な POINT へ書き込ませ、メッセージを投函するだけ (無効なハンドルなら失敗するだけ)
+        // SAFETY: 有効な POINT へ書き込ませ、位置を変え、メッセージを投函するだけ (無効なハンドルなら失敗するだけ)
         unsafe {
             let mut p = POINT { x: 0, y: 0 };
-            GetCursorPos(&mut p);
+            if GetCursorPos(&mut p) == 0 {
+                return false;
+            }
+            // 基準になるカーソルの位置と、ウィンドウの位置を揃える
+            let (x, y) = follow_target(Pos2::new(p.x as f32, p.y as f32), grab);
+            if SetWindowPos(hwnd, 0, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) == 0 {
+                return false;
+            }
             // 元のウィンドウが持っているマウスの取り込みを外す (winit の drag_window と同じ)
             ReleaseCapture();
             // lparam は画面座標の (x, y) を 16 ビットずつ詰めたもの
             let lparam = ((p.x as i16 as u16 as u32) | ((p.y as i16 as u16 as u32) << 16)) as isize;
-            PostMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, lparam);
+            PostMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, lparam) != 0
         }
     }
 }
@@ -1088,7 +1101,9 @@ impl Sys for WinSys {
     fn kick_paint(&self, _: isize) {}
     fn hide_closing_window(&self, _: isize) {}
     fn restore_window(&self, _: isize) {}
-    fn start_move_loop(&self, _: isize) {}
+    fn start_move_loop(&self, _: isize, _: Vec2) -> bool {
+        false
+    }
     fn is_visible(&self, _: isize) -> bool {
         true
     }
@@ -1126,6 +1141,8 @@ pub mod fake {
         pub cloak_fails: Vec<(isize, bool)>,
         /// `kick_paint` を受けたハンドル
         pub kicks: Vec<isize>,
+        /// `start_move_loop` に渡されたつかんだ位置
+        pub start_grabs: Vec<Vec2>,
         pub cursor: Option<Pos2>,
         pub down: bool,
         pub in_move: bool,
@@ -1322,10 +1339,19 @@ pub mod fake {
             s.restores.push(hwnd);
             s.ops.push(Op::Restore(hwnd));
         }
-        fn start_move_loop(&self, hwnd: isize) {
+        fn start_move_loop(&self, hwnd: isize, grab: Vec2) -> bool {
             let mut s = self.0.lock().unwrap();
+            let Some(c) = s.cursor else {
+                return false;
+            };
+            // 本物と同じく、同じカーソルの位置で置いてから投函する
+            let (x, y) = follow_target(c, grab);
+            s.moves.push((hwnd, x, y));
+            s.ops.push(Op::Move(hwnd, x, y));
             s.starts.push(hwnd);
+            s.start_grabs.push(grab);
             s.ops.push(Op::Start(hwnd));
+            true
         }
         fn is_visible(&self, hwnd: isize) -> bool {
             self.0.lock().unwrap().visible.contains(&hwnd)
