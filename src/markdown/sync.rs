@@ -199,10 +199,14 @@ impl MdSync {
     }
 
     /// プレビューを描いた結果を記録する (`note_src` と同じ)
+    /// 内容の高さが変わったフレームのスクロール量の変化 (内容が縮んで egui が切り詰めたなど) は、
+    /// ユーザーの操作とみなさない (ソースの編集の後、解析し直す前の古い表示で高さが変わるとき、
+    /// 主がプレビューに替わって、ソースに合わせなくなるのを防ぐ)
     pub fn note_prev(&mut self, doc_id: u64, snap: PrevSnap, applied: bool) {
         self.ensure_doc(doc_id);
         let changed = self.last_prev_off.is_some_and(|l| (l - snap.off).abs() > USER_SCROLL_EPS);
-        if changed && !applied {
+        let resized = self.prev.as_ref().is_some_and(|p| (p.content_h - snap.content_h).abs() > 0.5 || (p.view_h - snap.view_h).abs() > 0.5);
+        if changed && !applied && !resized {
             self.leader = Some(Side::Preview);
         }
         self.last_prev_off = Some(snap.off);
@@ -490,5 +494,29 @@ mod tests {
         s.prev_set = Some(3.0);
         assert_eq!(s.take_prev_set(2), None);
         assert!(s.src.is_none());
+    }
+
+    /// ソースが主のとき、内容が縮んでプレビューのスクロール量が切り詰められても、主はソースのまま
+    #[test]
+    fn clamped_preview_keeps_source_the_leader() {
+        let text: String = (0..60).map(|i| format!("line {i}\n")).collect();
+        let galley = galley_of(&text);
+        let gh = galley.size().y;
+        let blocks: Vec<BlockPos> = (0..60).map(|i| (i * 8..i * 8 + 7, 24.0 * i as f32 + 2.0, 24.0 * i as f32 + 2.0 + 20.0)).collect();
+        let prev = |off: f32, content_h: f32| PrevSnap { blocks: blocks.clone(), off, view_h: 200.0, content_h, rev: 7 };
+        let mut s = MdSync::default();
+        s.note_src(1, SrcSnap { galley: galley.clone(), gy0: 0.0, off: gh - 100.0, view_h: 100.0, content_h: gh, caret: 0 }, false, true);
+        s.note_prev(1, prev(1270.0, 1470.0), true);
+        assert_eq!(s.leader, Some(Side::Source));
+        // 古い表示で内容が 22 縮み、egui がスクロール量を切り詰めた
+        s.note_prev(1, prev(1248.0, 1448.0), false);
+        assert_eq!(s.leader, Some(Side::Source), "切り詰めはユーザーの操作ではない");
+        // 内容が元に戻れば、ソースの末尾に合わせて、プレビューも末尾へ
+        s.note_prev(1, prev(1248.0, 1471.0), false);
+        assert!(s.step(&text, 7, true));
+        assert_eq!(s.take_prev_set(1), Some(1271.0));
+        // 高さが変わらないフレームでの変化は、今までどおりユーザーの操作
+        s.note_prev(1, prev(1000.0, 1471.0), false);
+        assert_eq!(s.leader, Some(Side::Preview));
     }
 }
