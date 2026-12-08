@@ -16,6 +16,10 @@
 //!   primary は、次のパイプを作ってから今のものを閉じる (名前を空けて、他のプロセスに取られない)。
 //!
 //! 名前は、プロトコルの版 (`ipc1`) を含め、ログオンのセッションとユーザーごとに分ける。
+//! さらに実行ファイル (ボリュームとファイル ID) ごとに分ける (`exe_tag`): 動いている間に exe を
+//! 差し替える (古い方を改名して新しい方を置く) と、古い版のプロセスがまとめ先の名前を持ったままに
+//! なり、新しい exe の起動は相手を別の実行ファイルとして断って、1 つずつ単独で起動していた
+//! (互いにタブを結合できない)。名前を分ければ、新しい exe の起動どうしは新しい版にまとまる。
 //! 古い版 (この仕組みが無い v1.0.3 以前) とは、互いに見えないので、別のプロセスとして共存する。
 //!
 //! メッセージ (リトルエンディアン): マジック `RSE1`、パスの数 (u32)、パスごとに
@@ -64,6 +68,21 @@ pub const MAX_TOTAL: usize = 4 * 1024 * 1024;
 
 /// 名前付きミューテックスの名前 (同じログオンのセッションの中だけで共有する `Local\`)
 const MUTEX_NAME: &str = "Local\\RsEditor.ipc1";
+
+/// このプロセスの実行ファイルを表す、名前に足す印 (`.` + ボリュームのシリアル番号とファイル ID)。
+/// 改名してもファイル ID は変わらないので、差し替えで改名された古い exe とは別、同じ exe の
+/// 起動どうしは同じになる。調べられなければ空 (印を付けない、これまでの名前)
+fn exe_tag() -> String {
+    // SAFETY: GetCurrentProcess は閉じなくてよい疑似ハンドル
+    let me = unsafe { GetCurrentProcess() };
+    image_path_of(me)
+        .and_then(|p| file_identity(&p))
+        .map_or_else(String::new, |(vol, id)| tag_of(vol, id))
+}
+
+fn tag_of(vol: u32, id: u64) -> String {
+    format!(".{vol:08x}{id:016x}")
+}
 /// secondary がパイプへ接続できるまで待つ最長 (primary がまだ起動の途中かもしれない)
 const CONNECT_WAIT: Duration = Duration::from_secs(5);
 /// primary の UI が、依頼を引き受けるか断るかの返事をするまで、待ち受けのスレッドが待つ最長。
@@ -106,7 +125,7 @@ fn default_pipe_name() -> String {
         }
     }
     let user = std::env::var("USERNAME").unwrap_or_default();
-    pipe_name(session, &user)
+    pipe_name(session, &user) + &exe_tag()
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -543,7 +562,7 @@ impl Server {
 /// ミューテックスを取り、立場を決める。primary ならパイプも作る (作れなければミューテックスを
 /// 手放して単独で起動する: 他の起動が、待てない相手へ送らないように)
 pub fn claim() -> Role {
-    let name = wide(MUTEX_NAME);
+    let name = wide(&(MUTEX_NAME.to_string() + &exe_tag()));
     // SAFETY: name は NUL 終端の有効な文字列。ハンドルは閉じずにプロセスの終わりまで持つ
     let (h, err) = unsafe {
         let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
@@ -724,6 +743,17 @@ mod tests {
         assert_ne!(pipe_name(1, "a"), pipe_name(2, "a"));
         assert_ne!(pipe_name(1, "a"), pipe_name(1, "b"));
         assert_eq!(pipe_name(0, "a\\b/c d:日本"), "\\\\.\\pipe\\RsEditor.ipc1.0.a_b_c_d___");
+    }
+
+    #[test]
+    fn exe_tag_tells_executables_apart() {
+        assert_eq!(tag_of(0x1234, 0xab), ".0000123400000000000000ab");
+        assert_ne!(tag_of(1, 2), tag_of(1, 3));
+        assert_ne!(tag_of(1, 2), tag_of(2, 2));
+        // このプロセス (テストの exe) は調べられる: 毎回同じ印になる
+        let t = exe_tag();
+        assert!(!t.is_empty());
+        assert_eq!(t, exe_tag());
     }
 
     #[test]
