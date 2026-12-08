@@ -59,6 +59,8 @@ pub(super) enum MReq {
 pub(super) enum Pending {
     Text(String),
     Enter,
+    /// 右クリックのメニューで選んだ書式の指示
+    Format(FormatCmd),
 }
 
 /// 複数の段落の選択のコピー。クリップボードに 3 つの形で入れる
@@ -516,13 +518,21 @@ pub(super) fn replace_span(ed: &EdRt, first: MPos, last: MPos, insert: Option<&s
 }
 
 /// 選択が段落を丸ごと覆うとき: 段落 (と間のブロック) を取り除く
-fn remove_span(text: &str, fl: &Leaf, ll: &Leaf, fb: &Block, lb: &Block, base: Option<&std::path::Path>) -> Option<(String, Landing)> {
+pub(super) fn remove_span(text: &str, fl: &Leaf, ll: &Leaf, fb: &Block, lb: &Block, base: Option<&std::path::Path>) -> Option<(String, Landing)> {
     if fl.is_top() && ll.is_top() {
         let (new, p) = rich::remove_block_source(text, fb.src.start..lb.src.end);
         return Some((new, Landing::Phantom { pos: p }));
     }
-    let ls = ops::line_start(text, fb.src.start);
-    let le = (ops::line_end(text, ops::trimmed_end(text, &lb.src)) + 1).min(text.len());
+    let mut ls = ops::line_start(text, fb.src.start);
+    let mut le = (ops::line_end(text, ops::trimmed_end(text, &lb.src)) + 1).min(text.len());
+    // 同じ入れ物の中の、間の空行 (`>` だけの行など) も 1 つ取り除く (前を優先。なければ後ろ)
+    let pref = ops::prefix_for(text, fb.src.start);
+    let blank = |l: &str| l.trim_end() == pref.trim_end();
+    if ls > 0 && blank(&text[ops::line_start(text, ls - 1)..ls - 1]) {
+        ls = ops::line_start(text, ls - 1);
+    } else if le < text.len() && blank(&text[le..ops::line_end(text, le)]) {
+        le = (ops::line_end(text, le) + 1).min(text.len());
+    }
     let new = format!("{}{}", &text[..ls], &text[le..]);
     let landing = land_before(&new, ls + 1, base);
     Some((new, landing))
