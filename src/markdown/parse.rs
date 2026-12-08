@@ -9,15 +9,97 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagE
 
 use super::{Align, Block, BlockKind, Inline, Item, MdDoc, Style};
 
+/// 原文の中の脚注の参照 (`[^label]`) の名前と範囲 (Markdown として読んだときの参照だけ)
+pub fn footnote_refs(text: &str) -> Vec<(String, Range<usize>)> {
+    Parser::new_ext(text, options())
+        .into_offset_iter()
+        .filter_map(|(ev, r)| match ev {
+            Event::FootnoteReference(l) => Some((l.into_string(), r)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// リンクの定義 (`[key]: /url "title"`) の一覧: (名前を小文字にしたもの, 行き先, 題)。名前の順
+pub fn ref_defs(text: &str) -> Vec<(String, String, String)> {
+    let p = Parser::new_ext(text, options());
+    let mut v: Vec<(String, String, String)> = p
+        .reference_definitions()
+        .iter()
+        .map(|(k, d)| (k.to_lowercase(), d.dest.to_string(), d.title.as_deref().unwrap_or("").to_string()))
+        .collect();
+    v.sort();
+    v
+}
+
+/// 参照リンク・参照画像 (`[text][key]`・`[text][]`・`[key]`。定義で行き先が決まるもの)
+pub struct RefLink {
+    /// リンク全体の原文の範囲 (画像なら `!` から)
+    pub whole: Range<usize>,
+    /// 表示する文字 (`[` と `]` の中) の原文の範囲
+    pub inner: Range<usize>,
+    pub image: bool,
+    pub dest: String,
+    pub title: String,
+}
+
+/// 原文の中の参照リンク・参照画像 (入れ子のものも。開始位置の順)
+pub fn ref_links(text: &str) -> Vec<RefLink> {
+    use pulldown_cmark::LinkType;
+    let mut out = Vec::new();
+    for (ev, r) in Parser::new_ext(text, options()).into_offset_iter() {
+        let (link_type, dest_url, title) = match ev {
+            Event::Start(Tag::Link { link_type, dest_url, title, .. }) | Event::Start(Tag::Image { link_type, dest_url, title, .. }) => {
+                (link_type, dest_url, title)
+            }
+            _ => continue,
+        };
+        let mut r = r;
+        // pulldown-cmark が `[text][]` の `[]` を範囲に含めないことがあるので、含める
+        if link_type == LinkType::Collapsed && !text[..r.end].ends_with("][]") && text[r.end..].starts_with("[]") {
+            r.end += 2;
+        }
+        let image = text[r.start..].starts_with('!');
+        let open = r.start + if image { 2 } else { 1 };
+        // 表示する文字の終わり (`]`) は、書き方から求める (中のエスケープなども原文のまま残すため)
+        let close = match link_type {
+            // pulldown-cmark が `[]` を範囲に含めないことがあるので、原文で確かめる
+            LinkType::Collapsed if text[..r.end].ends_with("][]") => r.end.checked_sub(3),
+            LinkType::Shortcut | LinkType::Collapsed => r.end.checked_sub(1),
+            LinkType::Reference => {
+                // 最後の `[名前]` の `[` (名前の中にエスケープしていない `[` は書けない)
+                let b = text.as_bytes();
+                let mut i = r.end.saturating_sub(2);
+                let mut found = None;
+                while i > open {
+                    if b[i] == b'[' && b[i - 1] != b'\\' {
+                        found = Some(i);
+                        break;
+                    }
+                    i -= 1;
+                }
+                found.and_then(|i| i.checked_sub(1))
+            }
+            _ => continue,
+        };
+        let Some(close) = close.filter(|&c| c >= open && text.as_bytes().get(c) == Some(&b']')) else { continue };
+        if !text.is_char_boundary(open) || !text.is_char_boundary(close) {
+            continue;
+        }
+        out.push(RefLink { whole: r, inner: open..close, image, dest: dest_url.into_string(), title: title.into_string() });
+    }
+    out.sort_by_key(|l| l.whole.start);
+    out
+}
+
+fn options() -> Options {
+    Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_MATH | Options::ENABLE_FOOTNOTES
+}
+
 /// Markdown を解析する
 pub fn parse(text: &str) -> MdDoc {
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_MATH
-        | Options::ENABLE_FOOTNOTES;
     let mut b = Builder::new();
-    for (ev, range) in Parser::new_ext(text, options).into_offset_iter() {
+    for (ev, range) in Parser::new_ext(text, options()).into_offset_iter() {
         b.handle(ev, range);
     }
     let mut doc = b.finish();
@@ -158,9 +240,12 @@ struct Builder {
     /// 行内の HTML のタグ (`<b>`・`<i>`・`<s>` など) で付けた書式の深さ (太字, 斜体, 取り消し線)。
     /// 閉じ忘れが次の段落へ漏れないように、段落・見出し・セルの終わりで 0 に戻す
     html_style: [usize; 3],
-    links: Vec<String>,
+    /// 開いているリンクの (行き先, 題)
+    links: Vec<(String, String)>,
     /// 画像の中 (url, alt)。中の文字は alt に集める
     images: Vec<(String, String)>,
+    /// `images` と同じ順の、画像の題
+    image_titles: Vec<String>,
 }
 
 impl Builder {
@@ -173,6 +258,7 @@ impl Builder {
             html_style: [0; 3],
             links: Vec::new(),
             images: Vec::new(),
+            image_titles: Vec::new(),
         }
     }
 
@@ -194,7 +280,8 @@ impl Builder {
             emph: self.emph + self.html_style[1] > 0,
             strike: self.strike + self.html_style[2] > 0,
             code: false,
-            link: self.links.last().cloned(),
+            link: self.links.last().map(|l| l.0.clone()),
+            link_title: self.links.last().map(|l| l.1.clone()).filter(|t| !t.is_empty()),
         }
     }
 
@@ -437,13 +524,14 @@ impl Builder {
                 self.touch(&range);
                 self.strike += 1;
             }
-            Tag::Link { dest_url, .. } => {
+            Tag::Link { dest_url, title, .. } => {
                 self.touch(&range);
-                self.links.push(dest_url.into_string());
+                self.links.push((dest_url.into_string(), title.into_string()));
             }
-            Tag::Image { dest_url, .. } => {
+            Tag::Image { dest_url, title, .. } => {
                 self.touch(&range);
                 self.images.push((dest_url.into_string(), String::new()));
+                self.image_titles.push(title.into_string());
             }
             _ => {}
         }
@@ -541,9 +629,10 @@ impl Builder {
             }
             TagEnd::Image => {
                 if let Some((url, alt)) = self.images.pop() {
+                    let title = self.image_titles.pop().unwrap_or_default();
                     let style = self.style();
                     // 範囲は開始時に広げてあるので、ここでは広げない
-                    self.add_inline_no_touch(Inline::Image { url, alt, style });
+                    self.add_inline_no_touch(Inline::Image { url, alt, title, style });
                 }
             }
             _ => {}
@@ -637,6 +726,7 @@ fn split_urls(text: String, style: Style, out: &mut Vec<Inline>) {
         }
         let mut s = style.clone();
         s.link = Some(url);
+        s.link_title = None;
         out.push(Inline::Text { text: text[start..end].to_string(), style: s });
         last = end;
     }
@@ -794,7 +884,7 @@ mod tests {
             &vec![
                 ts("ラベル", link_style("http://example.com/x")),
                 t(" "),
-                Inline::Image { url: "img/a.png".into(), alt: "alt text".into(), style: st() },
+                Inline::Image { url: "img/a.png".into(), alt: "alt text".into(), title: String::new(), style: st() },
                 t(" "),
                 ts("https://example.org/p", link_style("https://example.org/p")),
             ]
@@ -1232,7 +1322,7 @@ mod tests {
         let doc = parse("![式 $x$](a.png)\n");
         assert_eq!(
             para_inlines(&doc.blocks[0]),
-            &vec![Inline::Image { url: "a.png".into(), alt: "式 x".into(), style: st() }]
+            &vec![Inline::Image { url: "a.png".into(), alt: "式 x".into(), title: String::new(), style: st() }]
         );
     }
 

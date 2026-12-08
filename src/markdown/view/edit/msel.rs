@@ -22,6 +22,17 @@ pub(super) struct MSel {
     pub focus: MPos,
     /// ボタンを押したままドラッグしている
     pub dragging: bool,
+    /// 文書全体 (先頭・末尾の表・水平線なども含む) を選んでいる (Ctrl+A を 2 回)
+    pub all: bool,
+}
+
+/// 選択を置き換えるもの
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Ins<'a> {
+    /// RsEditor でコピーした段落 (Markdown の原文)
+    Md(&'a str),
+    /// 打ち込んだ・貼り付けた文字 (書式なし)
+    Plain(&'a str),
 }
 
 /// 描いた段落・見出しの場所 (ポインターの位置から文字の位置を求める)
@@ -84,11 +95,173 @@ impl BlocksCopy {
     }
 }
 
+/// 選択の端にできる葉: 編集できる段落・見出し (脚注の本文は、文書の最後に別に表示するので除く)
 fn is_text_leaf(l: &Leaf) -> bool {
-    l.editable && matches!(l.kind, LeafKind::Para | LeafKind::Heading(_))
+    l.editable && l.footnote.is_none() && matches!(l.kind, LeafKind::Para | LeafKind::Heading(_))
+}
+
+/// 範囲 `lo..hi` に丸ごと入っている、最上位の脚注の本文 (画面では文書の最後に出すので、選択の間にあっても選ばない)
+fn footnotes_between(blocks: &[Block], lo: usize, hi: usize) -> Vec<Range<usize>> {
+    blocks
+        .iter()
+        .filter(|b| matches!(b.kind, BlockKind::Footnote { .. }) && b.src.start >= lo && b.src.end <= hi)
+        .map(|b| b.src.clone())
+        .collect()
+}
+
+/// 書き換えで消さずに残すもの: 範囲 `lo..hi` の中の、最上位の脚注の本文と、
+/// 最上位のブロックの間にある、画面に出ないリンクの定義 (`[key]: /url`)。原文の順
+fn kept_between(blocks: &[Block], text: &str, lo: usize, hi: usize) -> Vec<Range<usize>> {
+    let mut out = footnotes_between(blocks, lo, hi);
+    let mut prev = 0;
+    let mut gaps = Vec::new();
+    for b in blocks.iter().map(|b| b.src.clone()).chain(std::iter::once(text.len()..text.len())) {
+        if b.start > prev {
+            gaps.push(prev..b.start);
+        }
+        prev = prev.max(b.end);
+    }
+    for g in gaps {
+        let (s, e) = (g.start.max(lo), g.end.min(hi));
+        if s >= e || !text.is_char_boundary(s) || !text.is_char_boundary(e) {
+            continue;
+        }
+        let seg = &text[s..e];
+        let lead = seg.len() - seg.trim_start().len();
+        let body = seg.trim();
+        if !body.is_empty() {
+            out.push(s + lead..s + lead + body.len());
+        }
+    }
+    out.sort_by_key(|r| r.start);
+    out
+}
+
+/// ブロックの中身 (入れ子のブロックの原文の位置を 0 にしたもの。位置がずれても同じ中身なら同じ)
+pub(super) fn shape(kind: &BlockKind) -> BlockKind {
+    fn blocks(bs: &[Block]) -> Vec<Block> {
+        bs.iter().map(|b| Block { src: 0..0, kind: shape(&b.kind) }).collect()
+    }
+    match kind {
+        BlockKind::Quote { blocks: bs } => BlockKind::Quote { blocks: blocks(bs) },
+        BlockKind::Footnote { label, blocks: bs } => BlockKind::Footnote { label: label.clone(), blocks: blocks(bs) },
+        BlockKind::List { ordered, start, items } => BlockKind::List {
+            ordered: *ordered,
+            start: *start,
+            items: items.iter().map(|it| crate::markdown::Item { src: 0..0, task: it.task, blocks: blocks(&it.blocks) }).collect(),
+        },
+        BlockKind::Table { aligns, head, rows, cells } => BlockKind::Table {
+            aligns: aligns.clone(),
+            head: head.clone(),
+            rows: rows.clone(),
+            cells: cells.iter().map(|r| blocks(r)).collect(),
+        },
+        k => k.clone(),
+    }
+}
+
+/// 選択の外 (書き換えた所より前・後ろの最上位のブロック) が、書き換える前と同じに読めるか。
+/// `pre` より前と、`suf` (元の原文の位置) から後ろは、原文の文字が変わっていないこと
+fn outside_same(text: &str, doc: &crate::markdown::MdDoc, new: &str, pre: usize, suf: usize) -> bool {
+    let nd = crate::markdown::parse(new);
+    let rest = text[suf.min(text.len())..].trim_start_matches(['\r', '\n']);
+    // リンクの定義 (画面に出ない) は、書き換えの前後で同じであること
+    if crate::markdown::parse::ref_defs(text) != crate::markdown::parse::ref_defs(new) {
+        return false;
+    }
+    let Some(head) = new.strip_suffix(rest) else { return false };
+    let tail_at = head.len();
+    let suf2 = text.len() - rest.len();
+    let pick = |bs: &[Block], f: &dyn Fn(&Block) -> bool| bs.iter().filter(|b| f(b)).map(|b| shape(&b.kind)).collect::<Vec<_>>();
+    pick(&doc.blocks, &|b| b.src.end <= pre) == pick(&nd.blocks, &|b| b.src.end <= pre)
+        && pick(&doc.blocks, &|b| b.src.start >= suf2) == pick(&nd.blocks, &|b| b.src.start >= tail_at)
+}
+
+/// 参照リンク `l` を、行き先を書いた形 (`[文字](行き先 "題")`) にする。中の参照リンク (リンクの中の画像など) も同じようにする。
+/// `|` はエスケープする (表のセルの中でも列の区切りにならないように)
+fn inline_link(text: &str, i: usize, all: &[crate::markdown::parse::RefLink], kids: &[Vec<usize>]) -> String {
+    // 深い入れ子でも再帰せず、1 つの文字列に順に書く
+    enum Step {
+        Open(usize),
+        Text(usize, usize),
+        Close(usize),
+    }
+    let mut out = String::new();
+    let mut stack = vec![Step::Open(i)];
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Text(a, b) => out.push_str(&text[a..b]),
+            Step::Open(i) => {
+                let l = &all[i];
+                out.push_str(if l.image { "![" } else { "[" });
+                let mut steps = Vec::new();
+                let mut p = l.inner.start;
+                for &k in &kids[i] {
+                    let c = &all[k];
+                    if c.whole.start < p || c.whole.end > l.inner.end {
+                        continue;
+                    }
+                    steps.push(Step::Text(p, c.whole.start));
+                    steps.push(Step::Open(k));
+                    p = c.whole.end;
+                }
+                steps.push(Step::Text(p, l.inner.end));
+                steps.push(Step::Close(i));
+                stack.extend(steps.into_iter().rev());
+            }
+            Step::Close(i) => {
+                let l = &all[i];
+                out.push_str("](");
+                out.push_str(&rich::dest(&l.dest).replace('|', "\\|"));
+                if !l.title.is_empty() {
+                    out.push_str(" \"");
+                    out.push_str(&rich::escape_title(&l.title).replace('|', "\\|"));
+                    out.push('"');
+                }
+                out.push(')');
+            }
+        }
+    }
+    out
+}
+
+/// `text` の `lo..hi` から、範囲 `skip` (昇順) を除いた文字列。`repl` (昇順) の範囲は、その文字列に置き換える
+fn without(text: &str, lo: usize, hi: usize, skip: &[Range<usize>], repl: &[(Range<usize>, String)]) -> String {
+    // 範囲 `a..b` を、置き換えをしながら写す
+    let copy = |out: &mut String, a: usize, b: usize| {
+        let mut p = a;
+        // `repl` は昇順なので、`a` からの分だけを見る
+        let from = repl.partition_point(|(r, _)| r.start < a);
+        for (r, t) in repl[from..].iter().take_while(|(r, _)| r.start < b).filter(|(r, _)| r.end <= b) {
+            out.push_str(&text[p..r.start]);
+            out.push_str(t);
+            p = r.end;
+        }
+        out.push_str(&text[p..b]);
+    };
+    let mut out = String::new();
+    let mut p = lo;
+    for r in skip {
+        copy(&mut out, p, r.start.max(p));
+        // 除いたものの前後は別の段落: 空行 1 つで区切る
+        let t = out.trim_end_matches(['\r', '\n']).len();
+        out.truncate(t);
+        out.push_str("\n\n");
+        // 除いたものの後ろの空行も除く (前の空行が区切りとして残る)
+        let after = &text[r.end.min(hi)..hi];
+        p = hi - after.trim_start_matches(['\r', '\n']).len();
+    }
+    copy(&mut out, p, hi);
+    out
 }
 
 impl EdRt<'_> {
+    /// 位置 `pos` が、文書の最後にまとめて表示する (最上位の) 脚注の本文の中か
+    fn in_end_footnote(&self, pos: usize) -> bool {
+        let i = self.blocks.partition_point(|b| b.src.end <= pos);
+        self.blocks.get(i).is_some_and(|b| b.src.start <= pos && matches!(b.kind, BlockKind::Footnote { .. }))
+    }
+
     /// 選択の端にできる葉 (段落・見出し) の番号
     fn text_leaf(&self, start: usize) -> Option<usize> {
         self.by_start.get(&start).copied().filter(|&i| is_text_leaf(&self.leaves[i]))
@@ -118,13 +291,22 @@ impl EdRt<'_> {
     }
 
     /// 葉 `li` の選んでいる文字の範囲 (始め, 終わり, 選択がこの葉の後ろへ続くか)
-    pub(super) fn msel_span(&self, li: usize) -> Option<(usize, usize, bool)> {
-        let (fi, f, la, l) = self.msel_order(self.msel?)?;
+    /// 葉 `li` (文字の数 `len`) の選んでいる文字の範囲 (始め, 終わり, 選択がこの葉の後ろへ続くか)
+    pub(super) fn msel_span_len(&self, li: usize, len: usize) -> Option<(usize, usize, bool)> {
+        let m = self.msel?;
+        if m.all {
+            // 文書全体: 脚注の本文も含めて、どの段落・見出しも丸ごと
+            return Some((0, len, li + 1 < self.leaves.len()));
+        }
+        if self.in_end_footnote(self.leaves[li].src.start) {
+            return None;
+        }
+        let (fi, f, la, l) = self.msel_order(m)?;
         if li < fi || li > la {
             return None;
         }
         let a = if li == fi { f.ch } else { 0 };
-        let b = if li == la { l.ch } else { self.leaf_len(li) };
+        let b = if li == la { l.ch } else { len };
         Some((a, b, li < la))
     }
 
@@ -133,17 +315,27 @@ impl EdRt<'_> {
         if self.text_leaf(b.src.start).is_some() {
             return false;
         }
-        let Some((fi, _, la, _)) = self.msel.and_then(|m| self.msel_order(m)) else { return false };
+        let Some(m) = self.msel else { return false };
+        if m.all {
+            return true;
+        }
+        if matches!(b.kind, BlockKind::Footnote { .. }) {
+            return false;
+        }
+        let Some((fi, _, la, _)) = self.msel_order(m) else { return false };
         let f_end = ops::trimmed_end(self.input.text, &self.leaves[fi].src);
-        b.src.start >= f_end && b.src.end <= self.leaves[la].src.start
+        let hi = self.leaves[la].src.start;
+        // 文書の最後に表示している脚注の本文 (の中のブロック) は選ばない
+        b.src.start >= f_end && b.src.end <= hi && !self.in_end_footnote(b.src.start)
     }
 
     /// ポインターの位置 (画面上) の、選択の端にできる場所。段落の外なら、`dir` の向き (なければ近い方) の段落
     fn hit_at(&self, p: egui::Pos2, dir: Option<Dir>) -> Option<MPos> {
-        let h = self.hits.iter().find(|h| h.rect.y_range().contains(p.y)).or_else(|| match dir {
-            Some(Dir::Up) => self.hits.iter().filter(|h| h.rect.bottom() <= p.y).max_by(|a, b| a.rect.bottom().total_cmp(&b.rect.bottom())),
-            Some(Dir::Down) => self.hits.iter().filter(|h| h.rect.top() >= p.y).min_by(|a, b| a.rect.top().total_cmp(&b.rect.top())),
-            _ => self.hits.iter().min_by(|a, b| {
+        let hits = || self.hits.iter().filter(|h| is_text_leaf(&self.leaves[h.li]));
+        let h = hits().find(|h| h.rect.y_range().contains(p.y)).or_else(|| match dir {
+            Some(Dir::Up) => hits().filter(|h| h.rect.bottom() <= p.y).max_by(|a, b| a.rect.bottom().total_cmp(&b.rect.bottom())),
+            Some(Dir::Down) => hits().filter(|h| h.rect.top() >= p.y).min_by(|a, b| a.rect.top().total_cmp(&b.rect.top())),
+            _ => hits().min_by(|a, b| {
                 let d = |h: &Hit| (h.rect.top() - p.y).max(p.y - h.rect.bottom()).max(0.0);
                 d(a).total_cmp(&d(b))
             }),
@@ -160,8 +352,8 @@ impl EdRt<'_> {
         Some(h.galley.pos_from_ccursor(CCursor::new(c)).translate(h.origin.to_vec2()))
     }
 
-    fn start_msel(&mut self, ctx: &egui::Context, anchor: MPos, focus: MPos, dragging: bool) {
-        self.msel = Some(MSel { anchor, focus, dragging });
+    fn start_msel(&mut self, ctx: &egui::Context, anchor: MPos, focus: MPos, dragging: bool, all: bool) {
+        self.msel = Some(MSel { anchor, focus, dragging, all });
         self.st = None;
         ctx.memory_mut(|m| m.request_focus(self.key.with("msel")));
         ctx.request_repaint();
@@ -183,11 +375,12 @@ impl EdRt<'_> {
         }
     }
 
-    /// 文書の最初と最後の段落・見出し
+    /// 文書の最初と最後の段落・見出し (文書がその段落 1 つだけなら、なし)
     fn all_span(&self) -> Option<(MPos, MPos)> {
         let fi = self.leaves.iter().position(is_text_leaf)?;
         let la = self.leaves.iter().rposition(is_text_leaf)?;
-        (fi != la).then(|| (MPos { leaf: self.leaves[fi].src.start, ch: 0 }, MPos { leaf: self.leaves[la].src.start, ch: self.leaf_len(la) }))
+        let only = fi == la && self.blocks.len() == 1 && self.leaves[fi].is_top();
+        (!only).then(|| (MPos { leaf: self.leaves[fi].src.start, ch: 0 }, MPos { leaf: self.leaves[la].src.start, ch: self.leaf_len(la) }))
     }
 
     /// 全文を書き換え、`landing` の場所で編集を始める状態を返す
@@ -198,27 +391,68 @@ impl EdRt<'_> {
     }
 
     /// 選択を消して (`insert` があればそれに置き換えて)、その場所で編集を始める
-    fn msel_replace(&mut self, m: MSel, insert: Option<&str>) -> Option<Active> {
+    fn msel_replace(&mut self, m: MSel, insert: Option<Ins>) -> Option<Active> {
         let (_, f, _, l) = self.msel_order(m)?;
-        let (new, landing) = replace_span(self, f, l, insert)?;
+        let (new, landing) = replace_span(self, f, l, insert, m.all)?;
         self.land_to(new, landing)
     }
 
     /// 選択の Markdown の原文
     fn msel_md(&self, m: MSel) -> Option<String> {
-        let (_, f, _, l) = self.msel_order(m)?;
         let text = self.input.text;
+        if m.all {
+            // 原文のまま (行末の空白・タブも残す。文書の最後の改行だけ除く)
+            let t = text.replace("\r\n", "\n");
+            return Some(t.strip_suffix('\n').unwrap_or(&t).to_string());
+        }
+        let (_, f, _, l) = self.msel_order(m)?;
         let fb = ops::find_block(self.blocks, f.leaf)?;
         let lb = ops::find_block(self.blocks, l.leaf)?;
         let (flevel, frich) = block_rich(fb)?;
         let (llevel, lrich) = block_rich(lb)?;
+        if f.leaf == l.leaf {
+            // 端が同じ段落に戻っている (このフレームで縮めた): その段落の中の文字だけ
+            let (a, b) = (f.ch.min(frich.char_len()), l.ch.min(frich.char_len()));
+            let part = frich.split_at(b.max(a)).0.split_at(a).1;
+            return Some(md_of(flevel, &part, &Conventions::detect(slice(text, &fb.src))).trim_end().to_string());
+        }
         let left = frich.split_at(f.ch.min(frich.char_len())).1;
         let right = lrich.split_at(l.ch.min(lrich.char_len())).0;
-        let mid = &text[ops::trimmed_end(text, &fb.src)..lb.src.start];
-        let lmd = md_of(flevel, &left, &Conventions::detect(slice(text, &fb.src)));
+        let (lo, hi) = (ops::trimmed_end(text, &fb.src), lb.src.start);
+        // 消さずに残すもの (脚注の本文・画面に出ないリンクの定義) は、コピーにも入れない
+        // 参照リンク (`[M][key]`) は、行き先を書いたリンク (`[M](/url)`) にする
+        // (定義を持ち込まない: 貼り付け先のリンクの行き先を変えず、貼り付け先でもリンクになる)
+        let links: Vec<crate::markdown::parse::RefLink> =
+            crate::markdown::parse::ref_links(text).into_iter().filter(|l| l.whole.start >= lo && l.whole.end <= hi).collect();
+        let repl: Vec<(Range<usize>, String)> = {
+            // 入れ子の関係を 1 回の走査で作る (開始位置の順に並んでいる)
+            let mut kids: Vec<Vec<usize>> = vec![Vec::new(); links.len()];
+            let mut roots = Vec::new();
+            let mut stack: Vec<usize> = Vec::new();
+            for (i, l) in links.iter().enumerate() {
+                while stack.last().is_some_and(|&o| links[o].whole.end < l.whole.end || links[o].whole.end <= l.whole.start) {
+                    stack.pop();
+                }
+                match stack.last() {
+                    // ほかの参照リンクの中にあるものは、外側のものを書くときに書く
+                    Some(&o) => kids[o].push(i),
+                    None => roots.push(i),
+                }
+                stack.push(i);
+            }
+            roots.into_iter().map(|i| (links[i].whole.clone(), inline_link(text, i, &links, &kids))).collect()
+        };
+        let mid = without(text, lo, hi, &kept_between(self.blocks, text, lo, hi), &repl);
+        let mut lmd = md_of(flevel, &left, &Conventions::detect(slice(text, &fb.src)));
+        if f.ch == 0 {
+            // 段落の頭から選んでいれば、行頭の記号 (`- `・`1. `・`> ` など) も含める
+            let ls = ops::line_start(text, fb.src.start);
+            lmd = format!("{}{lmd}", &text[ls..fb.src.start]);
+        }
         let rmd = md_of(llevel, &right, &Conventions::detect(slice(text, &lb.src)));
         let s = format!("{lmd}{mid}{rmd}").replace("\r\n", "\n");
-        Some(s.trim_end().to_string())
+        let s = s.trim_end().to_string();
+        Some(s)
     }
 
     /// 複数の段落を選んでいる間、キーを受け取るためのフォーカスを持つ部品を置く
@@ -237,10 +471,10 @@ impl EdRt<'_> {
         let on_text = |ed: &Self, p: egui::Pos2| ed.hits.iter().any(|h| h.rect.contains(p));
         let mut created = false;
         match self.msel_req.take() {
-            Some(MReq::Drag(anchor)) => {
+            Some(MReq::Drag(anchor)) if self.text_leaf(anchor.leaf).is_some() => {
                 if let Some(f) = ptr.and_then(|p| self.hit_at(p, None)) {
                     if f.leaf != anchor.leaf {
-                        self.start_msel(ctx, anchor, f, true);
+                        self.start_msel(ctx, anchor, f, true, false);
                         created = true;
                     }
                 }
@@ -256,17 +490,17 @@ impl EdRt<'_> {
                     _ => None,
                 };
                 if let Some(f) = f.filter(|f| f.leaf != anchor.leaf) {
-                    self.start_msel(ctx, anchor, f, false);
+                    self.start_msel(ctx, anchor, f, false, false);
                     created = true;
                 }
             }
             Some(MReq::All) => {
                 if let Some((a, b)) = self.all_span() {
-                    self.start_msel(ctx, a, b, false);
+                    self.start_msel(ctx, a, b, false, true);
                     created = true;
                 }
             }
-            None => {}
+            _ => {}
         }
         let Some(mut m) = self.msel else {
             // 段落を編集中の Shift+クリック: 別の段落なら、そこまでを選ぶ
@@ -281,7 +515,7 @@ impl EdRt<'_> {
                 });
                 if let (Some(anchor), Some(p)) = (cur, ptr.filter(|p| on_text(self, *p))) {
                     if let Some(f) = self.hit_at(p, None).filter(|f| f.leaf != anchor.leaf) {
-                        self.start_msel(ctx, anchor, f, false);
+                        self.start_msel(ctx, anchor, f, false, false);
                     }
                 }
             }
@@ -291,6 +525,7 @@ impl EdRt<'_> {
             match ptr.filter(|_| down) {
                 Some(p) => {
                     if let Some(f) = self.hit_at(p, None) {
+                        m.all &= f == m.focus;
                         m.focus = f;
                     }
                     ctx.request_repaint();
@@ -300,6 +535,7 @@ impl EdRt<'_> {
         } else if pressed && shift {
             if let Some(f) = ptr.filter(|p| on_text(self, *p)).and_then(|p| self.hit_at(p, None)) {
                 m.focus = f;
+                m.all = false;
             }
         }
         let id = self.key.with("msel");
@@ -342,6 +578,7 @@ impl EdRt<'_> {
                             (_, Some(d)) if shift_only => {
                                 if let Some(f) = self.moved(m.focus, d) {
                                     m.focus = f;
+                                    m.all = false;
                                 }
                             }
                             (_, Some(d)) if plain => act = Some(Do::Collapse(matches!(d, Dir::Left | Dir::Up))),
@@ -352,6 +589,7 @@ impl EdRt<'_> {
                                 if let Some((a, b)) = self.all_span() {
                                     m.anchor = a;
                                     m.focus = b;
+                                    m.all = true;
                                 }
                             }
                             _ => return true,
@@ -363,39 +601,42 @@ impl EdRt<'_> {
             })
         });
         match act {
-            Some(Do::Copy { cut }) => {
+            Some(Do::Copy { cut: false }) => {
                 if let Some(md) = self.msel_md(m) {
                     self.copy_blocks = Some(BlocksCopy::of_md(md));
                 }
-                if cut {
-                    self.st = self.msel_replace(m, None);
+            }
+            // 書き換える操作: 書き換えられたときだけ選択をやめる (選択の外が変わってしまうので
+            // 書き換えないときは、選択もクリップボードもそのまま)
+            Some(act @ (Do::Copy { cut: true } | Do::Delete | Do::Replace(_) | Do::Paste(_))) => {
+                let res = match act {
+                    Do::Copy { .. } => {
+                        let md = self.msel_md(m);
+                        let r = self.msel_replace(m, None);
+                        if r.is_some() {
+                            if let Some(md) = md {
+                                self.copy_blocks = Some(BlocksCopy::of_md(md));
+                            }
+                        }
+                        r
+                    }
+                    // 消すのと打ち込むのを 1 回の書き換えにする (Undo 1 回で元に戻る)
+                    Do::Replace(Pending::Text(t)) => self.msel_replace(m, Some(Ins::Plain(&t))),
+                    Do::Replace(p) => self.msel_replace(m, None).map(|mut a| {
+                        a.pending = Some(p);
+                        a
+                    }),
+                    Do::Paste(t) => match self.input.blocks {
+                        Some(md) => self.msel_replace(m, Some(Ins::Md(md))),
+                        None => self.msel_replace(m, Some(Ins::Plain(&t.replace("\r\n", "\n")))),
+                    },
+                    _ => self.msel_replace(m, None),
+                };
+                if res.is_some() {
+                    self.st = res;
                     self.msel = None;
                     return;
                 }
-            }
-            Some(Do::Delete) => {
-                self.st = self.msel_replace(m, None);
-                self.msel = None;
-                return;
-            }
-            Some(Do::Replace(p)) => {
-                self.st = self.msel_replace(m, None).map(|mut a| {
-                    a.pending = Some(p);
-                    a
-                });
-                self.msel = None;
-                return;
-            }
-            Some(Do::Paste(t)) => {
-                self.st = match self.input.blocks {
-                    Some(md) => self.msel_replace(m, Some(md)),
-                    None => self.msel_replace(m, None).map(|mut a| {
-                        a.pending = Some(Pending::Text(t.replace("\r\n", "\n")));
-                        a
-                    }),
-                };
-                self.msel = None;
-                return;
             }
             Some(Do::Collapse(front)) => {
                 if let Some((fi, f, la, l)) = self.msel_order(m) {
@@ -412,7 +653,7 @@ impl EdRt<'_> {
             None => {}
         }
         // 端が同じ段落に戻った: その段落の中の選択にする
-        if m.focus.leaf == m.anchor.leaf {
+        if m.focus.leaf == m.anchor.leaf && !m.all {
             let li = self.text_leaf(m.anchor.leaf);
             self.st = li.and_then(|li| self.make_active(li, Caret::Start)).map(|mut a| {
                 a.caret = None;
@@ -436,9 +677,146 @@ impl EdRt<'_> {
 
 /// 葉 `first.leaf` の `first.ch` から葉 `last.leaf` の `last.ch` までを消し (`insert` があれば、その Markdown に置き換え)、
 /// 書き換えた全文と、編集を続ける場所を返す。前後の残りは、前の葉の種類 (見出しの段階)・入れ物でつなぐ
-pub(super) fn replace_span(ed: &EdRt, first: MPos, last: MPos, insert: Option<&str>) -> Option<(String, Landing)> {
+pub(super) fn replace_span(ed: &EdRt, first: MPos, last: MPos, insert: Option<Ins>, all: bool) -> Option<(String, Landing)> {
     let text = ed.cur_text().to_string();
     let doc = crate::markdown::parse(&text);
+    if !all {
+        let fb = ops::find_block(&doc.blocks, first.leaf)?;
+        let lb = ops::find_block(&doc.blocks, last.leaf)?;
+        let keep = kept_between(&doc.blocks, &text, ops::trimmed_end(&text, &fb.src), lb.src.start);
+        if !keep.is_empty() {
+            return replace_around_footnotes(&text, &doc, fb, lb, first, last, insert, &keep, ed.base_dir.as_deref());
+        }
+    }
+    let (new, landing) = replace_span_in(ed, &text, &doc, first, last, insert, all)?;
+    if !all {
+        // 選択の外 (間にあった、画面に出ないリンクの定義を使うリンクなど) が変わるなら、書き換えない
+        let top = |p: usize| doc.blocks.iter().find(|b| b.src.start <= p && p < b.src.end).map(|b| b.src.clone());
+        let pre = top(first.leaf).map_or(first.leaf, |r| r.start);
+        let suf = top(last.leaf).map_or(last.leaf, |r| r.end);
+        if !outside_same(&text, &doc, &new, pre, suf) {
+            return None;
+        }
+    }
+    Some((new, landing))
+}
+
+/// 選択の間に、文書の最後に表示している脚注の本文があるとき: 脚注は元の場所に残し (ほかのリンクの定義との前後も変えない)、
+/// その前後の選んだ所だけを消す。前の段落の残り (と入れるもの) は脚注の前、後ろの段落の残りは脚注の後ろになる
+#[allow(clippy::too_many_arguments)]
+fn replace_around_footnotes(
+    text: &str,
+    doc: &crate::markdown::MdDoc,
+    fb: &Block,
+    lb: &Block,
+    first: MPos,
+    last: MPos,
+    insert: Option<Ins>,
+    keep: &[Range<usize>],
+    base: Option<&std::path::Path>,
+) -> Option<(String, Landing)> {
+    let (flevel, frich) = block_rich(fb)?;
+    let (llevel, lrich) = block_rich(lb)?;
+    let mut left = frich.split_at(first.ch.min(frich.char_len())).0;
+    let right = lrich.split_at(last.ch.min(lrich.char_len())).1;
+    let fconv = Conventions::detect(slice(text, &fb.src));
+    let lconv = Conventions::detect(slice(text, &lb.src));
+    let crlf = rich::block_is_crlf(text, &fb.src);
+    let eol = if crlf { "\r\n" } else { "\n" };
+    let nl = |s: &str| if crlf { s.replace('\n', "\r\n") } else { s.to_string() };
+    let pref = ops::prefix_for(text, fb.src.start);
+    // 入れるもの: 1 行の文字は前の段落の残りにつなぎ、それ以外は段落として前の段落の残りの後ろに置く
+    let mut extra: Option<String> = None;
+    match insert {
+        Some(Ins::Plain(t)) if !t.contains('\n') => left = RichText::concat(&left, &RichText::plain(t)),
+        Some(Ins::Plain(t)) => {
+            let md: Vec<String> = t.lines().filter(|l| !l.trim().is_empty()).map(|l| md_of(None, &RichText::plain(l), &fconv)).collect();
+            extra = Some(md.join("\n\n"));
+        }
+        Some(Ins::Md(m)) => extra = Some(trim_md(m)),
+        None => {}
+    }
+    let cut = if left.is_empty() { ops::line_start(text, fb.src.start) } else { fb.src.start };
+    let lend = ops::trimmed_end(text, &lb.src);
+    let mut out = String::from(&text[..cut]);
+    let mut caret_at: Option<(usize, usize)> = None;
+    let mut parts: Vec<String> = Vec::new();
+    if !left.is_empty() {
+        caret_at = Some((fb.src.start, left.char_len()));
+        parts.push(nl(&ops::with_prefix(&md_of(flevel, &left, &fconv), &pref)));
+    }
+    let mut extra_part = None;
+    if let Some(x) = extra.filter(|x| !x.is_empty()) {
+        extra_part = Some(parts.len());
+        parts.push(nl(&x));
+    }
+    for r in keep {
+        parts.push(text[r.clone()].trim_end_matches(['\r', '\n']).to_string());
+    }
+    let mut raw_len = 0;
+    if !right.is_empty() {
+        let raw = &text[ops::line_start(text, lb.src.start)..lb.src.start];
+        raw_len = raw.len();
+        parts.push(format!("{raw}{}", nl(&ops::with_prefix(&md_of(llevel, &right, &lconv), &ops::prefix_for(text, lb.src.start)))));
+    }
+    // 前が空行で終わっていなければ、空行をはさむ (脚注の本文が前のブロックの続きにならないように)
+    if left.is_empty() && !out.is_empty() && !(out.ends_with("\n\n") || out.ends_with("\r\n\r\n")) {
+        out.push_str(eol);
+    }
+    let sep = format!("{eol}{eol}");
+    let mut ends = Vec::new();
+    for (i, p) in parts.iter().enumerate() {
+        if i > 0 {
+            out.push_str(&sep);
+        }
+        out.push_str(p);
+        ends.push(out.len());
+    }
+    // 後ろの段落の残りの開始位置
+    let right_at = (!right.is_empty()).then(|| ends.last().copied().unwrap_or(out.len()) - parts.last().map_or(0, |p| p.len()) + raw_len);
+    let rest = &text[lend..];
+    if right.is_empty() && !rest.trim_start_matches(['\r', '\n']).is_empty() && !rest.replace("\r\n", "\n").starts_with("\n\n") {
+        // 後ろのブロックが、残した脚注・リンクの定義の続きにならないように空行をはさむ
+        out.push_str(eol);
+    }
+    out.push_str(rest);
+    // 選択の外が変わっていないことを確かめる (変わるなら書き換えない):
+    // 前後のブロックと、残した脚注の中身が、書き換える前と同じに読めるか
+    let nd = crate::markdown::parse(&out);
+    let tail_at = out.len() - rest.len();
+    let kinds = |bs: &[Block], f: &dyn Fn(&Block) -> bool| bs.iter().filter(|b| f(b)).map(|b| shape(&b.kind)).collect::<Vec<_>>();
+    let same_before = kinds(&doc.blocks, &|b| b.src.end <= cut) == kinds(&nd.blocks, &|b| b.src.end <= cut);
+    let same_after = kinds(&doc.blocks, &|b| b.src.start >= lend) == kinds(&nd.blocks, &|b| b.src.start >= tail_at);
+    let same_fn = keep.iter().filter_map(|r| doc.blocks.iter().find(|b| b.src == *r)).all(|b| match &b.kind {
+        BlockKind::Footnote { label, .. } => {
+            nd.blocks.iter().any(|n| matches!(&n.kind, BlockKind::Footnote { label: l, .. } if l == label) && shape(&n.kind) == shape(&b.kind))
+        }
+        _ => true,
+    });
+    if !(same_before && same_after && same_fn) || crate::markdown::parse::ref_defs(text) != crate::markdown::parse::ref_defs(&out) {
+        return None;
+    }
+    let landing = match (caret_at, right_at) {
+        // 貼り付けた段落があれば、その最後の段落の末尾
+        _ if extra_part.is_some() => land_before(&out, ends[extra_part.unwrap_or(0)], base),
+        (Some((start, c)), _) => Landing::Block { start, caret: Caret::Index(c) },
+        (None, Some(p)) => Landing::Block { start: p, caret: Caret::Start },
+        (None, None) => land_before(&out, cut + 1, base),
+    };
+    Some((out, landing))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replace_span_in(
+    ed: &EdRt,
+    text: &str,
+    doc: &crate::markdown::MdDoc,
+    first: MPos,
+    last: MPos,
+    insert: Option<Ins>,
+    all: bool,
+) -> Option<(String, Landing)> {
+    let text = text.to_string();
     let base = ed.base_dir.as_deref();
     let leaves = ops::collect_leaves(&doc.blocks, &|b| eligible(b, base));
     let fl = leaves.iter().find(|l| l.src.start == first.leaf)?.clone();
@@ -453,18 +831,29 @@ pub(super) fn replace_span(ed: &EdRt, first: MPos, last: MPos, insert: Option<&s
     let lconv = Conventions::detect(slice(&text, &lb.src));
     let crlf = rich::block_is_crlf(&text, &fb.src);
     let nl = |s: &str| if crlf { s.replace('\n', "\r\n") } else { s.to_string() };
-    let pref = ops::prefix_for(&text, fb.src.start);
-    let start = fb.src.start;
-    let lend = ops::trimmed_end(&text, &lb.src);
-    let ins = insert.map(|s| s.replace("\r\n", "\n").trim_matches('\n').to_string());
-    // 貼り付けるものが段落 1 つなら、書式つきの文字として間に入れる
-    let ins_rich = ins.as_deref().and_then(|s| {
-        let d = crate::markdown::parse(s);
-        match d.blocks.as_slice() {
-            [Block { kind: BlockKind::Paragraph { inlines }, .. }] => Some(RichText::from_inlines(inlines)),
-            _ => None,
+    let pref = if all { String::new() } else { ops::prefix_for(&text, fb.src.start) };
+    let start = if all { 0 } else { fb.src.start };
+    let lend = if all { text.trim_end_matches(['\r', '\n']).len() } else { ops::trimmed_end(&text, &lb.src) };
+    let (ins, ins_rich) = match insert {
+        Some(Ins::Plain(t)) if t.contains('\n') => {
+            // 改行のある書式なしの文字は、行ごとの段落にする (見出しに入れて改行が消えないように)
+            let md: Vec<String> = t.lines().filter(|l| !l.trim().is_empty()).map(|l| md_of(None, &RichText::plain(l), &fconv)).collect();
+            // 改行があれば (1 行だけでも)、前の段落・見出しの続きにせず、段落として入れる
+            (Some(md.join("\n\n")), None)
         }
-    });
+        Some(Ins::Plain(t)) => (None, Some(RichText::plain(t))),
+        Some(Ins::Md(s)) => {
+            let md = trim_md(s);
+            // 貼り付けるものが段落 1 つなら、書式つきの文字として間に入れる
+            let d = crate::markdown::parse(&md);
+            let r = match d.blocks.as_slice() {
+                [Block { kind: BlockKind::Paragraph { inlines }, .. }] => Some(RichText::from_inlines(inlines)),
+                _ => None,
+            };
+            (Some(md), r)
+        }
+        None => (None, None),
+    };
     enum At {
         Caret(usize),
         Offset(usize),
@@ -491,6 +880,9 @@ pub(super) fn replace_span(ed: &EdRt, first: MPos, last: MPos, insert: Option<&s
             let mid = mid.unwrap_or_default();
             let merged = RichText::concat(&RichText::concat(&left, &mid), &right);
             if merged.is_empty() {
+                if all {
+                    return Some((String::new(), Landing::Phantom { pos: 0 }));
+                }
                 return remove_span(&text, &fl, &ll, fb, lb, base);
             }
             (md_of(flevel, &merged, &fconv), At::Caret(left.char_len() + mid.char_len()))
@@ -501,7 +893,7 @@ pub(super) fn replace_span(ed: &EdRt, first: MPos, last: MPos, insert: Option<&s
     let build = |sep: &str| format!("{}{}{}{}", &text[..start], body_p, sep, &text[lend..]);
     let mut new = build("");
     // 後ろの残りが、つないだ段落の続きとして読まれてしまうなら、空行をはさむ
-    if fl.container != ll.container {
+    if !all && fl.container != ll.container {
         let ok = ops::find_block(&crate::markdown::parse(&new).blocks, start).is_some_and(|b| ops::trimmed_end(&new, &b.src) <= end);
         if !ok {
             let eol = if crlf { "\r\n" } else { "\n" };
@@ -527,19 +919,71 @@ pub(super) fn remove_span(text: &str, fl: &Leaf, ll: &Leaf, fb: &Block, lb: &Blo
         let (new, p) = rich::remove_block_source(text, fb.src.start..lb.src.end);
         return Some((new, Landing::Phantom { pos: p }));
     }
-    let mut ls = ops::line_start(text, fb.src.start);
-    let mut le = (ops::line_end(text, ops::trimmed_end(text, &lb.src)) + 1).min(text.len());
-    // 同じ入れ物の中の、間の空行 (`>` だけの行など) も 1 つ取り除く (前を優先。なければ後ろ)
-    let pref = ops::prefix_for(text, fb.src.start);
+    let (new, ls) = remove_lines(text, &(fb.src.start..lb.src.end));
+    let landing = land_before(&new, ls + 1, base);
+    Some((new, landing))
+}
+
+/// 入れ物の中のブロック (範囲 `src`) を、それを含む行ごと (接頭辞も) 取り除く。
+/// 同じ入れ物の中の、間の空行 (`>` だけの行など) も 1 つ取り除く (前を優先。なければ後ろ)。
+/// 書き換えた全文と、取り除いた場所を返す
+pub(super) fn remove_lines(text: &str, src: &Range<usize>) -> (String, usize) {
+    let mut ls = ops::line_start(text, src.start);
+    let mut le = (ops::line_end(text, ops::trimmed_end(text, src)) + 1).min(text.len());
+    let pref = ops::prefix_for(text, src.start);
     let blank = |l: &str| l.trim_end() == pref.trim_end();
     if ls > 0 && blank(&text[ops::line_start(text, ls - 1)..ls - 1]) {
         ls = ops::line_start(text, ls - 1);
     } else if le < text.len() && blank(&text[le..ops::line_end(text, le)]) {
         le = (ops::line_end(text, le) + 1).min(text.len());
     }
-    let new = format!("{}{}", &text[..ls], &text[le..]);
-    let landing = land_before(&new, ls + 1, base);
-    Some((new, landing))
+    (format!("{}{}", &text[..ls], &text[le..]), ls)
+}
+
+/// 貼り付ける Markdown の前後の改行を除く。ただし最後が閉じていないコードブロックなら、後ろの改行 (コードの空行) は残す
+pub(super) fn trim_md(md: &str) -> String {
+    let t = md.replace("\r\n", "\n");
+    let t = t.trim_start_matches('\n');
+    // 文書の最後のブロック (引用・リストの中なら、その最後の子) まで下りる
+    let d = crate::markdown::parse(t);
+    let mut last = d.blocks.last();
+    while let Some(b) = last {
+        last = match &b.kind {
+            BlockKind::Quote { blocks } | BlockKind::Footnote { blocks, .. } => blocks.last(),
+            BlockKind::List { items, .. } => items.last().and_then(|it| it.blocks.last()),
+            _ => break,
+        };
+        if last.is_none() {
+            last = Some(b);
+            break;
+        }
+    }
+    let open_code = last.is_some_and(|b| {
+        if !matches!(b.kind, BlockKind::Code { .. }) || b.src.end < t.trim_end_matches('\n').len() {
+            return false;
+        }
+        // 開きのフェンス (` か ~ を 3 つ以上)。字下げのコードならフェンスなし (後ろの空行はコードに入らない)
+        let src = &t[b.src.start..b.src.end.min(t.len())];
+        let first = src.lines().next().unwrap_or("").trim_start();
+        let Some(c) = first.chars().next().filter(|c| *c == '`' || *c == '~') else { return false };
+        let n = first.chars().take_while(|x| *x == c).count();
+        if n < 3 {
+            return false;
+        }
+        // 閉じのフェンス: 開きと同じ文字だけが、開きと同じ数以上並ぶ行 (最初の行は除く)
+        // (行頭の字下げは空白 3 つまで。フェンスの後ろは空白・タブだけ)
+        let closed = src.lines().skip(1).any(|l| {
+            let ind = l.len() - l.trim_start_matches(' ').len();
+            if ind > 3 {
+                return false;
+            }
+            let rest = &l[ind..];
+            let run = rest.chars().take_while(|x| *x == c).count();
+            run >= n && rest[run * c.len_utf8()..].trim_matches([' ', '\t']).is_empty()
+        });
+        !closed
+    });
+    if open_code { t.to_string() } else { t.trim_end_matches('\n').to_string() }
 }
 
 /// 位置 `end` より前で最後の段落・見出しの末尾 (なければ、そこに空の段落)
@@ -554,7 +998,7 @@ pub(super) fn land_before(new: &str, end: usize, base: Option<&std::path::Path>)
 
 /// 段落・見出しの読み取りの表示に、選択の色を付ける (`idx` は葉の番号。`slot` は文字の後ろに描くための場所)
 pub(super) fn paint_span(ui: &egui::Ui, ed: &EdRt, idx: usize, galley: &Galley, origin: egui::Pos2, buf: &str, text: &str, slot: egui::layers::ShapeIdx) {
-    let Some((a, b, cont)) = ed.msel_span(idx) else { return };
+    let Some((a, b, cont)) = ed.msel_span_len(idx, text.chars().count()) else { return };
     let (a, b) = (rich_to_buf_idx(text, a), rich_to_buf_idx(text, b));
     let _ = buf;
     let fill = ui.visuals().selection.bg_fill;

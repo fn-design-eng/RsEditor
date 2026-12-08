@@ -1155,7 +1155,7 @@ fn render_inlines(cx: &mut Cx, ui: &mut egui::Ui, inlines: &[Inline], base: Base
     let mut rect = egui::Rect::NOTHING;
     let mut start = 0;
     for (i, inl) in inlines.iter().enumerate() {
-        let Inline::Image { url, alt, style } = inl else { continue };
+        let Inline::Image { url, alt, style, .. } = inl else { continue };
         let Some(path) = resolve_image(url, cx.opts.base_dir.as_deref()) else { continue };
         let svg = is_svg(&path);
         if !svg && image_too_large(cached_image_dims(&path), ui.ctx().input(|i| i.max_texture_side)) {
@@ -1167,6 +1167,7 @@ fn render_inlines(cx: &mut Cx, ui: &mut egui::Ui, inlines: &[Inline], base: Base
             let note = Inline::Image {
                 url: url.clone(),
                 alt: format!("{alt}（大きすぎるため表示しません）"),
+                title: String::new(),
                 style: style.clone(),
             };
             rect = rect.union(text_label(cx, ui, std::slice::from_ref(&note), base).rect);
@@ -1872,7 +1873,7 @@ mod tests {
             Inline::SoftBreak,
             t("次の行"),
             Inline::HardBreak,
-            Inline::Image { url: "a.png".into(), alt: "代替".into(), style: Style::default() },
+            Inline::Image { url: "a.png".into(), alt: "代替".into(), title: String::new(), style: Style::default() },
             Inline::Html("<br>".into()),
         ];
         let item = |task: Option<bool>, blocks: Vec<Block>| Item { src: 0..1, task, blocks };
@@ -2024,7 +2025,7 @@ mod tests {
             Inline::Text { text: "リンク".into(), style: link_style("u1") },
             Inline::Text { text: "続き".into(), style: link_style("u1") },
             Inline::Text { text: "別".into(), style: link_style("u2") },
-            Inline::Image { url: "a.png".into(), alt: "図".into(), style: link_style("u3") },
+            Inline::Image { url: "a.png".into(), alt: "図".into(), title: String::new(), style: link_style("u3") },
         ];
         let (job, links, _) = build_job(&inl, base, &test_theme());
         assert_eq!(job.text, "あリンク続き別[画像: 図]");
@@ -2061,8 +2062,8 @@ mod tests {
         let inlines = vec![
             Inline::Text { text: "リンク".into(), style: link_style("https://example.com") },
             t(" 本文"),
-            Inline::Image { url: "images/a.svg".into(), alt: "図".into(), style: Style::default() },
-            Inline::Image { url: "https://example.com/a.png".into(), alt: "外部".into(), style: link_style("#x") },
+            Inline::Image { url: "images/a.svg".into(), alt: "図".into(), title: String::new(), style: Style::default() },
+            Inline::Image { url: "https://example.com/a.png".into(), alt: "外部".into(), title: String::new(), style: link_style("#x") },
         ];
         MdDoc {
             blocks: vec![
@@ -2448,7 +2449,7 @@ mod tests {
         )
         .unwrap();
         let mut blocks: Vec<Block> = (0..60).map(|i| para(vec![t(&format!("段落 {i}"))])).collect();
-        blocks.push(para(vec![Inline::Image { url: "a.svg".into(), alt: "図".into(), style: Style::default() }]));
+        blocks.push(para(vec![Inline::Image { url: "a.svg".into(), alt: "図".into(), title: String::new(), style: Style::default() }]));
         let doc = MdDoc { blocks };
         let ctx = egui::Context::default();
         egui_extras::install_image_loaders(&ctx);
