@@ -8936,6 +8936,10 @@ impl Ctl<'_> {
                         ui.close_menu();
                     }
                 }
+                if ui.add(egui::Button::new("脚注を挿入").shortcut_text("Ctrl+Alt+F")).clicked() {
+                    acts.push(Action::Format(view::FormatCmd::Footnote));
+                    ui.close_menu();
+                }
             });
         });
     }
@@ -10596,18 +10600,18 @@ impl Ctl<'_> {
 }
 
 /// 書式の帯の項目の数。0..=4 が文字の書式 (B / I / S / <> / リンク)、5 が見出しのコンボ、6.. がブロックのボタン
-const BAR_ITEMS: usize = 13;
+const BAR_ITEMS: usize = 14;
 const BAR_HEADING: usize = 5;
 /// 「表」のメニュー (表のセルを編集しているときだけ使える)
-const BAR_TABLE: usize = 12;
+const BAR_TABLE: usize = 13;
 const BAR_COMBO_W_FULL: f32 = 80.0;
 const BAR_COMBO_W_COMPACT: f32 = 56.0;
 
 /// 書式の帯の項目の表記。`compact` は記号だけの表記
 fn bar_label(idx: usize, compact: bool) -> &'static str {
     const FULL: [&str; BAR_ITEMS] =
-        ["B", "I", "S", "<>", "リンク", "", "• 箇条書き", "1. 番号付き", "☑ タスク", "❝ 引用", "{ } コード", "― 水平線", "表 ▾"];
-    const SHORT: [&str; BAR_ITEMS] = ["B", "I", "S", "<>", "リンク", "", "•", "1.", "☑", "❝", "{ }", "―", "表 ▾"];
+        ["B", "I", "S", "<>", "リンク", "", "• 箇条書き", "1. 番号付き", "☑ タスク", "❝ 引用", "{ } コード", "― 水平線", "¹ 脚注", "表 ▾"];
+    const SHORT: [&str; BAR_ITEMS] = ["B", "I", "S", "<>", "リンク", "", "•", "1.", "☑", "❝", "{ }", "―", "¹", "表 ▾"];
     if compact { SHORT[idx] } else { FULL[idx] }
 }
 
@@ -10636,7 +10640,8 @@ fn bar_item(idx: usize, i: &view::EditInfo) -> (bool, &'static str, view::Format
         8 => (i.task, "タスク (Ctrl+Shift+M。チェックボックスつきの項目)", C::Task),
         9 => (i.quote, "引用 (Ctrl+Shift+Q。もう一度押すと本文に戻る)", C::Quote),
         10 => (i.code_block, "コードブロック (Ctrl+Shift+K。もう一度押すと本文に戻る)", C::CodeBlock),
-        _ => (false, "水平線を挿入 (Ctrl+Shift+R)", C::Rule),
+        11 => (false, "水平線を挿入 (Ctrl+Shift+R)", C::Rule),
+        _ => (false, "脚注を挿入 (Ctrl+Alt+F。本文は文書の最後に入る)", C::Footnote),
     }
 }
 

@@ -350,10 +350,76 @@ fn plain_text(inlines: &[Inline]) -> String {
             Inline::Image { alt, .. } => s.push_str(alt),
             Inline::SoftBreak | Inline::HardBreak => s.push(' '),
             Inline::Math { tex, .. } => s.push_str(tex),
-            Inline::Html(_) => {}
+            Inline::Html(_) | Inline::FootnoteRef(_) => {}
         }
     }
     s
+}
+
+thread_local! {
+    /// 描いている文書の脚注の番号 (名前 (小文字) → 番号。最初に参照した順)
+    static FOOTNOTE_NUMS: std::cell::RefCell<std::collections::HashMap<String, usize>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// 文書の脚注に番号を付ける (参照した順。参照のない脚注は、その後ろに本文の順)
+fn number_footnotes(blocks: &[Block]) -> std::collections::HashMap<String, usize> {
+    fn refs(inl: &[Inline], out: &mut Vec<String>) {
+        for i in inl {
+            if let Inline::FootnoteRef(l) = i {
+                out.push(l.to_lowercase());
+            }
+        }
+    }
+    fn walk(blocks: &[Block], r: &mut Vec<String>, defs: &mut Vec<String>) {
+        for b in blocks {
+            match &b.kind {
+                BlockKind::Paragraph { inlines } | BlockKind::Heading { inlines, .. } => refs(inlines, r),
+                BlockKind::Quote { blocks } => walk(blocks, r, defs),
+                BlockKind::List { items, .. } => items.iter().for_each(|it| walk(&it.blocks, r, defs)),
+                BlockKind::Table { head, rows, .. } => {
+                    head.iter().chain(rows.iter().flatten()).for_each(|c| refs(c, r));
+                }
+                BlockKind::Footnote { label, blocks } => {
+                    defs.push(label.to_lowercase());
+                    walk(blocks, r, defs);
+                }
+                _ => {}
+            }
+        }
+    }
+    let (mut r, mut defs) = (Vec::new(), Vec::new());
+    walk(blocks, &mut r, &mut defs);
+    let mut map = std::collections::HashMap::new();
+    for l in r.into_iter().chain(defs) {
+        let n = map.len() + 1;
+        map.entry(l).or_insert(n);
+    }
+    map
+}
+
+/// 脚注の番号を、描く前に決めておく
+fn set_footnote_numbers(blocks: &[Block]) {
+    let m = number_footnotes(blocks);
+    FOOTNOTE_NUMS.with(|v| *v.borrow_mut() = m);
+}
+
+/// 脚注の番号 (分からなければ名前)
+fn footnote_number(label: &str) -> String {
+    FOOTNOTE_NUMS.with(|v| v.borrow().get(&label.to_lowercase()).map_or_else(|| label.to_string(), |n| n.to_string()))
+}
+
+/// 脚注の番号 (並べ替え用。分からなければ大きな値)
+fn footnote_order(label: &str) -> usize {
+    FOOTNOTE_NUMS.with(|v| v.borrow().get(&label.to_lowercase()).copied().unwrap_or(usize::MAX))
+}
+
+/// 脚注へのリンク (`#fn-名前`) と、脚注から参照へ戻るリンク (`#fnref-名前`)
+fn footnote_url(label: &str) -> String {
+    format!("#fn-{}", label.to_lowercase())
+}
+
+fn footnote_back_url(label: &str) -> String {
+    format!("#fnref-{}", label.to_lowercase())
 }
 
 /// 見出しの倍率
@@ -602,6 +668,17 @@ fn build_job_math(
                 let fmt = mono_format(base.size, th.weak, th);
                 add(&mut job, raw, fmt, None, &[]);
             }
+            Inline::FootnoteRef(label) => {
+                // 小さい番号を上に寄せて (Ctrl+クリックで脚注へ)
+                let fmt = TextFormat {
+                    font_id: FontId::new(base.size * 0.7, FontFamily::Proportional),
+                    color: th.link,
+                    line_height: line_h,
+                    valign: egui::Align::TOP,
+                    ..Default::default()
+                };
+                add(&mut job, &footnote_number(label), fmt, Some(&footnote_url(label)), &[]);
+            }
             Inline::Math { tex, display } => {
                 let mode = if *display { MathMode::Display } else { MathMode::Inline };
                 // 行内には、`$$` の書き方でも行内の形で組む
@@ -700,6 +777,7 @@ pub fn show_edit(ui: &mut egui::Ui, doc: &MdDoc, opts: &ViewOpts, edit: &EditIn,
             egui::Frame::none().inner_margin(12.0).show(ui, |ui| {
                 // 間隔は自分で決める
                 ui.spacing_mut().item_spacing.y = 0.0;
+                set_footnote_numbers(&doc.blocks);
                 render_blocks(&mut cx, ui, &doc.blocks, id_salt, false);
             });
         });
@@ -1144,6 +1222,10 @@ fn render_blocks(cx: &mut Cx, ui: &mut egui::Ui, blocks: &[Block], id: egui::Id,
             edit::render_phantom(cx, ui);
             drawn = true;
         }
+        // 最上位の脚注の本文は、文書の最後にまとめて描く
+        if top && matches!(b.kind, BlockKind::Footnote { .. }) {
+            continue;
+        }
         if drawn {
             let s = cx.th.size;
             let gap = match &b.kind {
@@ -1187,7 +1269,83 @@ fn render_blocks(cx: &mut Cx, ui: &mut egui::Ui, blocks: &[Block], id: egui::Id,
             ed.note_bottom(ui.min_rect().bottom());
         }
     }
+    if top {
+        render_footnotes(cx, ui, blocks, id);
+    }
     cx.depth -= 1;
+}
+
+/// 段落・見出し (入れ物の中も) が、脚注 `label` (小文字) を参照しているか
+fn block_refers(b: &Block, label: &str) -> bool {
+    let has = |inl: &[Inline]| inl.iter().any(|i| matches!(i, Inline::FootnoteRef(l) if l.to_lowercase() == label));
+    match &b.kind {
+        BlockKind::Paragraph { inlines } | BlockKind::Heading { inlines, .. } => has(inlines),
+        BlockKind::Table { head, rows, .. } => head.iter().chain(rows.iter().flatten()).any(|c| has(c)),
+        _ => false,
+    }
+}
+
+/// 脚注の本文を、文書の最後に番号の順にまとめて描く (GitHub と同じ)。番号の横の ↩ で参照へ戻る
+fn render_footnotes(cx: &mut Cx, ui: &mut egui::Ui, blocks: &[Block], id: egui::Id) {
+    let mut defs: Vec<(usize, &Block, &String, &Vec<Block>)> = blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| match &b.kind {
+            BlockKind::Footnote { label, blocks } => Some((i, b, label, blocks)),
+            _ => None,
+        })
+        .collect();
+    if defs.is_empty() {
+        return;
+    }
+    defs.sort_by_key(|d| footnote_order(d.2));
+    let size = cx.th.size;
+    ui.add_space(size * 1.5);
+    hline(ui);
+    ui.add_space(size * 0.6);
+    let margin = size * 3.0;
+    for (n, (i, b, label, inner)) in defs.into_iter().enumerate() {
+        if n > 0 {
+            ui.add_space(size * 0.4);
+        }
+        let top_y = ui.cursor().top();
+        if !cx.out.scrolled && cx.opts.scroll_to.as_deref() == Some(footnote_url(label).trim_start_matches('#')) {
+            cx.scroll_target_y = Some(top_y - cx.content_top);
+            cx.out.scrolled = true;
+        }
+        cx.top_idx = i;
+        let fr = egui::Frame::none().inner_margin(egui::Margin { left: margin, ..Default::default() }).show(ui, |ui| {
+            if inner.is_empty() {
+                if cx.ed.is_some() {
+                    edit::render_empty_item(cx, ui, b.src.start);
+                } else {
+                    ui.label(egui::RichText::new("（空の脚注）").color(cx.th.weak));
+                }
+            } else {
+                render_blocks(cx, ui, inner, id.with(("md_fn", i)), false);
+            }
+        });
+        let left = fr.response.rect.left();
+        let font = FontId::new(size * 0.85, FontFamily::Proportional);
+        let num = ui.fonts(|f| f.layout_no_wrap(format!("{}.", footnote_number(label)), font.clone(), cx.th.weak));
+        let num_w = num.size().x;
+        ui.painter().galley(egui::pos2(left, top_y + size * 0.15), num, cx.th.weak);
+        let back = egui::Rect::from_min_size(egui::pos2(left + num_w + size * 0.3, top_y), egui::vec2(size * 1.2, size * 1.4));
+        let r = ui.interact(back, id.with(("md_fn_back", i)), egui::Sense::click());
+        let col = if r.hovered() { cx.th.strong } else { cx.th.link };
+        ui.painter().text(back.left_top(), egui::Align2::LEFT_TOP, "↩", FontId::new(size, FontFamily::Proportional), col);
+        if r.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if r.clicked() {
+            cx.out.open_link = Some(footnote_back_url(label));
+        }
+        let _ = r.on_hover_text("本文の参照へ戻る");
+        cx.out.block_pos.push((b.src.clone(), top_y - cx.content_top, fr.response.rect.bottom() - cx.content_top));
+        if let Some(ed) = cx.ed.as_mut() {
+            ed.note_bottom(fr.response.rect.bottom());
+        }
+    }
 }
 
 /// 見出しの後ろ: `#名前` のリンクの行き先の記録と、下線・余白
@@ -1206,6 +1364,13 @@ fn heading_tail(cx: &mut Cx, ui: &mut egui::Ui, level: u8, inlines: &[Inline], t
 }
 
 fn render_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, id: egui::Id) {
+    // 脚注から戻るリンク (`#fnref-名前`) の行き先: その脚注を参照している段落
+    if let Some(back) = cx.opts.scroll_to.as_deref().and_then(|s| s.strip_prefix("fnref-")) {
+        if !cx.out.scrolled && block_refers(b, back) {
+            cx.scroll_target_y = Some(ui.cursor().top() - cx.content_top);
+            cx.out.scrolled = true;
+        }
+    }
     // 編集できる葉 (段落・見出し・コードブロック。入れ物の中も) は、編集できる形で描く
     if cx.ed.is_some() && edit::render_editable(cx, ui, b, id) {
         return;
@@ -1297,6 +1462,14 @@ fn render_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, id: egui::Id) {
             check_dblclick(cx, ui, rect, b.src.start);
             edit::obj_block(cx, ui, b, rect);
             ui.add_space(size * 0.4);
+        }
+        BlockKind::Footnote { label, blocks } => {
+            // 入れ物の中に書いた脚注の本文 (最上位のものは文書の最後にまとめて描く): その場所に描く
+            let num = footnote_number(label);
+            ui.label(egui::RichText::new(format!("{num}.")).size(size * 0.85).color(cx.th.weak));
+            egui::Frame::none().inner_margin(egui::Margin { left: size * 1.5, ..Default::default() }).show(ui, |ui| {
+                render_blocks(cx, ui, blocks, id, false);
+            });
         }
         BlockKind::Html { raw } => {
             let t = raw.strip_suffix('\n').unwrap_or(raw);

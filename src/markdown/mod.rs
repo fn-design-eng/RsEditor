@@ -118,6 +118,8 @@ pub enum BlockKind {
     Math { tex: String },
     /// 埋め込み HTML のブロック (描画せず、原文を薄く出す)
     Html { raw: String },
+    /// 脚注の本文 (`[^label]: ...`)。プレビューでは文書の最後にまとめて描く
+    Footnote { label: String, blocks: Vec<Block> },
 }
 
 /// リストの項目。`task` はタスクリストのとき `Some(チェック済みか)`
@@ -151,6 +153,8 @@ pub enum Inline {
     Math { tex: String, display: bool },
     /// 行内の HTML (描画せず、原文を薄く出す)
     Html(String),
+    /// 脚注の参照 (`[^label]`)。`label` は書いたままの名前
+    FootnoteRef(String),
 }
 
 /// 行内の書式

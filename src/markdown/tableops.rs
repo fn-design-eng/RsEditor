@@ -378,7 +378,7 @@ pub fn find_table(blocks: &[Block], start: usize) -> Option<&Block> {
     for b in blocks {
         match &b.kind {
             BlockKind::Table { .. } if b.src.start == start => return Some(b),
-            BlockKind::Quote { blocks } => {
+            BlockKind::Quote { blocks } | BlockKind::Footnote { blocks, .. } => {
                 if let Some(t) = find_table(blocks, start) {
                     return Some(t);
                 }
@@ -631,6 +631,7 @@ fn inlines_html(inlines: &[Inline]) -> String {
                 s.push_str(&html_escape(&format!("{d}{tex}{d}")));
             }
             Inline::Html(raw) => s.push_str(&html_escape(raw)),
+            Inline::FootnoteRef(label) => s.push_str(&format!("<sup>[{}]</sup>", html_escape(label))),
         }
     }
     s
