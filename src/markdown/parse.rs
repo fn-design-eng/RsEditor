@@ -14,7 +14,8 @@ pub fn parse(text: &str) -> MdDoc {
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_MATH;
+        | Options::ENABLE_MATH
+        | Options::ENABLE_FOOTNOTES;
     let mut b = Builder::new();
     for (ev, range) in Parser::new_ext(text, options).into_offset_iter() {
         b.handle(ev, range);
@@ -41,7 +42,7 @@ fn fix_escape_starts(blocks: &mut [Block], text: &str) {
                     blk.src.start = s - 1;
                 }
             }
-            BlockKind::Quote { blocks } => fix_escape_starts(blocks, text),
+            BlockKind::Quote { blocks } | BlockKind::Footnote { blocks, .. } => fix_escape_starts(blocks, text),
             BlockKind::List { items, .. } => {
                 for it in items {
                     fix_escape_starts(&mut it.blocks, text);
@@ -70,7 +71,7 @@ fn trim_cells(blocks: &mut [Block], text: &str) {
                     };
                 }
             }
-            BlockKind::Quote { blocks } => trim_cells(blocks, text),
+            BlockKind::Quote { blocks } | BlockKind::Footnote { blocks, .. } => trim_cells(blocks, text),
             BlockKind::List { items, .. } => {
                 for it in items {
                     trim_cells(&mut it.blocks, text);
@@ -131,6 +132,7 @@ enum InlKind {
 enum Frame {
     Root(Container),
     Quote { src: Range<usize>, c: Container },
+    Footnote { src: Range<usize>, label: String, c: Container },
     List { src: Range<usize>, ordered: bool, start: u64, items: Vec<Item> },
     Item { src: Range<usize>, task: Option<bool>, c: Container },
     Inl { src: Range<usize>, kind: InlKind, inlines: Vec<Inline> },
@@ -198,7 +200,7 @@ impl Builder {
 
     fn container_mut(&mut self) -> Option<&mut Container> {
         match self.stack.last_mut() {
-            Some(Frame::Root(c)) | Some(Frame::Quote { c, .. }) | Some(Frame::Item { c, .. }) => Some(c),
+            Some(Frame::Root(c)) | Some(Frame::Quote { c, .. }) | Some(Frame::Item { c, .. }) | Some(Frame::Footnote { c, .. }) => Some(c),
             _ => None,
         }
     }
@@ -237,7 +239,7 @@ impl Builder {
         self.touch(range);
         let target = match self.stack.last_mut() {
             Some(Frame::Inl { inlines, .. }) => inlines,
-            Some(Frame::Root(c)) | Some(Frame::Quote { c, .. }) | Some(Frame::Item { c, .. }) => {
+            Some(Frame::Root(c)) | Some(Frame::Quote { c, .. }) | Some(Frame::Item { c, .. }) | Some(Frame::Footnote { c, .. }) => {
                 match &mut c.pending {
                     Some((_, v)) => v,
                     None => return,
@@ -314,6 +316,7 @@ impl Builder {
                 }
             }
             Event::Rule => self.push_block(Block { src: range, kind: BlockKind::Rule }),
+            Event::FootnoteReference(label) => self.add_inline(Inline::FootnoteRef(label.into_string()), &range),
             Event::TaskListMarker(checked) => {
                 // tight なリストでは項目の直下に、空行で区切った（loose な）リストでは
                 // 項目の最初の段落の先頭に来る
@@ -331,7 +334,6 @@ impl Builder {
                     }
                 }
             }
-            _ => {}
         }
     }
 
@@ -358,6 +360,10 @@ impl Builder {
             Tag::BlockQuote(_) => {
                 self.flush();
                 self.stack.push(Frame::Quote { src: range, c: Container::default() });
+            }
+            Tag::FootnoteDefinition(label) => {
+                self.flush();
+                self.stack.push(Frame::Footnote { src: range, label: label.into_string(), c: Container::default() });
             }
             Tag::CodeBlock(kind) => {
                 self.flush();
@@ -462,6 +468,12 @@ impl Builder {
                     self.push_block(Block { src, kind: BlockKind::Quote { blocks: c.blocks } });
                 }
             }
+            TagEnd::FootnoteDefinition => {
+                self.flush();
+                if let Some(Frame::Footnote { src, label, c }) = self.pop_if(|f| matches!(f, Frame::Footnote { .. })) {
+                    self.push_block(Block { src, kind: BlockKind::Footnote { label, blocks: c.blocks } });
+                }
+            }
             TagEnd::CodeBlock => {
                 if let Some(Frame::Code { src, lang, text }) = self.pop_if(|f| matches!(f, Frame::Code { .. })) {
                     self.push_block(Block { src, kind: BlockKind::Code { lang, text } });
@@ -542,7 +554,7 @@ impl Builder {
     fn add_inline_no_touch(&mut self, inl: Inline) {
         let target = match self.stack.last_mut() {
             Some(Frame::Inl { inlines, .. }) => inlines,
-            Some(Frame::Root(c)) | Some(Frame::Quote { c, .. }) | Some(Frame::Item { c, .. }) => {
+            Some(Frame::Root(c)) | Some(Frame::Quote { c, .. }) | Some(Frame::Item { c, .. }) | Some(Frame::Footnote { c, .. }) => {
                 match &mut c.pending {
                     Some((_, v)) => v,
                     None => return,

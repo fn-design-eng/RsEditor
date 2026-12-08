@@ -220,6 +220,8 @@ pub struct Leaf {
     pub item: Option<ItemCtx>,
     /// 直接の入れ物が引用のとき
     pub quote: Option<QuoteCtx>,
+    /// 脚注の本文の中なら、その脚注の名前
+    pub footnote: Option<String>,
 }
 
 impl Leaf {
@@ -241,10 +243,15 @@ enum Parent {
     Item(ItemCtx),
 }
 
+/// 脚注の中を歩いているとき、その名前 (入れ物の種類とは別に持つ)
+#[derive(Clone, Default)]
+struct InFootnote(Option<String>);
+
 struct Walk<'a> {
     out: Vec<Leaf>,
     eligible: &'a dyn Fn(&Block) -> bool,
     next_container: usize,
+    footnote: InFootnote,
 }
 
 const MAX_DEPTH: usize = 48;
@@ -270,6 +277,7 @@ impl Walk<'_> {
                 editable,
                 item: item.clone(),
                 quote: quote.clone(),
+                footnote: self.footnote.0.clone(),
             };
             match &b.kind {
                 BlockKind::Paragraph { .. } => {
@@ -297,6 +305,7 @@ impl Walk<'_> {
                                 editable: (self.eligible)(c),
                                 item: None,
                                 quote: None,
+                                footnote: self.footnote.0.clone(),
                             });
                             k += 1;
                         }
@@ -307,6 +316,28 @@ impl Walk<'_> {
                     let id = self.next_container;
                     let q = QuoteCtx { quote: b.src.clone(), n: blocks.len() };
                     self.blocks(blocks, &Parent::Quote(q), id, Some(top_idx), None, depth + 1);
+                }
+                BlockKind::Footnote { label, blocks } => {
+                    // 脚注の本文: 入れ物の中の段落として扱う (空の脚注は、本文のない項目と同じく 1 行の場所)
+                    self.next_container += 1;
+                    let id = self.next_container;
+                    let outer = std::mem::replace(&mut self.footnote, InFootnote(Some(label.clone())));
+                    if blocks.is_empty() {
+                        self.out.push(Leaf {
+                            src: b.src.clone(),
+                            kind: LeafKind::EmptyItem,
+                            top: top_idx,
+                            container: id,
+                            blk_idx: 0,
+                            editable: true,
+                            item: None,
+                            quote: None,
+                            footnote: Some(label.clone()),
+                        });
+                    } else {
+                        self.blocks(blocks, parent, id, Some(top_idx), outer_item, depth + 1);
+                    }
+                    self.footnote = outer;
                 }
                 BlockKind::List { ordered, items, .. } => {
                     let ranges: Vec<Range<usize>> = items.iter().map(|it| it.src.clone()).collect();
@@ -333,6 +364,7 @@ impl Walk<'_> {
                                 editable: true,
                                 item: Some(ctx),
                                 quote: None,
+                                footnote: self.footnote.0.clone(),
                             });
                         } else {
                             self.blocks(&it.blocks, &Parent::Item(ctx), id, Some(top_idx), Some(&it.src), depth + 1);
@@ -347,7 +379,7 @@ impl Walk<'_> {
 
 /// 文書の編集できる葉を、文書の順に並べる。`eligible` は、段落・見出しを編集の対象にできるか
 pub fn collect_leaves(blocks: &[Block], eligible: &dyn Fn(&Block) -> bool) -> Vec<Leaf> {
-    let mut w = Walk { out: Vec::new(), eligible, next_container: 0 };
+    let mut w = Walk { out: Vec::new(), eligible, next_container: 0, footnote: InFootnote::default() };
     w.blocks(blocks, &Parent::Top, 0, None, None, 0);
     w.out
 }
@@ -368,7 +400,7 @@ pub fn find_block(blocks: &[Block], start: usize) -> Option<&Block> {
                         return Some(c);
                     }
                 }
-                BlockKind::Quote { blocks } => {
+                BlockKind::Quote { blocks } | BlockKind::Footnote { blocks, .. } => {
                     if let Some(f) = go(blocks, start, depth + 1) {
                         return Some(f);
                     }
@@ -402,7 +434,7 @@ pub fn find_nested(blocks: &[Block], start: usize) -> Option<&Block> {
                 continue;
             }
             match &b.kind {
-                BlockKind::Quote { blocks } => return go(blocks, start, depth + 1),
+                BlockKind::Quote { blocks } | BlockKind::Footnote { blocks, .. } => return go(blocks, start, depth + 1),
                 BlockKind::List { items, .. } => {
                     return items.iter().find_map(|it| go(&it.blocks, start, depth + 1));
                 }

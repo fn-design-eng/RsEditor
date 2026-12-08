@@ -83,6 +83,8 @@ pub struct Run {
 pub enum Atom {
     Math { tex: String, display: bool },
     Image { url: String, alt: String },
+    /// 脚注の参照 (`[^label]`)
+    Footnote { label: String },
 }
 
 /// 書式つきテキスト。
@@ -276,6 +278,11 @@ impl RichText {
                     text.push(ATOM_CHAR);
                     styles.push(RichStyle::default());
                     atoms.push(Atom::Math { tex: tex.clone(), display: *display });
+                }
+                Inline::FootnoteRef(label) => {
+                    text.push(ATOM_CHAR);
+                    styles.push(RichStyle::default());
+                    atoms.push(Atom::Footnote { label: label.clone() });
                 }
                 Inline::Html(s) => {
                     let rs = RichStyle { raw_html: true, ..Default::default() };
@@ -1056,6 +1063,11 @@ impl<'a> Gen<'a> {
                 out.push_str("](");
                 out.push_str(&dest(url));
                 out.push(')');
+            }
+            Some(Atom::Footnote { label }) => {
+                out.push_str("[^");
+                out.push_str(label);
+                out.push(']');
             }
             None => {}
         }

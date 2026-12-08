@@ -49,6 +49,14 @@ fn block_plain(b: &Block) -> Vec<String> {
         BlockKind::Rule => Vec::new(),
         BlockKind::Math { tex } => vec![tex.clone()],
         BlockKind::Html { raw } => raw.trim_end_matches('\n').split('\n').map(str::to_string).collect(),
+        BlockKind::Footnote { label, blocks } => {
+            let mut lines = blocks_plain(blocks);
+            match lines.first_mut() {
+                Some(f) => *f = format!("[^{label}]: {f}"),
+                None => lines.push(format!("[^{label}]:")),
+            }
+            lines
+        }
     }
 }
 
@@ -115,6 +123,7 @@ fn inlines_plain(inlines: &[Inline]) -> String {
             Inline::Image { alt, .. } => s.push_str(alt),
             Inline::Math { tex, .. } => s.push_str(tex),
             Inline::Html(raw) => s.push_str(raw),
+            Inline::FootnoteRef(label) => s.push_str(&format!("[^{label}]")),
         }
     }
     s
@@ -179,6 +188,7 @@ fn block_html(b: &Block) -> String {
         BlockKind::Rule => "<hr>".to_string(),
         BlockKind::Math { tex } => format!("<p><code>{}</code></p>", html_escape(&format!("$${tex}$$"))),
         BlockKind::Html { raw } => format!("<pre>{}</pre>", html_escape(raw.trim_end_matches('\n'))),
+        BlockKind::Footnote { label, blocks } => format!("<div>[{}] {}</div>", html_escape(label), blocks_html(blocks)),
     }
 }
 
@@ -233,6 +243,7 @@ fn inlines_html(inlines: &[Inline]) -> String {
                 s.push_str(&html_escape(&format!("{d}{tex}{d}")));
             }
             Inline::Html(raw) => s.push_str(&html_escape(raw)),
+            Inline::FootnoteRef(label) => s.push_str(&format!("<sup>[{}]</sup>", html_escape(label))),
         }
     }
     s

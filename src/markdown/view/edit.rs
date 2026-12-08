@@ -52,6 +52,8 @@ pub enum FormatCmd {
     Table(TableCmd),
     /// 新しい表 (`rows` は見出しの行を含む行の数) を、いまのブロックの後ろに入れる
     InsertTable { rows: usize, cols: usize },
+    /// 脚注を作る (カーソルの位置に参照を入れ、文書の最後に本文を足して、本文の編集に移る)
+    Footnote,
 }
 
 /// 表のセルの範囲のコピー。クリップボードに 3 つの形で入れる
@@ -334,6 +336,8 @@ enum MenuCmd {
     ImgEdit(usize),
     ImgCopy(usize),
     ImgDelete(usize),
+    /// 脚注 (本文と、すべての参照) を消す
+    DeleteFootnote,
 }
 
 /// 編集中の段落の画像: クリックで選ぶ (押したまま画像の上にいる間は、その画像を選んだままにする)、選んだ画像に枠を描く
@@ -414,6 +418,15 @@ fn block_menu(ui: &mut egui::Ui, l: &Leaf, img: Option<usize>) -> Option<MenuCmd
         }
     };
     let f = MenuCmd::Format;
+    if l.footnote.is_some() {
+        if let Some(k) = img {
+            item(ui, "代替テキスト・パスを変更…", false, MenuCmd::ImgEdit(k));
+            item(ui, "画像を削除", false, MenuCmd::ImgDelete(k));
+            ui.separator();
+        }
+        item(ui, "脚注を削除", false, MenuCmd::DeleteFootnote);
+        return out;
+    }
     if let Some(k) = img {
         item(ui, "代替テキスト・パスを変更…", false, MenuCmd::ImgEdit(k));
         item(ui, "画像をコピー", false, MenuCmd::ImgCopy(k));
@@ -757,6 +770,8 @@ pub(super) struct LabelPh {
     label: String,
     color: Color32,
     size: f32,
+    /// 上へずらす量 (脚注の番号)
+    raise: f32,
 }
 
 /// 書式つきテキストの組版の結果
@@ -974,6 +989,8 @@ pub(super) fn rich_job(
             let font_id = FontId::new(base.size, family);
             // (文字で示すもの, 色, 下線を引くか)
             let mut label: Option<(String, Color32)> = None;
+            // 脚注の参照なら、その名前
+            let mut note: Option<String> = None;
             match atom {
                 Some(Atom::Math { tex, display }) => {
                     let built = cache
@@ -1015,10 +1032,19 @@ pub(super) fn rich_job(
                     }
                     None => label = Some((format!("[画像: {alt}]"), th.weak)),
                 },
+                Some(Atom::Footnote { label: l }) => {
+                    label = Some((footnote_number(l), th.link));
+                    note = Some(l.clone());
+                }
                 None => label = Some(("?".to_string(), th.err)),
             }
             if let Some((text, color)) = label {
-                let plain = FontId::new(base.size, FontFamily::Proportional);
+                // 脚注の番号は小さく、上に寄せる (Ctrl+クリックで脚注へ)
+                let (lsize, raise, url) = match &note {
+                    Some(l) => (base.size * 0.7, base.size * 0.35, Some(footnote_url(l))),
+                    None => (base.size, 0.0, None),
+                };
+                let plain = FontId::new(lsize, FontFamily::Proportional);
                 let (w, adv) = ctx.fonts(|f| {
                     let g = f.layout_no_wrap(text.clone(), plain.clone(), Color32::WHITE);
                     (g.size().x, f.glyph_width(&plain, MATH_PH_CHAR))
@@ -1033,10 +1059,10 @@ pub(super) fn rich_job(
                 };
                 let idx = acc.n;
                 ph_sections.push(acc.job.sections.len());
-                let decos: &[(MarkKind, Color32)] = if st.link.is_some() { &[(MarkKind::Underline, color)] } else { &[] };
+                let decos: &[(MarkKind, Color32)] = if st.link.is_some() && note.is_none() { &[(MarkKind::Underline, color)] } else { &[] };
                 let ph: String = std::iter::repeat(MATH_PH_CHAR).take(MATH_PH_COUNT).collect();
-                acc.add(&ph, fmt, st.link.as_ref(), decos);
-                labels.push(LabelPh { idx, label: text, color, size: base.size });
+                acc.add(&ph, fmt, url.as_ref().or(st.link.as_ref()), decos);
+                labels.push(LabelPh { idx, label: text, color, size: lsize, raise });
             }
             i += 1;
             continue;
@@ -1087,7 +1113,7 @@ fn paint_labels(ui: &egui::Ui, galley: &Galley, origin: egui::Pos2, labels: &[La
         let Some(base_off) = g.rows.first().and_then(|r| r.glyphs.first()).map(|gl| gl.pos.y) else {
             continue;
         };
-        ui.painter().galley(origin + egui::vec2(b.x0, b.base - base_off), g, l.color);
+        ui.painter().galley(origin + egui::vec2(b.x0, b.base - base_off - l.raise), g, l.color);
     }
 }
 
@@ -1410,6 +1436,55 @@ impl<'a> EdRt<'a> {
         })
     }
 
+    /// いまの編集の場所が脚注の本文の中なら、その脚注の名前
+    fn footnote_of(&self, st: &Active) -> Option<String> {
+        let s = match st.anchor {
+            Anchor::Block(s) | Anchor::Empty(s) => s,
+            _ => return None,
+        };
+        self.leaves.iter().find(|l| l.src.start == s).and_then(|l| l.footnote.clone())
+    }
+
+    /// 脚注 `label` を消す: 最上位の本文のブロックと、本文の中のすべての参照 (`[^label]`)
+    fn delete_footnote(&mut self, label: &str) {
+        let text = self.cur_text().to_string();
+        let doc = crate::markdown::parse(&text);
+        let key = label.to_lowercase();
+        let def = doc.blocks.iter().find(|b| matches!(&b.kind, BlockKind::Footnote { label: l, .. } if l.to_lowercase() == key));
+        let (mut new, mut at) = match def {
+            Some(b) => rich::remove_block_source(&text, b.src.clone()),
+            None => (text.clone(), text.len()),
+        };
+        // 参照を消す (`[^label]` の後ろが `:` のものは本文の書き出しなので残す)
+        let mut out = String::with_capacity(new.len());
+        let mut rest = new.as_str();
+        let mut pos = 0;
+        while let Some(i) = rest.find("[^") {
+            let after = &rest[i + 2..];
+            let hit = after.find(']').filter(|&e| after[..e].to_lowercase() == key && !after[e + 1..].starts_with(':'));
+            match hit {
+                Some(e) => {
+                    out.push_str(&rest[..i]);
+                    let cut = i + 2 + e + 1;
+                    if pos + i < at {
+                        at -= cut - i;
+                    }
+                    pos += cut;
+                    rest = &rest[cut..];
+                }
+                None => {
+                    out.push_str(&rest[..i + 2]);
+                    pos += i + 2;
+                    rest = &rest[i + 2..];
+                }
+            }
+        }
+        out.push_str(rest);
+        new = out;
+        let at = at.min(new.len());
+        self.set_text(new, CommitKind::Point, at);
+    }
+
     /// 葉 `idx` の位置 `at` の画像のコピー (3 つの形)
     fn image_copy(&self, idx: usize, at: usize) -> Option<BlocksCopy> {
         let l = self.leaves.get(idx)?;
@@ -1543,6 +1618,12 @@ impl<'a> EdRt<'a> {
                         }
                     }
                     MenuCmd::Delete => self.st = self.delete_leaf(idx),
+                    MenuCmd::DeleteFootnote => {
+                        if let Some(l) = self.leaves.get(idx).and_then(|l| l.footnote.clone()) {
+                            self.st = None;
+                            self.delete_footnote(&l);
+                        }
+                    }
                     MenuCmd::ImgCopy(k) => self.copy_blocks = self.image_copy(idx, k),
                     MenuCmd::ImgEdit(k) | MenuCmd::ImgDelete(k) => {
                         if self.active_leaf != Some(idx) || self.st.is_none() {
@@ -1737,6 +1818,7 @@ fn classify(key: egui::Key, m: egui::Modifiers, c: &Ctl, mode: Mode) -> Option<A
         Key::Q if ctrl_shift => Act::Format(FormatCmd::Quote),
         Key::K if ctrl_shift => Act::Format(FormatCmd::CodeBlock),
         Key::R if ctrl_shift => Act::Format(FormatCmd::Rule),
+        Key::F if m.command && m.alt && !m.shift => Act::Format(FormatCmd::Footnote),
         _ => return None,
     })
 }
@@ -2421,6 +2503,11 @@ fn shape_of(text: &str) -> Vec<u8> {
                 BlockKind::Rule => out.push(b'r'),
                 BlockKind::Math { .. } => out.push(b'm'),
                 BlockKind::Html { .. } => out.push(b'h'),
+                BlockKind::Footnote { blocks, .. } => {
+                    out.push(b'f');
+                    walk(blocks, out);
+                    out.push(b')');
+                }
             }
         }
     }
@@ -2813,13 +2900,20 @@ pub(super) fn render_empty_item(cx: &mut Cx, ui: &mut egui::Ui, item_start: usiz
     let active = ed.active_leaf == Some(li);
     let base = base_for(cx, None);
     if active {
-        let _ = active_block(cx, ui, At::Empty { li }, base, None);
+        if let Some(r) = active_block(cx, ui, At::Empty { li }, base, None) {
+            if cx.ed.as_ref().is_some_and(|e| e.leaves[li].footnote.is_some()) {
+                menu_on(cx, &r, li, None);
+            }
+        }
         return;
     }
     let h = text_line_h(base.size);
     let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::click());
     if r.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+    }
+    if cx.ed.as_ref().is_some_and(|e| e.leaves[li].footnote.is_some()) {
+        menu_on(cx, &r, li, None);
     }
     let pressed = ui.input(|i| i.pointer.primary_pressed());
     let hit = pressed && r.contains_pointer();
@@ -3063,6 +3157,15 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
                 acts.push(a);
             }
         }
+        // 脚注の本文の中か・次の葉が脚注の本文か
+        let (in_fn, next_fn) = {
+            let ed = cx.ed.as_ref().expect("ed");
+            let nf = match &at {
+                At::Leaf { li, .. } | At::Empty { li } => ed.leaves.get(li + 1).is_some_and(|l| l.footnote.is_some()),
+                At::Slot => false,
+            };
+            (ed.footnote_of(&st).is_some(), nf)
+        };
         for act in acts {
             let ed = cx.ed.as_mut().expect("ed");
             // 表のセルの範囲を選んでいるとき: 書式・表の指示は範囲のすべてのセルに
@@ -3148,7 +3251,40 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
                     }
                 }
                 Act::SelectAll => ed.msel_req = Some(MReq::All),
+                // 脚注の本文の中: ブロックの種類を変える・入れる指示、脚注の中の脚注は使わない
+                Act::Format(
+                    FormatCmd::Heading(_)
+                    | FormatCmd::Bullet
+                    | FormatCmd::Numbered
+                    | FormatCmd::Task
+                    | FormatCmd::Quote
+                    | FormatCmd::CodeBlock
+                    | FormatCmd::Rule
+                    | FormatCmd::InsertTable { .. }
+                    | FormatCmd::Footnote,
+                ) if in_fn => {}
+                Act::Format(FormatCmd::Footnote) => {
+                    structural |= insert_footnote(ed, &mut st, &mut range, &ctl);
+                }
+                // 脚注の本文の Enter は改行 (段落を分けない)、端の BackSpace・Delete は前後とつながない
+                Act::Enter if in_fn => {
+                    // Shift+Enter と同じにする (編集欄に改行を入れさせる)
+                    if matches!(st.anchor, Anchor::Block(_)) {
+                        ctx.input_mut(|i| {
+                            i.events.push(egui::Event::Key {
+                                key: egui::Key::Enter,
+                                physical_key: None,
+                                pressed: true,
+                                repeat: false,
+                                modifiers: egui::Modifiers::SHIFT,
+                            })
+                        });
+                    }
+                }
+                Act::BackspaceAtStart | Act::Tab | Act::BackTab if in_fn => {}
+                Act::DeleteAtEnd if in_fn || next_fn => {}
                 Act::Format(cmd) => match cmd {
+                    FormatCmd::Footnote => {}
                     FormatCmd::Bullet
                     | FormatCmd::Numbered
                     | FormatCmd::Task
@@ -4459,6 +4595,7 @@ fn rich_plain(r: &RichText) -> String {
                 s.push_str(&math::markdown_source(tex, mode));
             }
             Some(Atom::Image { url, alt }) => s.push_str(&format!("![{alt}]({url})")),
+            Some(Atom::Footnote { label }) => s.push_str(&format!("[^{label}]")),
             None => {}
         }
         k += 1;
@@ -4636,7 +4773,7 @@ fn autoformat_space(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usi
     let (Anchor::Block(start), Some(rg)) = (st.anchor, range.clone()) else { return false };
     let Some(fr) = fresh(ed, st) else { return false };
     let leaf = fr.leaf().clone();
-    if leaf.kind != LeafKind::Para {
+    if leaf.kind != LeafKind::Para || leaf.footnote.is_some() {
         return false;
     }
     let before = ed.cur_text().to_string();
@@ -5025,6 +5162,47 @@ fn do_tab(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, ctl:
 }
 
 /// ブロックの種類を変える指示 (箇条書き・番号付き・タスク・引用・コードブロック・水平線)。構造を変えたら true
+/// 脚注の名前に使う、まだ使っていない番号 (数字の名前の最大 + 1)
+fn next_footnote_label(text: &str) -> String {
+    let mut max = 0u64;
+    let mut rest = text;
+    while let Some(i) = rest.find("[^") {
+        let after = &rest[i + 2..];
+        if let Some(e) = after.find(']') {
+            if let Ok(n) = after[..e].trim().parse::<u64>() {
+                max = max.max(n);
+            }
+        }
+        rest = after;
+    }
+    (max + 1).to_string()
+}
+
+/// 脚注を作る: カーソルの位置 (選択は置き換える) に参照を入れ、文書の最後に空の本文を足して、本文の編集に移る
+fn insert_footnote(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, ctl: &Ctl) -> bool {
+    if st.code.is_some() || st.ghost.is_some() {
+        return false;
+    }
+    let label = next_footnote_label(ed.cur_text());
+    let (a, b) = ctl.sel;
+    let mid = RichText::from_inlines(&[Inline::FootnoteRef(label.clone())]);
+    st.rich = RichText::concat(&RichText::concat(&st.rich.split_at(a).0, &mid), &st.rich.split_at(b).1);
+    st.buf = to_buf(&st.rich);
+    st.caret = Some(a + 1);
+    sync_to_source(ed, st, range, CommitKind::Point);
+    let mut new = ed.cur_text().to_string();
+    let eol = if new.contains("\r\n") { "\r\n" } else { "\n" };
+    if !new.is_empty() && !new.ends_with('\n') {
+        new.push_str(eol);
+    }
+    if !new.is_empty() && !new.ends_with(&format!("{eol}{eol}")) {
+        new.push_str(eol);
+    }
+    let start = new.len();
+    new.push_str(&format!("[^{label}]:{eol}"));
+    land(ed, st, range, new, Landing::EmptyItem { start })
+}
+
 fn block_cmd(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, cmd: FormatCmd, ctl: &Ctl) -> bool {
     let text = ed.cur_text().to_string();
     // まだ原文にない空の段落
@@ -6389,6 +6567,78 @@ short
         h.type_text("Y");
         h.key(Key::Escape, Modifiers::NONE);
         assert_eq!(h.text, "A ![pX](test-img:40x30) B\n");
+    }
+
+    #[test]
+    fn footnotes_parse_number_and_copy() {
+        let doc = parse("B[^b] A[^a]\n\n[^a]: x\n\n[^b]: y\n\n[^e]:\n");
+        assert!(matches!(&doc.blocks[0].kind, BlockKind::Paragraph { inlines } if inlines.iter().any(|i| matches!(i, Inline::FootnoteRef(l) if l == "b"))));
+        let defs: Vec<(String, usize)> = doc
+            .blocks
+            .iter()
+            .filter_map(|b| match &b.kind {
+                BlockKind::Footnote { label, blocks } => Some((label.clone(), blocks.len())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(defs, vec![("a".into(), 1), ("b".into(), 1), ("e".into(), 0)]);
+        // 番号は参照した順 (参照のない脚注は後ろ)
+        let n = super::super::number_footnotes(&doc.blocks);
+        assert_eq!((n["b"], n["a"], n["e"]), (1, 2, 3));
+        // 葉: 脚注の本文は脚注の名前つき、空の脚注は 1 行の場所
+        let leaves = ops::collect_leaves(&doc.blocks, &|_| true);
+        let fl: Vec<(LeafKind, Option<String>)> = leaves.iter().map(|l| (l.kind, l.footnote.clone())).collect();
+        assert_eq!(fl[1..], [(LeafKind::Para, Some("a".into())), (LeafKind::Para, Some("b".into())), (LeafKind::EmptyItem, Some("e".into()))]);
+        // コピーの形
+        assert!(crate::markdown::clip::plain_of("A[^1]\n\n[^1]: x\n").contains("[^1]: x"));
+        assert!(crate::markdown::clip::html_of("A[^1]\n\n[^1]: x\n").contains("<sup>[1]</sup>"));
+        // 文書の最後にまとめて描く (落ちない)。参照の段落の編集でも [^1] を保つ
+        let mut h = H::new("A[^1] B\n\n[^1]: x\n");
+        h.click_block(0);
+        h.key(Key::End, Modifiers::NONE);
+        h.type_text("C");
+        assert_eq!(h.text, "A[^1] BC\n\n[^1]: x\n");
+    }
+
+    #[test]
+    fn footnotes_are_created_edited_and_deleted() {
+        let mut h = H::new("A\n");
+        h.click_block(0);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::F, Modifiers { alt: true, ctrl: true, command: true, ..Default::default() });
+        assert_eq!(h.text, "A[^1]\n\n[^1]:\n");
+        // 本文の編集に移っている
+        h.type_text("note");
+        assert_eq!(h.text, "A[^1]\n\n[^1]: note\n");
+        // 本文の Enter は改行 (脚注は 1 つの段落のまま)
+        h.key(Key::Enter, Modifiers::NONE);
+        h.type_text("x");
+        let doc = parse(&h.text);
+        assert!(
+            doc.blocks.iter().any(|b| matches!(&b.kind, BlockKind::Footnote { blocks, .. } if blocks.len() == 1)),
+            "{:?}",
+            h.text
+        );
+        assert!(h.text.contains("note") && h.text.trim_end().ends_with('x'), "{:?}", h.text);
+        let mut h = H::new("A[^1]\n\n[^1]: note\n");
+        let li = 1;
+        menu(&mut h, li, MenuCmd::Format(FormatCmd::Bullet));
+        assert_eq!(h.text, "A[^1]\n\n[^1]: note\n", "脚注の中では種類を変えない");
+        h.key(Key::Home, Modifiers::NONE);
+        h.key(Key::Backspace, Modifiers::NONE);
+        assert_eq!(h.text, "A[^1]\n\n[^1]: note\n", "脚注の先頭の BackSpace はつながない");
+        // 前の段落の末尾の Delete でも、脚注をつながない
+        let mut h = H::new("A[^1]\n\n[^1]: note\n");
+        h.click_block(0);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::Delete, Modifiers::NONE);
+        assert_eq!(h.text, "A[^1]\n\n[^1]: note\n");
+        // 脚注を消す: 本文と参照
+        let mut h = H::new("A[^1] B[^1]\n\n[^1]: note\n");
+        menu(&mut h, 1, MenuCmd::DeleteFootnote);
+        assert_eq!(h.text.trim_end(), "A B");
+        // 次の番号
+        assert_eq!(next_footnote_label("x[^1] [^3]\n\n[^note]: a\n"), "4");
     }
 
     fn after_a(typed: &str) -> H {
