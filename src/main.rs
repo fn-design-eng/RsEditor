@@ -5554,6 +5554,26 @@ impl Core {
                 } else {
                     cursor
                 };
+                if !down {
+                    let hwnd = self.window(win).map_or(0, |w| w.ui.hwnd);
+                    // OS の移動ループが始まる前に放した: こちらで動かしていた位置は、放した位置より
+                    // 遅れていることがある (移動ループの開始を投函してから始まるまでは動かさない)。
+                    // 置く先 (`land_carrier` は運んでいたウィンドウの外枠から決める) を放した位置に合わせる
+                    // 放した位置が解放の通知から分かるときだけ (いまのカーソルだけでは合わせない: 移動
+                    // ループが 2 回の進行の間に始まって終わっていると、OS が放した位置に置いた
+                    // ウィンドウを、放した後に動いたカーソルの位置へ動かしてしまう)
+                    if let Some(p) = self.sh.real_release.filter(|_| {
+                        !s.native_seen && !self.sh.sys.in_move_size() && hwnd != 0 && !os_cancelled
+                    }) {
+                        let (x, y) = tabdrag::follow_target(p, s.grab);
+                        self.sh.sys.set_window_pos(hwnd, x, y);
+                    }
+                    let rect = (hwnd != 0).then(|| self.sh.sys.window_rect(hwnd)).flatten();
+                    self.sh.trace(&format!(
+                        "drag: released at {at:?} (event {:?}, cursor {cursor:?}, native {}, carried window {rect:?}, grab {:?})",
+                        self.sh.real_release, s.native_seen, s.grab
+                    ));
+                }
                 // 動かしているウィンドウ・閉じる途中・タブの無いウィンドウは除く。
                 // 重なっているときは、実際の重なり順 (Z オーダー) で手前のウィンドウを選ぶ
                 // 一部のタブを切り離した元のウィンドウの列へは、列の周り (`STRIP_MARGIN`) まで来れば戻す
@@ -5648,10 +5668,19 @@ impl Core {
                     let native = self.sh.sys.in_move_size();
                     if native {
                         if !s.native_seen {
-                            self.sh.trace("drag: native move loop running");
+                            // OS が使っている、つかんだ位置のずれ (カーソル - 外枠の左上 - `grab`)
+                            let off = self.sh.sys.window_rect(hwnd).map(|r| cursor - r.min - s.grab);
+                            self.sh.trace(&format!("drag: native move loop running (grab off by {off:?})"));
                         }
                         s.native_seen = true;
-                    } else if down && shown && hwnd != 0 {
+                    } else if down
+                        && shown
+                        && hwnd != 0
+                        && !(USE_NATIVE_MOVE_LOOP && s.native_attempts > 0 && now - s.last_attempt <= 0.05)
+                    {
+                        // (移動ループの開始を投函してから始まるまでの間は、こちらで動かさない: OS は
+                        // 投函したときのカーソルの位置を基準に、そこからの動きの分だけ動かすので、
+                        // 間に動かすと、その分ずれたまま運ばれる。始まらずにやり直すまでの間だけ)
                         // OS の移動ループが動いていなければ、こちらでカーソルに付ける。
                         // 表示された最初の 1 フレームから、毎回の進行で置き直す。
                         // 隠れているウィンドウは動かさない (表示するときにカーソルの位置へ置く:
@@ -5675,10 +5704,17 @@ impl Core {
                         && s.native_attempts < 6
                         && now - s.last_attempt > 0.05
                     {
-                        s.native_attempts += 1;
-                        s.last_attempt = now;
-                        self.sh.sys.start_move_loop(hwnd);
-                        self.sh.trace(&format!("drag: start_move_loop #{}", s.native_attempts));
+                        // 投函できたときだけ数える (できなければ、追従を続けて次の進行でやり直す)。
+                        // 待つ間隔は、実際に投函した時刻から数える
+                        if self.sh.sys.start_move_loop(hwnd, s.grab) {
+                            s.native_attempts += 1;
+                            s.last_attempt = self.sh.clock();
+                            let placed = self.sh.sys.window_rect(hwnd).map(|r| r.min);
+                            self.sh.trace(&format!(
+                                "drag: start_move_loop #{} (window at {placed:?}, grab {:?})",
+                                s.native_attempts, s.grab
+                            ));
+                        }
                     }
                     ctx.request_repaint_of(vp);
                 }
@@ -17144,8 +17180,9 @@ x");
         assert_eq!(core.sh.carrier_spare, None);
         assert!(core.sh.spare.is_some());
         let fresh = core.sh.spare.unwrap();
-        // カーソルに付いてくる
+        // カーソルに付いてくる (移動ループの開始を投函した直後は動かさないので、50ms 過ぎてから)
         sys.0.lock().unwrap().cursor = Some(egui::pos2(400.0, 300.0));
+        core.sh.t0 -= std::time::Duration::from_millis(80);
         core.pump(&ctx);
         let moved = sys.0.lock().unwrap().moves.last().copied().unwrap();
         assert_eq!(moved, (77, (400.0 - drag.grab.x).round() as i32, (300.0 - drag.grab.y).round() as i32));
@@ -19734,10 +19771,10 @@ x");
                 Op::Title(88),
                 Op::Show(88),
                 Op::Move(88, want.0, want.1),
+                // 投函する直前に、同じカーソルの位置で置き直す
+                Op::Move(88, want.0, want.1),
                 Op::Start(88),
-                // 移動ループが動き出すまでは、毎回の進行で置き直す
-                Op::Move(88, want.0, want.1),
-                Op::Move(88, want.0, want.1),
+                // 投函してから移動ループが始まるまでは、こちらで動かさない
             ]
         );
         // 枠の命令は、どのウィンドウにも送らない (運ぶ専用は作るときから枠なし)
@@ -19876,6 +19913,50 @@ x");
 
     /// 表示された最初のフレームから、毎回カーソルに付ける (フォーカスを待たない)。
     /// 移動ループが動き出したら置き直しをやめ、始まらなければ 50ms おきに投函し直す
+    /// 移動ループの開始を投函してから始まるまで (こちらで動かさない間) に放した: 運んでいた
+    /// ウィンドウを放した位置へ合わせてから着地する (遅れた位置に置かない)
+    #[test]
+    fn release_before_the_move_loop_starts_lands_where_released() {
+        let (core, sys, ctx, w1, ids) = drag_ready(2);
+        let (mut core, _sp) = ready_spare_window(core, &sys, &ctx, w1, 88);
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(150.0, 120.0));
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(ids[1])));
+        core.pump(&ctx);
+        let grab = core.sh.drag.as_ref().unwrap().grab;
+        assert_eq!(sys.0.lock().unwrap().starts.len(), 1);
+        core.sh.pass_epoch += 1;
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(520.0, 610.0));
+            s.down = false;
+        }
+        core.sh.real_release = Some(egui::pos2(500.0, 600.0));
+        core.pump(&ctx);
+        let want = (88, (500.0 - grab.x).round() as i32, (600.0 - grab.y).round() as i32);
+        assert!(sys.0.lock().unwrap().moves.contains(&want), "放した位置へ合わせる");
+    }
+
+    /// 解放の通知が無い (放した位置が分からない) ときは、いまのカーソルだけでは置き直さない
+    /// (移動ループが 2 回の進行の間に始まって終わり、OS が放した位置に置いたかもしれない)
+    #[test]
+    fn release_without_its_position_does_not_move_the_carried_window() {
+        let (core, sys, ctx, w1, ids) = drag_ready(2);
+        let (mut core, _sp) = ready_spare_window(core, &sys, &ctx, w1, 88);
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(150.0, 120.0));
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(ids[1])));
+        core.pump(&ctx);
+        core.sh.pass_epoch += 1;
+        let n = sys.0.lock().unwrap().moves.len();
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(520.0, 610.0));
+            s.down = false;
+        }
+        core.sh.real_release = None;
+        core.pump(&ctx);
+        assert!(sys.0.lock().unwrap().moves[n..].iter().all(|m| m.0 != 88), "運んでいたウィンドウは動かさない");
+    }
+
     #[test]
     fn carried_window_follows_every_tick_until_native_loop_runs() {
         let (core, sys, ctx, w1, ids) = drag_ready(2);
@@ -19886,22 +19967,26 @@ x");
         let grab = core.sh.drag.as_ref().unwrap().grab;
         assert!(!win(&core, sp).ui.focused, "まだフォーカスを得ていない");
         let n0 = sys.0.lock().unwrap().moves.len();
-        // 移動ループが始まらない間は、毎回の進行で置き直す (次のフレームから)
+        assert_eq!(sys.0.lock().unwrap().starts.len(), 1, "表示と同時に投函");
+        // 投函してから始まるまで (50ms 以内) は、こちらで動かさない: OS は投函したときのカーソルを
+        // 基準に、そこからの動きの分だけ動かす (間に動かすと、その分ずれたまま運ばれる)
         core.sh.pass_epoch += 1;
-        for (i, (x, y)) in [(200.0f32, 150.0f32), (230.0, 170.0), (260.0, 200.0)].into_iter().enumerate() {
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(200.0, 150.0));
+        core.pump(&ctx);
+        assert_eq!(sys.0.lock().unwrap().moves.len(), n0);
+        assert_eq!(sys.0.lock().unwrap().starts.len(), 1);
+        // 始まらないまま 50ms を過ぎたら、置き直して投函し直す (毎回、直接の投函。同じつかんだ位置)
+        for (i, (x, y)) in [(230.0f32, 170.0f32), (260.0, 200.0)].into_iter().enumerate() {
             sys.0.lock().unwrap().cursor = Some(egui::pos2(x, y));
+            core.sh.t0 -= std::time::Duration::from_millis(80);
             core.pump(&ctx);
             let last = *sys.0.lock().unwrap().moves.last().unwrap();
             assert_eq!(last, (88, (x - grab.x).round() as i32, (y - grab.y).round() as i32));
-            assert_eq!(sys.0.lock().unwrap().moves.len(), n0 + i + 1);
+            // 追従で 1 回、投函の直前に同じカーソルの位置で 1 回
+            assert_eq!(sys.0.lock().unwrap().moves.len(), n0 + 2 * (i + 1));
+            assert_eq!(sys.0.lock().unwrap().starts.len(), i + 2);
         }
-        // 投函は 50ms おき: 1 回目は表示と同時。2 回目以降も直接の投函 (egui の StartDrag は使わない)
-        assert_eq!(sys.0.lock().unwrap().starts.len(), 1);
-        core.sh.t0 -= std::time::Duration::from_millis(80);
-        core.pump(&ctx);
-        core.sh.t0 -= std::time::Duration::from_millis(80);
-        core.pump(&ctx);
-        assert_eq!(sys.0.lock().unwrap().starts.len(), 3, "毎回、直接の投函");
+        assert!(sys.0.lock().unwrap().start_grabs.iter().all(|g| *g == grab), "投函はつかんだ位置ごと");
         // 移動ループが動き出したら、こちらでは動かさない
         sys.0.lock().unwrap().in_move = true;
         let n1 = sys.0.lock().unwrap().moves.len();
