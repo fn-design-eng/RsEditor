@@ -508,6 +508,12 @@ pub trait Sys: Send {
     /// 着地先を、新しい大きさで描き終えるまで映さないために使う (白い一瞬・古い大きさの絵を見せない)
     /// 成功したら true
     fn cloak(&self, hwnd: isize, on: bool) -> bool;
+    /// ウィンドウ `hwnd` の幅を 1 ピクセル変える (呼ぶたびに広げる・戻すを交互に。位置・重なり順・
+    /// アクティブは変えない)。ホストの更新を先に回すために使う: winit は 1 回の巡回で描き直し
+    /// (`WM_PAINT`) を 1 つしか配らず、描き直しを続ける他のウィンドウが先に選ばれ続けると、
+    /// ホストの番が秒単位で来ない (`RedrawWindow` で知らせても同じ列に並ぶだけ)。大きさが
+    /// 変わった知らせ (`WM_SIZE`) なら、eframe はそのウィンドウをその場で描く (`RepaintNow`)
+    fn kick_paint(&self, hwnd: isize);
 }
 
 /// タブの列の当たり (`topmost_bar_hit`) が決まった後の最終確認: カーソルの真上を実際に覆っている
@@ -874,6 +880,33 @@ impl Sys for WinSys {
         }
     }
 
+    fn kick_paint(&self, hwnd: isize) {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+            SWP_NOZORDER,
+        };
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        // SAFETY: 大きさを読んで、幅を 1 ピクセル変えるだけ。無効なハンドルなら失敗するだけ
+        unsafe {
+            if GetWindowRect(hwnd, &mut r) == 0 {
+                return;
+            }
+            let w = r.right - r.left;
+            let h = (r.bottom - r.top).max(1);
+            let nw = if w % 2 == 0 { w + 1 } else { (w - 1).max(2) };
+            SetWindowPos(
+                hwnd,
+                0,
+                0,
+                0,
+                nw,
+                h,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
     fn cloak(&self, hwnd: isize, on: bool) -> bool {
         use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
         let v: i32 = on as i32;
@@ -1052,6 +1085,7 @@ impl Sys for WinSys {
     fn cloak(&self, _: isize, _: bool) -> bool {
         false
     }
+    fn kick_paint(&self, _: isize) {}
     fn hide_closing_window(&self, _: isize) {}
     fn restore_window(&self, _: isize) {}
     fn start_move_loop(&self, _: isize) {}
@@ -1090,6 +1124,8 @@ pub mod fake {
     pub struct FakeState {
         /// `cloak` が失敗する (hwnd, on)
         pub cloak_fails: Vec<(isize, bool)>,
+        /// `kick_paint` を受けたハンドル
+        pub kicks: Vec<isize>,
         pub cursor: Option<Pos2>,
         pub down: bool,
         pub in_move: bool,
@@ -1243,6 +1279,9 @@ pub mod fake {
             s.hides.push(hwnd);
             s.visible.retain(|h| *h != hwnd);
             s.ops.push(Op::Hide(hwnd));
+        }
+        fn kick_paint(&self, hwnd: isize) {
+            self.0.lock().unwrap().kicks.push(hwnd);
         }
         fn cloak(&self, hwnd: isize, on: bool) -> bool {
             let mut s = self.0.lock().unwrap();
