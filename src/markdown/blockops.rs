@@ -857,7 +857,7 @@ fn trim_blank_head(s: &str) -> &str {
 }
 
 // ---------------------------------------------------------------------------
-// ブロックの種類の変換 (最上位の段落・見出し → 項目・引用・コード)
+// ブロックの種類の変換 (段落・見出し → 項目・引用・コード)。入れ物の中の段落は、入れ物の接頭辞を保つ
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -867,7 +867,7 @@ pub enum NewMarker {
     Task,
 }
 
-/// 最上位の段落を、リストの項目にする
+/// 段落を、リストの項目にする
 pub fn para_to_item(text: &str, para: &Range<usize>, md: &str, kind: NewMarker, caret: Caret) -> (String, Landing) {
     let crlf = block_is_crlf(text, para);
     let head = match kind {
@@ -875,16 +875,18 @@ pub fn para_to_item(text: &str, para: &Range<usize>, md: &str, kind: NewMarker, 
         NewMarker::Numbered => "1. ",
         NewMarker::Task => "- [ ] ",
     };
-    let body = conv(&with_prefix(md.trim(), &" ".repeat(head.len())), crlf);
+    let pre = prefix_for(text, para.start);
+    let body = conv(&with_prefix(md.trim(), &format!("{pre}{}", " ".repeat(head.len()))), crlf);
     let end = trimmed_end(text, para);
     let out = format!("{}{}{}{}", &text[..para.start], head, body, &text[end..]);
     (out, Landing::Block { start: para.start + head.len(), caret })
 }
 
-/// 最上位の段落を、引用にする
+/// 段落を、引用にする
 pub fn para_to_quote(text: &str, para: &Range<usize>, md: &str, caret: Caret) -> (String, Landing) {
     let crlf = block_is_crlf(text, para);
-    let body = conv(&with_prefix(md.trim(), "> "), crlf);
+    let pre = prefix_for(text, para.start);
+    let body = conv(&with_prefix(md.trim(), &format!("{pre}> ")), crlf);
     let end = trimmed_end(text, para);
     let out = format!("{}> {}{}", &text[..para.start], body, &text[end..]);
     (out, Landing::Block { start: para.start + 2, caret })
@@ -900,11 +902,12 @@ fn fence_for(content: &str) -> String {
     "`".repeat(longest.max(2) + 1)
 }
 
-/// 最上位の段落を、コードブロックにする。`plain` は段落の文字 (記号なし)
+/// 段落を、コードブロックにする。`plain` は段落の文字 (記号なし)
 pub fn para_to_code(text: &str, para: &Range<usize>, plain: &str) -> (String, Landing) {
     let crlf = block_is_crlf(text, para);
     let fence = fence_for(plain);
-    let body = conv(&format!("{fence}\n{plain}\n{fence}"), crlf);
+    let pre = prefix_for(text, para.start);
+    let body = conv(&with_prefix(&format!("{fence}\n{plain}\n{fence}"), &pre), crlf);
     let end = trimmed_end(text, para);
     let out = format!("{}{}{}", &text[..para.start], body, &text[end..]);
     (out, Landing::Block { start: para.start, caret: Caret::Start })
@@ -917,7 +920,8 @@ pub fn code_to_para(text: &str, src: &Range<usize>, md: &str, caret: Caret) -> (
     let shape = code_shape(text, src);
     let start = if shape.fenced { src.start } else { line_start(text, src.start) };
     let end = trimmed_end(text, src);
-    let body = conv(md.trim(), crlf);
+    let pre = prefix_for(text, start);
+    let body = conv(&with_prefix(md.trim(), &pre), crlf);
     let out = format!("{}{}{}", &text[..start], body, &text[end..]);
     (out, Landing::Block { start, caret })
 }

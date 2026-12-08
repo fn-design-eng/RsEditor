@@ -3380,6 +3380,8 @@ struct Shared {
     markdown_view: ViewMode,
     /// Markdown のソース (編集画面) を色分けするか
     markdown_source_color: bool,
+    /// プレビューで、行頭に打った記法をすぐブロックに変えるか
+    markdown_autoformat: bool,
     /// settings.ini の `dataclasys_client` (メニューには無い。空なら自動)
     dataclasys_client: String,
     /// 最後にフォーカスのあった本物のエディタのウィンドウ (他から開いたファイルの行き先)
@@ -3656,6 +3658,7 @@ impl Shared {
             dark: self.ctx.style().visuals.dark_mode,
             markdown_view: self.markdown_view,
             markdown_source_color: self.markdown_source_color,
+            markdown_autoformat: self.markdown_autoformat,
         }
     }
 
@@ -3670,6 +3673,7 @@ impl Shared {
         self.open_in_tab = st.open_in_tab;
         self.markdown_view = st.markdown_view;
         self.markdown_source_color = st.markdown_source_color;
+        self.markdown_autoformat = st.markdown_autoformat;
         self.font_size = st.font_size;
         if self.ctx.style().visuals.dark_mode != st.dark {
             self.ctx.set_visuals(if st.dark {
@@ -3872,6 +3876,7 @@ impl Core {
                 open_in_tab: true,
                 markdown_view: ViewMode::default(),
                 markdown_source_color: true,
+                markdown_autoformat: true,
                 dataclasys_client: String::new(),
                 last_focused: None,
                 ext_rx: None,
@@ -8883,6 +8888,8 @@ impl Ctl<'_> {
                 });
                 // ソースの色分けは全タブ共通の設定 (すぐ反映される)
                 ui.checkbox(&mut self.sh.markdown_source_color, "Markdown のソースを色分け");
+                ui.checkbox(&mut self.sh.markdown_autoformat, "プレビューで記法をすぐ変換")
+                    .on_hover_text("プレビューで行頭に「# 」「- 」「1. 」「> 」などを打つと、見出し・リスト・引用にする\n(変わった直後の Ctrl+Z で、打った文字に戻る)");
             });
             self.format_menu(ui, acts);
         });
@@ -9963,6 +9970,7 @@ impl Ctl<'_> {
             sheet,
             clip: clip.as_ref(),
             blocks: blocks_clip.as_deref(),
+            autoformat: self.sh.markdown_autoformat,
         };
         let out = view::show_edit(ui, &md.doc, &opts, &edit_in, salt);
         // 段落のコピー: 文字・HTML・RsEditor の段落の 3 つの形で (入れられなければ文字だけ)
@@ -10623,12 +10631,12 @@ fn bar_item(idx: usize, i: &view::EditInfo) -> (bool, &'static str, view::Format
         2 => (i.strike, "取り消し線 (Ctrl+Shift+X)", C::Strike),
         3 => (i.code, "コード (Ctrl+Shift+C)", C::Code),
         4 => (i.link, "リンク (Ctrl+K)", C::Link),
-        6 => (i.list == Some(false) && !i.task, "箇条書き (もう一度押すと本文に戻る)", C::Bullet),
-        7 => (i.list == Some(true), "番号付きリスト (もう一度押すと本文に戻る)", C::Numbered),
-        8 => (i.task, "タスク (チェックボックスつきの項目)", C::Task),
-        9 => (i.quote, "引用 (もう一度押すと本文に戻る)", C::Quote),
-        10 => (i.code_block, "コードブロック (もう一度押すと本文に戻る)", C::CodeBlock),
-        _ => (false, "水平線を挿入", C::Rule),
+        6 => (i.list == Some(false) && !i.task, "箇条書き (Ctrl+Shift+L。もう一度押すと本文に戻る)", C::Bullet),
+        7 => (i.list == Some(true), "番号付きリスト (Ctrl+Shift+P。もう一度押すと本文に戻る)", C::Numbered),
+        8 => (i.task, "タスク (Ctrl+Shift+M。チェックボックスつきの項目)", C::Task),
+        9 => (i.quote, "引用 (Ctrl+Shift+Q。もう一度押すと本文に戻る)", C::Quote),
+        10 => (i.code_block, "コードブロック (Ctrl+Shift+K。もう一度押すと本文に戻る)", C::CodeBlock),
+        _ => (false, "水平線を挿入 (Ctrl+Shift+R)", C::Rule),
     }
 }
 

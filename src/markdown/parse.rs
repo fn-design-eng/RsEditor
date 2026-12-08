@@ -21,7 +21,35 @@ pub fn parse(text: &str) -> MdDoc {
     }
     let mut doc = b.finish();
     trim_cells(&mut doc.blocks, text);
+    fix_escape_starts(&mut doc.blocks, text);
     doc
+}
+
+/// tight なリストの項目の文字は、最初の行内要素の範囲から段落の範囲を作るので、
+/// 先頭が `\[` のようなエスケープだと `\` の後ろから始まってしまう。段落の始まりを `\` に戻す
+fn fix_escape_starts(blocks: &mut [Block], text: &str) {
+    let b = text.as_bytes();
+    for blk in blocks {
+        match &mut blk.kind {
+            BlockKind::Paragraph { .. } => {
+                let s = blk.src.start;
+                if s > 0
+                    && b[s - 1] == b'\\'
+                    && b.get(s).is_some_and(|c| c.is_ascii_punctuation())
+                    && (s < 2 || b[s - 2] != b'\\')
+                {
+                    blk.src.start = s - 1;
+                }
+            }
+            BlockKind::Quote { blocks } => fix_escape_starts(blocks, text),
+            BlockKind::List { items, .. } => {
+                for it in items {
+                    fix_escape_starts(&mut it.blocks, text);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// 表のセルの範囲 (pulldown-cmark では区切りの `|` の間) を、前後の空白を除いた中身の範囲にする。

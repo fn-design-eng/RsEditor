@@ -24,6 +24,8 @@ pub struct Settings {
     pub markdown_view: ViewMode,
     /// Markdown のソース (編集画面) を色分けする
     pub markdown_source_color: bool,
+    /// プレビューで、行頭に打った Markdown の記法 (`# `・`- ` など) をすぐブロックに変える
+    pub markdown_autoformat: bool,
     /// DataClasys のクライアント (`CLSUClient.exe`) のパス。メニューには出さず、settings.ini だけで
     /// 指定する。空なら自動 (インストール先から探す)
     pub dataclasys_client: String,
@@ -54,6 +56,7 @@ impl Default for Settings {
             dark: true,
             markdown_view: ViewMode::default(),
             markdown_source_color: true,
+            markdown_autoformat: true,
             dataclasys_client: String::new(),
         }
     }
@@ -127,6 +130,11 @@ impl Settings {
                         s.markdown_source_color = x;
                     }
                 }
+                "markdown_autoformat" => {
+                    if let Some(x) = b() {
+                        s.markdown_autoformat = x;
+                    }
+                }
                 "dataclasys_client" => {
                     s.dataclasys_client = sanitize_path_value(v);
                 }
@@ -145,7 +153,7 @@ impl Settings {
 
     pub fn to_text(&self) -> String {
         format!(
-            "wrap={}\nshow_line_numbers={}\nauto_indent={}\nindent_fullwidth={}\nopen_in_tab={}\nfont_size={}\ndark={}\nmarkdown_view={}\nmarkdown_source_color={}\ndataclasys_client={}\n",
+            "wrap={}\nshow_line_numbers={}\nauto_indent={}\nindent_fullwidth={}\nopen_in_tab={}\nfont_size={}\ndark={}\nmarkdown_view={}\nmarkdown_source_color={}\nmarkdown_autoformat={}\ndataclasys_client={}\n",
             self.wrap,
             self.show_line_numbers,
             self.auto_indent,
@@ -155,6 +163,7 @@ impl Settings {
             self.dark,
             self.markdown_view.as_str(),
             self.markdown_source_color,
+            self.markdown_autoformat,
             sanitize_path_value(&self.dataclasys_client)
         )
     }
@@ -193,6 +202,9 @@ impl Settings {
         }
         if self.markdown_source_color != base.markdown_source_color {
             target.markdown_source_color = self.markdown_source_color;
+        }
+        if self.markdown_autoformat != base.markdown_autoformat {
+            target.markdown_autoformat = self.markdown_autoformat;
         }
         if self.dataclasys_client != base.dataclasys_client {
             target.dataclasys_client = self.dataclasys_client.clone();
@@ -357,6 +369,7 @@ mod tests {
             dark: false,
             markdown_view: ViewMode::Preview,
             markdown_source_color: false,
+            markdown_autoformat: false,
             dataclasys_client: r"C:\Program Files\日本語 dir\a=b\CLSUClient.exe".into(),
         };
         assert!(s.save_to(&p));
@@ -582,7 +595,7 @@ mod tests {
             ..Settings::default()
         };
         let text = evil.to_text();
-        assert_eq!(text.lines().count(), 10, "{text:?}");
+        assert_eq!(text.lines().count(), 11, "{text:?}");
         let back = Settings::parse(&text);
         assert!(back.wrap && back.dark, "ほかの項目は壊れない");
         assert!(!back.dataclasys_client.contains('\n') && !back.dataclasys_client.contains('\r'));
