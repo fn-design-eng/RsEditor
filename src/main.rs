@@ -10028,15 +10028,43 @@ impl Ctl<'_> {
     /// ソースの編集欄の履歴 (Undo) に入れる: 続けて打った文字は 1 つにまとめ、それ以外は区切りにする
     fn apply_preview_edit(&mut self, ctx: &egui::Context, now: f64, commit: view::EditCommit) {
         let d = &mut self.docs[self.w.active];
+        let id = editor_id(d.id);
+        let at = commit.at.min(commit.text.len());
+        // 書き換えの前の状態 (記法の自動変換の前の、文字のままの段落) を履歴の区切りに残す
+        // (空の段落を見出しにしたときのように、変えた後の全文が今と同じでも残す)
+        if let Some(pre) = commit.pre.filter(|p| *p != d.text && *p != commit.text) {
+            let pc = search::byte_to_char(&pre, at.min(pre.len()));
+            if !replace_text_with_undo(ctx, id, &mut d.text, pre, (pc, pc)) {
+                return;
+            }
+        }
         if commit.text == d.text {
             return;
         }
-        let id = editor_id(d.id);
-        let at = commit.at.min(commit.text.len());
         let caret = search::byte_to_char(&commit.text, at);
         let new_range = CCursorRange::one(CCursor::new(caret));
+        if matches!(commit.kind, view::CommitKind::Revert | view::CommitKind::Redo) {
+            // 履歴を 1 つ戻す (進める) と同じ全文になるなら、履歴で戻す (やり直しもできるように)
+            let mut state = TextEditState::load(ctx, id).unwrap_or_default();
+            let range = state.cursor.char_range().unwrap_or_else(|| CCursorRange::one(CCursor::new(0)));
+            let mut undoer = state.undoer();
+            let Some(copy) = try_clone(&d.text) else { return };
+            let cur = (range, copy);
+            let res = if commit.kind == view::CommitKind::Revert { undoer.undo(&cur).cloned() } else { undoer.redo(&cur).cloned() };
+            if let Some((r, text)) = res {
+                if text == commit.text {
+                    d.text = text;
+                    state.set_undoer(undoer);
+                    state.cursor.set_char_range(Some(r));
+                    state.store(ctx, id);
+                    self.w.md_typing = None;
+                    self.after_preview_change(ctx, now, caret);
+                    return;
+                }
+            }
+        }
         match commit.kind {
-            view::CommitKind::Point => {
+            view::CommitKind::Point | view::CommitKind::Revert | view::CommitKind::Redo => {
                 if !replace_text_with_undo(ctx, id, &mut d.text, commit.text, (caret, caret)) {
                     return;
                 }

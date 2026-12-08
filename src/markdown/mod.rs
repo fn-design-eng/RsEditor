@@ -147,7 +147,8 @@ pub enum Inline {
     SoftBreak,
     /// 強制改行 (行末の 2 つの空白・バックスラッシュ)
     HardBreak,
-    Image { url: String, alt: String, style: Style },
+    /// `title` は `![alt](url "title")` の題 (なければ空)
+    Image { url: String, alt: String, title: String, style: Style },
     /// 数式 (`$...$` / `$$...$$`)。`tex` は区切りの中の LaTeX。`display` は `$$` の書き方
     /// (段落が `$$...$$` だけならブロックの数式になり、ここには来ない)
     Math { tex: String, display: bool },
@@ -166,6 +167,8 @@ pub struct Style {
     pub code: bool,
     /// リンクの中なら、その行き先
     pub link: Option<String>,
+    /// リンクの題 (`[a](url "title")`。なければ None)
+    pub link_title: Option<String>,
 }
 
 #[cfg(test)]

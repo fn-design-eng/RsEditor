@@ -74,6 +74,10 @@ pub enum CommitKind {
     Typing,
     /// 区切りとして履歴に残す (分割・結合・書式・見出しの段階の変更など)
     Point,
+    /// 履歴を 1 つ戻すのと同じ書き換え (記法の自動変換の取り消し)。履歴で戻せるなら履歴で戻す
+    Revert,
+    /// 履歴を 1 つ進めるのと同じ書き換え (その取り消しのやり直し)。履歴で進められるなら履歴で進める
+    Redo,
 }
 
 /// 書き換えた全文
@@ -84,6 +88,8 @@ pub struct EditCommit {
     pub kind: CommitKind,
     /// 書き換えたブロックの原文の開始位置 (バイト)
     pub at: usize,
+    /// 書き換えの前に、履歴の区切りとして残す全文 (記法の自動変換の、変える前の文字のままの段落)
+    pub pre: Option<String>,
 }
 
 /// 元に戻す・やり直す (ソース側の履歴で行う)
@@ -169,6 +175,8 @@ struct ImgPopup {
 #[derive(Clone, Debug)]
 struct LinkPopup {
     url: String,
+    /// 開いたときのリンク先 (変えずに OK なら何もしない)
+    orig: String,
     /// 対象の範囲 (文字)
     range: (usize, usize),
     first: bool,
@@ -248,6 +256,8 @@ struct Active {
     pending: Option<Pending>,
     /// 記法をブロックに変えた直後: Ctrl+Z で、打った文字のままの段落に戻す
     auto_undo: Option<AutoUndo>,
+    /// 記法の自動変換を Ctrl+Z で戻した直後の Ctrl+Y で、変えた後の状態にやり直すための記録
+    auto_redo: Option<AutoRedo>,
     /// まだ原文にない空の段落を、引用として作る (行頭の `> ` を変えたとき。最初の文字で `> ` を付けて書く)
     quote_new: bool,
 }
@@ -262,6 +272,19 @@ struct AutoUndo {
     /// 段落の開始位置とカーソルの位置 (変える前の全文で)
     start: usize,
     caret: usize,
+}
+
+/// 記法の自動変換を戻した後の、やり直しの記録
+#[derive(Clone, Debug)]
+struct AutoRedo {
+    /// 戻した後の全文 (これと違えば、もうやり直さない)
+    before: String,
+    /// 変えた後の全文と、編集を続ける場所・見出しの段階・引用として作るか
+    after: String,
+    landing: Landing,
+    level: Option<u8>,
+    quote_new: bool,
+    undo: AutoUndo,
 }
 
 /// 表のセルの場所 (`table` は表の開始位置。`row` は見出しの行が 0)
@@ -489,6 +512,8 @@ pub(super) struct EdRt<'a> {
     phantom_in: Option<usize>,
     /// このフレームで書き換えた全文 (複数回書き換えても、続きから)
     work_text: Option<String>,
+    /// このフレームの書き換えの前に、履歴の区切りとして残す全文
+    pre_text: Option<String>,
     commit_kind: Option<CommitKind>,
     commit_at: usize,
     /// 編集できるブロックの画面上の範囲 (これ以外のクリックで編集をやめる)
@@ -589,6 +614,7 @@ impl Active {
             shown_anchor: None,
             pending: None,
             auto_undo: None,
+            auto_redo: None,
             quote_new: false,
         }
     }
@@ -918,7 +944,7 @@ fn image_atom(r: &RichText, at: usize) -> Option<(usize, String, String)> {
         if c == ATOM_CHAR {
             if i == at {
                 return match r.atoms.get(k) {
-                    Some(Atom::Image { url, alt }) => Some((k, alt.clone(), url.clone())),
+                    Some(Atom::Image { url, alt, .. }) => Some((k, alt.clone(), url.clone())),
                     _ => None,
                 };
             }
@@ -1011,7 +1037,7 @@ pub(super) fn rich_job(
                         }
                     }
                 }
-                Some(Atom::Image { url, alt }) => match img.and_then(|e| image_ph(ctx, e, url)) {
+                Some(Atom::Image { url, alt, .. }) => match img.and_then(|e| image_ph(ctx, e, url)) {
                     Some((uri, size)) => {
                         // 画像の大きさの場所取り (行の上端に寄せ、行の高さを画像に合わせる)
                         let plain = FontId::new(base.size, FontFamily::Proportional);
@@ -1216,7 +1242,7 @@ impl<'a> EdRt<'a> {
         let msel = ctx
             .data(|d| d.get_temp::<Option<MSel>>(key.with("msel")))
             .flatten()
-            .filter(|m| st.is_none() && m.anchor.leaf != m.focus.leaf && text_leaf(m.anchor.leaf) && text_leaf(m.focus.leaf));
+            .filter(|m| st.is_none() && (m.all || m.anchor.leaf != m.focus.leaf) && text_leaf(m.anchor.leaf) && text_leaf(m.focus.leaf));
         EdRt {
             input,
             blocks: &doc.blocks,
@@ -1231,6 +1257,7 @@ impl<'a> EdRt<'a> {
             phantom_split,
             phantom_in,
             work_text: None,
+            pre_text: None,
             commit_kind: None,
             commit_at: 0,
             rects: Vec::new(),
@@ -1321,6 +1348,8 @@ impl<'a> EdRt<'a> {
     fn set_text(&mut self, text: String, kind: CommitKind, at: usize) {
         self.work_text = Some(text);
         self.commit_kind = Some(match (self.commit_kind, kind) {
+            (Some(CommitKind::Revert), _) | (_, CommitKind::Revert) => CommitKind::Revert,
+            (Some(CommitKind::Redo), _) | (_, CommitKind::Redo) => CommitKind::Redo,
             (Some(CommitKind::Point), _) | (_, CommitKind::Point) => CommitKind::Point,
             _ => CommitKind::Typing,
         });
@@ -1417,7 +1446,8 @@ impl<'a> EdRt<'a> {
     fn delete_obj(&mut self, pos: usize) -> Option<Active> {
         let b = find_obj(self.blocks, pos)?;
         let top = self.blocks.iter().any(|t| t.src.start == pos);
-        let (new, p) = rich::remove_block_source(self.cur_text(), b.src.clone());
+        // 入れ物 (引用・リスト) の中なら、`> ` などの接頭辞ごと行を取り除く
+        let (new, p) = if top { rich::remove_block_source(self.cur_text(), b.src.clone()) } else { msel::remove_lines(self.cur_text(), &b.src) };
         let doc = crate::markdown::parse(&new);
         let next = if top {
             match doc.blocks.iter().find(|x| x.src.start == p) {
@@ -1445,42 +1475,35 @@ impl<'a> EdRt<'a> {
         self.leaves.iter().find(|l| l.src.start == s).and_then(|l| l.footnote.clone())
     }
 
-    /// 脚注 `label` を消す: 最上位の本文のブロックと、本文の中のすべての参照 (`[^label]`)
+    /// 脚注 `label` を消す: 最上位の本文のブロックと、本文の中のすべての参照 (`[^label]`)。
+    /// 参照は Markdown として読んだときの参照だけ (コードの中・エスケープした `\[^label]` は残す)
     fn delete_footnote(&mut self, label: &str) {
         let text = self.cur_text().to_string();
         let doc = crate::markdown::parse(&text);
         let key = label.to_lowercase();
-        let def = doc.blocks.iter().find(|b| matches!(&b.kind, BlockKind::Footnote { label: l, .. } if l.to_lowercase() == key));
-        let (mut new, mut at) = match def {
-            Some(b) => rich::remove_block_source(&text, b.src.clone()),
-            None => (text.clone(), text.len()),
-        };
-        // 参照を消す (`[^label]` の後ろが `:` のものは本文の書き出しなので残す)
-        let mut out = String::with_capacity(new.len());
-        let mut rest = new.as_str();
-        let mut pos = 0;
-        while let Some(i) = rest.find("[^") {
-            let after = &rest[i + 2..];
-            let hit = after.find(']').filter(|&e| after[..e].to_lowercase() == key && !after[e + 1..].starts_with(':'));
-            match hit {
-                Some(e) => {
-                    out.push_str(&rest[..i]);
-                    let cut = i + 2 + e + 1;
-                    if pos + i < at {
-                        at -= cut - i;
-                    }
-                    pos += cut;
-                    rest = &rest[cut..];
-                }
-                None => {
-                    out.push_str(&rest[..i + 2]);
-                    pos += i + 2;
-                    rest = &rest[i + 2..];
-                }
-            }
+        let def = doc
+            .blocks
+            .iter()
+            .find(|b| matches!(&b.kind, BlockKind::Footnote { label: l, .. } if l.to_lowercase() == key))
+            .map(|b| b.src.clone());
+        // 参照の場所 (定義の中にあるものは、定義といっしょに消える)
+        let refs: Vec<std::ops::Range<usize>> = crate::markdown::parse::footnote_refs(&text)
+            .into_iter()
+            .filter(|(l, r)| l.to_lowercase() == key && !def.as_ref().is_some_and(|d| d.start <= r.start && r.end <= d.end))
+            .map(|(_, r)| r)
+            .collect();
+        let mut new = text.clone();
+        for r in refs.iter().rev() {
+            new.replace_range(r.clone(), "");
         }
-        out.push_str(rest);
-        new = out;
+        let shift = |p: usize| p - refs.iter().filter(|r| r.end <= p).map(|r| r.len()).sum::<usize>();
+        let (new, at) = match def {
+            Some(d) => rich::remove_block_source(&new, shift(d.start)..shift(d.end)),
+            None => {
+                let at = refs.first().map_or(new.len(), |r| shift(r.start));
+                (new, at)
+            }
+        };
         let at = at.min(new.len());
         self.set_text(new, CommitKind::Point, at);
     }
@@ -1676,7 +1699,12 @@ impl<'a> EdRt<'a> {
             None => {}
         }
         if let Some(text) = self.work_text.take() {
-            out.edit = Some(EditCommit { text, kind: self.commit_kind.unwrap_or(CommitKind::Typing), at: self.commit_at });
+            out.edit = Some(EditCommit {
+                text,
+                kind: self.commit_kind.unwrap_or(CommitKind::Typing),
+                at: self.commit_at,
+                pre: self.pre_text.take(),
+            });
             ctx.request_repaint();
         }
         out.undo_req = self.undo_req;
@@ -1882,6 +1910,7 @@ fn set_cursor(ctx: &egui::Context, te_id: egui::Id, range: CCursorRange) {
 /// 編集中のブロックの内容を原文へ書き戻す。空なら (種類に応じて) 原文のブロックを取り除く。
 /// `range` は原文でのブロックの範囲 (まだ原文にない段落なら `None`)。書き換えた後の範囲に更新する
 fn sync_to_source(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, kind: CommitKind) {
+    st.auto_redo = None;
     if st.code.is_some() {
         sync_code(ed, st, range, kind);
         return;
@@ -2567,6 +2596,8 @@ fn ghost_land(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, 
 /// 書き換えた全文 `new_text` を、`landing` の場所の編集の状態にして反映する。
 /// 着地点が見つからない (書き換えが期待どおりに解析されない) ときは何もしないで false
 fn land(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, new_text: String, landing: Landing) -> bool {
+    // 新しい書き換え: 記法の自動変換のやり直しは、もうしない
+    st.auto_redo = None;
     let doc = crate::markdown::parse(&new_text);
     let (next, rg, at): (Option<Active>, Option<Range<usize>>, usize) = match landing {
         Landing::Block { start, caret } => match ops::find_block(&doc.blocks, start) {
@@ -2639,7 +2670,7 @@ fn apply_format(st: &mut Active, cmd: FormatCmd, ctl: &Ctl) -> bool {
             };
             if let Some((s, e)) = range {
                 let cur = st.rich.style_at(s..e).link.unwrap_or_default();
-                st.link_popup = Some(LinkPopup { url: cur, range: (s, e), first: true });
+                st.link_popup = Some(LinkPopup { url: cur.clone(), orig: cur, range: (s, e), first: true });
             }
             false
         }
@@ -2650,14 +2681,16 @@ fn apply_format(st: &mut Active, cmd: FormatCmd, ctl: &Ctl) -> bool {
 /// 文字の位置 `pos` (の前後) にあるリンクの範囲
 fn link_run_at(r: &RichText, pos: usize) -> Option<(usize, usize)> {
     let styles = r.styles();
-    let at = |i: usize| styles.get(i).and_then(|s| s.link.clone());
+    // 行き先と題の組で 1 つのリンクとみなす (隣り合う、行き先が同じで題が違うリンクを分ける)
+    let at = |i: usize| styles.get(i).and_then(|s| s.link.clone().map(|l| (l, s.link_title.clone())));
     let link = at(pos).or_else(|| pos.checked_sub(1).and_then(at))?;
+    let same = |i: usize| at(i).as_ref() == Some(&link);
     let mut s = pos.min(styles.len());
-    while s > 0 && styles[s - 1].link.as_ref() == Some(&link) {
+    while s > 0 && same(s - 1) {
         s -= 1;
     }
     let mut e = pos.min(styles.len());
-    while e < styles.len() && styles[e].link.as_ref() == Some(&link) {
+    while e < styles.len() && same(e) {
         e += 1;
     }
     (s < e).then_some((s, e))
@@ -2681,7 +2714,8 @@ fn link_window(ctx: &egui::Context, id: egui::Id, p: &mut LinkPopup) -> Option<O
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             ui.horizontal(|ui| {
                 if ui.button("OK").clicked() || enter {
-                    result = Some(Some(p.url.trim().to_string()));
+                    // 変えていないかは、整える前の値で比べる
+                    result = Some(Some(if p.url == p.orig { p.url.clone() } else { p.url.trim().to_string() }));
                 }
                 if ui.button("キャンセル").clicked() {
                     result = Some(None);
@@ -3241,7 +3275,13 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
                         structural = true;
                     }
                 }
-                Act::Redo => ed.undo_req = Some(UndoReq::Redo),
+                Act::Redo => {
+                    if auto_redo(ed, &mut st, &mut range) {
+                        structural = true;
+                    } else {
+                        ed.undo_req = Some(UndoReq::Redo);
+                    }
+                }
                 Act::Escape => ed.trans = Some(Trans::Deactivate),
                 Act::Ext(dir) => {
                     // 段落の端での Shift+矢印: 隣の段落まで選ぶ (選び始めは、いまの選択の動かない方の端)
@@ -3368,13 +3408,22 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
     // 小窓
     if let Some(mut p) = st.link_popup.take() {
         match link_window(&ctx, te_id, &mut p) {
-            Some(Some(url)) => {
-                let link = (!url.is_empty()).then_some(url);
-                st.rich.set_link(p.range.0..p.range.1, link);
+            // 空のまま OK は、リンクを外す (行き先が空のリンクでも)
+            Some(Some(url)) if url == p.orig && !url.is_empty() => {
+                // 変えていない: 原文はそのまま
                 st.sel_restore = Some(p.range);
                 st.focus_req = true;
-                let ed = cx.ed.as_mut().expect("ed");
-                sync_to_source(ed, &mut st, &mut range, CommitKind::Point);
+            }
+            Some(Some(url)) => {
+                let link = (!url.is_empty()).then_some(url);
+                let changed = st.rich.set_link(p.range.0..p.range.1, link);
+                st.sel_restore = Some(p.range);
+                st.focus_req = true;
+                // 何も変わらなければ、原文はそのまま (段落の書き戻しで参照リンクなどを変えない)
+                if changed {
+                    let ed = cx.ed.as_mut().expect("ed");
+                    sync_to_source(ed, &mut st, &mut range, CommitKind::Point);
+                }
             }
             Some(None) => {
                 st.sel_restore = Some(p.range);
@@ -3387,7 +3436,12 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
         match img_window(&ctx, te_id, &mut p) {
             Some(Some((alt, url))) => {
                 if let Some((k, _, _)) = image_atom(&st.rich, p.at) {
-                    st.rich.atoms[k] = Atom::Image { url, alt };
+                    // 題 (`"..."`) は変えずに残す
+                    let title = match &st.rich.atoms[k] {
+                        Atom::Image { title, .. } => title.clone(),
+                        _ => String::new(),
+                    };
+                    st.rich.atoms[k] = Atom::Image { url, alt, title };
                     st.buf = to_buf(&st.rich);
                     let ed = cx.ed.as_mut().expect("ed");
                     sync_to_source(ed, &mut st, &mut range, CommitKind::Point);
@@ -3667,11 +3721,11 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
 fn paste_blocks(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, md: &str, ctl: &Ctl) -> bool {
     let text = ed.cur_text().to_string();
     let base = ed.base_dir.clone();
-    let md = md.replace("\r\n", "\n");
-    let md = md.trim_matches('\n');
+    let md = msel::trim_md(md);
+    let md = md.as_str();
     let res = match st.anchor {
         Anchor::Block(s) if st.code.is_none() => {
-            msel::replace_span(ed, MPos { leaf: s, ch: ctl.sel.0 }, MPos { leaf: s, ch: ctl.sel.1 }, Some(md))
+            msel::replace_span(ed, MPos { leaf: s, ch: ctl.sel.0 }, MPos { leaf: s, ch: ctl.sel.1 }, Some(msel::Ins::Md(md)), false)
         }
         Anchor::New(pos) => {
             let (new, r) = rich::insert_block_source(&text, pos, md);
@@ -4594,7 +4648,8 @@ fn rich_plain(r: &RichText) -> String {
                 let mode = if *display { MathMode::Display } else { MathMode::Inline };
                 s.push_str(&math::markdown_source(tex, mode));
             }
-            Some(Atom::Image { url, alt }) => s.push_str(&format!("![{alt}]({url})")),
+            Some(Atom::Image { url, alt, title }) if !title.is_empty() => s.push_str(&format!("![{alt}]({url} \"{title}\")")),
+            Some(Atom::Image { url, alt, .. }) => s.push_str(&format!("![{alt}]({url})")),
             Some(Atom::Footnote { label }) => s.push_str(&format!("[^{label}]")),
             None => {}
         }
@@ -4861,6 +4916,7 @@ fn autoformat_space(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usi
         _ => false,
     };
     if ok {
+        ed.pre_text = Some(before.clone());
         st.auto_undo = Some(AutoUndo { before, after: ed.cur_text().to_string(), start, caret });
         st.focus_req = true;
     }
@@ -4897,6 +4953,7 @@ fn autoformat_enter(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usi
         false
     };
     if ok {
+        ed.pre_text = Some(before.clone());
         st.auto_undo = Some(AutoUndo { before, after: ed.cur_text().to_string(), start, caret });
         st.focus_req = true;
     }
@@ -4909,7 +4966,37 @@ fn auto_revert(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>)
     if u.after != ed.cur_text() {
         return false;
     }
-    land(ed, st, range, u.before, Landing::Block { start: u.start, caret: Caret::Index(u.caret) })
+    // やり直すときに戻る場所 (変えた後の編集の状態)
+    let landing = match st.anchor {
+        Anchor::Block(s) => Landing::Block { start: s, caret: Caret::Index(st.caret.unwrap_or(0)) },
+        Anchor::Empty(s) => Landing::EmptyItem { start: s },
+        Anchor::New(p) => Landing::Phantom { pos: p },
+        Anchor::NewIn { pos, after } => Landing::PhantomIn { pos, after },
+    };
+    let (level, quote_new) = (st.level, st.quote_new);
+    let ok = land(ed, st, range, u.before.clone(), Landing::Block { start: u.start, caret: Caret::Index(u.caret) });
+    if ok {
+        ed.commit_kind = Some(CommitKind::Revert);
+        st.auto_redo = Some(AutoRedo { before: u.before.clone(), after: u.after.clone(), landing, level, quote_new, undo: u });
+    }
+    ok
+}
+
+/// 記法の自動変換を戻した直後の Ctrl+Y: 変えた後の状態に戻す。やり直したら true
+fn auto_redo(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>) -> bool {
+    let Some(r) = st.auto_redo.take() else { return false };
+    if r.before != ed.cur_text() {
+        return false;
+    }
+    let ok = land(ed, st, range, r.after.clone(), r.landing);
+    if ok {
+        ed.commit_kind = Some(CommitKind::Redo);
+        st.level = r.level;
+        st.quote_new = r.quote_new;
+        st.auto_undo = Some(r.undo);
+        st.focus_req = true;
+    }
+    ok
 }
 
 /// 直前の、同じ入れ物の中の隣のブロックが、つなげる段落・見出しなら、その葉を返す
@@ -5164,18 +5251,30 @@ fn do_tab(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, ctl:
 /// ブロックの種類を変える指示 (箇条書き・番号付き・タスク・引用・コードブロック・水平線)。構造を変えたら true
 /// 脚注の名前に使う、まだ使っていない番号 (数字の名前の最大 + 1)
 fn next_footnote_label(text: &str) -> String {
+    // 数字の名前だけを見る (`[^` の後ろの短い範囲だけを調べ、長い文字列を作らない)
+    let mut used = std::collections::HashSet::new();
     let mut max = 0u64;
-    let mut rest = text;
-    while let Some(i) = rest.find("[^") {
-        let after = &rest[i + 2..];
-        if let Some(e) = after.find(']') {
-            if let Ok(n) = after[..e].trim().parse::<u64>() {
+    let b = text.as_bytes();
+    let mut i = 0;
+    while let Some(k) = text[i..].find("[^") {
+        let s = i + k + 2;
+        let mut e = s;
+        while e < b.len() && e - s < 24 && (b[e].is_ascii_digit() || b[e] == b' ') {
+            e += 1;
+        }
+        if e < b.len() && b[e] == b']' {
+            if let Ok(n) = text[s..e].trim().parse::<u64>() {
+                used.insert(n);
                 max = max.max(n);
             }
         }
-        rest = after;
+        i = s;
     }
-    (max + 1).to_string()
+    // 最大の番号の次 (あふれるときは、使っていない番号を 1 から探す)
+    match max.checked_add(1) {
+        Some(n) => n.to_string(),
+        None => (1u64..).find(|n| !used.contains(n)).unwrap_or(1).to_string(),
+    }
 }
 
 /// 脚注を作る: カーソルの位置 (選択は置き換える) に参照を入れ、文書の最後に空の本文を足して、本文の編集に移る
@@ -7489,5 +7588,767 @@ short
         h.key(Key::End, Modifiers::NONE);
         h.type_text("!");
         assert_eq!(h.text, "a\r\n\r\n```\r\nx\r\ny!\r\n```\r\n\r\nb\r\n");
+    }
+
+    // ---- dev32: Codex のレビューの指摘の回帰テスト ----
+
+    #[test]
+    fn deleting_a_footnote_keeps_code_and_counts_only_real_references() {
+        let src = "A[^a]\n\n```\nprint(\"[^a]\")\n```\n\n[^a]: note\n";
+        let mut h = H::new(src);
+        menu(&mut h, 2, MenuCmd::DeleteFootnote);
+        assert_eq!(h.text, "A\n\n```\nprint(\"[^a]\")\n```\n");
+        // 番号があふれるときは、使っていない番号
+        assert_eq!(next_footnote_label("x[^18446744073709551615] [^1]\n"), "2");
+    }
+
+    #[test]
+    fn selection_across_paragraphs_keeps_footnotes_shown_at_the_end() {
+        let src = "R[^a]\n\nAa\n\n[^a]: keep\n\nBb\n";
+        let mut h = H::new(src);
+        h.click_block(1);
+        h.key(Key::Home, Modifiers::NONE);
+        for _ in 0..5 {
+            h.key(Key::ArrowRight, Modifiers::SHIFT);
+        }
+        h.frame(vec![Event::Copy], None);
+        assert_eq!(h.bcopy.as_ref().map(|c| c.md.as_str()), Some("Aa\n\nBb"));
+        h.key(Key::Delete, Modifiers::NONE);
+        assert!(h.text.contains("R[^a]") && h.text.contains("[^a]: keep"), "{:?}", h.text);
+        assert!(!h.text.contains("Aa") && !h.text.contains("Bb"), "{:?}", h.text);
+    }
+
+    #[test]
+    fn editing_next_to_an_image_keeps_its_title() {
+        let mut h = H::new("T ![p](test-img:40x30 \"cap\")\n");
+        h.click_block(0);
+        h.key(Key::Home, Modifiers::NONE);
+        h.type_text("X");
+        assert_eq!(h.text, "XT ![p](test-img:40x30 \"cap\")\n");
+    }
+
+    #[test]
+    fn deleting_a_rule_in_a_quote_does_not_pull_the_next_paragraph_in() {
+        let mut h = H::new("> ***\n\nBody\n");
+        h.click_block(0);
+        h.key(Key::Delete, Modifiers::NONE);
+        assert!(!h.text.contains("> Body"), "{:?}", h.text);
+        assert!(h.text.contains("Body") && !h.text.contains("***"), "{:?}", h.text);
+    }
+
+    #[test]
+    fn shrinking_and_copying_in_one_frame_does_not_panic() {
+        let mut h = H::new("ABC\n\nDEF\n");
+        h.click_block(0);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::ArrowRight, Modifiers::SHIFT);
+        assert!(h.info.is_none());
+        let ev = Event::Key { key: Key::ArrowLeft, physical_key: None, pressed: true, repeat: false, modifiers: SHIFT };
+        h.frame(vec![ev, Event::Copy], None);
+        h.settle();
+        assert_eq!(h.text, "ABC\n\nDEF\n");
+    }
+
+    #[test]
+    fn select_all_twice_includes_blocks_at_both_ends() {
+        let mut h = H::new("---\n\nAa\n\nBb\n\n---\n");
+        h.click_block(1);
+        h.key(Key::A, CTRL);
+        h.key(Key::A, CTRL);
+        assert!(h.info.is_none());
+        h.frame(vec![Event::Cut], None);
+        h.settle();
+        assert_eq!(h.text, "");
+        // 段落が 1 つだけでも、ほかのブロックがあれば文書全体を選べる
+        let mut h = H::new("---\n\nAa\n");
+        h.click_block(1);
+        h.key(Key::A, CTRL);
+        h.key(Key::A, CTRL);
+        assert!(h.info.is_none());
+        h.frame(vec![Event::Copy], None);
+        assert_eq!(h.bcopy.as_ref().map(|c| c.md.as_str()), Some("---\n\nAa"));
+        h.key(Key::Delete, Modifiers::NONE);
+        assert_eq!(h.text, "");
+    }
+
+    #[test]
+    fn autoformat_records_the_literal_text_and_reverts_through_history() {
+        let mut h = H::new("Hello\n");
+        h.click_block(0);
+        h.key(Key::Home, Modifiers::NONE);
+        h.type_text("# ");
+        let c = h.commits.last().cloned().expect("commit");
+        assert_eq!(c.kind, CommitKind::Point);
+        assert!(c.pre.as_deref().is_some_and(|p| p.contains("# Hello") && !has_heading(p)), "{:?}", c.pre);
+        h.key(Key::Z, CTRL);
+        assert_eq!(h.commits.last().map(|c| c.kind), Some(CommitKind::Revert));
+    }
+
+    #[test]
+    fn typing_over_a_multi_paragraph_selection_is_one_edit() {
+        let mut h = H::new("ABC\n\nDEF\n");
+        h.click_block(0);
+        h.caret_at(1);
+        h.key(Key::ArrowDown, Modifiers::SHIFT);
+        assert!(h.info.is_none());
+        let n = h.commits.len();
+        h.frame(vec![Event::Text("X".into())], None);
+        h.settle();
+        assert!(h.text.starts_with("AX") && !h.text.contains("\n\n"), "{:?}", h.text);
+        assert_eq!(h.commits.len(), n + 1, "消すのと打つのは 1 回の書き換え");
+    }
+
+    #[test]
+    fn copying_list_items_from_the_start_keeps_the_first_marker() {
+        let mut h = H::new("- Aa\n- Bb\n");
+        h.click_block(0);
+        h.key(Key::Home, Modifiers::NONE);
+        for _ in 0..5 {
+            h.key(Key::ArrowRight, Modifiers::SHIFT);
+        }
+        h.frame(vec![Event::Copy], None);
+        assert_eq!(h.bcopy.as_ref().map(|c| c.md.as_str()), Some("- Aa\n- Bb"));
+    }
+
+    // ---- dev32: 再レビューの指摘の回帰テスト ----
+
+    #[test]
+    fn kept_footnotes_stay_footnotes_before_an_unclosed_fence() {
+        let src = "R[^a]\n\nAa\n\n[^a]: keep\n\nBb\n\n```\ncode\n";
+        let mut h = H::new(src);
+        h.click_block(1);
+        h.key(Key::Home, Modifiers::NONE);
+        for _ in 0..5 {
+            h.key(Key::ArrowRight, Modifiers::SHIFT);
+        }
+        h.key(Key::Delete, Modifiers::NONE);
+        let doc = parse(&h.text);
+        assert!(doc.blocks.iter().any(|b| matches!(&b.kind, BlockKind::Footnote { label, .. } if label == "a")), "{:?}", h.text);
+        assert!(doc.blocks.iter().any(|b| matches!(&b.kind, BlockKind::Code { text, .. } if text.trim_end() == "code")), "{:?}", h.text);
+        assert!(!h.text.contains("Aa") && !h.text.contains("Bb"), "{:?}", h.text);
+    }
+
+    #[test]
+    fn next_footnote_label_ignores_long_bracket_runs() {
+        let src = format!("{}]", "[^".repeat(50_000));
+        assert_eq!(next_footnote_label(&src), "1");
+        assert_eq!(next_footnote_label("a[^ 7 ] b[^x]"), "8");
+    }
+
+    #[test]
+    fn pasting_lines_over_a_heading_keeps_the_lines() {
+        let mut h = H::new("# Title\n\nBody\n");
+        h.click_block(1);
+        h.key(Key::A, CTRL);
+        h.key(Key::A, CTRL);
+        assert!(h.info.is_none());
+        h.frame(vec![Event::Paste("one\ntwo".into())], None);
+        h.settle();
+        assert_eq!(h.text, "one\n\ntwo\n");
+    }
+
+    #[test]
+    fn image_titles_keep_entity_like_text() {
+        let mut h = H::new("T ![p](test-img:40x30 \"&amp;copy; \\\"q\\\"\")\n");
+        let title = |t: &str| {
+            let doc = parse(t);
+            match &doc.blocks[0].kind {
+                BlockKind::Paragraph { inlines } => inlines.iter().find_map(|i| match i {
+                    Inline::Image { title, .. } => Some(title.clone()),
+                    _ => None,
+                }),
+                _ => None,
+            }
+        };
+        let before = title(&h.text);
+        assert_eq!(before.as_deref(), Some("&copy; \"q\""));
+        h.click_block(0);
+        h.key(Key::Home, Modifiers::NONE);
+        h.type_text("X");
+        assert_eq!(title(&h.text), before, "{:?}", h.text);
+    }
+
+    #[test]
+    fn select_all_copy_keeps_trailing_spaces() {
+        let mut h = H::new("Aa\n\n```\nabc  \n");
+        h.click_block(0);
+        h.key(Key::A, CTRL);
+        h.key(Key::A, CTRL);
+        h.frame(vec![Event::Copy], None);
+        assert_eq!(h.bcopy.as_ref().map(|c| c.md.as_str()), Some("Aa\n\n```\nabc  "));
+    }
+
+    // ---- dev32: 3 回目のレビューの指摘の回帰テスト ----
+
+    #[test]
+    fn kept_footnotes_after_removing_lines_do_not_split_characters() {
+        let src = "前\n\n- 甲\n\n[^a]: 注\n\n# 乙\n日本語\n";
+        let mut h = H::new(src);
+        h.click_block(1);
+        h.key(Key::Home, Modifiers::NONE);
+        for _ in 0..3 {
+            h.key(Key::ArrowRight, Modifiers::SHIFT);
+        }
+        h.key(Key::Delete, Modifiers::NONE);
+        let doc = parse(&h.text);
+        assert!(doc.blocks.iter().any(|b| matches!(&b.kind, BlockKind::Footnote { label, .. } if label == "a")), "{:?}", h.text);
+        assert!(h.text.contains("前") && h.text.contains("日本語") && !h.text.contains("甲"), "{:?}", h.text);
+    }
+
+    #[test]
+    fn redo_after_reverting_an_empty_heading_restores_it() {
+        let mut h = after_a("## ");
+        h.key(Key::Z, CTRL);
+        h.key(Key::Y, CTRL);
+        assert_eq!(h.commits.last().map(|c| c.kind), Some(CommitKind::Redo));
+        assert_eq!(h.text, "A\n");
+        assert_eq!(h.info.and_then(|i| i.level), Some(2));
+        h.type_text("T");
+        assert_eq!(h.text, "A\n\n## T\n");
+    }
+
+    #[test]
+    fn pasting_one_line_with_a_newline_over_a_heading_makes_a_paragraph() {
+        let mut h = H::new("# Title\n\nBody\n");
+        h.click_block(1);
+        h.key(Key::A, CTRL);
+        h.key(Key::A, CTRL);
+        h.frame(vec![Event::Paste("one\n".into())], None);
+        h.settle();
+        assert_eq!(h.text, "one\n");
+    }
+
+    #[test]
+    fn footnotes_shown_in_place_are_highlighted_and_removed_together() {
+        let mut h = H::new("Aa\n\n> [^a]: n\n\nBb\n");
+        h.click_block(0);
+        h.key(Key::Home, Modifiers::NONE);
+        for _ in 0..5 {
+            h.key(Key::ArrowRight, Modifiers::SHIFT);
+        }
+        h.key(Key::Delete, Modifiers::NONE);
+        assert!(!h.text.contains("[^a]"), "その場に表示した脚注は、選んだ範囲として消える: {:?}", h.text);
+    }
+
+    // ---- dev32: 4 回目のレビューの指摘の回帰テスト ----
+
+    #[test]
+    fn kept_footnotes_find_a_safe_place_between_indented_and_open_code() {
+        let src = "    lead\n\nR[^a]\n\nAa\n\n[^a]: keep\n\nBb\n\n```\ntail\n";
+        let mut h = H::new(src);
+        // 「Aa」の段落 (上から 2 つ目の段落)
+        h.click_block(2);
+        h.key(Key::Home, Modifiers::NONE);
+        for _ in 0..5 {
+            h.key(Key::ArrowRight, Modifiers::SHIFT);
+        }
+        h.key(Key::Delete, Modifiers::NONE);
+        let doc = parse(&h.text);
+        assert!(doc.blocks.iter().any(|b| matches!(&b.kind, BlockKind::Footnote { label, .. } if label == "a")), "{:?}", h.text);
+        assert!(doc.blocks.iter().any(|b| matches!(&b.kind, BlockKind::Code { text, .. } if text.trim_end() == "tail")), "{:?}", h.text);
+        assert!(doc.blocks.iter().any(|b| matches!(&b.kind, BlockKind::Code { text, .. } if text.trim_end() == "lead")), "{:?}", h.text);
+        assert!(!h.text.contains("Aa") && !h.text.contains("Bb"), "{:?}", h.text);
+    }
+
+    #[test]
+    fn redo_of_a_reverted_conversion_is_dropped_after_new_edits() {
+        let mut h = H::new("Hello\n");
+        h.click_block(0);
+        h.key(Key::Home, Modifiers::NONE);
+        h.type_text("# ");
+        h.key(Key::Z, CTRL);
+        let reverted = h.text.clone();
+        h.key(Key::End, Modifiers::NONE);
+        h.type_text("X");
+        h.key(Key::Backspace, Modifiers::NONE);
+        assert_eq!(h.text, reverted);
+        let n = h.commits.len();
+        h.key(Key::Y, CTRL);
+        assert_eq!(h.commits.len(), n, "新しい編集の後の Ctrl+Y では、変換をやり直さない");
+        assert_eq!(h.undo.last(), Some(&UndoReq::Redo));
+    }
+
+    #[test]
+    fn cut_and_paste_all_keeps_blank_lines_of_open_code() {
+        let src = "Aa\n\n```\nabc\n\n\n";
+        let mut h = H::new(src);
+        h.click_block(0);
+        h.key(Key::A, CTRL);
+        h.key(Key::A, CTRL);
+        h.frame(vec![Event::Cut], None);
+        h.settle();
+        assert_eq!(h.text, "");
+        h.blocks_clip = h.bcopy.as_ref().map(|c| c.md.clone());
+        h.frame(vec![Event::Paste("x".into())], None);
+        h.settle();
+        assert_eq!(h.text, src);
+    }
+
+    // ---- dev32: 5 回目のレビューの指摘の回帰テスト ----
+
+    #[test]
+    fn kept_footnotes_do_not_change_where_links_go() {
+        let src = "[key]: /original\n\n[L][key] R[^a]\n\nAa\n\n[^a]: n\n\n    [key]: /other\n\nBb\n";
+        let mut h = H::new(src);
+        h.click_block(1);
+        h.key(Key::Home, Modifiers::NONE);
+        for _ in 0..5 {
+            h.key(Key::ArrowRight, Modifiers::SHIFT);
+        }
+        h.key(Key::Delete, Modifiers::NONE);
+        assert!(!h.text.contains("Aa") && !h.text.contains("Bb"), "{:?}", h.text);
+        let doc = parse(&h.text);
+        let link = doc.blocks.iter().find_map(|b| match &b.kind {
+            BlockKind::Paragraph { inlines } => inlines.iter().find_map(|i| match i {
+                Inline::Text { text, style } if text == "L" => style.link.clone(),
+                _ => None,
+            }),
+            _ => None,
+        });
+        assert_eq!(link.as_deref(), Some("/original"), "{:?}", h.text);
+        assert!(doc.blocks.iter().any(|b| matches!(&b.kind, BlockKind::Footnote { label, .. } if label == "a")), "{:?}", h.text);
+    }
+
+    #[test]
+    fn open_tilde_code_ending_with_backticks_keeps_blank_lines_on_paste() {
+        let src = "Aa\n\n~~~\nx\n```\n\n\n";
+        let mut h = H::new(src);
+        h.click_block(0);
+        h.key(Key::A, CTRL);
+        h.key(Key::A, CTRL);
+        h.frame(vec![Event::Cut], None);
+        h.settle();
+        assert_eq!(h.text, "");
+        h.blocks_clip = h.bcopy.as_ref().map(|c| c.md.clone());
+        h.frame(vec![Event::Paste("x".into())], None);
+        h.settle();
+        assert_eq!(h.text, src);
+    }
+
+    // ---- dev32: 6 回目のレビューの指摘の回帰テスト ----
+
+    fn first_link(text: &str, label: &str) -> Option<String> {
+        parse(text).blocks.iter().find_map(|b| match &b.kind {
+            BlockKind::Paragraph { inlines } => inlines.iter().find_map(|i| match i {
+                Inline::Text { text, style } if text == label => style.link.clone(),
+                _ => None,
+            }),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn kept_footnotes_keep_their_definitions_in_the_original_order() {
+        let src = "[L][key] R[^a]\n\nAa\n\n[^a]: n\n\n    [key]: /first\n\nBb\n\n[key]: /later\n\nEnd\n";
+        assert_eq!(first_link(src, "L").as_deref(), Some("/first"));
+        let mut h = H::new(src);
+        h.click_block(1);
+        h.key(Key::Home, Modifiers::NONE);
+        for _ in 0..5 {
+            h.key(Key::ArrowRight, Modifiers::SHIFT);
+        }
+        h.key(Key::Delete, Modifiers::NONE);
+        assert!(!h.text.contains("Aa") && !h.text.contains("Bb"), "{:?}", h.text);
+        assert_eq!(first_link(&h.text, "L").as_deref(), Some("/first"), "{:?}", h.text);
+        // 先に書いた定義が本文にあるときも、行き先は変わらない
+        let src = "[key]: /original\n\n[L][key] R[^a]\n\nAa\n\n[^a]: n\n\n    [key]: /other\n\nBb\n";
+        let mut h = H::new(src);
+        h.click_block(1);
+        h.key(Key::Home, Modifiers::NONE);
+        for _ in 0..5 {
+            h.key(Key::ArrowRight, Modifiers::SHIFT);
+        }
+        h.key(Key::Delete, Modifiers::NONE);
+        assert_eq!(first_link(&h.text, "L").as_deref(), Some("/original"), "{:?}", h.text);
+    }
+
+    #[test]
+    fn fences_indented_four_spaces_do_not_close_code() {
+        let src = "Aa\n\n~~~\nx\n    ~~~\n\n\n";
+        let mut h = H::new(src);
+        h.click_block(0);
+        h.key(Key::A, CTRL);
+        h.key(Key::A, CTRL);
+        h.frame(vec![Event::Cut], None);
+        h.settle();
+        h.blocks_clip = h.bcopy.as_ref().map(|c| c.md.clone());
+        h.frame(vec![Event::Paste("x".into())], None);
+        h.settle();
+        assert_eq!(h.text, src);
+    }
+
+    // ---- dev32: 7 回目のレビューの指摘の回帰テスト (脚注は動かさず、その前後だけを消す) ----
+
+    #[test]
+    fn kept_footnotes_stay_in_place_before_link_definitions() {
+        let src = "[L][key] R[^a]\n\nAa\n\n[^a]: n\n\n    [key]: /first\n\n# Bb\n[key]: /later\n\nEnd\n";
+        assert_eq!(first_link(src, "L").as_deref(), Some("/first"));
+        let mut h = H::new(src);
+        h.click_block(1);
+        h.key(Key::Home, Modifiers::NONE);
+        for _ in 0..5 {
+            h.key(Key::ArrowRight, Modifiers::SHIFT);
+        }
+        h.key(Key::Delete, Modifiers::NONE);
+        assert!(!h.text.contains("Aa") && !h.text.contains("Bb"), "{:?}", h.text);
+        assert_eq!(first_link(&h.text, "L").as_deref(), Some("/first"), "{:?}", h.text);
+        assert!(parse(&h.text).blocks.iter().any(|b| matches!(&b.kind, BlockKind::Footnote { label, .. } if label == "a")), "{:?}", h.text);
+        // 残りの文字は、前の段落は脚注の前・後ろの段落は脚注の後ろ
+        let mut h = H::new("R[^a]\n\nAa\n\n[^a]: n\n\nBb\n");
+        h.click_block(1);
+        h.key(Key::Home, Modifiers::NONE);
+        h.key(Key::ArrowRight, Modifiers::NONE);
+        for _ in 0..3 {
+            h.key(Key::ArrowRight, Modifiers::SHIFT);
+        }
+        h.frame(vec![Event::Text("X".into())], None);
+        h.settle();
+        assert_eq!(h.text, "R[^a]\n\nAX\n\n[^a]: n\n\nb\n");
+    }
+
+    #[test]
+    fn open_code_in_a_list_keeps_blank_lines_on_paste() {
+        let src = "Aa\n\n- ~~~\n  x\n\n\n";
+        let mut h = H::new(src);
+        h.click_block(0);
+        h.key(Key::A, CTRL);
+        h.key(Key::A, CTRL);
+        h.frame(vec![Event::Cut], None);
+        h.settle();
+        h.blocks_clip = h.bcopy.as_ref().map(|c| c.md.clone());
+        h.frame(vec![Event::Paste("x".into())], None);
+        h.settle();
+        assert_eq!(h.text, src);
+    }
+
+    // ---- dev32: 8 回目のレビューの指摘の回帰テスト ----
+
+    /// 上から 2 つ目の段落の頭から `n` 文字を Shift+→ で選ぶ
+    fn select_from_second(h: &mut H, n: usize) {
+        h.click_block(1);
+        h.key(Key::Home, Modifiers::NONE);
+        for _ in 0..n {
+            h.key(Key::ArrowRight, Modifiers::SHIFT);
+        }
+    }
+
+    #[test]
+    fn deleting_around_a_footnote_never_swallows_following_code() {
+        let src = "R[^a]\n\nAa\n\n[^a]: note\n\nBb\n\n    KEEP\n";
+        let mut h = H::new(src);
+        select_from_second(&mut h, 5);
+        h.key(Key::Delete, Modifiers::NONE);
+        // 後ろのコードが脚注に取り込まれてしまうので、書き換えない
+        assert_eq!(h.text, src);
+    }
+
+    #[test]
+    fn hidden_link_definitions_in_a_selection_are_kept() {
+        let src = "[L][key] R[^a]\n\nAa\n\n[key]: /keep\n\n[^a]: n\n\nBb\n";
+        let mut h = H::new(src);
+        select_from_second(&mut h, 5);
+        h.key(Key::Delete, Modifiers::NONE);
+        assert!(!h.text.contains("Aa") && !h.text.contains("Bb"), "{:?}", h.text);
+        assert_eq!(first_link(&h.text, "L").as_deref(), Some("/keep"), "{:?}", h.text);
+        // 脚注がなくても、間のリンクの定義は残す
+        let src = "[L][key]\n\nAa\n\n[key]: /keep\n\nBb\n";
+        let mut h = H::new(src);
+        select_from_second(&mut h, 5);
+        h.key(Key::Delete, Modifiers::NONE);
+        assert_eq!(first_link(&h.text, "L").as_deref(), Some("/keep"), "{:?}", h.text);
+    }
+
+    #[test]
+    fn typing_after_a_multi_line_paste_around_a_footnote_goes_after_it() {
+        let mut h = H::new("R[^a]\n\nAa\n\n[^a]: n\n\nBb\n");
+        h.click_block(1);
+        h.key(Key::Home, Modifiers::NONE);
+        h.key(Key::ArrowRight, Modifiers::NONE);
+        for _ in 0..3 {
+            h.key(Key::ArrowRight, Modifiers::SHIFT);
+        }
+        h.frame(vec![Event::Paste("X\nY".into())], None);
+        h.settle();
+        h.type_text("Z");
+        assert!(h.text.contains("YZ"), "{:?}", h.text);
+    }
+
+    #[test]
+    fn open_code_in_a_footnote_keeps_blank_lines_on_paste() {
+        assert_eq!(msel::trim_md("R[^a]\n\n[^a]:\n    ~~~\n    x\n\n\n"), "R[^a]\n\n[^a]:\n    ~~~\n    x\n\n\n");
+        assert_eq!(msel::trim_md("\nA\n\n"), "A");
+    }
+
+    // ---- dev32: 9 回目のレビューの指摘の回帰テスト ----
+
+    #[test]
+    fn deleting_a_nested_link_definition_used_outside_is_refused() {
+        let src = "[L][key]\n\nAa\n\n> [key]: /keep\n\nBb\n";
+        let mut h = H::new(src);
+        select_from_second(&mut h, 5);
+        h.key(Key::Delete, Modifiers::NONE);
+        assert_eq!(h.text, src, "選択の外のリンクが切れるので書き換えない");
+        assert!(h.info.is_none(), "選択はそのまま");
+    }
+
+    #[test]
+    fn a_refused_cut_keeps_the_clipboard_and_the_selection() {
+        let src = "R[^a]\n\nAa\n\n[^a]: note\n\nBb\n\n    KEEP\n";
+        let mut h = H::new(src);
+        select_from_second(&mut h, 5);
+        h.frame(vec![Event::Cut], None);
+        h.settle();
+        assert_eq!(h.text, src);
+        assert!(h.bcopy.is_none(), "切り取れなかったので、クリップボードは変えない");
+        assert!(h.info.is_none(), "選択はそのまま");
+    }
+
+    #[test]
+    fn copies_leave_out_hidden_link_definitions_that_stay() {
+        let mut h = H::new("Aa\n\n[key]: /keep\n\nBb\n");
+        h.click_block(0);
+        h.key(Key::Home, Modifiers::NONE);
+        for _ in 0..5 {
+            h.key(Key::ArrowRight, Modifiers::SHIFT);
+        }
+        h.frame(vec![Event::Copy], None);
+        assert_eq!(h.bcopy.as_ref().map(|c| c.md.as_str()), Some("Aa\n\nBb"));
+    }
+
+    #[test]
+    fn block_shapes_compare_titles_but_not_positions() {
+        let a = parse("> ![i](u \"src: 1\")\n");
+        let b = parse("\n\n> ![i](u \"src: 2\")\n");
+        let c = parse("\n\n> ![i](u \"src: 1\")\n");
+        assert_ne!(msel::shape(&a.blocks[0].kind), msel::shape(&b.blocks[0].kind));
+        assert_eq!(msel::shape(&a.blocks[0].kind), msel::shape(&c.blocks[0].kind));
+    }
+
+    // ---- dev32: 10 回目のレビューの指摘の回帰テスト ----
+
+    #[test]
+    fn deleting_in_a_quote_keeps_link_definitions_used_by_siblings() {
+        let src = "> [L][key]\n>\n> Aa\n>\n> [key]: /keep\n>\n> Bb\n";
+        let mut h = H::new(src);
+        select_from_second(&mut h, 5);
+        h.key(Key::Delete, Modifiers::NONE);
+        assert_eq!(h.text, src, "リンクの定義が消えるので書き換えない");
+    }
+
+    #[test]
+    fn copies_bring_the_link_definitions_they_use() {
+        let mut h = H::new("Aa\n\n[M][key]\n\n[key]: /keep \"t\"\n\nBb\n");
+        h.click_block(0);
+        h.key(Key::Home, Modifiers::NONE);
+        for _ in 0..6 {
+            h.key(Key::ArrowRight, Modifiers::SHIFT);
+        }
+        h.frame(vec![Event::Copy], None);
+        let md = h.bcopy.as_ref().map(|c| c.md.clone()).unwrap_or_default();
+        assert_eq!(first_link(&md, "M").as_deref(), Some("/keep"), "{md:?}");
+        assert!(md.contains("[M](/keep \"t\")") && !md.contains("[key]:"), "定義は持ち込まず、行き先を書いたリンクにする: {md:?}");
+    }
+
+    #[test]
+    fn copies_keep_paragraphs_apart_around_left_out_footnotes() {
+        let mut h = H::new("Aa\n[^a]: note\n\nBb\n");
+        h.click_block(0);
+        h.key(Key::Home, Modifiers::NONE);
+        for _ in 0..5 {
+            h.key(Key::ArrowRight, Modifiers::SHIFT);
+        }
+        h.frame(vec![Event::Copy], None);
+        assert_eq!(h.bcopy.as_ref().map(|c| c.md.as_str()), Some("Aa\n\nBb"));
+    }
+
+    // ---- dev32: 11 回目のレビューの指摘の回帰テスト (コピーの参照リンクは行き先を書いたリンクにする) ----
+
+    /// 上から 1 つ目の段落の頭から `n` 文字を Shift+→ で選んでコピーした Markdown
+    fn copy_from_first(src: &str, n: usize) -> String {
+        let mut h = H::new(src);
+        h.click_block(0);
+        h.key(Key::Home, Modifiers::NONE);
+        for _ in 0..n {
+            h.key(Key::ArrowRight, Modifiers::SHIFT);
+        }
+        h.frame(vec![Event::Copy], None);
+        h.bcopy.as_ref().map(|c| c.md.clone()).unwrap_or_default()
+    }
+
+    #[test]
+    fn pasting_copied_reference_links_keeps_both_documents_links() {
+        let md = copy_from_first("Aa\n\n[M][k]\n\n[k]: /keep\n\nBb\n", 6);
+        // 同じ名前の定義がある別の文書に貼る
+        let dst = "[Old][k]\n\nXx\n\nYy\n\n[k]: /local\n";
+        let mut h = H::new(dst);
+        h.blocks_clip = Some(md.clone());
+        select_from_second(&mut h, 5);
+        h.frame(vec![Event::Paste("x".into())], None);
+        h.settle();
+        assert_eq!(first_link(&h.text, "Old").as_deref(), Some("/local"), "{:?}", h.text);
+        assert_eq!(first_link(&h.text, "M").as_deref(), Some("/keep"), "{:?}", h.text);
+    }
+
+    #[test]
+    fn copied_reference_links_keep_entities_and_unicode_labels() {
+        let md = copy_from_first("Aa\n\n[M][k]\n\n[k]: </?v=&amp;amp;>\n\nBb\n", 6);
+        assert_eq!(first_link(&md, "M").as_deref(), Some("/?v=&amp;"), "{md:?}");
+        let md = copy_from_first("Aa\n\n[M][STRASSE]\n\n[Straße]: /keep\n\nBb\n", 6);
+        assert_eq!(first_link(&md, "M").as_deref(), Some("/keep"), "{md:?}");
+        // 参照の画像も、題ごと
+        let md = copy_from_first("Aa\n\n![I][k]\n\n[k]: test-img:4x4 \"cap\"\n\nBb\n", 6);
+        assert!(md.contains("![I](test-img:4x4 \"cap\")"), "{md:?}");
+    }
+
+    // ---- dev32: 12 回目のレビューの指摘の回帰テスト ----
+
+    #[test]
+    fn copied_reference_links_in_table_cells_escape_pipes() {
+        let md = copy_from_first("Aa\n\n| h |\n|---|\n| [M][k] |\n\n[k]: </a|b> \"t|u\"\n\nBb\n", 6);
+        let doc = parse(&md);
+        let t = doc.blocks.iter().find_map(|b| match &b.kind {
+            BlockKind::Table { aligns, rows, .. } => Some((aligns.len(), rows.clone())),
+            _ => None,
+        });
+        let (cols, rows) = t.unwrap_or_else(|| panic!("{md:?}"));
+        assert_eq!(cols, 1, "{md:?}");
+        let link = rows[0][0].iter().find_map(|i| match i {
+            Inline::Text { text, style } if text == "M" => Some((style.link.clone(), style.link_title.clone())),
+            _ => None,
+        });
+        assert_eq!(link, Some((Some("/a|b".to_string()), Some("t|u".to_string()))), "{md:?}");
+    }
+
+    #[test]
+    fn copied_linked_reference_images_convert_both() {
+        let md = copy_from_first("Aa\n\n[![I][img]][page]\n\n[img]: /i.png\n[page]: /p\n\nBb\n", 6);
+        assert!(md.contains("[![I](/i.png)](/p)"), "{md:?}");
+    }
+
+    #[test]
+    fn copied_reference_links_keep_escapes_in_their_text() {
+        let md = copy_from_first("Aa\n\n[\\]][k] [x\\]y][]\n\n[k]: /go\n[x\\]y]: /z\n\nBb\n", 10);
+        assert!(md.contains("[\\]](/go)"), "{md:?}");
+        assert!(md.contains("[x\\]y](/z)"), "{md:?}");
+        assert!(!md.contains("[]"), "{md:?}");
+    }
+
+    #[test]
+    fn copied_reference_links_with_empty_or_backslash_dest() {
+        let md = copy_from_first("Aa\n\n[M][k] [N][j]\n\n[k]: <> \"t\"\n[j]: /a\\\n\nBb\n", 6);
+        assert_eq!(first_link(&md, "M").as_deref(), Some(""), "{md:?}");
+        assert_eq!(first_link(&md, "N").as_deref(), Some("/a\\"), "{md:?}");
+    }
+
+    #[test]
+    fn link_titles_survive_paragraph_edits_and_copies() {
+        let src = "[a](/u \"t\") b\n\nCc\n";
+        let mut h = H::new(src);
+        h.click_block(0);
+        h.key(Key::End, Modifiers::NONE);
+        h.type_text("x");
+        h.settle();
+        assert!(h.text.contains("[a](/u \"t\")"), "{:?}", h.text);
+        let md = copy_from_first("Aa\n\n[a](/u \"t\") b\n\nCc\n", 6);
+        assert!(md.contains("[a](/u \"t\")"), "{md:?}");
+    }
+
+    // ---- dev32: 13 回目のレビューの指摘の回帰テスト ----
+
+    #[test]
+    fn copied_multiline_titles_keep_table_rows() {
+        let md = copy_from_first("Aa\n\n| h | i |\n|---|---|\n| [M][k] | KEEP |\n\n[k]: /go \"first\nsecond\"\n\nBb\n", 6);
+        let doc = parse(&md);
+        let rows = doc.blocks.iter().find_map(|b| match &b.kind {
+            BlockKind::Table { rows, .. } => Some(rows.clone()),
+            _ => None,
+        });
+        let rows = rows.unwrap_or_else(|| panic!("{md:?}"));
+        assert_eq!(rows.len(), 1, "{md:?}");
+        let title = rows[0][0].iter().find_map(|i| match i {
+            Inline::Text { text, style } if text == "M" => style.link_title.clone(),
+            _ => None,
+        });
+        assert_eq!(title.as_deref(), Some("first\nsecond"), "{md:?}");
+    }
+
+    #[test]
+    fn changing_a_link_url_keeps_its_title_and_only_that_link() {
+        let mut r = crate::markdown::rich::RichText::from_inlines(&match &parse("[a](/u \"t1\")[b](/u \"t2\")\n").blocks[0].kind {
+            BlockKind::Paragraph { inlines } => inlines.clone(),
+            _ => unreachable!(),
+        });
+        assert_eq!(link_run_at(&r, 0), Some((0, 1)));
+        r.set_link(0..1, Some("/v".into()));
+        assert_eq!(r.style_at(0..1).link_title.as_deref(), Some("t1"));
+        assert_eq!(r.style_at(1..2).link.as_deref(), Some("/u"));
+    }
+
+    #[test]
+    fn deeply_nested_parentheses_in_copied_dest_stay_a_link() {
+        let url = format!("/{}x{}", "(".repeat(40), ")".repeat(40));
+        let src = format!("Aa\n\n[M][k]\n\n[k]: <{url}>\n\nBb\n");
+        let md = copy_from_first(&src, 200);
+        assert_eq!(first_link(&md, "M").as_deref(), Some(url.as_str()), "{md:?}");
+    }
+
+    // ---- dev32: 14 回目のレビューの指摘の回帰テスト ----
+
+    #[test]
+    fn copied_dest_with_newline_keeps_table_rows() {
+        let md = copy_from_first("Aa\n\n| h | i |\n|---|---|\n| [M][k] | KEEP |\n\n[k]: </x&#10;y>\n\nBb\n", 6);
+        let rows = parse(&md).blocks.iter().find_map(|b| match &b.kind {
+            BlockKind::Table { rows, .. } => Some(rows.clone()),
+            _ => None,
+        });
+        let rows = rows.unwrap_or_else(|| panic!("{md:?}"));
+        assert_eq!(rows.len(), 1, "{md:?}");
+        let link = rows[0][0].iter().find_map(|i| match i {
+            Inline::Text { text, style } if text == "M" => style.link.clone(),
+            _ => None,
+        });
+        assert_eq!(link.as_deref(), Some("/x\ny"), "{md:?}");
+    }
+
+    #[test]
+    fn deeply_nested_reference_images_are_copied() {
+        let n = 64;
+        let mut body = "I".to_string();
+        for _ in 0..n {
+            body = format!("![{body}][k]");
+        }
+        let src = format!("Aa\n\n{body}\n\n[k]: /i\n\nBb\n");
+        let md = copy_from_first(&src, 200);
+        assert!(!md.contains("][k]"), "{md:?}");
+        assert!(md.contains("![I](/i)"), "{md:?}");
+        assert_eq!(md.matches("](/i)").count(), n, "{md:?}");
+    }
+
+    // ---- dev32: 15 回目のレビューの指摘の回帰テスト ----
+
+    #[test]
+    fn copied_dest_with_backslash_before_newline_is_kept() {
+        for nl in ["&#10;", "&#13;"] {
+            let src = format!("Aa\n\n[M][k]\n\n[k]: </x&#92;{nl}y>\n\nBb\n");
+            let want = first_link(&src, "M");
+            assert!(want.is_some());
+            let md = copy_from_first(&src, 6);
+            assert_eq!(first_link(&md, "M"), want, "{md:?}");
+        }
+    }
+
+    // ---- dev32: 16 回目のレビューの指摘の回帰テスト ----
+
+    #[test]
+    fn unlinking_plain_text_changes_nothing() {
+        let mut r = crate::markdown::rich::RichText::from_inlines(&match &parse("ab [M](<> \"c\")\n").blocks[0].kind {
+            BlockKind::Paragraph { inlines } => inlines.clone(),
+            _ => unreachable!(),
+        });
+        assert!(!r.set_link(0..2, None));
+        // 行き先が空のリンクは外せる
+        assert!(r.set_link(3..4, None));
+        assert_eq!(r.style_at(3..4).link, None);
+        assert_eq!(r.style_at(3..4).link_title, None);
     }
 }

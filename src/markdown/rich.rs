@@ -32,6 +32,8 @@ pub struct RichStyle {
     pub strike: bool,
     pub code: bool,
     pub link: Option<String>,
+    /// リンクの題 (なければ None)
+    pub link_title: Option<String>,
     /// 行内の HTML の文字。そのまま書き戻し、エスケープしない
     pub raw_html: bool,
 }
@@ -67,7 +69,15 @@ impl RichStyle {
 
 impl From<&Style> for RichStyle {
     fn from(s: &Style) -> Self {
-        RichStyle { strong: s.strong, emph: s.emph, strike: s.strike, code: s.code, link: s.link.clone(), raw_html: false }
+        RichStyle {
+            strong: s.strong,
+            emph: s.emph,
+            strike: s.strike,
+            code: s.code,
+            link: s.link.clone(),
+            link_title: s.link.as_ref().and(s.link_title.clone()),
+            raw_html: false,
+        }
     }
 }
 
@@ -82,7 +92,7 @@ pub struct Run {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Atom {
     Math { tex: String, display: bool },
-    Image { url: String, alt: String },
+    Image { url: String, alt: String, title: String },
     /// 脚注の参照 (`[^label]`)
     Footnote { label: String },
 }
@@ -194,14 +204,18 @@ fn joint_style(prev: Option<&Inline>, next: Option<&Inline>) -> RichStyle {
         _ => None,
     };
     match (st(prev), st(next)) {
-        (Some(a), Some(b)) => RichStyle {
-            strong: a.strong && b.strong,
-            emph: a.emph && b.emph,
-            strike: a.strike && b.strike,
-            code: false,
-            link: if a.link == b.link { a.link } else { None },
-            raw_html: false,
-        },
+        (Some(a), Some(b)) => {
+            let same = (&a.link, &a.link_title) == (&b.link, &b.link_title);
+            RichStyle {
+                strong: a.strong && b.strong,
+                emph: a.emph && b.emph,
+                strike: a.strike && b.strike,
+                code: false,
+                link: if same { a.link } else { None },
+                link_title: if same { a.link_title } else { None },
+                raw_html: false,
+            }
+        }
         _ => RichStyle::default(),
     }
 }
@@ -224,14 +238,14 @@ fn build_runs(styles: &[RichStyle]) -> Vec<Run> {
 /// - HTML は引き継がない
 fn inherit(base: Option<&RichStyle>, prev: Option<&RichStyle>, next: Option<&RichStyle>) -> RichStyle {
     let Some(b) = base else { return RichStyle::default() };
-    let (code, link) = match (prev, next) {
-        (Some(p), Some(n)) => (
-            p.code && n.code,
-            if p.link.is_some() && p.link == n.link { p.link.clone() } else { None },
-        ),
-        _ => (false, None),
+    let (code, link, link_title) = match (prev, next) {
+        (Some(p), Some(n)) if p.link.is_some() && (&p.link, &p.link_title) == (&n.link, &n.link_title) => {
+            (p.code && n.code, p.link.clone(), p.link_title.clone())
+        }
+        (Some(p), Some(n)) => (p.code && n.code, None, None),
+        _ => (false, None, None),
     };
-    RichStyle { strong: b.strong, emph: b.emph, strike: b.strike, code, link, raw_html: false }
+    RichStyle { strong: b.strong, emph: b.emph, strike: b.strike, code, link, link_title, raw_html: false }
 }
 
 impl RichText {
@@ -269,10 +283,10 @@ impl RichText {
                     text.push('\n');
                     styles.push(joint_style(prev, next));
                 }
-                Inline::Image { url, alt, style } => {
+                Inline::Image { url, alt, title, style } => {
                     text.push(ATOM_CHAR);
                     styles.push(RichStyle::from(style));
-                    atoms.push(Atom::Image { url: url.clone(), alt: alt.clone() });
+                    atoms.push(Atom::Image { url: url.clone(), alt: alt.clone(), title: title.clone() });
                 }
                 Inline::Math { tex, display } => {
                     text.push(ATOM_CHAR);
@@ -426,14 +440,25 @@ impl RichText {
         self.runs = build_runs(&styles);
     }
 
-    /// 範囲のリンクを付ける・外す (`None`)。HTML の文字は対象にしない
-    pub fn set_link(&mut self, range: Range<usize>, link: Option<String>) {
+    /// 範囲のリンクを付ける・外す (`None`)。HTML の文字は対象にしない。
+    /// 行き先を変えるだけなら、リンクの題はそのまま残す
+    /// 書式が変わったら `true`
+    pub fn set_link(&mut self, range: Range<usize>, link: Option<String>) -> bool {
         let mut styles = self.styles();
         let (s, e) = (range.start.min(styles.len()), range.end.min(styles.len()));
+        let mut changed = false;
         for st in styles[s.min(e)..e].iter_mut().filter(|x| !x.raw_html) {
-            st.link = link.clone();
+            let title = if link.is_none() || st.link.is_none() { None } else { st.link_title.clone() };
+            if st.link != link || st.link_title != title {
+                changed = true;
+                st.link = link.clone();
+                st.link_title = title;
+            }
         }
-        self.runs = build_runs(&styles);
+        if changed {
+            self.runs = build_runs(&styles);
+        }
+        changed
     }
 
     /// 範囲のすべての (対象の) 文字が、その書式を持っているか。
@@ -483,8 +508,9 @@ impl RichText {
             acc.emph &= x.emph;
             acc.strike &= x.strike;
             acc.code &= x.code;
-            if acc.link != x.link {
+            if (&acc.link, &acc.link_title) != (&x.link, &x.link_title) {
                 acc.link = None;
+                acc.link_title = None;
             }
         }
         acc
@@ -704,12 +730,19 @@ fn escape_plain(chars: &[char], st: &mut St, multi_line: bool, out: &mut String)
 }
 
 /// 画像・リンクの行き先を `(...)` の中に書く形にする
-fn dest(url: &str) -> String {
+pub(crate) fn dest(url: &str) -> String {
+    if url.is_empty() {
+        return "<>".to_string();
+    }
     let mut depth: i32 = 0;
+    let mut max_depth: i32 = 0;
     let mut balanced = true;
     for c in url.chars() {
         match c {
-            '(' => depth += 1,
+            '(' => {
+                depth += 1;
+                max_depth = max_depth.max(depth);
+            }
             ')' => {
                 depth -= 1;
                 if depth < 0 {
@@ -719,20 +752,32 @@ fn dest(url: &str) -> String {
             _ => {}
         }
     }
-    let angle = url.chars().any(|c| c.is_whitespace() || c.is_control()) || !balanced || depth != 0 || url.starts_with('<');
+    // 括弧の入れ子が深いと、`<>` で囲まない書き方では読めない (読む側の深さの上限)
+    let angle = url.chars().any(|c| c.is_whitespace() || c.is_control())
+        || !balanced
+        || depth != 0
+        || max_depth > 8
+        || url.starts_with('<');
     let mut s = String::new();
-    let chars: Vec<char> = url.chars().collect();
     if angle {
         s.push('<');
     }
-    for (i, &c) in chars.iter().enumerate() {
-        let next_punct = chars.get(i + 1).is_some_and(|x| x.is_ascii_punctuation());
+    let mut it = url.char_indices().peekable();
+    while let Some((b, c)) = it.next() {
+        let next = it.peek().map(|&(_, x)| x);
         match c {
             '<' | '>' if angle => {
                 s.push('\\');
                 s.push(c);
             }
-            '\\' if next_punct || (angle && i + 1 == chars.len()) => s.push_str("\\\\"),
+            // 句読点の前・最後の `\` は、続く文字や閉じ括弧をエスケープしないように重ねる
+            // (改行は `&#10;` と書くので、その前の `\` も重ねる)
+            '\\' if next.is_none_or(|x| x.is_ascii_punctuation() || x == '\n' || x == '\r') => s.push_str("\\\\"),
+            // 文字参照に見える `&` (`&amp;` など) は、読み直したときに変わらないようにエスケープする
+            '&' if entity_like(&url[b + 1..]) => s.push_str("\\&"),
+            // 改行は文字参照にする (表のセルの中でも行が分かれないように)
+            '\n' => s.push_str("&#10;"),
+            '\r' => s.push_str("&#13;"),
             _ => s.push(c),
         }
     }
@@ -842,7 +887,7 @@ impl<'a> Gen<'a> {
 
     fn same_key(&self, level: usize, a: usize, b: usize) -> bool {
         match level {
-            0 => self.sty[a].link == self.sty[b].link,
+            0 => (&self.sty[a].link, &self.sty[a].link_title) == (&self.sty[b].link, &self.sty[b].link_title),
             _ => self.on(level, a) == self.on(level, b),
         }
     }
@@ -922,6 +967,11 @@ impl<'a> Gen<'a> {
                     self.emit(st, lo, hi, 1, Right { cls: Cls::Punct, merge: None }, out);
                     out.push_str("](");
                     out.push_str(&dest(url));
+                    if let Some(t) = self.sty[lo].link_title.as_deref().filter(|t| !t.is_empty()) {
+                        out.push_str(" \"");
+                        out.push_str(&escape_title(t));
+                        out.push('"');
+                    }
                     out.push(')');
                     st.at_start = false;
                 }
@@ -1054,7 +1104,7 @@ impl<'a> Gen<'a> {
                 out.push_str(tex);
                 out.push_str(d);
             }
-            Some(Atom::Image { url, alt }) => {
+            Some(Atom::Image { url, alt, title }) => {
                 let a: Vec<char> = alt.chars().collect();
                 let mut esc = String::new();
                 escape_plain(&a, &mut St { at_start: false, digits: 0 }, false, &mut esc);
@@ -1062,6 +1112,11 @@ impl<'a> Gen<'a> {
                 out.push_str(&esc);
                 out.push_str("](");
                 out.push_str(&dest(url));
+                if !title.is_empty() {
+                    out.push_str(" \"");
+                    out.push_str(&escape_title(title));
+                    out.push('"');
+                }
                 out.push(')');
             }
             Some(Atom::Footnote { label }) => {
@@ -1289,6 +1344,40 @@ pub fn insert_block_source(text: &str, at: usize, body: &str) -> (String, Range<
 /// ブロックの原文の範囲 `src` を取り除く。取り除いたあとに空行が 2 つ以上続かないよう、
 /// 後ろの空行も一緒に取り除く (文書の末尾なら、前の部分の末尾の改行を 1 つにする)。
 /// 返すのは、新しい全文と、取り除いた位置 (バイト。そこが新しいブロックの挿入位置になる)
+/// 画像の題 (`"..."` の中) の書き方: `\\`・`"`・文字参照に見える `&` をエスケープする
+/// `&` の後ろが文字参照の形 (`amp;`・`#38;`・`#x26;`) か
+fn entity_like(rest: &str) -> bool {
+    let name = rest.trim_start_matches('#');
+    let n = name.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(name.len());
+    n > 0 && name[n..].starts_with(';')
+}
+
+pub(crate) fn escape_title(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    for (i, c) in title.char_indices() {
+        match c {
+            '\\' | '"' => {
+                out.push('\\');
+                out.push(c);
+            }
+            // 改行は文字参照にする (表のセルの中でも行が分かれないように。読み直すと同じ題になる)
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            '&' => {
+                let rest = &title[i + 1..];
+                let name = rest.trim_start_matches('#');
+                let n = name.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(name.len());
+                if n > 0 && name[n..].starts_with(';') {
+                    out.push('\\');
+                }
+                out.push('&');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 pub fn remove_block_source(text: &str, src: Range<usize>) -> (String, usize) {
     let end = src.end.min(text.len());
     let start = src.start.min(end);
@@ -1553,7 +1642,7 @@ mod tests {
     #[test]
     fn images() {
         let r = rt("a ![alt text](img/a.png) b");
-        assert_eq!(r.atoms, vec![Atom::Image { url: "img/a.png".into(), alt: "alt text".into() }]);
+        assert_eq!(r.atoms, vec![Atom::Image { url: "img/a.png".into(), alt: "alt text".into(), title: String::new() }]);
         assert_eq!(roundtrip("a ![alt text](img/a.png) b"), "a ![alt text](img/a.png) b");
         let linked = roundtrip("[![alt](a.png)](http://example.com/)");
         assert_eq!(linked, "[![alt](a.png)](http://example.com/)");
@@ -1681,7 +1770,7 @@ mod tests {
         assert_eq!(r.atoms.len(), 2);
         // 数式を消す
         r.apply_edit("a  b \u{FFFC} c", None);
-        assert_eq!(r.atoms, vec![Atom::Image { url: "u.png".into(), alt: "i".into() }]);
+        assert_eq!(r.atoms, vec![Atom::Image { url: "u.png".into(), alt: "i".into(), title: String::new() }]);
         check_invariants(&r);
         // 画像を消す
         r.apply_edit("a  b  c", None);
