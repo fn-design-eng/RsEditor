@@ -347,6 +347,15 @@ pub struct DragSession {
     /// OS の移動ループを始めようとした回数と、最後に試した時刻 (秒)
     pub native_attempts: u32,
     pub last_attempt: f64,
+    /// 最後に投函に失敗した時刻 (秒)。失敗が続いても、頼み直すのは 50ms おき
+    /// (その間も、こちらでカーソルに付ける追従は続ける)
+    pub last_failed: f64,
+    /// ボタンを放したのに、OS の移動ループがまだ動いていると気づいた時刻 (秒)。ループが
+    /// 自分で終わるのを待つ (取り消すと、OS はウィンドウをループを始めた位置へ戻してしまう)
+    pub release_wait: Option<f64>,
+    /// 待ち始めたときに分かっていた、放した位置 (解放の通知の位置)。待つ間に押し直されても
+    /// (`real_release` は押すと消える)、この位置で判定する
+    pub release_pos: Option<Pos2>,
     /// OS の移動ループが実際に動いたのを確かめたか
     pub native_seen: bool,
     /// ドラッグを始めた場所 (Esc で取り消したときに戻す先)。同じドラッグの中で切り離し直しても、
@@ -1143,6 +1152,8 @@ pub mod fake {
         pub kicks: Vec<isize>,
         /// `start_move_loop` に渡されたつかんだ位置
         pub start_grabs: Vec<Vec2>,
+        /// true なら `start_move_loop` が失敗する (何もせず false)
+        pub start_fails: bool,
         pub cursor: Option<Pos2>,
         pub down: bool,
         pub in_move: bool,
@@ -1234,6 +1245,10 @@ pub mod fake {
             let mut s = self.0.lock().unwrap();
             s.moves.push((hwnd, x, y));
             s.ops.push(Op::Move(hwnd, x, y));
+            // 外枠が分かっているウィンドウは、大きさを変えずに動かす
+            if let Some((_, r)) = s.window_rects.iter_mut().find(|(h, _)| *h == hwnd) {
+                *r = Rect::from_min_size(Pos2::new(x as f32, y as f32), r.size());
+            }
         }
         fn set_window_rect(&self, hwnd: isize, x: i32, y: i32, cw: i32, ch: i32) {
             let mut s = self.0.lock().unwrap();
@@ -1341,13 +1356,16 @@ pub mod fake {
         }
         fn start_move_loop(&self, hwnd: isize, grab: Vec2) -> bool {
             let mut s = self.0.lock().unwrap();
-            let Some(c) = s.cursor else {
+            let Some(c) = s.cursor.filter(|_| !s.start_fails) else {
                 return false;
             };
             // 本物と同じく、同じカーソルの位置で置いてから投函する
             let (x, y) = follow_target(c, grab);
             s.moves.push((hwnd, x, y));
             s.ops.push(Op::Move(hwnd, x, y));
+            if let Some((_, r)) = s.window_rects.iter_mut().find(|(h, _)| *h == hwnd) {
+                *r = Rect::from_min_size(Pos2::new(x as f32, y as f32), r.size());
+            }
             s.starts.push(hwnd);
             s.start_grabs.push(grab);
             s.ops.push(Op::Start(hwnd));

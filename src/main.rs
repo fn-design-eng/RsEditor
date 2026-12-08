@@ -2351,6 +2351,9 @@ struct Shared {
     /// 放したことに気づくのが遅れる間にカーソルが動いても、放した位置で決めるのに使う
     /// (OS の移動ループの最中の解放は、どのウィンドウにも届かない)
     real_release: Option<egui::Pos2>,
+    /// 放した後に移動ループを取り消したウィンドウ (ウィンドウ, ハンドル, 取り消す前の外枠)。取り消すと、OS は
+    /// ウィンドウを移動の始めの位置へ戻すので、ループが終わったらこの外枠へ戻す (`fix_cancel_revert`)
+    revert_fix: Option<(WindowId, isize, egui::Rect)>,
     /// 最後に描き直しの知らせを送った時刻 (`Core::kick_host`)
     host_hwnd: isize,
     host_kicked: f64,
@@ -2491,6 +2494,8 @@ struct Dying {
 
 /// 移動ループが終わるのを待つ最長の秒数 (終了が止まらないための安全策)
 const DYING_TIMEOUT_SECS: f64 = 3.0;
+/// ボタンを放した後、OS の移動ループが自分で終わるのを待つ最長 (秒)。過ぎたら取り消す
+const RELEASE_LOOP_WAIT_SECS: f64 = 0.5;
 /// 運ぶ専用のウィンドウの着地を待つ間に、普通の予備が使えるようになるまで待つ長さ (秒)。
 /// これを過ぎたら作り直す
 const SPARE_STUCK_SECS: f64 = 5.0;
@@ -2836,6 +2841,7 @@ impl Core {
                 esc_consumed: false,
                 pass_epoch: 0,
                 real_release: None,
+                revert_fix: None,
                 root_close_sent: false,
                 spare: None,
                 parked: None,
@@ -3140,6 +3146,7 @@ impl Core {
     /// ウィンドウの描画の前後と、ホストの更新で呼ぶ (`with_window` の外で)
     fn pump(&mut self, ctx: &egui::Context) {
         self.kick_host();
+        self.fix_cancel_revert();
         // 切り離しを待つ間は、運ぶ専用の予備が使えるようにならないときの立て直しをする
         // (ハンドルの探し直し・最初の描画を起こす・時間切れで作り直す)
         if self.sh.tear_wait.is_some() {
@@ -3516,7 +3523,15 @@ impl Core {
         }
         let target_hwnd = target.and_then(|t| self.window(t)).map_or(0, |w| w.ui.hwnd);
         // 置く外枠: タブの列を画面上のその場に残す
-        let cur = if chwnd != 0 { self.sh.sys.window_rect(chwnd) } else { None };
+        // 取り消したループの戻し (`fix_cancel_revert`) がまだなら、その控え (放した所) を使う
+        let saved = match self.sh.revert_fix {
+            Some((id, h, r)) if id == cid && h == chwnd => {
+                self.sh.revert_fix = None;
+                Some(r)
+            }
+            _ => None,
+        };
+        let cur = saved.or_else(|| if chwnd != 0 { self.sh.sys.window_rect(chwnd) } else { None });
         let placed = cur.zip(hidden).map(|(cur, h)| {
             let work = self.sh.sys.work_area(cur.center());
             // 放した場所のモニターの DPI で、メニューの高さ・内側の大きさ・枠の太さを求める
@@ -3686,6 +3701,34 @@ impl Core {
     /// ホストのウィンドウの大きさを 1 ピクセル変えて (`Sys::kick_paint`)、ホストの更新を先に回す
     /// (30ms おき)。描き直しを続ける他のウィンドウがあると、ホストの描き直しの番が秒単位で来ず、
     /// 予備の用意が遅れて、タブがカーソルに付いてこない・放すと普通に開く (実測)
+    /// 放した後に取り消した移動ループが終わったら、OS が始めの位置へ戻したウィンドウを、取り消す前
+    /// (放した所) の外枠へ戻す。着地 (`serve_chrome_restore` など) より先に行う
+    fn fix_cancel_revert(&mut self) {
+        if self.sh.revert_fix.is_none() || self.sh.sys.in_move_size() {
+            return;
+        }
+        if let Some((id, h, r)) = self.sh.revert_fix.take() {
+            // まだ同じウィンドウ (閉じる途中でない) のものだけ (ハンドルの使い回しで別のウィンドウを動かさない)
+            if self.window(id).is_some_and(|w| w.ui.hwnd == h && !w.ui.closing) {
+                self.sh.sys.set_window_outer(h, r);
+                self.sh.trace(&format!("drag: put the window back where it was released ({r:?})"));
+            }
+        }
+    }
+
+    /// 放した後に、運んでいたウィンドウ `win` の移動ループを取り消す前に呼ぶ: いまの (放した) 外枠を
+    /// 控える (`fix_cancel_revert` が、ループが終わったらそこへ戻す)
+    fn note_revert_fix(&mut self, win: WindowId) {
+        if let Some((h, r)) = self
+            .window(win)
+            .map(|w| w.ui.hwnd)
+            .filter(|h| *h != 0)
+            .and_then(|h| self.sh.sys.window_rect(h).map(|r| (h, r)))
+        {
+            self.sh.revert_fix = Some((win, h, r));
+        }
+    }
+
     fn kick_host(&mut self) {
         let waiting = self.windows.iter().any(|w| !w.ui.closing && (!w.ui.declared || !w.ui.redeclared));
         if !waiting {
@@ -4044,6 +4087,9 @@ impl Core {
                     grab: egui::Vec2::ZERO,
                     native_attempts: 0,
                     last_attempt: f64::NEG_INFINITY,
+                    last_failed: f64::NEG_INFINITY,
+                    release_wait: None,
+                    release_pos: None,
                     native_seen: false,
                     origin: None,
                     tab_grab: 0.0,
@@ -5072,12 +5118,16 @@ impl Core {
             }
         }
         self.sh.esc_seen = false; // 前のドラッグの Esc を持ち越さない
+        self.sh.revert_fix = None; // 前のドラッグで控えた戻し先も持ち越さない
         self.sh.drag = Some(tabdrag::DragSession {
             doc,
             phase: tabdrag::Phase::Carrying { win },
             grab,
             native_attempts: 0,
             last_attempt: f64::NEG_INFINITY,
+            last_failed: f64::NEG_INFINITY,
+            release_wait: None,
+            release_pos: None,
             native_seen: false,
             origin: Some(origin),
             tab_grab,
@@ -5499,7 +5549,9 @@ impl Core {
         let Some(mut s) = self.sh.drag.take() else {
             return;
         };
-        let down = self.sh.sys.primary_down();
+        // 放したのを見て移動ループの終わりを待ち始めたら、このドラッグは放したもの: 待つ間に
+        // 押し直されても、押したことにしない (元へ戻したり、別のタブの列へ入れたりしない)
+        let down = self.sh.sys.primary_down() && s.release_wait.is_none();
         let mut keep = true;
         // OS の移動ループが (Esc などで) 取り消され、ボタンはまだ押されている
         let mut os_cancelled = false;
@@ -5536,6 +5588,42 @@ impl Core {
                     }
                 }
                 let gliding = self.window(win).is_some_and(|w| w.ui.glide.is_some());
+                // ボタンの状態は放した瞬間に変わるが、OS の移動ループが放したことを処理して
+                // 終わるのは少し後: その間に気づいたら、ループを取り消さずに終わるのを待つ。
+                // 取り消すと (`WM_CANCELMODE`)、OS はウィンドウをループを始めた位置へ戻すので、
+                // 放した所から戻ったように見える。終われば、ウィンドウは放した所に残っている
+                // (移動ループを初めて見たのが放した後でも、開始を頼んであれば同じ: このときもまだ
+                // 動いているループは、運んでいるウィンドウのもの)。
+                // 結合するかどうかも、終わってから放した位置で決める (ふつうは数ミリ秒で終わる)
+                if !down
+                    && !os_cancelled
+                    && (s.native_seen || s.native_attempts > 0)
+                    && self.sh.sys.in_move_size()
+                    && self.window(win).is_some()
+                {
+                    if s.release_wait.is_none() {
+                        s.release_pos = self.sh.real_release;
+                        s.native_seen = true;
+                    }
+                    let since = *s.release_wait.get_or_insert(now);
+                    if now - since < RELEASE_LOOP_WAIT_SECS {
+                        if now == since {
+                            self.sh.trace("drag: released, waiting for the move loop to end");
+                        }
+                        if let Some(vp) = self.window(win).map(|w| w.ui.viewport) {
+                            ctx.request_repaint_of(vp);
+                        }
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        self.sh.drag = Some(s);
+                        return;
+                    }
+                    self.sh.trace("drag: the move loop did not end after the release, cancelling it");
+                    // 取り消すと、OS はウィンドウを移動の始めの位置へ戻す: ループが終わったら、
+                    // いまの (放した) 位置へ戻す (`fix_cancel_revert`。着地はその後、どの経路でも)
+                    self.note_revert_fix(win);
+                }
+                // 放した位置 (待っている間は、待ち始めたときのもの)
+                let real_release = if s.release_wait.is_some() { s.release_pos } else { self.sh.real_release };
                 // 放した後の結合先の判定は、放した位置で行う: 放したことに気づくのが遅れる間に
                 // カーソルが動いても、気づいた時点の位置で決めない (放した直後に元のウィンドウの列へ
                 // 動かすと、そこへ戻ってしまう)。解放の通知が届いていればその位置。届かない
@@ -5543,7 +5631,7 @@ impl Core {
                 // 止める: その位置とつかんだ位置から求める。どちらも無ければ、いまのカーソル
                 let at = if down {
                     cursor
-                } else if let Some(p) = self.sh.real_release {
+                } else if let Some(p) = real_release {
                     p
                 } else if s.native_seen {
                     self.window(win)
@@ -5554,7 +5642,7 @@ impl Core {
                 } else {
                     cursor
                 };
-                if !down {
+                if !down && s.release_wait.is_none() {
                     let hwnd = self.window(win).map_or(0, |w| w.ui.hwnd);
                     // OS の移動ループが始まる前に放した: こちらで動かしていた位置は、放した位置より
                     // 遅れていることがある (移動ループの開始を投函してから始まるまでは動かさない)。
@@ -5562,7 +5650,7 @@ impl Core {
                     // 放した位置が解放の通知から分かるときだけ (いまのカーソルだけでは合わせない: 移動
                     // ループが 2 回の進行の間に始まって終わっていると、OS が放した位置に置いた
                     // ウィンドウを、放した後に動いたカーソルの位置へ動かしてしまう)
-                    if let Some(p) = self.sh.real_release.filter(|_| {
+                    if let Some(p) = real_release.filter(|_| {
                         !s.native_seen && !self.sh.sys.in_move_size() && hwnd != 0 && !os_cancelled
                     }) {
                         let (x, y) = tabdrag::follow_target(p, s.grab);
@@ -5703,6 +5791,7 @@ impl Core {
                         && shown
                         && s.native_attempts < 6
                         && now - s.last_attempt > 0.05
+                        && now - s.last_failed > 0.05
                     {
                         // 投函できたときだけ数える (できなければ、追従を続けて次の進行でやり直す)。
                         // 待つ間隔は、実際に投函した時刻から数える
@@ -5714,6 +5803,9 @@ impl Core {
                                 "drag: start_move_loop #{} (window at {placed:?}, grab {:?})",
                                 s.native_attempts, s.grab
                             ));
+                        } else {
+                            s.last_failed = self.sh.clock();
+                            self.sh.trace("drag: start_move_loop failed");
                         }
                     }
                     ctx.request_repaint_of(vp);
@@ -6175,6 +6267,11 @@ impl Core {
         // 運んでいる途中の終了: 終了を取り消されても、ウィンドウが隠れたまま残らないようにする
         if let Some(s) = self.sh.drag.clone() {
             if let tabdrag::Phase::Carrying { win } = s.phase {
+                // 放してループの終わりを待っていた: このあと取り消されて始めの位置へ戻されても、
+                // 放した所へ戻す
+                if s.release_wait.is_some() && self.sh.sys.in_move_size() {
+                    self.note_revert_fix(win);
+                }
                 self.cancel_pending_start(&s, win);
                 self.end_carry(win);
             }
@@ -9299,6 +9396,11 @@ impl Ctl<'_> {
                                 Vec::new()
                             };
                             let orig_active = self.docs.get(self.w.active).map(|d| d.id);
+                            self.sh.trace(&format!(
+                                "tab: drag started (window {}, doc {id}, {} tabs)",
+                                self.w.id,
+                                present.len()
+                            ));
                             reorder = Some(TabReorder {
                                 doc: id,
                                 orig_order: present.clone(),
@@ -9383,6 +9485,10 @@ impl Ctl<'_> {
                             }
                             if dropped {
                                 drop_open = drop_pos.map(|p| (id, n, present.len(), p, grab_x, members.clone()));
+                                self.sh.trace(&format!(
+                                    "tab: released before tearing off (window {}, doc {id}, at {drop_pos:?})",
+                                    self.w.id
+                                ));
                             }
                             if !dropped {
                                 tear_candidate = Some((id, from));
@@ -17491,6 +17597,7 @@ x");
             s.down = false;
         }
         core.pump(&ctx);
+        // (移動ループの開始をまだ頼んでいない (運び始めの補間の間): 放したら、すぐに取り消す)
         assert!(core.sh.drag.is_none());
         assert!(win(&core, cr).ui.chrome_hidden.is_some(), "ループが終わるまで移さない");
         assert_eq!(sys.0.lock().unwrap().outers.len(), 1);
@@ -19030,6 +19137,9 @@ x");
                     grab: egui::vec2(0.0, 0.0),
                     native_attempts: 0,
                     last_attempt: 0.0,
+                    last_failed: f64::NEG_INFINITY,
+                    release_wait: None,
+                    release_pos: None,
                     native_seen: false,
                     origin: None,
                     tab_grab: 0.0,
@@ -19934,6 +20044,296 @@ x");
         core.pump(&ctx);
         let want = (88, (500.0 - grab.x).round() as i32, (600.0 - grab.y).round() as i32);
         assert!(sys.0.lock().unwrap().moves.contains(&want), "放した位置へ合わせる");
+    }
+
+    /// 移動ループが始まる前に放したとき、着地したウィンドウの最終の外枠を返す
+    /// (`release` は解放の通知の位置、`cursor` は気づいたときのカーソル)
+    fn landed_outer_after_early_release(release: egui::Pos2, cursor: egui::Pos2) -> egui::Pos2 {
+        let (core, sys, ctx, w1, ids) = drag_ready(2);
+        let (mut core, sp) = ready_spare_window(core, &sys, &ctx, w1, 88);
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(150.0, 120.0));
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(ids[1])));
+        core.pump(&ctx);
+        core.sh.pass_epoch += 1;
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(cursor);
+            s.down = false;
+        }
+        core.sh.real_release = Some(release);
+        core.pump(&ctx);
+        core.pump(&ctx);
+        settle_handoffs(&mut core);
+        assert!(core.sh.drag.is_none());
+        let t = core
+            .windows
+            .iter()
+            .find(|w| w.ui.id != sp && w.ui.id != w1 && w.tabs.contains(&ids[1]))
+            .expect("運んだタブは新しいウィンドウにある");
+        let hwnd = t.ui.hwnd;
+        let outer = sys.0.lock().unwrap().window_rects.iter().find(|(h, _)| *h == hwnd).map(|(_, r)| r.min);
+        outer.expect("着地先の外枠")
+    }
+
+    /// 着地したウィンドウの位置は、放した位置だけで決まる (気づいたときのカーソルには左右されない)
+    #[test]
+    fn early_release_lands_by_the_release_position_not_the_later_cursor() {
+        let a = landed_outer_after_early_release(egui::pos2(500.0, 600.0), egui::pos2(900.0, 900.0));
+        let b = landed_outer_after_early_release(egui::pos2(300.0, 450.0), egui::pos2(900.0, 900.0));
+        assert_eq!(a - b, egui::vec2(200.0, 150.0), "放した位置の差だけずれる");
+        let c = landed_outer_after_early_release(egui::pos2(500.0, 600.0), egui::pos2(100.0, 100.0));
+        assert_eq!(a, c, "カーソルがどこへ動いても同じ");
+    }
+
+    /// 移動ループの開始の依頼に失敗したら、こちらで付けたまま、50ms おきに頼み直す
+    #[test]
+    fn failed_move_loop_start_keeps_following_and_retries_every_50ms() {
+        let (core, sys, ctx, w1, ids) = drag_ready(2);
+        let (mut core, _sp) = ready_spare_window(core, &sys, &ctx, w1, 88);
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.cursor = Some(egui::pos2(150.0, 120.0));
+            s.start_fails = true;
+        }
+        core.sh.fake_clock = Some(10.0);
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(ids[1])));
+        core.pump(&ctx);
+        let grab = core.sh.drag.as_ref().unwrap().grab;
+        assert!(sys.0.lock().unwrap().starts.is_empty());
+        assert_eq!(core.sh.drag.as_ref().unwrap().native_attempts, 0, "失敗は数えない");
+        assert_eq!(core.sh.drag.as_ref().unwrap().last_failed, 10.0);
+        core.sh.pass_epoch += 1;
+        // 失敗から 49ms: 頼み直さない (start_move_loop を呼ばない) が、カーソルには付け続ける
+        sys.0.lock().unwrap().start_fails = false;
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(220.0, 160.0));
+        core.sh.fake_clock = Some(10.049);
+        core.pump(&ctx);
+        assert!(sys.0.lock().unwrap().starts.is_empty(), "失敗の直後は頼み直さない");
+        let last = *sys.0.lock().unwrap().moves.last().unwrap();
+        assert_eq!(last, (88, (220.0 - grab.x).round() as i32, (160.0 - grab.y).round() as i32));
+        // 51ms: 頼み直す
+        core.sh.fake_clock = Some(10.051);
+        core.pump(&ctx);
+        assert_eq!(sys.0.lock().unwrap().starts.len(), 1);
+    }
+
+    /// 放した後も OS の移動ループが動いていれば、取り消さずに終わるのを待つ (取り消すと、OS は
+    /// ウィンドウをループを始めた位置へ戻す)。終われば、ループが置いた所に着地する
+    #[test]
+    fn release_while_the_move_loop_still_runs_waits_instead_of_cancelling() {
+        let (core, sys, ctx, w1, ids) = drag_ready(2);
+        let (mut core, sp) = ready_spare_window(core, &sys, &ctx, w1, 88);
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(150.0, 120.0));
+        core.sh.fake_clock = Some(10.0);
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(ids[1])));
+        core.pump(&ctx);
+        core.sh.pass_epoch += 1;
+        let grab = core.sh.drag.as_ref().unwrap().grab;
+        // 移動ループが動き出し、ウィンドウを運ぶ
+        sys.0.lock().unwrap().in_move = true;
+        core.sh.fake_clock = Some(10.1);
+        core.pump(&ctx);
+        assert!(core.sh.drag.as_ref().unwrap().native_seen);
+        let loop_pos = egui::pos2(700.0, 500.0) - grab;
+        {
+            let mut s = sys.0.lock().unwrap();
+            if let Some((_, r)) = s.window_rects.iter_mut().find(|(h, _)| *h == 88) {
+                *r = egui::Rect::from_min_size(loop_pos, r.size());
+            }
+            s.cursor = Some(egui::pos2(700.0, 500.0));
+            // 放した: ボタンはもう上がっているが、ループはまだ終わっていない
+            s.down = false;
+        }
+        core.sh.real_release = None;
+        core.sh.fake_clock = Some(10.2);
+        core.pump(&ctx);
+        assert!(sys.0.lock().unwrap().cancels.is_empty(), "取り消さない");
+        assert!(core.sh.drag.is_some(), "ループが終わるのを待つ");
+        // ループが終わった (ウィンドウは放した所に残っている): 着地する
+        sys.0.lock().unwrap().in_move = false;
+        core.sh.fake_clock = Some(10.25);
+        core.pump(&ctx);
+        core.pump(&ctx);
+        settle_handoffs(&mut core);
+        assert!(core.sh.drag.is_none());
+        assert!(sys.0.lock().unwrap().cancels.is_empty(), "取り消さない");
+        let t = core.windows.iter().find(|w| w.ui.id != sp && w.ui.id != w1 && w.tabs.contains(&ids[1])).unwrap();
+        let hwnd = t.ui.hwnd;
+        let outer = sys.0.lock().unwrap().window_rects.iter().find(|(h, _)| *h == hwnd).map(|(_, r)| r.min).unwrap();
+        // 着地先は、ループが置いた所から、隠していたタイトル行とメニューの分だけ上 (左右は枠の太さだけ)
+        assert!(
+            (outer.x - loop_pos.x).abs() < 30.0 && outer.y < loop_pos.y && loop_pos.y - outer.y < 150.0,
+            "{outer:?} {loop_pos:?}"
+        );
+    }
+
+    /// 放してループの終わりを待つ間に押し直しても、このドラッグは放したもの: 元の列へ戻したり、
+    /// いまのカーソルの下の列へ入れたりせず、ループが置いた所に着地する
+    #[test]
+    fn pressing_again_while_waiting_for_the_move_loop_keeps_the_release() {
+        let (core, sys, ctx, w1, ids) = drag_ready(2);
+        let (mut core, sp) = ready_spare_window(core, &sys, &ctx, w1, 88);
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(150.0, 120.0));
+        core.sh.fake_clock = Some(10.0);
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(ids[1])));
+        core.pump(&ctx);
+        core.sh.pass_epoch += 1;
+        let grab = core.sh.drag.as_ref().unwrap().grab;
+        sys.0.lock().unwrap().in_move = true;
+        core.sh.fake_clock = Some(10.1);
+        core.pump(&ctx);
+        let loop_pos = egui::pos2(700.0, 500.0) - grab;
+        {
+            let mut s = sys.0.lock().unwrap();
+            if let Some((_, r)) = s.window_rects.iter_mut().find(|(h, _)| *h == 88) {
+                *r = egui::Rect::from_min_size(loop_pos, r.size());
+            }
+            s.cursor = Some(egui::pos2(700.0, 500.0));
+            s.down = false;
+        }
+        core.sh.fake_clock = Some(10.2);
+        core.pump(&ctx);
+        assert!(core.sh.drag.as_ref().is_some_and(|d| d.release_wait.is_some()));
+        // 待つ間に、元のウィンドウのタブの列の上 (列は y = 28..56) で押し直した
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.down = true;
+            s.cursor = Some(egui::pos2(150.0, 40.0));
+        }
+        assert!(win(&core, w1).ui.geom.as_ref().unwrap().bar.contains(egui::pos2(150.0, 40.0)));
+        core.sh.fake_clock = Some(10.25);
+        core.pump(&ctx);
+        assert!(!tabs_of(&core, w1).contains(&ids[1]), "元の列へ戻さない");
+        // ループが終わった
+        sys.0.lock().unwrap().in_move = false;
+        core.sh.fake_clock = Some(10.3);
+        core.pump(&ctx);
+        core.pump(&ctx);
+        settle_handoffs(&mut core);
+        assert!(core.sh.drag.is_none());
+        assert!(!tabs_of(&core, w1).contains(&ids[1]), "元の列へ戻さない");
+        let t = core.windows.iter().find(|w| w.ui.id != sp && w.ui.id != w1 && w.tabs.contains(&ids[1])).unwrap();
+        let hwnd = t.ui.hwnd;
+        let outer = sys.0.lock().unwrap().window_rects.iter().find(|(h, _)| *h == hwnd).map(|(_, r)| r.min).unwrap();
+        assert!((outer.x - loop_pos.x).abs() < 30.0 && outer.y < loop_pos.y, "{outer:?} {loop_pos:?}");
+    }
+
+    /// 待ちきれずにループを取り消した後、OS がウィンドウを移動の始めの位置へ戻しても、
+    /// 取り消す前の (放した) 位置に着地する
+    #[test]
+    fn landing_after_cancelling_a_stuck_move_loop_uses_the_released_position() {
+        let (core, sys, ctx, w1, ids) = drag_ready(2);
+        let (mut core, sp) = ready_spare_window(core, &sys, &ctx, w1, 88);
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(150.0, 120.0));
+        core.sh.fake_clock = Some(10.0);
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(ids[1])));
+        core.pump(&ctx);
+        core.sh.pass_epoch += 1;
+        let grab = core.sh.drag.as_ref().unwrap().grab;
+        let start_pos = sys.0.lock().unwrap().window_rects.iter().find(|(h, _)| *h == 88).map(|(_, r)| *r).unwrap();
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.in_move = true;
+            s.ignore_cancel = true;
+        }
+        core.sh.fake_clock = Some(10.1);
+        core.pump(&ctx);
+        let loop_pos = egui::pos2(700.0, 500.0) - grab;
+        {
+            let mut s = sys.0.lock().unwrap();
+            if let Some((_, r)) = s.window_rects.iter_mut().find(|(h, _)| *h == 88) {
+                *r = egui::Rect::from_min_size(loop_pos, r.size());
+            }
+            s.cursor = Some(egui::pos2(700.0, 500.0));
+            s.down = false;
+        }
+        core.sh.fake_clock = Some(10.2);
+        core.pump(&ctx);
+        core.sh.fake_clock = Some(10.71);
+        core.pump(&ctx);
+        assert!(!sys.0.lock().unwrap().cancels.is_empty(), "取り消す");
+        // 取り消された移動ループは、OS がウィンドウを始めの位置へ戻して終わる
+        {
+            let mut s = sys.0.lock().unwrap();
+            if let Some((_, r)) = s.window_rects.iter_mut().find(|(h, _)| *h == 88) {
+                *r = start_pos;
+            }
+            s.in_move = false;
+        }
+        core.sh.fake_clock = Some(10.8);
+        core.pump(&ctx);
+        core.pump(&ctx);
+        settle_handoffs(&mut core);
+        let t = core.windows.iter().find(|w| w.ui.id != sp && w.ui.id != w1 && w.tabs.contains(&ids[1])).unwrap();
+        let hwnd = t.ui.hwnd;
+        let outer = sys.0.lock().unwrap().window_rects.iter().find(|(h, _)| *h == hwnd).map(|(_, r)| r.min).unwrap();
+        assert!((outer.x - loop_pos.x).abs() < 30.0 && outer.y < loop_pos.y, "放した位置: {outer:?} {loop_pos:?}");
+    }
+
+    /// 移動ループの開始を頼んだ次の進行で、初めてループを見たときにはもう放していて、カーソルは
+    /// 元の列へ戻っている (解放の通知も無い): 列に入れず、ループが終わるのを待って、放した所に着地する
+    #[test]
+    fn first_seeing_the_move_loop_after_the_release_waits_and_does_not_attach() {
+        let (core, sys, ctx, w1, ids) = drag_ready(2);
+        let (mut core, sp) = ready_spare_window(core, &sys, &ctx, w1, 88);
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(150.0, 120.0));
+        core.sh.fake_clock = Some(10.0);
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(ids[1])));
+        core.pump(&ctx);
+        core.sh.pass_epoch += 1;
+        assert_eq!(sys.0.lock().unwrap().starts.len(), 1);
+        let grab = core.sh.drag.as_ref().unwrap().grab;
+        let loop_pos = egui::pos2(700.0, 500.0) - grab;
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.in_move = true;
+            if let Some((_, r)) = s.window_rects.iter_mut().find(|(h, _)| *h == 88) {
+                *r = egui::Rect::from_min_size(loop_pos, r.size());
+            }
+            s.down = false;
+            // 元のウィンドウのタブの列の上 (列は y = 28..56)
+            s.cursor = Some(egui::pos2(150.0, 40.0));
+        }
+        assert!(win(&core, w1).ui.geom.as_ref().unwrap().bar.contains(egui::pos2(150.0, 40.0)));
+        core.sh.real_release = None;
+        core.sh.fake_clock = Some(10.03);
+        core.pump(&ctx);
+        assert!(!tabs_of(&core, w1).contains(&ids[1]), "元の列へ戻さない");
+        assert!(core.sh.drag.as_ref().is_some_and(|d| d.release_wait.is_some()), "ループが終わるのを待つ");
+        sys.0.lock().unwrap().in_move = false;
+        core.sh.fake_clock = Some(10.06);
+        core.pump(&ctx);
+        core.pump(&ctx);
+        settle_handoffs(&mut core);
+        assert!(core.sh.drag.is_none());
+        assert!(!tabs_of(&core, w1).contains(&ids[1]), "元の列へ戻さない");
+        let t = core.windows.iter().find(|w| w.ui.id != sp && w.ui.id != w1 && w.tabs.contains(&ids[1])).unwrap();
+        let hwnd = t.ui.hwnd;
+        let outer = sys.0.lock().unwrap().window_rects.iter().find(|(h, _)| *h == hwnd).map(|(_, r)| r.min).unwrap();
+        assert!((outer.x - loop_pos.x).abs() < 30.0 && outer.y < loop_pos.y, "{outer:?} {loop_pos:?}");
+    }
+
+    /// 放した後、移動ループが 0.5 秒たっても終わらなければ取り消す
+    #[test]
+    fn release_while_the_move_loop_never_ends_cancels_it_after_a_while() {
+        let (core, sys, ctx, w1, ids) = drag_ready(2);
+        let (mut core, _sp) = ready_spare_window(core, &sys, &ctx, w1, 88);
+        sys.0.lock().unwrap().cursor = Some(egui::pos2(150.0, 120.0));
+        core.sh.fake_clock = Some(10.0);
+        core.with_window(w1, |c| c.run(&ctx, Action::TearOff(ids[1])));
+        core.pump(&ctx);
+        core.sh.pass_epoch += 1;
+        sys.0.lock().unwrap().in_move = true;
+        core.sh.fake_clock = Some(10.1);
+        core.pump(&ctx);
+        sys.0.lock().unwrap().down = false;
+        core.sh.fake_clock = Some(10.2);
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_some() && sys.0.lock().unwrap().cancels.is_empty());
+        core.sh.fake_clock = Some(10.71);
+        core.pump(&ctx);
+        assert!(core.sh.drag.is_none(), "待ちきれずに終える");
+        assert!(!sys.0.lock().unwrap().cancels.is_empty(), "取り消す");
     }
 
     /// 解放の通知が無い (放した位置が分からない) ときは、いまのカーソルだけでは置き直さない
@@ -22423,6 +22823,13 @@ x");
                 });
             };
             pump_watch(&mut core);
+            if pending {
+                // 放した後も移動ループが動いている: 終わるのを待つ。0.5 秒たっても終わらないので、
+                // 待ちきれずに結合へ進む (ループが動いたままの結合の経路)
+                assert!(core.sh.drag.as_ref().is_some_and(|d| d.release_wait.is_some()));
+                core.sh.t0 -= std::time::Duration::from_millis(600);
+                pump_watch(&mut core);
+            }
             // 保留した結合の再試行が追加した移動ループの取り消し (再試行の前後で数えた差)
             let mut retry_cancels = None;
             if pending {
@@ -23282,6 +23689,9 @@ x");
             grab: egui::vec2(0.0, 0.0),
             native_attempts: 0,
             last_attempt: 0.0,
+            last_failed: f64::NEG_INFINITY,
+            release_wait: None,
+            release_pos: None,
             native_seen: false,
             origin: None,
             tab_grab: 150.0, // 元のウィンドウの広いタブの右寄りをつかんだ
@@ -23672,6 +24082,9 @@ x");
             grab: egui::vec2(0.0, 0.0),
             native_attempts: 0,
             last_attempt: 0.0,
+            last_failed: f64::NEG_INFINITY,
+            release_wait: None,
+            release_pos: None,
             native_seen: false,
             origin: None,
             tab_grab: 0.0,
