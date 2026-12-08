@@ -1580,8 +1580,14 @@ fn render_list(cx: &mut Cx, ui: &mut egui::Ui, ordered: bool, start: u64, items:
         cx.capture_first_line = matches!(item.blocks.first().map(|b| &b.kind), Some(BlockKind::Paragraph { .. }));
         egui::Frame::none().inner_margin(egui::Margin { left: margin, ..Default::default() }).show(ui, |ui| {
             ui.data_mut(|d| d.insert_temp(depth_id, depth + 1));
-            if item.blocks.is_empty() && cx.ed.is_some() {
-                edit::render_empty_item(cx, ui, item.src.start);
+            if item.blocks.is_empty() {
+                if cx.ed.is_some() {
+                    edit::render_empty_item(cx, ui, item.src.start);
+                } else {
+                    // 編集できない表示 (ソースの編集の直後など) でも、空の項目は 1 行分の高さを取る
+                    // (編集できる表示と高さが変わり、スクロールが動かないように)
+                    ui.allocate_exact_size(egui::vec2(ui.available_width(), text_line_h(size)), egui::Sense::hover());
+                }
             }
             render_blocks(cx, ui, &item.blocks, id.with(i), true);
             ui.data_mut(|d| d.insert_temp(depth_id, depth));
@@ -3104,5 +3110,15 @@ $E = mc^2$ 見出しHx
                 assert!((o.1 - n.1).abs() < 0.01, "ppp {ppp}: 描くベースライン {o:?} と {n:?}");
             }
         }
+    }
+
+    #[test]
+    fn passive_empty_item_takes_a_line() {
+        let ctx = egui::Context::default();
+        let h = |src: &str| run(&ctx, &crate::markdown::parse(src), 2).pop().unwrap().content_h;
+        let one = h("P\n\n- a\n");
+        let empty = h("P\n\n- a\n- \n");
+        let two = h("P\n\n- a\n- b\n");
+        assert!((empty - two).abs() < 2.0, "空の項目も文字のある項目と同じ高さ: {one} {empty} {two}");
     }
 }
