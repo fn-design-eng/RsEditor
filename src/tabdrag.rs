@@ -506,7 +506,8 @@ pub trait Sys: Send {
     fn unmaximize(&self, hwnd: isize);
     /// ウィンドウ `hwnd` をクロークする (`on`) / 解く (DWM: 表示したまま画面に映さない)。
     /// 着地先を、新しい大きさで描き終えるまで映さないために使う (白い一瞬・古い大きさの絵を見せない)
-    fn cloak(&self, hwnd: isize, on: bool);
+    /// 成功したら true
+    fn cloak(&self, hwnd: isize, on: bool) -> bool;
 }
 
 /// タブの列の当たり (`topmost_bar_hit`) が決まった後の最終確認: カーソルの真上を実際に覆っている
@@ -873,18 +874,19 @@ impl Sys for WinSys {
         }
     }
 
-    fn cloak(&self, hwnd: isize, on: bool) {
+    fn cloak(&self, hwnd: isize, on: bool) -> bool {
         use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
         let v: i32 = on as i32;
         // SAFETY: 4 バイトの BOOL を渡すだけ。無効なハンドルなら失敗するだけ
-        unsafe {
+        let hr = unsafe {
             DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_CLOAK as u32,
                 &v as *const i32 as *const core::ffi::c_void,
                 std::mem::size_of::<i32>() as u32,
-            );
-        }
+            )
+        };
+        hr >= 0
     }
 
     fn hide_window(&self, hwnd: isize) {
@@ -1047,7 +1049,9 @@ impl Sys for WinSys {
         None
     }
     fn unmaximize(&self, _: isize) {}
-    fn cloak(&self, _: isize, _: bool) {}
+    fn cloak(&self, _: isize, _: bool) -> bool {
+        false
+    }
     fn hide_closing_window(&self, _: isize) {}
     fn restore_window(&self, _: isize) {}
     fn start_move_loop(&self, _: isize) {}
@@ -1084,6 +1088,8 @@ pub mod fake {
 
     #[derive(Default)]
     pub struct FakeState {
+        /// `cloak` が失敗する (hwnd, on)
+        pub cloak_fails: Vec<(isize, bool)>,
         pub cursor: Option<Pos2>,
         pub down: bool,
         pub in_move: bool,
@@ -1238,8 +1244,10 @@ pub mod fake {
             s.visible.retain(|h| *h != hwnd);
             s.ops.push(Op::Hide(hwnd));
         }
-        fn cloak(&self, hwnd: isize, on: bool) {
-            self.0.lock().unwrap().ops.push(Op::Cloak(hwnd, on));
+        fn cloak(&self, hwnd: isize, on: bool) -> bool {
+            let mut s = self.0.lock().unwrap();
+            s.ops.push(Op::Cloak(hwnd, on));
+            !s.cloak_fails.contains(&(hwnd, on))
         }
         fn hide_closing_window(&self, hwnd: isize) {
             let mut s = self.0.lock().unwrap();
