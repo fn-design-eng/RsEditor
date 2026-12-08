@@ -61,6 +61,10 @@ pub(super) enum Pending {
     Enter,
     /// 右クリックのメニューで選んだ書式の指示
     Format(FormatCmd),
+    /// 画像 (書式つきテキストでの位置) を消す
+    ImgDelete(usize),
+    /// 画像 (同) の代替テキスト・パスを変える小窓を開く
+    ImgEdit(usize),
 }
 
 /// 複数の段落の選択のコピー。クリップボードに 3 つの形で入れる

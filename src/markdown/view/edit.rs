@@ -153,6 +153,16 @@ enum Anchor {
     NewIn { pos: usize, after: usize },
 }
 
+/// 画像の代替テキスト・パスを変える小窓の状態
+#[derive(Clone, Debug)]
+struct ImgPopup {
+    /// 画像の位置 (書式つきテキストでの文字の位置)
+    at: usize,
+    alt: String,
+    url: String,
+    first: bool,
+}
+
 /// リンクの URL を入れる小窓の状態
 #[derive(Clone, Debug)]
 struct LinkPopup {
@@ -215,6 +225,12 @@ struct Active {
     /// 前のフレームで編集欄にフォーカスがあったか (Esc は egui がフォーカスを外すので、その前の状態を見る)
     had_focus: bool,
     link_popup: Option<LinkPopup>,
+    /// 画像の代替テキスト・パスを変える小窓
+    img_popup: Option<ImgPopup>,
+    /// 画像の上でボタンを押した (書式つきテキストでの位置)。離すまで、画像の上にいればその画像を選ぶ
+    img_press: Option<usize>,
+    /// ポインターの下の画像 (書式つきテキストでの位置。右クリックのメニュー用)
+    img_hover: Option<usize>,
     /// 読み取りの表示の上でボタンを押して編集に入ったとき、押した位置 (文字)。
     /// ボタンを離すまで、押した位置からポインターの位置までを選択する (押したままのドラッグで選べるように)
     drag_anchor: Option<usize>,
@@ -305,6 +321,8 @@ enum Trans {
     DeleteObj(usize),
     /// 葉 (`idx`) の右クリックのメニューで選んだ操作
     Menu { idx: usize, cmd: MenuCmd },
+    /// 葉 (`idx`) の編集に入り、画像 (書式つきテキストでの位置 `at`) を選ぶ
+    SelImg { idx: usize, at: usize },
 }
 
 /// 段落・見出し・コードブロックの右クリックのメニューの操作
@@ -312,20 +330,82 @@ enum Trans {
 enum MenuCmd {
     Format(FormatCmd),
     Delete,
+    /// 画像 (書式つきテキストでの位置) の代替テキスト・パスを変える
+    ImgEdit(usize),
+    ImgCopy(usize),
+    ImgDelete(usize),
+}
+
+/// 編集中の段落の画像: クリックで選ぶ (押したまま画像の上にいる間は、その画像を選んだままにする)、選んだ画像に枠を描く
+fn image_select(ctx: &egui::Context, ui: &egui::Ui, te_id: egui::Id, st: &mut Active, imgs: &[(usize, egui::Rect)]) {
+    let (pressed, down, ptr, mods) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos(), i.modifiers));
+    st.img_hover = img_under(imgs, &st.buf, ptr);
+    if imgs.is_empty() {
+        st.img_press = None;
+        return;
+    }
+    if pressed && !mods.shift && !mods.command {
+        st.img_press = st.img_hover;
+    }
+    if let Some(k) = st.img_press {
+        let rect = imgs.iter().find(|&&(i, _)| buf_to_rich_idx(&st.buf, i) == k).map(|&(_, r)| r);
+        let on = ptr.is_some_and(|p| rect.is_some_and(|r| r.contains(p)));
+        if down && !on {
+            // 画像の外へ動かした: 普通の文字の選択に任せる
+            st.img_press = None;
+        } else {
+            let a = rich_to_buf_idx(&st.rich.text, k);
+            set_cursor(ctx, te_id, CCursorRange::two(CCursor::new(a), CCursor::new(a + MATH_PH_COUNT)));
+            if !down {
+                st.img_press = None;
+            }
+        }
+    }
+    // 選択の中の画像に色を重ね、画像 1 つだけを選んでいるときは枠を描く
+    let sel = TextEditState::load(ctx, te_id).and_then(|s| s.cursor.char_range()).map(|r| {
+        let (a, b) = (r.primary.index.min(r.secondary.index), r.primary.index.max(r.secondary.index));
+        (a, b)
+    });
+    let v = &ui.visuals().selection;
+    for &(i, r) in imgs {
+        let pressed_here = st.img_press == Some(buf_to_rich_idx(&st.buf, i));
+        let (inside, only) = match sel {
+            Some((a, b)) => (a <= i && i + MATH_PH_COUNT <= b, a == i && b == i + MATH_PH_COUNT),
+            None => (false, false),
+        };
+        if inside || pressed_here {
+            ui.painter().rect_filled(r, 0.0, v.bg_fill.gamma_multiply(0.35));
+        }
+        if only || pressed_here {
+            ui.painter().rect_stroke(r.expand(1.0), 2.0, egui::Stroke::new(2.0, v.stroke.color));
+        }
+    }
+}
+
+/// ポインターの下の画像の、書式つきテキストでの位置
+fn img_under(imgs: &[(usize, egui::Rect)], buf: &str, ptr: Option<egui::Pos2>) -> Option<usize> {
+    let p = ptr?;
+    imgs.iter().find(|(_, r)| r.contains(p)).map(|&(i, _)| buf_to_rich_idx(buf, i))
 }
 
 /// `resp` に葉 `li` の右クリックのメニューを付ける
-fn menu_on(cx: &mut Cx, resp: &egui::Response, li: usize) {
+fn menu_on(cx: &mut Cx, resp: &egui::Response, li: usize, img_at: Option<usize>) {
     let Some(leaf) = cx.ed.as_ref().filter(|e| e.can_edit()).and_then(|e| e.leaves.get(li).cloned()) else { return };
+    // 右クリックした所の画像を、メニューを開いている間 覚えておく
+    let key = resp.id.with("md_menu_img");
+    if resp.secondary_clicked() {
+        resp.ctx.data_mut(|d| d.insert_temp::<Option<usize>>(key, img_at));
+    }
+    let img = resp.ctx.data(|d| d.get_temp::<Option<usize>>(key)).flatten();
     let mut pick = None;
-    resp.context_menu(|ui| pick = block_menu(ui, &leaf));
+    resp.context_menu(|ui| pick = block_menu(ui, &leaf, img));
     if let (Some(cmd), Some(ed)) = (pick, cx.ed.as_mut()) {
         ed.trans = Some(Trans::Menu { idx: li, cmd });
     }
 }
 
 /// 段落・見出し・コードブロックの右クリックのメニュー (種類を変える・水平線を入れる・消す)
-fn block_menu(ui: &mut egui::Ui, l: &Leaf) -> Option<MenuCmd> {
+fn block_menu(ui: &mut egui::Ui, l: &Leaf, img: Option<usize>) -> Option<MenuCmd> {
     let mut out = None;
     let mut item = |ui: &mut egui::Ui, label: &str, on: bool, cmd: MenuCmd| {
         if ui.add(egui::Button::new(label).selected(on)).clicked() {
@@ -334,6 +414,12 @@ fn block_menu(ui: &mut egui::Ui, l: &Leaf) -> Option<MenuCmd> {
         }
     };
     let f = MenuCmd::Format;
+    if let Some(k) = img {
+        item(ui, "代替テキスト・パスを変更…", false, MenuCmd::ImgEdit(k));
+        item(ui, "画像をコピー", false, MenuCmd::ImgCopy(k));
+        item(ui, "画像を削除", false, MenuCmd::ImgDelete(k));
+        ui.separator();
+    }
     if l.kind == LeafKind::Code {
         item(ui, "段落に戻す", false, f(FormatCmd::CodeBlock));
         ui.separator();
@@ -425,13 +511,9 @@ pub(super) struct EdRt<'a> {
 
 /// 段落・見出しで、プレビューの編集の対象にできるか。
 /// 読み込める画像を含む段落は、画像を表示するため編集の対象にしない (dev13 で対応する)
-fn eligible(b: &Block, base_dir: Option<&std::path::Path>) -> bool {
-    match &b.kind {
-        BlockKind::Paragraph { inlines } | BlockKind::Heading { inlines, .. } => !inlines
-            .iter()
-            .any(|i| matches!(i, Inline::Image { url, .. } if resolve_image(url, base_dir).is_some())),
-        _ => false,
-    }
+fn eligible(b: &Block, _base_dir: Option<&std::path::Path>) -> bool {
+    // 画像を含む段落も、画像を 1 文字として編集する (dev30)
+    matches!(b.kind, BlockKind::Paragraph { .. } | BlockKind::Heading { .. })
 }
 
 /// ブロックの (見出しの段階, 書式つきテキスト)
@@ -484,6 +566,9 @@ impl Active {
             galley: None,
             had_focus: false,
             link_popup: None,
+            img_popup: None,
+            img_press: None,
+            img_hover: None,
             drag_anchor: None,
             cell: None,
             tsel: None,
@@ -566,6 +651,7 @@ impl Active {
             self.last_src = now.to_string();
             self.typing_style = None;
             self.link_popup = None;
+            self.img_popup = None;
         }
     }
 }
@@ -680,6 +766,151 @@ pub(super) struct RichJob {
     pub marks: Vec<Mark>,
     pub maths: Vec<MathPh>,
     pub labels: Vec<LabelPh>,
+    pub images: Vec<ImgPh>,
+}
+
+/// 画像を描くための情報 (段落の欄の幅など)
+#[derive(Clone)]
+pub(super) struct ImgEnv {
+    pub base: Option<std::path::PathBuf>,
+    pub avail: f32,
+    pub max_side: f32,
+}
+
+impl ImgEnv {
+    fn new(ui: &egui::Ui, base: Option<&std::path::Path>) -> ImgEnv {
+        ImgEnv { base: base.map(|p| p.to_path_buf()), avail: ui.available_width(), max_side: max_side_points(ui) }
+    }
+}
+
+/// 文字の場所取りの上に描く画像 (`idx` は組版の文字の位置)
+#[derive(Clone, Debug)]
+pub(super) struct ImgPh {
+    idx: usize,
+    uri: String,
+    size: egui::Vec2,
+}
+
+/// 画像を描く大きさと URI。描けない (ファイルがない・読み込めない・大きすぎる) なら None (代わりに文字で示す)
+fn image_ph(ctx: &egui::Context, env: &ImgEnv, url: &str) -> Option<(String, egui::Vec2)> {
+    #[cfg(test)]
+    if let Some(wh) = url.strip_prefix("test-img:") {
+        let (w, h) = wh.split_once('x')?;
+        return Some((url.to_string(), egui::vec2(w.parse().ok()?, h.parse().ok()?)));
+    }
+    let path = resolve_image(url, env.base.as_deref())?;
+    let svg = is_svg(&path);
+    let dims = cached_image_dims(&path);
+    if !svg && image_too_large(dims, ctx.input(|i| i.max_texture_side)) {
+        return None;
+    }
+    let uri = image_uri(&path);
+    let svg_size = if svg { dims } else { None };
+    let poll = local_image(uri.clone(), env.avail, svg, svg_size, env.max_side)
+        .load_for_size(ctx, egui::vec2(env.avail.min(env.max_side), env.max_side))
+        .ok()?;
+    let fit = |w: f32, h: f32| {
+        let s = 1.0f32.min(env.avail.max(1.0) / w).min(env.max_side / w).min(env.max_side / h);
+        egui::vec2((w * s).max(1.0), (h * s).max(1.0))
+    };
+    let size = match (dims, poll) {
+        (Some((w, h)), _) if w > 0 && h > 0 => fit(w as f32, h as f32),
+        (_, egui::load::TexturePoll::Ready { texture }) => fit(texture.size.x, texture.size.y),
+        // 大きさの分からない SVG: 欄の幅に合わせる
+        _ if svg => egui::vec2(env.avail.min(env.max_side), env.avail.min(env.max_side) * 0.75),
+        _ => return None,
+    };
+    Some((uri, size))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// テスト用: このフレームで描いた画像の範囲
+    static TEST_IMG_RECTS: std::cell::RefCell<Vec<egui::Rect>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 画像を描き、画像の範囲 (組版の文字の位置, 画面上の範囲) を返す
+fn paint_images(ui: &egui::Ui, galley: &Galley, origin: egui::Pos2, images: &[ImgPh]) -> Vec<(usize, egui::Rect)> {
+    let mut out = Vec::new();
+    if images.is_empty() {
+        return out;
+    }
+    let origin = snap_pos(origin, ui.ctx().pixels_per_point());
+    for ph in images {
+        let mut first = 0;
+        for row in &galley.rows {
+            let n = row.glyphs.len();
+            if first <= ph.idx && ph.idx < first + n {
+                let gl = &row.glyphs[ph.idx - first];
+                let rect = egui::Rect::from_min_size(origin + egui::vec2(gl.pos.x, row.rect.top()), ph.size);
+                if ui.is_rect_visible(rect) {
+                    egui::Image::from_uri(ph.uri.clone()).paint_at(ui, rect);
+                }
+                #[cfg(test)]
+                TEST_IMG_RECTS.with(|v| v.borrow_mut().push(rect));
+                out.push((ph.idx, rect));
+                break;
+            }
+            first += n + usize::from(row.ends_with_newline);
+        }
+    }
+    out
+}
+
+/// 画像の代替テキスト・パスを変える小窓。OK で Some(Some((代替テキスト, パス)))、取り消しで Some(None)
+fn img_window(ctx: &egui::Context, id: egui::Id, p: &mut ImgPopup) -> Option<Option<(String, String)>> {
+    let mut result = None;
+    egui::Window::new("画像")
+        .id(id.with("md_img_win"))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            let mut enter = false;
+            egui::Grid::new(id.with("md_img_grid")).num_columns(2).show(ui, |ui| {
+                ui.label("代替テキスト");
+                let r = ui.add(egui::TextEdit::singleline(&mut p.alt).desired_width(320.0));
+                if p.first {
+                    r.request_focus();
+                    p.first = false;
+                }
+                enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.end_row();
+                ui.label("パス");
+                let r = ui.add(egui::TextEdit::singleline(&mut p.url).desired_width(320.0));
+                enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.end_row();
+            });
+            ui.horizontal(|ui| {
+                if (ui.button("OK").clicked() || enter) && !p.url.trim().is_empty() {
+                    result = Some(Some((p.alt.clone(), p.url.trim().to_string())));
+                }
+                if ui.button("キャンセル").clicked() {
+                    result = Some(None);
+                }
+            });
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                result = Some(None);
+            }
+        });
+    result
+}
+
+/// 書式つきテキストの位置 `at` の画像 (なければ None) の (原子の番号, 代替テキスト, パス)
+fn image_atom(r: &RichText, at: usize) -> Option<(usize, String, String)> {
+    let mut k = 0;
+    for (i, c) in r.text.chars().enumerate() {
+        if c == ATOM_CHAR {
+            if i == at {
+                return match r.atoms.get(k) {
+                    Some(Atom::Image { url, alt }) => Some((k, alt.clone(), url.clone())),
+                    _ => None,
+                };
+            }
+            k += 1;
+        }
+    }
+    None
 }
 
 /// `LayoutJob` に文字を足し、リンクと装飾の範囲 (文字数) を記録する
@@ -723,6 +954,7 @@ pub(super) fn rich_job(
     r: &RichText,
     base: Base,
     th: &Theme,
+    img: Option<&ImgEnv>,
 ) -> RichJob {
     let chars: Vec<char> = r.text.chars().collect();
     let styles = r.styles();
@@ -730,6 +962,7 @@ pub(super) fn rich_job(
     let mut ph_sections: Vec<usize> = Vec::new();
     let mut maths: Vec<MathPh> = Vec::new();
     let mut labels: Vec<LabelPh> = Vec::new();
+    let mut images: Vec<ImgPh> = Vec::new();
     let mut atom_k = 0;
     let mut i = 0;
     while i < chars.len() {
@@ -761,7 +994,27 @@ pub(super) fn rich_job(
                         }
                     }
                 }
-                Some(Atom::Image { alt, .. }) => label = Some((format!("[画像: {alt}]"), th.weak)),
+                Some(Atom::Image { url, alt }) => match img.and_then(|e| image_ph(ctx, e, url)) {
+                    Some((uri, size)) => {
+                        // 画像の大きさの場所取り (行の上端に寄せ、行の高さを画像に合わせる)
+                        let plain = FontId::new(base.size, FontFamily::Proportional);
+                        let adv = ctx.fonts(|f| f.glyph_width(&plain, MATH_PH_CHAR));
+                        let fmt = TextFormat {
+                            font_id: plain,
+                            color: Color32::TRANSPARENT,
+                            line_height: Some(size.y.ceil()),
+                            extra_letter_spacing: size.x - adv * MATH_PH_COUNT as f32,
+                            valign: egui::Align::Min,
+                            ..Default::default()
+                        };
+                        let idx = acc.n;
+                        ph_sections.push(acc.job.sections.len());
+                        let ph: String = std::iter::repeat(MATH_PH_CHAR).take(MATH_PH_COUNT).collect();
+                        acc.add(&ph, fmt, st.link.as_ref(), &[]);
+                        images.push(ImgPh { idx, uri, size });
+                    }
+                    None => label = Some((format!("[画像: {alt}]"), th.weak)),
+                },
                 None => label = Some(("?".to_string(), th.err)),
             }
             if let Some((text, color)) = label {
@@ -815,7 +1068,7 @@ pub(super) fn rich_job(
         }
     }
     fill_empty_link_urls(&acc.job.text, &mut acc.links);
-    RichJob { job: acc.job, links: acc.links, marks: acc.marks, maths, labels }
+    RichJob { job: acc.job, links: acc.links, marks: acc.marks, maths, labels, images }
 }
 
 /// 数式を組めなかった所・画像の場所取りの文字に、文字を重ねて描く
@@ -1157,6 +1410,17 @@ impl<'a> EdRt<'a> {
         })
     }
 
+    /// 葉 `idx` の位置 `at` の画像のコピー (3 つの形)
+    fn image_copy(&self, idx: usize, at: usize) -> Option<BlocksCopy> {
+        let l = self.leaves.get(idx)?;
+        let b = ops::find_block(self.blocks, l.src.start)?;
+        let (_, rich) = block_rich(b)?;
+        image_atom(&rich, at)?;
+        let part = rich.split_at(at + 1).0.split_at(at).1;
+        let md = part.to_markdown(&Conventions::detect(slice(self.input.text, &b.src)));
+        Some(BlocksCopy { plain: rich_plain(&part), html: crate::markdown::clip::html_of(&md), md })
+    }
+
     /// 葉 `idx` (段落・見出し・コードブロック) を取り除き、その前の段落の末尾 (なければ空の段落) で編集を続ける
     fn delete_leaf(&mut self, idx: usize) -> Option<Active> {
         let l = self.leaves.get(idx)?.clone();
@@ -1187,7 +1451,7 @@ impl<'a> EdRt<'a> {
     pub(super) fn finish(mut self, ctx: &egui::Context, out: &mut PreviewOutput, pane: egui::Rect) {
         self.msel_step(ctx);
         let (pressed, pos) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.interact_pos()));
-        let popup_open = self.st.as_ref().is_some_and(|a| a.link_popup.is_some());
+        let popup_open = self.st.as_ref().is_some_and(|a| a.link_popup.is_some() || a.img_popup.is_some());
         if self.trans.is_none() && pressed && !popup_open {
             // メニュー・ポップアップ (前面の層) の上で押したときは、編集をやめない
             // (押した時点で編集をやめると、離したときのメニューの項目が届かない)
@@ -1279,6 +1543,27 @@ impl<'a> EdRt<'a> {
                         }
                     }
                     MenuCmd::Delete => self.st = self.delete_leaf(idx),
+                    MenuCmd::ImgCopy(k) => self.copy_blocks = self.image_copy(idx, k),
+                    MenuCmd::ImgEdit(k) | MenuCmd::ImgDelete(k) => {
+                        if self.active_leaf != Some(idx) || self.st.is_none() {
+                            self.st = self.make_active(idx, Caret::Index(k));
+                        }
+                        if let Some(a) = self.st.as_mut() {
+                            let edit = matches!(cmd, MenuCmd::ImgEdit(_));
+                            a.pending = Some(if edit { Pending::ImgEdit(k) } else { Pending::ImgDelete(k) });
+                            // 小窓を開くときは、小窓の入力欄にフォーカスを渡す
+                            a.focus_req = !edit;
+                        }
+                    }
+                }
+                ctx.request_repaint();
+            }
+            Some(Trans::SelImg { idx, at }) => {
+                self.st = self.make_active(idx, Caret::Index(at));
+                if let Some(a) = self.st.as_mut() {
+                    a.caret = None;
+                    a.sel_restore = Some((at, at + 1));
+                    a.focus_req = true;
                 }
                 ctx.request_repaint();
             }
@@ -2369,7 +2654,8 @@ pub(super) fn render_editable(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, id: egu
             let top = ui.cursor().top();
             if is_active {
                 if let Some(resp) = active_block(cx, ui, At::Leaf { li, block: b }, base, level) {
-                    menu_on(cx, &resp, li);
+                    let img = cx.ed.as_ref().and_then(|e| e.st.as_ref()).and_then(|a| a.img_hover);
+                    menu_on(cx, &resp, li, img);
                 }
             } else {
                 passive_block(cx, ui, b, li, base);
@@ -2575,7 +2861,8 @@ fn capture_center(cx: &mut Cx, ui: &egui::Ui, galley: &Galley, origin: egui::Pos
 fn passive_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, idx: usize, base: Base) {
     let Some((_, rich)) = block_rich(b) else { return };
     let ctx = ui.ctx().clone();
-    let mut rj = rich_job(&ctx, Some(&mut *cx.math), &rich, base, &cx.th);
+    let env = ImgEnv::new(ui, cx.opts.base_dir.as_deref());
+    let mut rj = rich_job(&ctx, Some(&mut *cx.math), &rich, base, &cx.th, Some(&env));
     rj.job.wrap.max_width = ui.available_width();
     let galley = ui.fonts(|f| f.layout_job(rj.job.clone()));
     let bg_idx = rj.marks.iter().any(|m| m.kind == MarkKind::Code).then(|| ui.painter().add(egui::Shape::Noop));
@@ -2590,8 +2877,11 @@ fn passive_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, idx: usize, base: Ba
     if r.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
     }
-    menu_on(cx, &r, idx);
-    paint_decorations(cx, ui, &galley, label.rect.min, &rj, bg_idx);
+    let imgs = paint_decorations(cx, ui, &galley, label.rect.min, &rj, bg_idx);
+    let buf = to_buf(&rich);
+    let ptr = ui.input(|i| i.pointer.interact_pos());
+    let img_at = img_under(&imgs, &buf, ptr);
+    menu_on(cx, &r, idx, img_at);
     let ctrl = ui.input(|i| i.modifiers.command);
     if !rj.links.is_empty() && r.hovered() {
         if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
@@ -2602,7 +2892,6 @@ fn passive_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, idx: usize, base: Ba
             }
         }
     }
-    let buf = to_buf(&rich);
     if let Some(ed) = cx.ed.as_mut() {
         if let Some(slot) = sel_slot {
             msel::paint_span(ui, ed, idx, &galley, label.rect.min, &buf, &rich.text, slot);
@@ -2624,7 +2913,11 @@ fn passive_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, idx: usize, base: Ba
         if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
             let i = buf_to_rich_idx(&buf, galley.cursor_from_pos(p - label.rect.min).ccursor.index);
             if let Some(ed) = cx.ed.as_mut() {
-                ed.trans = Some(Trans::Press { idx, at: i });
+                // 画像の上: その画像を選んで編集に入る
+                ed.trans = Some(match img_at {
+                    Some(k) => Trans::SelImg { idx, at: k },
+                    None => Trans::Press { idx, at: i },
+                });
             }
         }
     }
@@ -2635,7 +2928,7 @@ fn passive_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, idx: usize, base: Ba
 }
 
 /// 装飾 (インラインコードの背景・下線・取り消し線・数式・場所取りの文字) を描く
-fn paint_decorations(cx: &mut Cx, ui: &egui::Ui, galley: &Galley, origin: egui::Pos2, rj: &RichJob, bg_idx: Option<egui::layers::ShapeIdx>) {
+fn paint_decorations(cx: &mut Cx, ui: &egui::Ui, galley: &Galley, origin: egui::Pos2, rj: &RichJob, bg_idx: Option<egui::layers::ShapeIdx>) -> Vec<(usize, egui::Rect)> {
     let ppp = ui.ctx().pixels_per_point();
     if !rj.marks.is_empty() && ui.is_rect_visible(egui::Rect::from_min_size(origin, galley.size())) {
         let (bg, lines) = mark_shapes(snap_pos(origin, ppp), galley, &rj.marks);
@@ -2646,6 +2939,7 @@ fn paint_decorations(cx: &mut Cx, ui: &egui::Ui, galley: &Galley, origin: egui::
     }
     paint_maths_mode(&mut *cx.math, ui, egui::Id::new("md_rich_math"), galley, origin, &rj.maths, true);
     paint_labels(ui, galley, origin, &rj.labels);
+    paint_images(ui, galley, origin, &rj.images)
 }
 
 /// 編集中のブロック。編集欄を描いたら、その応答を返す
@@ -2739,10 +3033,24 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
                     acts.push(Act::Enter);
                 }
                 Pending::Format(cmd) => acts.push(Act::Format(cmd)),
+                Pending::ImgDelete(k) if image_atom(&st.rich, k).is_some() => {
+                    st.rich = RichText::concat(&st.rich.split_at(k).0, &st.rich.split_at(k + 1).1);
+                    st.buf = to_buf(&st.rich);
+                    st.caret = Some(k);
+                    let ed = cx.ed.as_mut().expect("ed");
+                    sync_to_source(ed, &mut st, &mut range, CommitKind::Point);
+                    structural = true;
+                }
+                Pending::ImgEdit(k) => {
+                    if let Some((_, alt, url)) = image_atom(&st.rich, k) {
+                        st.img_popup = Some(ImgPopup { at: k, alt, url, first: true });
+                    }
+                }
+                Pending::ImgDelete(_) => {}
             }
         }
         // 表のセルの範囲の選択 (Shift+矢印・範囲の Delete・コピーなど)
-        if let Some(cell) = st.cell.filter(|_| (has_focus || st.had_focus) && st.link_popup.is_none()) {
+        if let Some(cell) = st.cell.filter(|_| (has_focus || st.had_focus) && st.link_popup.is_none() && st.img_popup.is_none()) {
             let ed = cx.ed.as_mut().expect("ed");
             if range_keys(&ctx, ed, &mut st, &mut range, cell, &ctl) {
                 structural = true;
@@ -2750,7 +3058,7 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
             }
         }
         // 小窓が開いている間は、編集欄へのキーを奪わない
-        if (has_focus || st.had_focus) && st.link_popup.is_none() {
+        if (has_focus || st.had_focus) && st.link_popup.is_none() && st.img_popup.is_none() {
             if let Some(a) = ctx.input_mut(|i| take_act(i, &ctl, !has_focus, Mode::Rich)) {
                 acts.push(a);
             }
@@ -2891,7 +3199,7 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
             ctl = cursor_ctl(&ctx, te_id, &st);
         }
         // 表の貼り付け (セルの中では右下へ流し込み、表の外では表計算ソフトからの貼り付けを表にする)
-        if !structural && (has_focus || st.had_focus) && st.link_popup.is_none() {
+        if !structural && (has_focus || st.had_focus) && st.link_popup.is_none() && st.img_popup.is_none() {
             let pasted = ctx.input(|i| {
                 i.events.iter().find_map(|e| match e {
                     egui::Event::Paste(s) => Some(s.clone()),
@@ -2937,6 +3245,28 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
                 st.focus_req = true;
             }
             None => st.link_popup = Some(p),
+        }
+    }
+    if let Some(mut p) = st.img_popup.take() {
+        match img_window(&ctx, te_id, &mut p) {
+            Some(Some((alt, url))) => {
+                if let Some((k, _, _)) = image_atom(&st.rich, p.at) {
+                    st.rich.atoms[k] = Atom::Image { url, alt };
+                    st.buf = to_buf(&st.rich);
+                    let ed = cx.ed.as_mut().expect("ed");
+                    sync_to_source(ed, &mut st, &mut range, CommitKind::Point);
+                    structural = true;
+                }
+                st.caret = None;
+                st.sel_restore = Some((p.at, p.at + 1));
+                st.focus_req = true;
+            }
+            Some(None) => {
+                st.caret = None;
+                st.sel_restore = Some((p.at, p.at + 1));
+                st.focus_req = true;
+            }
+            None => st.img_popup = Some(p),
         }
     }
 
@@ -2992,6 +3322,8 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
     // 編集欄
     let typing_snapshot = st.typing_style.clone();
     let is_cell = st.cell.is_some();
+    // 表のセルの画像は、今までどおり文字で示す
+    let img_env = (!is_cell).then(|| ImgEnv::new(ui, cx.opts.base_dir.as_deref()));
     let captured: std::cell::RefCell<Option<RichJob>> = std::cell::RefCell::new(None);
     let out = {
         let Active { buf, rich, .. } = &mut st;
@@ -3018,7 +3350,7 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
                     rich_ref
                 }
             };
-            let mut rj = rich_job(ctx, math_opt.as_deref_mut(), r, base, th);
+            let mut rj = rich_job(ctx, math_opt.as_deref_mut(), r, base, th, img_env.as_ref());
             // 数式の 2 文字がそろわないとき (片方だけ消した直後など) は、そのまま文字で組む
             if !exact {
                 rj.job = LayoutJob::simple(s.to_owned(), FontId::new(base.size, FontFamily::Proportional), base.color, wrap_width);
@@ -3061,7 +3393,8 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
     }
     if let Some(rj) = &rj {
         let g = out.galley.clone();
-        paint_decorations(cx, ui, &g, out.galley_pos, rj, Some(bg_idx));
+        let imgs = paint_decorations(cx, ui, &g, out.galley_pos, rj, Some(bg_idx));
+        image_select(&ctx, ui, te_id, &mut st, &imgs);
         capture_center(cx, ui, &g, out.galley_pos);
         // Ctrl+クリックでリンクを開く
         let ctrl = ui.input(|i| i.modifiers.command);
@@ -3357,7 +3690,7 @@ pub(super) fn render_table_edit(cx: &mut Cx, ui: &mut egui::Ui, aligns: &[Align]
                 (_, _, Some((_, rt))) => (rt, None),
                 _ => (RichText::default(), None),
             };
-            let mut rj = rich_job(&ctx, Some(&mut *cx.math), &rich, base, &cx.th);
+            let mut rj = rich_job(&ctx, Some(&mut *cx.math), &rich, base, &cx.th, None);
             if let Some(p) = plain {
                 // 書式に合わせられない途中の中身 (数式の片方だけを消した直後など): 文字のまま組む
                 rj.job = LayoutJob::simple(p, FontId::new(base.size, FontFamily::Proportional), base.color, f32::INFINITY);
@@ -3815,7 +4148,7 @@ fn passive_code(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, li: usize, id: egui::
         code_bar_zone(ui, inner, so.content_size)
     });
     let rect = fr.response.rect;
-    menu_on(cx, &fr.response, li);
+    menu_on(cx, &fr.response, li, None);
     // 横スクロールバーの帯の上では、編集に入らない (バーの操作は egui に任せる)
     let on_bar = fr.inner.is_some_and(|z| ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| z.contains(p)));
     if !on_bar {
@@ -4021,7 +4354,7 @@ fn active_code(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, li: usize, id: egui::I
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("test_code_hscroll"), (so.state.offset.x, text_out.as_ref().map_or(0, |o| o.galley.rows.len()))));
     });
     let Some(out) = text_out else { return };
-    menu_on(cx, &out.response, li);
+    menu_on(cx, &out.response, li, None);
     if let Some((g, _, focus)) = &galley_out {
         st.galley = Some(g.clone());
         st.had_focus = *focus;
@@ -4871,6 +5204,7 @@ mod tests {
 
         fn frame(&mut self, events: Vec<Event>, fmt: Option<FormatCmd>) -> PreviewOutput {
             self.t += 0.05;
+            TEST_IMG_RECTS.with(|v| v.borrow_mut().clear());
             let raw = egui::RawInput {
                 time: Some(self.t),
                 events,
@@ -5988,6 +6322,73 @@ short
         h.frame(vec![Event::PointerButton { pos: p, button: egui::PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE }], None);
         h.settle();
         assert_eq!(h.text, "A\n\nB\n");
+    }
+
+    /// 描いた画像の範囲 (最後のフレーム)
+    fn img_rects() -> Vec<egui::Rect> {
+        TEST_IMG_RECTS.with(|v| v.borrow().clone())
+    }
+
+    fn click_at(h: &mut H, p: egui::Pos2) {
+        h.frame(h.ptr(p.x, p.y, None), None);
+        h.frame(h.ptr(p.x, p.y, Some(true)), None);
+        h.frame(h.ptr(p.x, p.y, Some(false)), None);
+        h.settle();
+    }
+
+    #[test]
+    fn paragraphs_with_images_are_edited_and_images_selected() {
+        let src = "A ![p](test-img:40x30) B\n";
+        // 画像を含む段落も編集できる (画像は 1 文字)
+        let mut h = H::new(src);
+        assert_eq!(img_rects().len(), 1, "画像を描く");
+        let r = img_rects()[0];
+        assert!((r.width() - 40.0).abs() < 0.5 && (r.height() - 30.0).abs() < 0.5, "{r:?}");
+        h.click_block(0);
+        assert!(h.info.is_some());
+        h.key(Key::End, Modifiers::NONE);
+        h.type_text("X");
+        assert_eq!(h.text, "A ![p](test-img:40x30) BX\n");
+        // 読み取りの表示の画像をクリック: 画像を選ぶ → Delete で消す
+        let mut h = H::new(src);
+        let c = img_rects()[0].center();
+        click_at(&mut h, c);
+        assert!(h.info.is_some());
+        h.key(Key::Delete, Modifiers::NONE);
+        assert_eq!(h.text, "A  B\n");
+        // 編集中の段落の画像をクリックして選ぶ → コピー
+        let mut h = H::new(src);
+        h.click_block(0);
+        let c = img_rects()[0].center();
+        click_at(&mut h, c);
+        h.frame(vec![Event::Copy], None);
+        h.settle();
+        assert_eq!(h.bcopy.as_ref().map(|b| b.md.as_str()), Some("![p](test-img:40x30)"));
+        // 選んで文字を打つと、画像を置き換える
+        h.type_text("Z");
+        assert_eq!(h.text, "A Z B\n");
+    }
+
+    #[test]
+    fn image_menu_edits_copies_and_deletes() {
+        let src = "A ![p](test-img:40x30) B\n";
+        let mut h = H::new(src);
+        menu(&mut h, 0, MenuCmd::ImgCopy(2));
+        assert_eq!(h.bcopy.as_ref().map(|b| b.md.as_str()), Some("![p](test-img:40x30)"));
+        assert_eq!(h.text, src);
+        menu(&mut h, 0, MenuCmd::ImgDelete(2));
+        assert_eq!(h.text, "A  B\n");
+        // 代替テキスト・パスの小窓: 代替テキストに足して Enter
+        let mut h = H::new(src);
+        menu(&mut h, 0, MenuCmd::ImgEdit(2));
+        h.type_text("X");
+        h.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(h.text, "A ![pX](test-img:40x30) B\n");
+        // 取り消し (Esc) では変えない
+        menu(&mut h, 0, MenuCmd::ImgEdit(2));
+        h.type_text("Y");
+        h.key(Key::Escape, Modifiers::NONE);
+        assert_eq!(h.text, "A ![pX](test-img:40x30) B\n");
     }
 
     fn after_a(typed: &str) -> H {
