@@ -2396,7 +2396,12 @@ struct Handoff {
     /// 着地先の描画が始まった回数
     frames: u8,
     since: f64,
+    /// クロークを解くのに失敗した回数 (`HANDOFF_UNCLOAK_TRIES` まで、運ぶ専用のウィンドウを見せたまま試し直す)
+    uncloak_tries: u8,
 }
+
+/// クロークを解くのを試す回数の上限。これを過ぎたら、着地先を隠して出し直す (クロークされたまま残さない)
+const HANDOFF_UNCLOAK_TRIES: u8 = 10;
 
 /// 入れ替えを待つ長さの上限 (秒)。着地先が描かれなくても、これを過ぎたら入れ替える
 const HANDOFF_TIMEOUT_SECS: f64 = 0.25;
@@ -3554,9 +3559,24 @@ impl Core {
         if !fresh && target_hwnd != 0 && chwnd != 0 && self.sh.exit.is_none() && !self.sh.root_close_sent {
             // 着地先はクロークしたまま表示し、新しい大きさで描き終えてから映す。運ぶ専用の
             // ウィンドウは、それまで見せておく (`finish_handoff` が隠す)
-            self.sh.sys.cloak(target_hwnd, true);
-            self.sh.handoffs.retain(|h| h.target != nid && h.carrier != cid);
-            self.sh.handoffs.push(Handoff { target: nid, carrier: cid, frames: 0, since: self.sh.clock() });
+            if self.sh.sys.cloak(target_hwnd, true) {
+                // 最後のタブを移したので閉じる途中にされた (`move_doc`): 入れ替えまでは見せておく
+                // (閉じる・隠すのは `finish_handoff` の後の `stow_carrier`)
+                if let Some(w) = self.window_mut(cid) {
+                    w.ui.closing = false;
+                }
+                self.sh.handoffs.retain(|h| h.target != nid && h.carrier != cid);
+                self.sh.handoffs.push(Handoff {
+                    target: nid,
+                    carrier: cid,
+                    frames: 0,
+                    since: self.sh.clock(),
+                    uncloak_tries: 0,
+                });
+            } else {
+                self.sh.trace(&format!("carrier: cloak failed (window {nid}, hwnd {target_hwnd:#x}), swapped at once"));
+                self.stow_carrier(cid);
+            }
         } else {
             self.stow_carrier(cid);
         }
@@ -3574,11 +3594,22 @@ impl Core {
         let Some(i) = self.sh.handoffs.iter().position(|h| h.target == target) else {
             return;
         };
-        let h = self.sh.handoffs.remove(i);
-        let thwnd = self.window(h.target).map_or(0, |w| w.ui.hwnd);
-        if thwnd != 0 {
-            self.sh.sys.cloak(thwnd, false);
+        let thwnd = self.window(target).map_or(0, |w| w.ui.hwnd);
+        if thwnd != 0 && !self.sh.sys.cloak(thwnd, false) {
+            let h = &mut self.sh.handoffs[i];
+            h.uncloak_tries += 1;
+            let tries = h.uncloak_tries;
+            self.sh.trace(&format!("carrier: uncloak failed (window {target}, hwnd {thwnd:#x}, try {tries})"));
+            if tries < HANDOFF_UNCLOAK_TRIES {
+                // 運ぶ専用のウィンドウを見せたまま、次の `pump` で試し直す
+                self.sh.ctx.request_repaint_after_for(std::time::Duration::from_millis(30), egui::ViewportId::ROOT);
+                return;
+            }
+            // 解けない: 隠してから出し直す (クロークされたままの、文書を持つウィンドウを残さない)
+            self.sh.sys.hide_window(thwnd);
+            self.sh.sys.show_window(thwnd);
         }
+        let h = self.sh.handoffs.remove(i);
         let chwnd = self.window(h.carrier).map_or(0, |w| w.ui.hwnd);
         if chwnd != 0 && self.window(h.carrier).is_some_and(|w| w.tabs.is_empty()) {
             self.sh.sys.hide_window(chwnd);
@@ -3598,7 +3629,8 @@ impl Core {
     fn note_handoff_frame(&mut self, id: WindowId) {
         if let Some(h) = self.sh.handoffs.iter_mut().find(|h| h.target == id) {
             h.frames = h.frames.saturating_add(1);
-            if h.frames >= 2 {
+            let frames = h.frames;
+            if frames >= 2 && self.drawn_at_placed_size(id) {
                 self.finish_handoff(id);
             } else if let Some(vp) = self.window(id).map(|w| w.ui.viewport) {
                 self.sh.ctx.request_repaint_of(vp);
@@ -3615,6 +3647,26 @@ impl Core {
         }
     }
 
+    /// ウィンドウ `id` が前の描画で公開した内側の大きさ (`publish_geom`) が、いまの実際の内側の
+    /// 大きさ (外枠から枠の太さを引いたもの) と同じか (新しい大きさで描き終えたか)。測れなければ true
+    fn drawn_at_placed_size(&self, id: WindowId) -> bool {
+        let Some(w) = self.window(id) else {
+            return true;
+        };
+        let Some(g) = w.ui.geom.as_ref() else {
+            return false; // 置いた後の描画で、まだ公開していない
+        };
+        let hwnd = w.ui.hwnd;
+        match (self.sh.sys.window_rect(hwnd), self.sh.sys.frame_insets(hwnd)) {
+            (Some(r), Some(ins)) => {
+                let cw = r.width() - ins.left - ins.right;
+                let ch = r.height() - ins.top - ins.bottom;
+                (g.inner.width() - cw).abs() <= 2.0 && (g.inner.height() - ch).abs() <= 2.0
+            }
+            _ => true,
+        }
+    }
+
     /// 毎回の `pump`: 入れ替えが長引いた (着地先が描かれない)・別のドラッグが始まった・終了する
     /// ときは、すぐに入れ替える
     fn serve_handoffs(&mut self) {
@@ -3627,7 +3679,7 @@ impl Core {
             .sh
             .handoffs
             .iter()
-            .filter(|h| force || now - h.since >= HANDOFF_TIMEOUT_SECS)
+            .filter(|h| force || h.uncloak_tries > 0 || now - h.since >= HANDOFF_TIMEOUT_SECS)
             .map(|h| h.target)
             .collect();
         for t in due {
@@ -19448,6 +19500,18 @@ x");
             } else {
                 core.note_handoff_frame(fresh);
                 assert!(!sys.0.lock().unwrap().ops.contains(&Op::Cloak(fh, false)), "1 回目の描画はまだ映さない");
+                // 置いた大きさで描いた絵をまだ公開していない (前の大きさのまま): 待つ
+                {
+                    let mut s = sys.0.lock().unwrap();
+                    s.window_rects = vec![(fh, egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(816.0, 700.0)))];
+                    s.insets = vec![(fh, tabdrag::Insets { left: 8.0, top: 31.0, right: 8.0, bottom: 8.0 })];
+                }
+                publish(&mut core, fresh, 8.0, 31.0); // 内側 800x600
+                core.note_handoff_frame(fresh);
+                assert!(!sys.0.lock().unwrap().ops.contains(&Op::Cloak(fh, false)), "前の大きさの絵では映さない");
+                // 置いた大きさ (内側 800x661) で描いた
+                core.window_mut(fresh).unwrap().ui.geom.as_mut().unwrap().inner =
+                    egui::Rect::from_min_size(egui::pos2(8.0, 31.0), egui::vec2(800.0, 661.0));
                 core.note_handoff_frame(fresh);
             }
             let s = sys.0.lock().unwrap();
@@ -19457,6 +19521,53 @@ x");
             drop(s);
             assert!(core.sh.handoffs.is_empty());
             assert_eq!(core.sh.carrier_spare, Some(sp));
+        }
+    }
+
+    /// クロークを解くのに失敗したら、運ぶ専用のウィンドウを見せたまま試し直し、上限を過ぎたら
+    /// 着地先を隠して出し直す (クロークされたままの文書を持つウィンドウを残さない)。
+    /// クロークを始められなければ、すぐに入れ替える
+    #[test]
+    fn landing_retries_a_failed_uncloak_and_swaps_at_once_if_cloak_fails() {
+        for start_fails in [false, true] {
+            let (core, sys, ctx, w1, ids) = drag_ready(3);
+            let (mut core, sp) = ready_spare_window(core, &sys, &ctx, w1, 88);
+            let fresh = spare_of(&core).unwrap();
+            let fh = win(&core, fresh).ui.hwnd;
+            {
+                let mut s = sys.0.lock().unwrap();
+                s.cloak_fails = vec![(fh, start_fails)];
+                s.cursor = Some(egui::pos2(150.0, 120.0));
+            }
+            core.with_window(w1, |c| c.run(&ctx, Action::TearOff(ids[1])));
+            core.pump(&ctx);
+            core.sh.pass_epoch += 1;
+            core.pump(&ctx);
+            {
+                let mut s = sys.0.lock().unwrap();
+                s.down = false;
+                s.cursor = Some(egui::pos2(500.0, 900.0));
+                s.ops.clear();
+            }
+            core.pump(&ctx);
+            core.pump(&ctx);
+            assert_eq!(tabs_of(&core, fresh), vec![ids[1]]);
+            if start_fails {
+                assert!(core.sh.handoffs.is_empty(), "クロークできなければ、すぐに入れ替える");
+                assert_eq!(core.sh.carrier_spare, Some(sp));
+                continue;
+            }
+            assert!(!win(&core, sp).ui.closing, "入れ替えまでは閉じない");
+            core.finish_handoff(fresh);
+            assert_eq!(core.sh.handoffs.len(), 1, "解けなければ試し直す");
+            assert!(!sys.0.lock().unwrap().ops.contains(&Op::Hide(88)), "運ぶ専用のウィンドウは見せたまま");
+            for _ in 0..HANDOFF_UNCLOAK_TRIES {
+                core.pump(&ctx);
+            }
+            assert!(core.sh.handoffs.is_empty());
+            let s = sys.0.lock().unwrap();
+            assert!(s.ops.contains(&Op::Hide(fh)) && s.ops.contains(&Op::Show(fh)), "隠して出し直す: {:?}", s.ops);
+            assert!(s.ops.contains(&Op::Hide(88)));
         }
     }
 
