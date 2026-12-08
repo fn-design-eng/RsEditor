@@ -277,7 +277,7 @@ impl Walk<'_> {
                     self.out.push(leaf(LeafKind::Para, e));
                 }
                 BlockKind::Heading { level, .. } => {
-                    let e = matches!(parent, Parent::Top) && (self.eligible)(b);
+                    let e = (self.eligible)(b);
                     self.out.push(leaf(LeafKind::Heading(*level), e));
                 }
                 BlockKind::Code { .. } => self.out.push(leaf(LeafKind::Code, true)),
@@ -379,6 +379,32 @@ pub fn find_block(blocks: &[Block], start: usize) -> Option<&Block> {
                             return Some(f);
                         }
                     }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    go(blocks, start, 0)
+}
+
+/// 開始位置が `start` のブロックを、種類を問わず (引用・リスト・水平線なども) 入れ子の中まで探す
+pub fn find_nested(blocks: &[Block], start: usize) -> Option<&Block> {
+    fn go(blocks: &[Block], start: usize, depth: usize) -> Option<&Block> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        for b in blocks {
+            if b.src.start == start {
+                return Some(b);
+            }
+            if !(b.src.start <= start && start < b.src.end) {
+                continue;
+            }
+            match &b.kind {
+                BlockKind::Quote { blocks } => return go(blocks, start, depth + 1),
+                BlockKind::List { items, .. } => {
+                    return items.iter().find_map(|it| go(&it.blocks, start, depth + 1));
                 }
                 _ => {}
             }

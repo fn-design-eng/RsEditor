@@ -1279,6 +1279,8 @@ fn render_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, id: egui::Id) {
         BlockKind::Math { tex } => {
             let r = math::display_math(ui, &mut *cx.math, tex, size);
             check_dblclick(cx, ui, r.rect, b.src.start);
+            let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), r.rect.y_range());
+            edit::obj_block(cx, ui, b, rect);
         }
         BlockKind::Rule => {
             ui.add_space(size * 0.4);
@@ -1289,16 +1291,20 @@ fn render_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, id: egui::Id) {
                 egui::pos2(ui.min_rect().right(), top + size * 0.4),
             );
             check_dblclick(cx, ui, rect, b.src.start);
-            edit::rule_block(cx, ui, b, rect);
+            edit::obj_block(cx, ui, b, rect);
             ui.add_space(size * 0.4);
         }
         BlockKind::Html { raw } => {
             let t = raw.strip_suffix('\n').unwrap_or(raw);
+            // 編集できるときは、クリックで選んで消せるように、文字の選択はしない
+            let editing = cx.ed.as_ref().is_some_and(|e| e.can_edit());
             let r = ui.add(
                 Label::new(RichText::new(t).font(FontId::new(size * 0.92, FontFamily::Monospace)).color(cx.th.weak))
-                    .selectable(true),
+                    .selectable(!editing),
             );
             check_dblclick(cx, ui, r.rect, b.src.start);
+            let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), r.rect.y_range());
+            edit::obj_block(cx, ui, b, rect);
         }
     }
 }
