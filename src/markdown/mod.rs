@@ -11,6 +11,7 @@ use std::ops::Range;
 use std::path::Path;
 
 pub mod blockops;
+pub mod clip;
 pub mod highlight;
 pub mod link;
 pub mod parse;

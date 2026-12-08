@@ -21,6 +21,10 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
+mod msel;
+pub use msel::BlocksCopy;
+use msel::{Dir, Hit, MPos, MReq, MSel, Pending};
+
 /// 書式の指示 (ツールバー・書式メニュー・ショートカット)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FormatCmd {
@@ -130,6 +134,8 @@ pub struct EditIn<'a> {
     pub sheet: bool,
     /// このフレームの貼り付けが、RsEditor でコピーした表 (の一部) か。そうならその写し
     pub clip: Option<&'a tableops::TableClip>,
+    /// このフレームの貼り付けが、RsEditor でコピーした段落か。そうならその Markdown の原文
+    pub blocks: Option<&'a str>,
 }
 
 /// 編集中のブロックの場所
@@ -218,6 +224,8 @@ struct Active {
     show_caret: bool,
     /// 最後に描いた編集欄の場所 (変わったら、カーソルが見えるようにスクロールする)
     shown_anchor: Option<Anchor>,
+    /// 編集に入ったら続けて行うこと (複数の段落の選択を消したあとの打ち込み・Enter)
+    pending: Option<Pending>,
 }
 
 /// 表のセルの場所 (`table` は表の開始位置。`row` は見出しの行が 0)
@@ -320,6 +328,14 @@ pub(super) struct EdRt<'a> {
     obj_sel: Option<usize>,
     /// 表のセルの範囲のコピー
     copy: Option<TableCopy>,
+    /// 複数の段落の選択 (選んでいる間は、どの段落も編集欄にしない)
+    msel: Option<MSel>,
+    /// 描いた段落・見出しの場所 (このフレーム)
+    hits: Vec<Hit>,
+    /// 編集中の段落から、複数の段落の選択を始める頼み
+    msel_req: Option<MReq>,
+    /// 段落 (の一部・複数) のコピー
+    copy_blocks: Option<BlocksCopy>,
 }
 
 // ---------------------------------------------------------------------------
@@ -392,6 +408,7 @@ impl Active {
             tsel: None,
             show_caret: false,
             shown_anchor: None,
+            pending: None,
         }
     }
 
@@ -832,6 +849,12 @@ impl<'a> EdRt<'a> {
                 }
             }
         }
+        // 複数の段落の選択 (両端が今もある段落・見出しのときだけ。段落を編集中なら使わない)
+        let text_leaf = |s: usize| by_start.get(&s).is_some_and(|&i| matches!(leaves[i].kind, LeafKind::Para | LeafKind::Heading(_)));
+        let msel = ctx
+            .data(|d| d.get_temp::<Option<MSel>>(key.with("msel")))
+            .flatten()
+            .filter(|m| st.is_none() && m.anchor.leaf != m.focus.leaf && text_leaf(m.anchor.leaf) && text_leaf(m.focus.leaf));
         EdRt {
             input,
             blocks: &doc.blocks,
@@ -861,6 +884,10 @@ impl<'a> EdRt<'a> {
                 .flatten()
                 .filter(|&p| find_obj(&doc.blocks, p).is_some()),
             copy: None,
+            msel,
+            hits: Vec::new(),
+            msel_req: None,
+            copy_blocks: None,
         }
     }
 
@@ -1062,6 +1089,7 @@ impl<'a> EdRt<'a> {
     /// フレームの最後: クリックによる切り替えを行い、結果を `out` に入れ、状態を保存する。
     /// `pane` はスクロール領域の見える範囲
     pub(super) fn finish(mut self, ctx: &egui::Context, out: &mut PreviewOutput, pane: egui::Rect) {
+        self.msel_step(ctx);
         let (pressed, pos) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.interact_pos()));
         let popup_open = self.st.as_ref().is_some_and(|a| a.link_popup.is_some());
         if self.trans.is_none() && pressed && !popup_open {
@@ -1115,6 +1143,9 @@ impl<'a> EdRt<'a> {
         if trans.is_some() && !matches!(trans, Some(Trans::Obj(_))) {
             self.obj_sel = None;
         }
+        if trans.is_some() {
+            self.msel = None;
+        }
         match trans {
             Some(Trans::Obj(pos)) => {
                 self.st = None;
@@ -1164,6 +1195,10 @@ impl<'a> EdRt<'a> {
         out.undo_req = self.undo_req;
         out.edit_info = self.info;
         out.table_copy = self.copy.take();
+        out.blocks_copy = self.copy_blocks.take();
+        if self.st.is_some() {
+            self.msel = None;
+        }
         out.active_src_line = self.st.as_ref().and_then(|a| match a.anchor {
             Anchor::Block(p) | Anchor::Empty(p) | Anchor::New(p) | Anchor::NewIn { pos: p, .. } => {
                 // 書き換えた後の全文で数える (このフレームの描画の結果)
@@ -1176,6 +1211,7 @@ impl<'a> EdRt<'a> {
         ctx.data_mut(|d| {
             d.insert_temp::<Option<Active>>(self.key, st);
             d.insert_temp::<Option<usize>>(self.key.with("obj_sel"), self.obj_sel);
+            d.insert_temp::<Option<MSel>>(self.key.with("msel"), self.msel);
         });
     }
 }
@@ -1219,6 +1255,10 @@ enum Act {
     BackTab,
     /// コードブロックでの Tab (空白 4 つを入れる)
     CodeTab,
+    /// 段落の端での Shift+矢印 (複数の段落の選択を始める)
+    Ext(Dir),
+    /// 段落全体を選んでいるときの Ctrl+A (文書全体を選ぶ)
+    SelectAll,
 }
 
 /// キーを調べる対象の編集欄の種類
@@ -1251,7 +1291,13 @@ fn classify(key: egui::Key, m: egui::Modifiers, c: &Ctl, mode: Mode) -> Option<A
             _ => return None,
         });
     }
+    let shift_only = m.shift && !m.alt && !m.command;
     Some(match key {
+        Key::ArrowUp if shift_only && c.first_row => Act::Ext(Dir::Up),
+        Key::ArrowDown if shift_only && c.last_row => Act::Ext(Dir::Down),
+        Key::ArrowLeft if shift_only && c.caret == 0 => Act::Ext(Dir::Left),
+        Key::ArrowRight if shift_only && c.caret == c.len => Act::Ext(Dir::Right),
+        Key::A if ctrl && c.sel == (0, c.len) => Act::SelectAll,
         Key::Enter if plain => Act::Enter,
         Key::Backspace if plain && c.sel_empty() && c.caret == 0 => Act::BackspaceAtStart,
         Key::Delete if plain && c.sel_empty() && c.caret == c.len => Act::DeleteAtEnd,
@@ -2383,6 +2429,8 @@ fn passive_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, idx: usize, base: Ba
     rj.job.wrap.max_width = ui.available_width();
     let galley = ui.fonts(|f| f.layout_job(rj.job.clone()));
     let bg_idx = rj.marks.iter().any(|m| m.kind == MarkKind::Code).then(|| ui.painter().add(egui::Shape::Noop));
+    // 複数の段落の選択の色 (文字の後ろ)
+    let sel_slot = cx.ed.as_ref().is_some_and(|e| e.msel.is_some()).then(|| ui.painter().add(egui::Shape::Noop));
     let width = ui.available_width();
     let label = ui.add(Label::new(galley.clone()).selectable(false));
     capture_center(cx, ui, &galley, label.rect.min);
@@ -2403,11 +2451,27 @@ fn passive_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, idx: usize, base: Ba
             }
         }
     }
+    let buf = to_buf(&rich);
+    if let Some(ed) = cx.ed.as_mut() {
+        if let Some(slot) = sel_slot {
+            msel::paint_span(ui, ed, idx, &galley, label.rect.min, &buf, &rich.text, slot);
+        }
+        if matches!(ed.leaves[idx].kind, LeafKind::Para | LeafKind::Heading(_)) {
+            ed.hits.push(Hit { li: idx, rect: full, origin: label.rect.min, galley: galley.clone(), buf: buf.clone(), text: rich.text.clone() });
+        }
+    }
+    // Shift+クリック (段落を編集中・複数の段落を選んでいるとき) は、選択を広げる (フレームの最後に行う)
+    let shift = ui.input(|i| i.modifiers.shift);
+    let extend = shift
+        && cx.ed.as_ref().is_some_and(|e| {
+            e.msel.is_some()
+                || e.st.as_ref().is_some_and(|a| a.code.is_none() && a.cell.is_none() && matches!(a.anchor, Anchor::Block(_)))
+        });
     // ボタンを押した時点で編集に入る (押したままドラッグすれば、そのまま選択できる)
     let pressed = ui.input(|i| i.pointer.primary_pressed());
-    if pressed && !ctrl && r.contains_pointer() {
+    if pressed && !ctrl && !extend && r.contains_pointer() {
         if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
-            let i = buf_to_rich_idx(&to_buf(&rich), galley.cursor_from_pos(p - label.rect.min).ccursor.index);
+            let i = buf_to_rich_idx(&buf, galley.cursor_from_pos(p - label.rect.min).ccursor.index);
             if let Some(ed) = cx.ed.as_mut() {
                 ed.trans = Some(Trans::Press { idx, at: i });
             }
@@ -2504,6 +2568,27 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
             acts.push(Act::Format(cmd));
             st.focus_req = true;
         }
+        // 複数の段落の選択を消したあとの、打ち込み・Enter
+        if let Some(p) = st.pending.take() {
+            let len = st.rich.char_len();
+            let c = st.caret.unwrap_or(len).min(len);
+            match p {
+                Pending::Text(t) => {
+                    let (l, r) = st.rich.split_at(c);
+                    let mid = RichText::plain(&t);
+                    st.rich = RichText::concat(&RichText::concat(&l, &mid), &r);
+                    st.buf = to_buf(&st.rich);
+                    st.caret = Some(c + mid.char_len());
+                    let ed = cx.ed.as_mut().expect("ed");
+                    sync_to_source(ed, &mut st, &mut range, CommitKind::Typing);
+                    structural = true;
+                }
+                Pending::Enter => {
+                    ctl = Ctl { sel: (c, c), caret: c, len, first_row: false, last_row: false };
+                    acts.push(Act::Enter);
+                }
+            }
+        }
         // 表のセルの範囲の選択 (Shift+矢印・範囲の Delete・コピーなど)
         if let Some(cell) = st.cell.filter(|_| (has_focus || st.had_focus) && st.link_popup.is_none()) {
             let ed = cx.ed.as_mut().expect("ed");
@@ -2577,6 +2662,7 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
                         | FormatCmd::Rule
                         | FormatCmd::InsertTable { .. },
                     ) => true,
+                    Act::Ext(_) | Act::SelectAll => true,
                     _ => false,
                 };
                 if handled {
@@ -2588,6 +2674,14 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
                 Act::Undo => ed.undo_req = Some(UndoReq::Undo),
                 Act::Redo => ed.undo_req = Some(UndoReq::Redo),
                 Act::Escape => ed.trans = Some(Trans::Deactivate),
+                Act::Ext(dir) => {
+                    // 段落の端での Shift+矢印: 隣の段落まで選ぶ (選び始めは、いまの選択の動かない方の端)
+                    if let Anchor::Block(s) = st.anchor {
+                        let ch = if ctl.caret == ctl.sel.0 { ctl.sel.1 } else { ctl.sel.0 };
+                        ed.msel_req = Some(MReq::Extend { anchor: MPos { leaf: s, ch }, dir });
+                    }
+                }
+                Act::SelectAll => ed.msel_req = Some(MReq::All),
                 Act::Format(cmd) => match cmd {
                     FormatCmd::Bullet
                     | FormatCmd::Numbered
@@ -2648,7 +2742,12 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
             });
             if let Some(p) = pasted {
                 let ed = cx.ed.as_mut().expect("ed");
-                if paste_table(ed, &mut st, &mut range, &p, input.sheet, input.clip, top_end) {
+                if let (Some(md), None) = (input.blocks, st.cell) {
+                    // RsEditor でコピーした段落: 書式・ブロックを保って入れる
+                    if paste_blocks(ed, &mut st, &mut range, md, &ctl) {
+                        structural = true;
+                    }
+                } else if paste_table(ed, &mut st, &mut range, &p, input.sheet, input.clip, top_end) {
                     structural = true;
                 }
             }
@@ -2698,6 +2797,31 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
     }
     let prev_caret_buf = TextEditState::load(&ctx, te_id).and_then(|s| s.cursor.char_range()).map_or(0, |r| r.primary.index);
 
+    // 段落の中の選択のコピー・切り取り: 書式なしの文字・HTML・RsEditor 用の Markdown の 3 つの形で
+    if !composing && !structural && st.cell.is_none() && has_focus {
+        let ev = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Copy => Some(false),
+                egui::Event::Cut => Some(true),
+                _ => None,
+            })
+        });
+        let (a, b) = cursor_ctl(&ctx, te_id, &st).sel;
+        if let Some(cut) = ev.filter(|_| a < b) {
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Copy | egui::Event::Cut)));
+            let part = st.rich.split_at(b).0.split_at(a).1;
+            let md = part.to_markdown(&st.conv);
+            let ed = cx.ed.as_mut().expect("ed");
+            ed.copy_blocks = Some(BlocksCopy { plain: rich_plain(&part), html: crate::markdown::clip::html_of(&md), md });
+            if cut {
+                st.rich = RichText::concat(&st.rich.split_at(a).0, &st.rich.split_at(b).1);
+                st.buf = to_buf(&st.rich);
+                st.caret = Some(a);
+                sync_to_source(ed, &mut st, &mut range, CommitKind::Point);
+                structural = true;
+            }
+        }
+    }
     // 構造を変えた (分割・結合) フレームでは、残りの入力を編集欄に渡さない (古い位置への入力になるため)
     if structural {
         ctx.input_mut(|i| {
@@ -2766,6 +2890,17 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
     };
     let (out, bg_idx) = out;
     let rj = captured.into_inner();
+    if let (At::Leaf { li, .. }, None) = (&at, st.cell) {
+        let ed = cx.ed.as_mut().expect("ed");
+        ed.hits.push(Hit {
+            li: *li,
+            rect: out.response.rect,
+            origin: out.galley_pos,
+            galley: out.galley.clone(),
+            buf: st.buf.clone(),
+            text: st.rich.text.clone(),
+        });
+    }
     if let Some(rj) = &rj {
         let g = out.galley.clone();
         paint_decorations(cx, ui, &g, out.galley_pos, rj, Some(bg_idx));
@@ -2820,6 +2955,13 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
                 let b = snap_mid(&st.buf, out.galley.cursor_from_pos(p - out.galley_pos).ccursor.index, true);
                 set_cursor(&ctx, te_id, CCursorRange::two(CCursor::new(a), CCursor::new(b)));
                 drag_autoscroll(ui, &ctx, p);
+                // 段落の上下の外へ出た: 複数の段落の選択にする
+                let r = out.response.rect;
+                if (p.y < r.top() || p.y > r.bottom()) && st.cell.is_none() {
+                    if let Anchor::Block(s) = st.anchor {
+                        cx.ed.as_mut().expect("ed").msel_req = Some(MReq::Drag(MPos { leaf: s, ch: anchor }));
+                    }
+                }
             }
             None => st.drag_anchor = None,
         }
@@ -2887,6 +3029,38 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
     ed.content_bottom = ed.content_bottom.max(out.response.rect.bottom());
     ed.st = Some(st);
     Some(out.response)
+}
+
+/// RsEditor でコピーした段落 (Markdown の原文 `md`) を、編集中の場所に貼り付ける (選択は置き換える)
+fn paste_blocks(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, md: &str, ctl: &Ctl) -> bool {
+    let text = ed.cur_text().to_string();
+    let base = ed.base_dir.clone();
+    let md = md.replace("\r\n", "\n");
+    let md = md.trim_matches('\n');
+    let res = match st.anchor {
+        Anchor::Block(s) if st.code.is_none() => {
+            msel::replace_span(ed, MPos { leaf: s, ch: ctl.sel.0 }, MPos { leaf: s, ch: ctl.sel.1 }, Some(md))
+        }
+        Anchor::New(pos) => {
+            let (new, r) = rich::insert_block_source(&text, pos, md);
+            let l = msel::land_before(&new, r.end, base.as_deref());
+            Some((new, l))
+        }
+        Anchor::NewIn { pos, .. } if st.ghost.is_none() => {
+            let (new, r) = ops::insert_in_container(&text, pos, &st.prefix, md);
+            let l = msel::land_before(&new, r.end, base.as_deref());
+            Some((new, l))
+        }
+        _ => None,
+    };
+    apply_res(ed, st, range, res)
+}
+
+/// 段落・見出しでないブロックが複数の段落の選択の間にあれば、色を重ねる
+pub(super) fn paint_msel_block(cx: &Cx, ui: &egui::Ui, b: &Block, rect: egui::Rect) {
+    if let Some(ed) = cx.ed.as_ref() {
+        msel::paint_block(ed, ui, b, rect);
+    }
 }
 
 /// 新しい表の大きさを、マス目の上で選ぶ (Word の「表の挿入」のように)。選んだ (行の数, 列の数) を返す。
@@ -4285,6 +4459,10 @@ mod tests {
         clip: Option<tableops::TableClip>,
         /// 次のフレームで、このスクロール量にする
         scroll: Option<f32>,
+        /// 最後にコピーした段落
+        bcopy: Option<BlocksCopy>,
+        /// 貼り付けを、RsEditor でコピーした段落 (この Markdown) として扱う
+        blocks_clip: Option<String>,
     }
 
     impl H {
@@ -4310,6 +4488,8 @@ mod tests {
                 copy: None,
                 clip: None,
                 scroll: None,
+                bcopy: None,
+                blocks_clip: None,
             };
             h.frame(vec![], None);
             h.frame(vec![], None);
@@ -4334,6 +4514,7 @@ mod tests {
                 format_cmd: fmt,
                 sheet: self.sheet,
                 clip: self.clip.as_ref(),
+                blocks: self.blocks_clip.as_deref(),
             };
             let mut out = None;
             let mut top = 0.0;
@@ -4358,6 +4539,10 @@ mod tests {
             if let Some(c) = &out.table_copy {
                 self.copied = c.tsv.clone();
                 self.copy = Some(c.clone());
+            }
+            if let Some(c) = &out.blocks_copy {
+                self.copied = c.plain.clone();
+                self.bcopy = Some(c.clone());
             }
             self.top = top;
             self.blocks = out.block_pos.clone();
@@ -4542,7 +4727,7 @@ x"), "{:?}", &h.text[h.text.len() - 80..]);
         }
         h.frame(h.ptr(30.0, y - 120.0, Some(false)), None);
         assert_eq!(last.unwrap().scroll_y, 0.0, "ドラッグでページがスクロールしない");
-        assert!(h.info.is_some(), "編集に入っている");
+        assert!(h.info.is_none(), "ほかの段落まで引きずったので、複数の段落の選択になる");
     }
 
     /// 長い行のコードブロックを持つ文書
@@ -5236,6 +5421,146 @@ short
         h.click_block(0);
         h.key(Key::Num3, Modifiers::COMMAND);
         assert_eq!(h.text, "> ### abc\n");
+    }
+
+    const THREE: &str = "Alpha one\n\nBeta two\n\nGamma three\n";
+
+    #[test]
+    fn shift_arrows_select_across_paragraphs_and_delete() {
+        let mut h = H::new(THREE);
+        h.click_block(0);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::ArrowRight, Modifiers::SHIFT);
+        assert!(h.info.is_none(), "複数の段落を選んでいる間は編集欄はない");
+        for _ in 0..3 {
+            h.key(Key::ArrowRight, Modifiers::SHIFT);
+        }
+        h.key(Key::Delete, Modifiers::NONE);
+        assert_eq!(h.text, "Alpha onea two\n\nGamma three\n");
+        h.type_text("Z");
+        assert_eq!(h.text, "Alpha oneZa two\n\nGamma three\n");
+        // Shift+← で前の段落へ戻れる・Esc でやめる
+        let mut h = H::new(THREE);
+        h.click_block(1);
+        h.key(Key::Home, Modifiers::NONE);
+        h.key(Key::ArrowLeft, Modifiers::SHIFT);
+        h.key(Key::ArrowLeft, Modifiers::SHIFT);
+        h.key(Key::Escape, Modifiers::NONE);
+        h.key(Key::Delete, Modifiers::NONE);
+        assert_eq!(h.text, THREE);
+    }
+
+    #[test]
+    fn typing_and_enter_replace_a_multi_paragraph_selection() {
+        let mut h = H::new(THREE);
+        h.click_block(0);
+        h.caret_at(5);
+        h.key(Key::ArrowDown, Modifiers::SHIFT);
+        h.key(Key::ArrowDown, Modifiers::SHIFT);
+        assert!(h.info.is_none());
+        h.frame(vec![Event::Text("X".into())], None);
+        h.settle();
+        assert!(h.text.starts_with("AlphaX"), "{:?}", h.text);
+        assert_eq!(h.text.matches("\n\n").count(), 0, "3 つの段落が 1 つになる: {:?}", h.text);
+        // Enter: 消してから段落を分ける
+        let mut h = H::new(THREE);
+        h.click_block(0);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::ArrowRight, Modifiers::SHIFT);
+        h.key(Key::ArrowRight, Modifiers::SHIFT);
+        h.key(Key::Enter, Modifiers::NONE);
+        h.settle();
+        assert_eq!(h.text, "Alpha one\n\neta two\n\nGamma three\n");
+    }
+
+    #[test]
+    fn select_all_twice_copies_cuts_and_deletes_everything() {
+        let doc = "# Title\n\nSome **bold** text\n\n| a |\n|---|\n| 1 |\n\nLast\n";
+        let mut h = H::new(doc);
+        h.click_block(1);
+        h.key(Key::A, CTRL);
+        assert!(h.info.is_some(), "1 回目は段落の中の全体");
+        h.key(Key::A, CTRL);
+        assert!(h.info.is_none(), "2 回目は文書全体");
+        h.frame(vec![Event::Copy], None);
+        let c = h.bcopy.clone().expect("copy");
+        assert_eq!(c.md, doc.trim_end());
+        assert!(c.html.contains("<h1>") && c.html.contains("<table>"), "{}", c.html);
+        assert!(c.plain.contains("Title") && c.plain.contains("Some bold text"), "{}", c.plain);
+        h.frame(vec![Event::Cut], None);
+        h.settle();
+        assert_eq!(h.text, "");
+        h.type_text("Z");
+        assert_eq!(h.text, "Z\n");
+    }
+
+    #[test]
+    fn dragging_and_shift_click_select_across_paragraphs() {
+        let mut h = H::new(THREE);
+        let y = |h: &H, i: usize| h.top + (h.blocks[i].1 + h.blocks[i].2) / 2.0;
+        let (y0, y2) = (y(&h, 0), y(&h, 2));
+        h.frame(h.ptr(21.0, y0, None), None);
+        h.frame(h.ptr(21.0, y0, Some(true)), None);
+        h.frame(h.ptr(60.0, (y0 + y2) / 2.0, None), None);
+        h.frame(h.ptr(600.0, y2, None), None);
+        h.frame(h.ptr(600.0, y2, Some(false)), None);
+        h.settle();
+        assert!(h.info.is_none());
+        h.key(Key::Backspace, Modifiers::NONE);
+        assert_eq!(h.text, "", "最初の段落の先頭から最後の段落の末尾まで");
+        // Shift+クリック
+        let mut h = H::new(THREE);
+        h.click_block(0);
+        h.key(Key::Home, Modifiers::NONE);
+        h.mods = Modifiers::SHIFT;
+        let y1 = y(&h, 1);
+        h.frame(h.ptr(600.0, y1, None), None);
+        h.frame(h.ptr(600.0, y1, Some(true)), None);
+        h.frame(h.ptr(600.0, y1, Some(false)), None);
+        h.mods = Modifiers::NONE;
+        h.settle();
+        assert!(h.info.is_none());
+        h.key(Key::Delete, Modifiers::NONE);
+        assert_eq!(h.text, "Gamma three\n");
+    }
+
+    #[test]
+    fn copy_inside_a_paragraph_keeps_formatting_and_paste_blocks() {
+        let mut h = H::new("Some **bold** text\n\nNext\n");
+        h.click_block(0);
+        h.key(Key::A, CTRL);
+        h.frame(vec![Event::Copy], None);
+        let c = h.bcopy.clone().expect("copy");
+        assert_eq!(c.md, "Some **bold** text");
+        assert_eq!(c.plain, "Some bold text");
+        // RsEditor の段落を、段落の途中に貼り付ける (書式とブロックを保つ)
+        let mut h = H::new("Alpha one\n");
+        h.blocks_clip = Some("# H\n\n- a\n- b\n".into());
+        h.click_block(0);
+        h.caret_at(5);
+        h.frame(vec![Event::Paste("H\na\nb".into())], None);
+        h.settle();
+        assert!(h.text.starts_with("Alpha\n\n# H\n\n- a\n- b\n\n"), "{:?}", h.text);
+        assert!(h.text.contains("one"), "{:?}", h.text);
+        // 段落 1 つなら、文字の間に書式つきで入る
+        let mut h = H::new("Alpha one\n");
+        h.blocks_clip = Some("**B**".into());
+        h.click_block(0);
+        h.caret_at(5);
+        h.frame(vec![Event::Paste("B".into())], None);
+        h.settle();
+        assert_eq!(h.text, "Alpha**B** one\n");
+        // 切り取り: 選んだ所を消す
+        let mut h = H::new("Alpha one\n");
+        h.click_block(0);
+        h.key(Key::End, Modifiers::NONE);
+        for _ in 0..4 {
+            h.key(Key::ArrowLeft, Modifiers::SHIFT);
+        }
+        h.frame(vec![Event::Cut], None);
+        h.settle();
+        assert_eq!(h.text, "Alpha\n");
+        assert_eq!(h.bcopy.clone().unwrap().plain, " one");
     }
 
     #[test]

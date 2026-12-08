@@ -935,8 +935,9 @@ fn clipboard_is_spreadsheet() -> bool {
 }
 
 /// RsEditor でコピーした表 (Markdown の表の原文) のクリップボードの形式の名前
-#[cfg(windows)]
 const TABLE_CLIP_FORMAT: &str = "RsEditor Markdown Table";
+/// RsEditor のプレビューでコピーした段落 (Markdown の原文) のクリップボードの形式の名前
+const BLOCKS_CLIP_FORMAT: &str = "RsEditor Markdown Blocks";
 
 #[cfg(windows)]
 fn clipboard_format(name: &str) -> u32 {
@@ -961,8 +962,13 @@ fn cf_html(fragment: &str) -> String {
 }
 
 /// 表のコピーを、クリップボードに 3 つの形 (文字・HTML・RsEditor の表) で入れる。入れられたら true
-#[cfg(windows)]
 fn clipboard_set_table(c: &view::TableCopy) -> bool {
+    clipboard_set3(&c.tsv, &c.html, TABLE_CLIP_FORMAT, &c.md)
+}
+
+/// クリップボードに 3 つの形 (文字・HTML・RsEditor 用の形式 `fmt_name` の Markdown) で入れる。入れられたら true
+#[cfg(windows)]
+fn clipboard_set3(text: &str, html: &str, fmt_name: &str, md: &str) -> bool {
     use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
     use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
@@ -989,9 +995,9 @@ fn clipboard_set_table(c: &view::TableCopy) -> bool {
         }
         true
     }
-    let text: Vec<u8> = c.tsv.encode_utf16().chain([0]).flat_map(|u| u.to_le_bytes()).collect();
-    let html: Vec<u8> = cf_html(&c.html).into_bytes().into_iter().chain([0]).collect();
-    let md: Vec<u8> = c.md.as_bytes().iter().copied().chain([0]).collect();
+    let text: Vec<u8> = text.encode_utf16().chain([0]).flat_map(|u| u.to_le_bytes()).collect();
+    let html: Vec<u8> = cf_html(html).into_bytes().into_iter().chain([0]).collect();
+    let md: Vec<u8> = md.as_bytes().iter().copied().chain([0]).collect();
     // SAFETY: 開けたときだけ書き、必ず閉じる
     unsafe {
         if OpenClipboard(0) == 0 {
@@ -1000,23 +1006,28 @@ fn clipboard_set_table(c: &view::TableCopy) -> bool {
         EmptyClipboard();
         let ok = put(CF_UNICODETEXT, &text);
         put(clipboard_format("HTML Format"), &html);
-        put(clipboard_format(TABLE_CLIP_FORMAT), &md);
+        put(clipboard_format(fmt_name), &md);
         CloseClipboard();
         ok
     }
 }
 
 #[cfg(not(windows))]
-fn clipboard_set_table(_c: &view::TableCopy) -> bool {
+fn clipboard_set3(_text: &str, _html: &str, _fmt_name: &str, _md: &str) -> bool {
     false
 }
 
 /// クリップボードに RsEditor でコピーした表があれば、その写し
-#[cfg(windows)]
 fn clipboard_table() -> Option<markdown::tableops::TableClip> {
+    markdown::tableops::TableClip::from_markdown(&clipboard_private(TABLE_CLIP_FORMAT)?)
+}
+
+/// クリップボードに RsEditor 用の形式 `fmt_name` のものがあれば、その中身 (Markdown の原文)
+#[cfg(windows)]
+fn clipboard_private(fmt_name: &str) -> Option<String> {
     use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard};
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-    let fmt = clipboard_format(TABLE_CLIP_FORMAT);
+    let fmt = clipboard_format(fmt_name);
     // SAFETY: 開けたときだけ読み、読んだ範囲は確保された大きさの中。必ず閉じる
     let md = unsafe {
         if fmt == 0 || IsClipboardFormatAvailable(fmt) == 0 || OpenClipboard(0) == 0 {
@@ -1036,12 +1047,12 @@ fn clipboard_table() -> Option<markdown::tableops::TableClip> {
         }
         CloseClipboard();
         out
-    }?;
-    markdown::tableops::TableClip::from_markdown(&md)
+    };
+    md
 }
 
 #[cfg(not(windows))]
-fn clipboard_table() -> Option<markdown::tableops::TableClip> {
+fn clipboard_private(_fmt_name: &str) -> Option<String> {
     None
 }
 
@@ -1052,6 +1063,17 @@ fn md_paste_table_in_source(ctx: &egui::Context, id: egui::Id, text: &str) {
     }
     let has_paste = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
     if !has_paste {
+        return;
+    }
+    // RsEditor のプレビューでコピーした段落なら、その Markdown の原文を貼り付ける
+    if let Some(md) = clipboard_private(BLOCKS_CLIP_FORMAT) {
+        ctx.input_mut(|i| {
+            for e in i.events.iter_mut() {
+                if let egui::Event::Paste(s) = e {
+                    *s = md.clone();
+                }
+            }
+        });
         return;
     }
     // RsEditor でコピーした表なら、書式を保った表に。表計算ソフトの表なら、表に
@@ -9915,6 +9937,8 @@ impl Ctl<'_> {
         let sheet = pasting && clipboard_is_spreadsheet();
         // RsEditor でコピーした表の貼り付け
         let clip = if pasting { clipboard_table() } else { None };
+        // RsEditor でコピーした段落の貼り付け
+        let blocks_clip = if pasting { clipboard_private(BLOCKS_CLIP_FORMAT) } else { None };
         let d = &mut self.docs[self.w.active];
         let opts = view::ViewOpts {
             font_size: self.sh.font_size,
@@ -9938,8 +9962,15 @@ impl Ctl<'_> {
             format_cmd,
             sheet,
             clip: clip.as_ref(),
+            blocks: blocks_clip.as_deref(),
         };
         let out = view::show_edit(ui, &md.doc, &opts, &edit_in, salt);
+        // 段落のコピー: 文字・HTML・RsEditor の段落の 3 つの形で (入れられなければ文字だけ)
+        if let Some(c) = &out.blocks_copy {
+            if !clipboard_set3(&c.plain, &c.html, BLOCKS_CLIP_FORMAT, &c.md) {
+                ui.ctx().copy_text(c.plain.clone());
+            }
+        }
         // 表のコピー: 文字・HTML・RsEditor の表の 3 つの形で (入れられなければ文字だけ)
         if let Some(c) = &out.table_copy {
             if !clipboard_set_table(c) {
