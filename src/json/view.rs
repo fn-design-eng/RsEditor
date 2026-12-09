@@ -13,7 +13,7 @@ use eframe::egui;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId};
 
-use super::parse::{self, decode_str, JsonDoc, Kind, Opts, NONE};
+use super::parse::{self, decode_str_limit, key_units, JsonDoc, Kind, Opts, NONE};
 use super::{path_string, segs_of};
 
 /// これより大きい本文は、入力のたびには解析し直さない
@@ -63,16 +63,16 @@ fn node_ids(doc: &JsonDoc, src: &str) -> Vec<u64> {
             continue;
         }
         let pid = ids[i];
-        let mut seen: HashMap<String, u32> = HashMap::new();
+        let mut seen: HashMap<Vec<u16>, u32> = HashMap::new();
         for c in doc.children(i as u32) {
             let cn = &doc.nodes[c as usize];
             ids[c as usize] = match cn.key_span() {
                 Some(k) => {
-                    let key = decode_str(&src[k]);
+                    let key = key_units(&src[k]);
                     let nth = seen.entry(key.clone()).or_insert(0);
                     let ord = *nth;
                     *nth += 1;
-                    h(&|x| (pid, 0u8, key.as_str(), ord).hash(x))
+                    h(&|x| (pid, 0u8, key.as_slice(), ord).hash(x))
                 }
                 None => h(&|x| (pid, 1u8, cn.index).hash(x)),
             };
@@ -465,12 +465,8 @@ fn one_line(s: &str) -> String {
 
 /// 文字列の原文の先頭だけを戻して 1 行にする (長い文字列を毎回すべて戻さない)
 fn str_preview(raw: &str) -> String {
-    let mut end = raw.len().min(PREVIEW_CHARS * 4 + 16);
-    while !raw.is_char_boundary(end) {
-        end -= 1;
-    }
-    let cut = end < raw.len();
-    let mut s = one_line(&decode_str(&raw[..end]));
+    let (s, cut) = decode_str_limit(raw, PREVIEW_CHARS);
+    let mut s = one_line(&s);
     if cut && !s.ends_with('…') {
         s.push('…');
     }
@@ -563,7 +559,11 @@ fn draw_tree(ui: &mut egui::Ui, p: &Parsed, rows: &[Row], sel: Option<u32>, inp:
                             acts.push(Act::Select(n));
                         }
                         resp.context_menu(|ui| {
-                            if ui.button("ソースで表示").clicked() {
+                            // 古いツリー (誤り・入力の途中・更新待ち) の位置は、今の本文と合わない
+                            let reveal = ui
+                                .add_enabled(!dim, egui::Button::new("ソースで表示"))
+                                .on_disabled_hover_text("ツリーが今の本文と合っていないため使えません (誤りを直すか、ツリーを更新すると使えます)");
+                            if reveal.clicked() {
                                 acts.push(Act::Reveal(n));
                                 ui.close_menu();
                             }
@@ -682,6 +682,10 @@ mod tests {
         // 前にメンバーを足しても、同じ所は同じ識別子
         let (d2, ids2, _) = parsed(r#"{"z": 0, "a": [1], "a": [2], "b": {"a": [3]}}"#);
         assert_eq!(ids2[d2.children(0).nth(2).unwrap() as usize], ids[a2 as usize]);
+        // 対になっていないサロゲートのキーは、別のキーとして数える (前のメンバーを消しても同じ識別子)
+        let (da, ia, _) = parsed(r#"{"\uD800": [1], "\uD801": [2]}"#);
+        let (db, ib, _) = parsed(r#"{"\uD801": [2]}"#);
+        assert_eq!(ia[da.children(0).nth(1).unwrap() as usize], ib[db.children(0).next().unwrap() as usize]);
         // エスケープで書いたキーも、戻した文字で比べる
         let (d3, ids3, _) = parsed(r#"{"\u0061": [1], "a": [2], "b": {"a": [3]}}"#);
         assert_eq!(ids3[d3.children(0).nth(1).unwrap() as usize], ids[a2 as usize]);
@@ -792,5 +796,11 @@ mod tests {
         let sp = str_preview(&raw);
         assert!(sp.chars().count() <= PREVIEW_CHARS + 1 && sp.ends_with('…'));
         assert_eq!(str_preview(r#""a\nb""#), "a↵b");
+        // エスケープで書いた長い文字列も、途中で切れずに表示の上限まで出す
+        let esc = format!("\"{}\"", "\\u3042".repeat(PREVIEW_CHARS + 50));
+        let sp = str_preview(&esc);
+        assert_eq!(sp.chars().count(), PREVIEW_CHARS + 1);
+        assert!(!sp.contains('\u{FFFD}') && sp.ends_with('…'));
+        assert_eq!(str_preview(&format!("\"{}\"", "\\u3042".repeat(PREVIEW_CHARS))), "あ".repeat(PREVIEW_CHARS));
     }
 }
