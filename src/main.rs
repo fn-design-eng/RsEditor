@@ -226,6 +226,19 @@ fn should_reparse(cache_rev: Option<u64>, rev: u64, idle_secs: f64) -> bool {
     }
 }
 
+/// 保存の確認の画面の保存先が Markdown のファイルか (そこから「名前を付けて保存」で選び直すときに使う)
+fn modal_dest_is_markdown(m: Option<&Modal>) -> bool {
+    match m {
+        Some(
+            Modal::Lossy { path, .. }
+            | Modal::LossyLoad { path, .. }
+            | Modal::Conflict { path, .. }
+            | Modal::Unverified { path, .. },
+        ) => markdown::is_markdown(Some(path)),
+        _ => false,
+    }
+}
+
 /// 名前を付けて保存の画面に最初に入れておく名前。
 /// - `as_md` (「Markdown として保存」): 今の名前の拡張子を .md にする (.md・.markdown ならそのまま)
 /// - 保存先の無い文書: `title` に、Markdown なら .md、そうでなければ .txt を付ける
@@ -4011,10 +4024,14 @@ impl Doc {
     /// 自動退避から復元した文書。保存するまで「変更あり」のまま (元のファイルは書き換えない)。
     /// 元のファイルの指紋は退避した時点のものなので、その後にほかで書き換えられていれば、
     /// 保存のときに「ファイルが変更されています」の確認が出る
-    fn from_recovered(id: u64, untitled_no: usize, r: recovery::Record) -> Self {
+    /// `md_view` は最後に選んだ Markdown の表示モード (Markdown の文書のときだけ使う)
+    fn from_recovered(id: u64, untitled_no: usize, r: recovery::Record, md_view: ViewMode) -> Self {
         let mut d = Doc::blank(id, untitled_no);
         d.md_untitled = r.path.is_none() && r.markdown;
         d.path = r.path;
+        if d.is_md() {
+            d.view_mode = md_view;
+        }
         d.text = r.text;
         d.enc = r.enc;
         d.eol = r.eol;
@@ -9975,9 +9992,14 @@ impl Ctl<'_> {
                 }
             }
             Action::SaveAsFor(id, then) => {
+                // 確認の画面の保存先 (選んだ場所) が Markdown なら、選び直す画面も名前・種類を Markdown にする
+                // (「Markdown として保存」で選んだ場所の確認から選び直したとき、.txt に戻らないように)
+                let md_dest = modal_dest_is_markdown(self.w.modals.front());
                 self.pop_modal();
                 if let Some(i) = self.index_of(id) {
+                    self.w.save_as_md = md_dest;
                     self.save_then(ctx, i, true, then);
+                    self.w.save_as_md = false;
                 }
             }
             Action::ReloadNow(id, enc) => {
@@ -13010,7 +13032,7 @@ impl Ctl<'_> {
         } else {
             0
         };
-        let doc = Doc::from_recovered(id, untitled_no, found.rec);
+        let doc = Doc::from_recovered(id, untitled_no, found.rec, self.sh.markdown_view);
         let now = self.sh.clock();
         if let Some(sess) = &self.sh.recovery {
             // 元のファイルを書いておく: 移した後、元を消す前に落ちても、次の起動で見分けて消す
@@ -15136,6 +15158,20 @@ body
         assert_eq!(save_dialog_name(None, "無題 2", true, true), "無題 2.md");
     }
 
+    /// 確認の画面から選び直すとき、保存先が Markdown なら Markdown の名前・種類で開く
+    #[test]
+    fn confirm_redialog_follows_markdown_destination() {
+        let md = PathBuf::from(r"D:\x\a.md");
+        let txt = PathBuf::from(r"D:\x\a.txt");
+        let lossy = |p: &PathBuf| Modal::LossyLoad { id: 1, path: p.clone(), then: Then::None, ok: Confirmed::default() };
+        assert!(modal_dest_is_markdown(Some(&lossy(&md))));
+        assert!(!modal_dest_is_markdown(Some(&lossy(&txt))));
+        let unv = Modal::Unverified { id: 1, path: md.clone(), preserved: None };
+        assert!(modal_dest_is_markdown(Some(&unv)));
+        assert!(!modal_dest_is_markdown(Some(&Modal::ConfirmExit)));
+        assert!(!modal_dest_is_markdown(None));
+    }
+
     /// 保存先の無い Markdown の文書は、自動退避から復元しても Markdown のまま
     #[test]
     fn recovered_untitled_markdown_stays_markdown() {
@@ -15150,8 +15186,12 @@ body
         let bytes = recovery::encode(&rec);
         let back = recovery::decode(&bytes).unwrap();
         assert!(back.markdown);
-        let d = Doc::from_recovered(99, 3, back);
+        let d = Doc::from_recovered(99, 3, back.clone(), ViewMode::Preview);
         assert!(d.is_md());
+        assert_eq!(d.view_mode, ViewMode::Preview, "最後に選んだモードで開く");
+        // Markdown でない文書はソース
+        let d = Doc::from_recovered(99, 3, recovery::Record { markdown: false, ..back }, ViewMode::Preview);
+        assert!(!d.is_md() && d.view_mode == ViewMode::Source);
         // 保存先のある文書は、印を書かない (拡張子で決まる)
         let mut d2 = Doc::blank(5, 0);
         d2.path = Some(PathBuf::from(r"D:\x\a.txt"));
