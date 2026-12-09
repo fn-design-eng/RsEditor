@@ -3010,7 +3010,7 @@ fn passive_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, idx: usize, base: Ba
     let width = ui.available_width();
     let find_slot = cx.find_slot(ui.painter());
     let label = ui.add(Label::new(galley.clone()).selectable(false));
-    cx.find_galley(ui, find_slot, &galley, label.rect.min);
+    cx.find_galley(ui, find_slot, &galley, label.rect.min, &[]);
     capture_center(cx, ui, &galley, label.rect.min);
     // 文字のない右側のクリックも受け取る (行の末尾にカーソルを置く)
     let full = egui::Rect::from_min_size(label.rect.min, egui::vec2(width.max(label.rect.width()), label.rect.height()));
@@ -3589,7 +3589,7 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
         (out, bg_idx, find_slot)
     };
     let (out, bg_idx, find_slot) = out;
-    cx.find_galley(ui, find_slot, &out.galley, out.galley_pos);
+    cx.find_galley(ui, find_slot, &out.galley, out.galley_pos, &[]);
     let rj = captured.into_inner();
     if let (At::Leaf { li, .. }, None) = (&at, st.cell) {
         let ed = cx.ed.as_mut().expect("ed");
@@ -4015,7 +4015,7 @@ pub(super) fn render_table_edit(cx: &mut Cx, ui: &mut egui::Ui, aligns: &[Align]
                 }
                 if !ui.is_rect_visible(crect) {
                     // 見えていないセルも一致を記録する (次・前の移動のため)
-                    cx.find_galley(ui, None, &cell.galley, pos);
+                    cx.find_galley(ui, None, &cell.galley, pos, &[]);
                     if let Some(ed) = cx.ed.as_mut() {
                         ed.rects.push(crect);
                     }
@@ -4025,7 +4025,7 @@ pub(super) fn render_table_edit(cx: &mut Cx, ui: &mut egui::Ui, aligns: &[Align]
                 let bg_idx = rj.marks.iter().any(|m| m.kind == MarkKind::Code).then(|| p.add(egui::Shape::Noop));
                 // コードの背景 → 検索の背景 → 文字の順
                 let find_slot = cx.find_slot(&p);
-                cx.find_galley(ui, find_slot, &cell.galley, pos);
+                cx.find_galley(ui, find_slot, &cell.galley, pos, &[]);
                 p.galley(pos, cell.galley.clone(), text);
                 paint_decorations(cx, ui, &cell.galley, pos, &rj, bg_idx);
                 let Some((li, _, ca)) = here else { continue };
@@ -4357,7 +4357,7 @@ fn passive_code(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, li: usize, id: egui::
             let galley = ui.fonts(|f| f.layout_job(job));
             let find_slot = cx.find_slot(ui.painter());
             let r = ui.add(Label::new(galley.clone()).wrap_mode(TextWrapMode::Extend).selectable(false));
-            cx.find_galley(ui, find_slot, &galley, r.rect.min);
+            cx.find_galley(ui, find_slot, &galley, r.rect.min, &[]);
             // 横にはみ出すときは、下にスクロールバーの分の余白を取る (バーが最後の行に重ならないように)
             if galley.size().x > view_w + 0.5 {
                 ui.add_space(hbar_room(ui));
@@ -4572,7 +4572,7 @@ fn active_code(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, li: usize, id: egui::I
             }
             // 検索の一致 (横スクロールの中で。枠の外へはみ出さず、はみ出した一致は枠を動かして見せる)
             cx.find_scope(Some(b.src.start));
-            cx.find_galley(ui, code_find_slot, &out.galley, out.galley_pos);
+            cx.find_galley(ui, code_find_slot, &out.galley, out.galley_pos, &[]);
             galley_out = Some((out.galley.clone(), out.galley_pos, out.response.has_focus()));
             text_out = Some(out);
         });
@@ -8488,8 +8488,8 @@ short
         h.click_block(1);
         assert_eq!(h.hits.len(), before.len());
         assert_eq!(h.hits, before.iter().cloned().map(|mut x| {
-            x.top = h.hits.iter().find(|y| y.key == x.key && y.range == x.range).unwrap().top;
-            x.bottom = h.hits.iter().find(|y| y.key == x.key && y.range == x.range).unwrap().bottom;
+            x.top = h.hits.iter().find(|y| y.key == x.key && y.pos == x.pos).unwrap().top;
+            x.bottom = h.hits.iter().find(|y| y.key == x.key && y.pos == x.pos).unwrap().bottom;
             x
         }).collect::<Vec<_>>());
         // 表のセルを編集中にする
@@ -8510,7 +8510,7 @@ short
         h.settle();
         assert_eq!(h.hits.len(), 1);
         let hit = h.hits[0].clone();
-        h.find = Some(PreviewFind { current: Some((hit.key, hit.range.clone())), scroll_to_current: true, ..h.find.clone().unwrap() });
+        h.find = Some(PreviewFind { current: Some((hit.key, hit.pos.clone())), scroll_to_current: true, ..h.find.clone().unwrap() });
         let out = h.frame(vec![], None);
         h.settle();
         assert!(out.scroll_y > 0.0 || h.frame(vec![], None).scroll_y > 0.0);
