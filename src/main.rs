@@ -469,6 +469,29 @@ struct FindState {
     focus_query: bool,
 }
 
+/// 検索・置換が対象にするペイン (Markdown の分割表示で、最後に触った側)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FindPane {
+    Source,
+    Preview,
+}
+
+/// 文書ごとの、プレビューの検索の状態 (前のフレームの一致と、今選んでいる一致)
+#[derive(Default)]
+struct PvFind {
+    /// `hits` を求めたときの検索語・大文字小文字の区別 (今の設定と違えば古い)
+    query: String,
+    case_sensitive: bool,
+    /// 前のフレームの一致 (表示の上から下の順)
+    hits: Vec<view::PreviewHit>,
+    /// 今選んでいる一致 (塊の識別と、塊の中の文字位置)
+    current: Option<(view::HitKey, std::ops::Range<usize>)>,
+    /// 次のフレームで、今の一致が見えるようにスクロールする
+    scroll: bool,
+    /// 前のフレームの縦のスクロール量 (見えている範囲の上端)
+    scroll_y: f32,
+}
+
 /// 文書ごとの編集欄の id
 fn editor_id(doc_id: u64) -> egui::Id {
     egui::Id::new(("editor", doc_id))
@@ -3099,6 +3122,10 @@ struct WinUi {
     find: FindState,
     /// このフレームの検索の現在位置 (件数の表示と強調で共有する)
     find_pos: FindPos,
+    /// Markdown の文書ごとに、最後に触ったペイン (検索の対象。分割表示のとき)
+    last_pane: HashMap<u64, FindPane>,
+    /// 文書ごとのプレビューの検索の状態
+    pv_find: HashMap<u64, PvFind>,
     /// 一致箇所を画面内にスクロールする要求 (文書id, 文字位置)。次の描画で処理する
     scroll_req: Option<(u64, usize)>,
     /// プレビューで見せる見出しの名前 (`#名前` のリンクを開いたとき。見せたら空にする)
@@ -3391,6 +3418,8 @@ impl WinUi {
             last_title: String::new(),
             find: FindState::default(),
             find_pos: FindPos::default(),
+            last_pane: HashMap::new(),
+            pv_find: HashMap::new(),
             scroll_req: None,
             md_scroll_to: None,
             format_cmd: None,
@@ -9553,6 +9582,45 @@ impl Ctl<'_> {
         }
     }
 
+    /// 検索の対象がプレビューか。プレビューだけの表示なら常にプレビュー、分割表示なら最後に触った側
+    /// (ソースの編集欄をフォーカス・クリックしていればソース)。Markdown でない文書はソース
+    fn find_in_preview(&self) -> bool {
+        let Some(d) = self.docs.get(self.w.active) else { return false };
+        if !d.shows_preview() {
+            return false;
+        }
+        !d.shows_source() || self.w.last_pane.get(&d.id) == Some(&FindPane::Preview)
+    }
+
+    /// プレビューの次 (forward) / 前の一致を選ぶ。前のフレームの一致の一覧から、今の一致の次・前を取る
+    /// (最後まで行ったら先頭へ回る)。今の一致が無いときは、見えている範囲の上端の次・前から。
+    /// 選んだ一致は、次のフレームで色が濃くなり、見えるようにスクロールする
+    fn find_jump_preview(&mut self, ctx: &egui::Context, forward: bool) {
+        let doc_id = self.docs[self.w.active].id;
+        let cs = self.w.find.case_sensitive;
+        let st = self.w.pv_find.get_mut(&doc_id).filter(|s| s.query == self.w.find.query && s.case_sensitive == cs);
+        let Some(st) = st.filter(|s| !s.hits.is_empty()) else {
+            self.w.status = "見つかりません".into();
+            return;
+        };
+        let n = st.hits.len();
+        let cur = st
+            .current
+            .as_ref()
+            .and_then(|(k, r)| st.hits.iter().position(|h| h.key == *k && h.range == *r));
+        let next = match cur {
+            Some(i) if forward => (i + 1) % n,
+            Some(i) => (i + n - 1) % n,
+            None if forward => st.hits.iter().position(|h| h.bottom > st.scroll_y).unwrap_or(0),
+            None => st.hits.iter().rposition(|h| h.top < st.scroll_y).unwrap_or(n - 1),
+        };
+        let h = &st.hits[next];
+        st.current = Some((h.key, h.range.clone()));
+        st.scroll = true;
+        self.w.status = format!("{} 件中 {} 件目を選択しました", n, next + 1);
+        ctx.request_repaint();
+    }
+
     /// 検索バーを開く。1行の選択範囲があれば検索語に入れる
     fn open_find(&mut self, ctx: &egui::Context, replace: bool) {
         let d = &self.docs[self.w.active];
@@ -9582,6 +9650,15 @@ impl Ctl<'_> {
             self.w.status = "検索語を入力してください".into();
             return;
         }
+        if self.find_in_preview() {
+            self.find_jump_preview(ctx, forward);
+            return;
+        }
+        self.find_jump_source(ctx, forward);
+    }
+
+    /// ソースの次 (forward) / 前の一致を選ぶ (プレビューだけの表示なら分割表示にする)
+    fn find_jump_source(&mut self, ctx: &egui::Context, forward: bool) {
         let cs = self.w.find.case_sensitive;
         let query = self.w.find.query.clone();
         let d = &mut self.docs[self.w.active];
@@ -9643,7 +9720,8 @@ impl Ctl<'_> {
         let be = search::char_to_byte(&d.text, sel_e);
         let is_match = search::is_exact_match(&d.text, bs, be, &query, cs);
         if !is_match {
-            self.find_jump(ctx, true);
+            // 置換はソースで行う (プレビューを探しているときも、ソースの次の一致を選ぶ)
+            self.find_jump_source(ctx, true);
             return;
         }
         let new_text = match search::replace_ranges(
@@ -11104,6 +11182,7 @@ impl Ctl<'_> {
             let d = &self.docs[self.w.active];
             if d.shows_source() {
                 let id = editor_id(d.id);
+                self.w.last_pane.insert(d.id, FindPane::Source);
                 ctx.memory_mut(|m| m.request_focus(id));
             } else {
                 // ソースの欄が無い (プレビューだけ): プレビューに渡す
@@ -11128,7 +11207,23 @@ impl Ctl<'_> {
 
         // 件数の表示 (文書の検索結果キャッシュと、このフレームの現在位置を使う)
         let has_query = !self.w.find.query.is_empty();
-        let label = if has_query {
+        let pv_label = (has_query && self.find_in_preview()).then(|| {
+            let d = &self.docs[self.w.active];
+            let cs = self.w.find.case_sensitive;
+            let st = self.w.pv_find.get(&d.id).filter(|s| s.query == self.w.find.query && s.case_sensitive == cs);
+            match st {
+                Some(s) if !s.hits.is_empty() => {
+                    match s.current.as_ref().and_then(|(k, r)| s.hits.iter().position(|h| h.key == *k && h.range == *r)) {
+                        Some(i) => format!("{} 件中 {} 件目", s.hits.len(), i + 1),
+                        None => format!("{} 件", s.hits.len()),
+                    }
+                }
+                _ => "見つかりません".to_owned(),
+            }
+        });
+        let label = if let Some(l) = pv_label {
+            l
+        } else if has_query {
             let d = &self.docs[self.w.active];
             let capped = d.find_cache.as_ref().is_some_and(|c| c.capped);
             let matches = d.matches();
@@ -11298,6 +11393,20 @@ impl Ctl<'_> {
                     ui.set_clip_rect(right.intersect(ui.clip_rect()));
                     jump = self.preview_pane(ui);
                 });
+                // 最後に触ったペイン (検索の対象): 押した位置の側
+                if let Some(p) = ui.input(|i| i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten()) {
+                    let pane = if left.contains(p) {
+                        Some(FindPane::Source)
+                    } else if right.contains(p) {
+                        Some(FindPane::Preview)
+                    } else {
+                        None
+                    };
+                    if let Some(pane) = pane {
+                        let id = self.docs[self.w.active].id;
+                        self.w.last_pane.insert(id, pane);
+                    }
+                }
             }
             (false, true) => jump = self.preview_pane(ui),
             _ => self.source_editor(ui),
@@ -11335,11 +11444,30 @@ impl Ctl<'_> {
         // RsEditor でコピーした段落の貼り付け
         let blocks_clip = if pasting { clipboard_private(BLOCKS_CLIP_FORMAT) } else { None };
         let d = &mut self.docs[self.w.active];
+        // 検索の色付け・今の一致へのスクロール (検索バーが開いていて、検索語があるとき)
+        let find = if self.w.find.open && !self.w.find.query.is_empty() {
+            let (q, cs) = (self.w.find.query.clone(), self.w.find.case_sensitive);
+            let st = self.w.pv_find.entry(d.id).or_default();
+            if st.query != q || st.case_sensitive != cs {
+                st.current = None;
+                st.scroll = false;
+            }
+            Some(view::PreviewFind {
+                query: q,
+                case_sensitive: cs,
+                current: st.current.clone(),
+                scroll_to_current: std::mem::take(&mut st.scroll),
+            })
+        } else {
+            self.w.pv_find.remove(&d.id);
+            None
+        };
         let opts = view::ViewOpts {
             font_size: self.sh.font_size,
             base_dir: md_base_dir(d.path.as_deref()),
             scroll_to: scroll_to.clone(),
             set_scroll_y: self.w.md_sync.take_prev_set(d.id),
+            find,
         };
         // 入力の途中は古い解析結果のまま描き、入力が止まる頃に描き直す
         if let Some(wait) = d.md_refresh(now) {
@@ -11362,6 +11490,19 @@ impl Ctl<'_> {
             focus,
         };
         let out = view::show_edit(ui, &md.doc, &opts, &edit_in, salt);
+        if let Some(f) = &opts.find {
+            let st = self.w.pv_find.entry(d.id).or_default();
+            st.query = f.query.clone();
+            st.case_sensitive = f.case_sensitive;
+            st.hits = out.find_hits.clone();
+            st.scroll_y = out.scroll_y;
+            // 今の一致は、塊の識別と範囲で引き直す (文書が変わって無くなっていたら消す)
+            if let Some((k, r)) = &st.current {
+                if !st.hits.iter().any(|h| h.key == *k && h.range == *r) {
+                    st.current = None;
+                }
+            }
+        }
         // 段落のコピー: 文字・HTML・RsEditor の段落の 3 つの形で (入れられなければ文字だけ)
         if let Some(c) = &out.blocks_copy {
             if !clipboard_set3(&c.plain, &c.html, BLOCKS_CLIP_FORMAT, &c.md) {
@@ -15429,7 +15570,8 @@ body
         assert_eq!(app[0].text, "Alpha beta\n\nZ\n");
     }
 
-    /// プレビューだけのタブで検索・置換すると分割に切り替わる。描画しても本文は変わらない
+    /// プレビューだけのタブの検索は、分割にせずプレビューの中を探す (置換は今までどおり分割にする)。
+    /// 描画しても本文は変わらない
     #[test]
     fn md_find_switches_preview_to_split_and_frames_run() {
         let t = Tmp::new();
@@ -15447,7 +15589,7 @@ body
         app.find.query = "abc".into();
         app.run(&ctx, Action::SetView(ViewMode::Preview));
         app.run(&ctx, Action::FindNext);
-        assert_eq!(app[0].view_mode, ViewMode::Split);
+        assert_eq!(app[0].view_mode, ViewMode::Preview, "プレビューを探すときは分割にしない");
         app.run(&ctx, Action::SetView(ViewMode::Preview));
         app.find.replacement = "z".into();
         app.run(&ctx, Action::ReplaceAll);
@@ -15461,6 +15603,79 @@ body
         assert_eq!(app[0].cursor_idx, "# 見出し\n\n".chars().count());
         assert_eq!(app.scroll_req, Some((app[0].id, app[0].cursor_idx)));
         assert!(app.focus_editor);
+    }
+
+    /// プレビューだけの表示の検索: 分割にならず、次・前が (回って) 進む。件数の表示は「N 件中 M 件目」
+    #[test]
+    fn md_find_in_preview_only_cycles_without_split() {
+        let t = Tmp::new();
+        let md = t.file("a.md", "# abc\n\nabc ABC\n".as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        app.find.open = true;
+        app.find.query = "abc".into();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            app.run(&ctx, Action::FindNext);
+            seen.push(app.status.clone());
+            frame(&ctx, &mut app, &mut time, vec![], false);
+            assert_eq!(app[0].view_mode, ViewMode::Preview);
+        }
+        assert_eq!(
+            seen,
+            ["3 件中 1 件目を選択しました", "3 件中 2 件目を選択しました", "3 件中 3 件目を選択しました", "3 件中 1 件目を選択しました"]
+        );
+        app.run(&ctx, Action::FindPrev);
+        assert_eq!(app.status, "3 件中 3 件目を選択しました");
+        // 大文字小文字を区別すると 2 件
+        app.find.case_sensitive = true;
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        app.run(&ctx, Action::FindNext);
+        assert!(app.status.starts_with("2 件中"), "{}", app.status);
+        app.find.query = "zzz".into();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        app.run(&ctx, Action::FindNext);
+        assert_eq!(app.status, "見つかりません");
+    }
+
+    /// 分割表示: 最後に触ったのがソースならソースを探し (今までどおり)、プレビューならプレビューを探す
+    #[test]
+    fn md_find_in_split_follows_last_pane() {
+        let t = Tmp::new();
+        let md = t.file("a.md", "abc\n\nabc\n".as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        app.run(&ctx, Action::SetView(ViewMode::Split));
+        app.find.open = true;
+        app.find.query = "abc".into();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let id = app[0].id;
+        assert!(!app.ctl(|c| c.find_in_preview()), "触っていなければソース");
+        app.run(&ctx, Action::FindNext);
+        assert!(app.scroll_req.is_some(), "ソースの一致を選ぶ");
+        app.scroll_req = None;
+        app.last_pane.insert(id, FindPane::Preview);
+        assert!(app.ctl(|c| c.find_in_preview()));
+        app.run(&ctx, Action::FindNext);
+        assert_eq!(app.status, "2 件中 1 件目を選択しました", "{}", app.status);
+        assert!(app.scroll_req.is_none(), "ソースは動かさない");
+        assert_eq!(app[0].view_mode, ViewMode::Split);
+        app.last_pane.insert(id, FindPane::Source);
+        assert!(!app.ctl(|c| c.find_in_preview()));
     }
 
     /// 文書を編集した状態にする (編集欄の変更と同じ手順)
