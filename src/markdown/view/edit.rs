@@ -3010,7 +3010,7 @@ fn passive_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, idx: usize, base: Ba
     let width = ui.available_width();
     let find_slot = cx.find_slot(ui.painter());
     let label = ui.add(Label::new(galley.clone()).selectable(false));
-    cx.find_galley(&ui.painter().clone(), find_slot, &galley, label.rect.min);
+    cx.find_galley(ui, find_slot, &galley, label.rect.min);
     capture_center(cx, ui, &galley, label.rect.min);
     // 文字のない右側のクリックも受け取る (行の末尾にカーソルを置く)
     let full = egui::Rect::from_min_size(label.rect.min, egui::vec2(width.max(label.rect.width()), label.rect.height()));
@@ -3589,7 +3589,7 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
         (out, bg_idx, find_slot)
     };
     let (out, bg_idx, find_slot) = out;
-    cx.find_galley(&ui.painter().clone(), find_slot, &out.galley, out.galley_pos);
+    cx.find_galley(ui, find_slot, &out.galley, out.galley_pos);
     let rj = captured.into_inner();
     if let (At::Leaf { li, .. }, None) = (&at, st.cell) {
         let ed = cx.ed.as_mut().expect("ed");
@@ -4011,11 +4011,11 @@ pub(super) fn render_table_edit(cx: &mut Cx, ui: &mut egui::Ui, aligns: &[Align]
                     continue;
                 }
                 if cx.find_on() {
-                    // 検索: 見えていないセルも一致を記録する (次・前の移動のため)。文字の下に描く
                     cx.find_scope(cell.block.map(|b| b.src.start));
-                    cx.find_galley(&p, None, &cell.galley, pos);
                 }
                 if !ui.is_rect_visible(crect) {
+                    // 見えていないセルも一致を記録する (次・前の移動のため)
+                    cx.find_galley(ui, None, &cell.galley, pos);
                     if let Some(ed) = cx.ed.as_mut() {
                         ed.rects.push(crect);
                     }
@@ -4023,6 +4023,9 @@ pub(super) fn render_table_edit(cx: &mut Cx, ui: &mut egui::Ui, aligns: &[Align]
                 }
                 let Some(rj) = cell.rj.take() else { continue };
                 let bg_idx = rj.marks.iter().any(|m| m.kind == MarkKind::Code).then(|| p.add(egui::Shape::Noop));
+                // コードの背景 → 検索の背景 → 文字の順
+                let find_slot = cx.find_slot(&p);
+                cx.find_galley(ui, find_slot, &cell.galley, pos);
                 p.galley(pos, cell.galley.clone(), text);
                 paint_decorations(cx, ui, &cell.galley, pos, &rj, bg_idx);
                 let Some((li, _, ca)) = here else { continue };
@@ -4354,7 +4357,7 @@ fn passive_code(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, li: usize, id: egui::
             let galley = ui.fonts(|f| f.layout_job(job));
             let find_slot = cx.find_slot(ui.painter());
             let r = ui.add(Label::new(galley.clone()).wrap_mode(TextWrapMode::Extend).selectable(false));
-            cx.find_galley(&ui.painter().clone(), find_slot, &galley, r.rect.min);
+            cx.find_galley(ui, find_slot, &galley, r.rect.min);
             // 横にはみ出すときは、下にスクロールバーの分の余白を取る (バーが最後の行に重ならないように)
             if galley.size().x > view_w + 0.5 {
                 ui.add_space(hbar_room(ui));
@@ -4567,15 +4570,13 @@ fn active_code(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, li: usize, id: egui::I
             if out.galley.size().x > col_w + 0.5 {
                 ui.add_space(hbar_room(ui));
             }
+            // 検索の一致 (横スクロールの中で。枠の外へはみ出さず、はみ出した一致は枠を動かして見せる)
+            cx.find_scope(Some(b.src.start));
+            cx.find_galley(ui, code_find_slot, &out.galley, out.galley_pos);
             galley_out = Some((out.galley.clone(), out.galley_pos, out.response.has_focus()));
             text_out = Some(out);
         });
         hscroll = Some((so.inner_rect, so.state.offset.x));
-        // 検索の一致 (横スクロールの枠の外へはみ出さないよう、枠で切って描く)
-        if let Some((g, pos, _)) = &galley_out {
-            cx.find_scope(Some(b.src.start));
-            cx.find_galley(&ui.painter().with_clip_rect(so.inner_rect), code_find_slot, g, *pos);
-        }
         #[cfg(test)]
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("test_code_hscroll"), (so.state.offset.x, text_out.as_ref().map_or(0, |o| o.galley.rows.len()))));
     });
@@ -8434,7 +8435,7 @@ short
     // ---- プレビューの検索 (段 1) ----
 
     fn find_of(q: &str, cs: bool) -> Option<PreviewFind> {
-        Some(PreviewFind { query: q.into(), case_sensitive: cs, current: None, scroll_to_current: false })
+        Some(PreviewFind { query: q.into(), case_sensitive: cs, current: None, scroll_to_current: false, paint: true })
     }
 
     const FIND_DOC: &str = "# 見出し abc\n\nAlpha abc Abc\n\n| h | abc |\n|---|---|\n| abc | x |\n\n```\nabc code\n```\n";
