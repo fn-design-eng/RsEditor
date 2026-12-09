@@ -78,16 +78,18 @@ pub fn push_seg(out: &mut String, s: &Seg) {
             out.push(']');
         }
         Seg::Key(k) => {
-            // 文字に戻す。対になっていないサロゲートは Err (そのコード単位)
-            let cs: Vec<Result<char, u16>> =
-                char::decode_utf16(k.iter().copied()).map(|r| r.map_err(|e| e.unpaired_surrogate())).collect();
-            let ident = cs.first().is_some_and(|c| c.is_ok_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$'))
-                && cs.iter().all(|c| c.is_ok_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$'));
-            if ident {
+            // `.名前` で書けるか (英字・_・$ で始まり、英数字・_・$ だけ)。ASCII だけなので、
+            // UTF-16 のコード単位のまま調べる (長いキーでも、文字の一覧を別に作らない)
+            let ident_unit = |i: usize, u: u16| {
+                u < 0x80 && {
+                    let c = u as u8 as char;
+                    c == '_' || c == '$' || if i == 0 { c.is_ascii_alphabetic() } else { c.is_ascii_alphanumeric() }
+                }
+            };
+            if !k.is_empty() && k.iter().enumerate().all(|(i, &u)| ident_unit(i, u)) {
                 out.push('.');
-                out.extend(cs.iter().filter_map(|c| c.ok()));
+                out.extend(k.iter().map(|&u| u as u8 as char));
             } else {
-                let k = &cs;
                 out.push('[');
                 push_json_string(out, k);
                 out.push(']');
@@ -105,14 +107,15 @@ pub fn path_string(segs: &[Seg]) -> String {
     s
 }
 
-/// 文字を JSON の文字列 (両端の `"` を含む) として書く。対になっていないサロゲート (Err) は `\uD800` の形
-fn push_json_string(out: &mut String, s: &[Result<char, u16>]) {
+/// UTF-16 の並びを JSON の文字列 (両端の `"` を含む) として、先頭から順に書く。
+/// 対になっていないサロゲートは `\uD800` の形
+fn push_json_string(out: &mut String, units: &[u16]) {
     out.push('"');
-    for c in s {
-        let c = match c {
-            Ok(c) => *c,
-            Err(u) => {
-                out.push_str(&format!("\\u{u:04X}"));
+    for r in char::decode_utf16(units.iter().copied()) {
+        let c = match r {
+            Ok(c) => c,
+            Err(e) => {
+                out.push_str(&format!("\\u{:04X}", e.unpaired_surrogate()));
                 continue;
             }
         };
