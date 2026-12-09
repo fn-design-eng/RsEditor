@@ -492,7 +492,7 @@ struct PvFind {
     scroll_y: f32,
     /// 検索バーが閉じている間に F3 が押された: 次のフレームで 1 回だけ検索して一覧を作り直し、
     /// その結果で次 (true)・前 (false) へ移る
-    pending: Option<bool>,
+    pending: Vec<bool>,
     /// 次のフレームで、バーが閉じていても 1 回だけ検索する (一覧の作り直し・選んだ一致へのスクロール)
     refresh: bool,
 }
@@ -4306,7 +4306,10 @@ impl Core {
         // 検索の今の一致と最後に触ったペインは、移した文書に付いていく (移動先の検索設定が同じときの一致だけ)
         let carried = {
             let sw = &mut self.windows[si];
-            (sw.ui.pv_find.remove(&doc), sw.ui.last_pane.remove(&doc))
+            // 移動元のウィンドウの今の検索設定と合わない選択 (別の検索語に変えた後に残ったもの) は引き継がない
+            let (q, cs) = (sw.ui.find.query.clone(), sw.ui.find.case_sensitive);
+            let pv = sw.ui.pv_find.remove(&doc).filter(|p| p.query == q && p.case_sensitive == cs);
+            (pv, sw.ui.last_pane.remove(&doc))
         };
         let (src_id, src_vp, emptied) = {
             let sw = &mut self.windows[si];
@@ -9648,7 +9651,10 @@ impl Ctl<'_> {
             // バーが閉じている間は描画で検索していない: 次のフレームで 1 回だけ検索して一覧を作り直し、
             // その結果で移る (文書・レイアウトが変わっていても、新しい一覧から選べる)
             let st = self.w.pv_find.entry(doc_id).or_default();
-            st.pending = Some(forward);
+            // 解析を待つ間に押した順に持つ (上限を超えた分は捨てる)
+            if st.pending.len() < 64 {
+                st.pending.push(forward);
+            }
             st.refresh = true;
             ctx.request_repaint();
             return;
@@ -11496,7 +11502,7 @@ impl Ctl<'_> {
             let open = self.w.find.open;
             let st = self.w.pv_find.entry(d.id).or_default();
             let stale = d.md.as_ref().is_some_and(|m| m.rev != d.rev);
-            if !open && st.pending.is_some() && stale {
+            if !open && !st.pending.is_empty() && stale {
                 // バーが閉じていて F3 を待っている間、解析が本文に追いついていないフレームは、検索も一覧の更新も
                 // 今の一致の照合もしない (古い一覧で今の一致を消さないため)。追いついてから 1 回だけ検索する
                 st.refresh = true;
@@ -11563,11 +11569,16 @@ impl Ctl<'_> {
             // スクロールする
             // 解析が本文に追いついていない間 (入力の直後) は、古い解析結果で「見つかりません」を確定しないよう、
             // 要求を持ったまま次のフレームでもう一度検索する
-            if st.pending.is_some() && md.rev != d.rev {
+            if !st.pending.is_empty() && md.rev != d.rev {
                 st.refresh = true;
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-            } else if let Some(forward) = st.pending.take() {
-                match st.step(forward) {
+            } else if !st.pending.is_empty() {
+                // 待っていた向きを、押した順に新しい一覧へ適用する (スクロールは最後に選んだ一致へ 1 回だけ)
+                let mut last = None;
+                for forward in std::mem::take(&mut st.pending) {
+                    last = st.step(forward);
+                }
+                match last {
                     Some((n, next)) => {
                         self.w.status = format!("{} 件中 {} 件目を選択しました", n, next + 1);
                         st.refresh = true;
@@ -15887,6 +15898,57 @@ body
             frame(&ctx, &mut app, &mut time, vec![], false);
         }
         assert_eq!(app.status, "3 件中 3 件目を選択しました", "{}", app.status);
+    }
+
+    /// 解析を待つ間に押した F3 / Shift+F3 は、押した順に適用する (最後の 1 回にまとめない)
+    #[test]
+    fn md_find_pending_keeps_order() {
+        let t = Tmp::new();
+        let orig = "abc\n\nabc\n\nabc\n";
+        let md = t.file("a.md", orig.as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        app.run(&ctx, Action::SetView(ViewMode::Split));
+        app.find.query = "abc".into();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let id = app[0].id;
+        app.last_pane.insert(id, FindPane::Preview);
+        // 解析が古い間に、F3, F3, Shift+F3: 1 件目 → 2 件目 → 1 件目 ではなく、順に適用して 1 → 2 → 1
+        app[0].text.push_str("\n");
+        app[0].edited();
+        app[0].last_edit_at = Some(time);
+        app.run(&ctx, Action::FindNext);
+        app.run(&ctx, Action::FindNext);
+        app.run(&ctx, Action::FindPrev);
+        for _ in 0..15 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        assert_eq!(app.status, "3 件中 1 件目を選択しました", "{}", app.status);
+    }
+
+    /// 移動元で別の検索語に変えた後は、その文書に残った古い選択を引き継がない
+    #[test]
+    fn move_doc_drops_selection_of_stale_query() {
+        let (mut core, _, _) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        let b = add_tab(&mut core, w1);
+        for w in [w1, w2] {
+            core.window_mut(w).unwrap().ui.find.query = "foo".into();
+        }
+        let key = view::HitKey { start: 0, idx: 0 };
+        core.window_mut(w1).unwrap().ui.pv_find.insert(
+            b,
+            PvFind { query: "foo".into(), current: Some((key, 0..3)), ..Default::default() },
+        );
+        // 同じウィンドウで検索語を変えた
+        core.window_mut(w1).unwrap().ui.find.query = "bar".into();
+        assert!(core.move_doc(b, w2, 0));
+        assert!(!win(&core, w2).ui.pv_find.contains_key(&b));
     }
 
     /// 閉じた文書の検索・ペインの記録は消える

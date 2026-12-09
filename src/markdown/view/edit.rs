@@ -56,6 +56,12 @@ pub enum FormatCmd {
     Footnote,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// 編集できる表で、セルの文字の位置を計算した回数 (テスト用。見えていないセルを飛ばすことの確認)
+    static TABLE_POS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// 表のセルの範囲のコピー。クリップボードに 3 つの形で入れる
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableCopy {
@@ -3972,6 +3978,16 @@ pub(super) fn render_table_edit(cx: &mut Cx, ui: &mut egui::Ui, aligns: &[Align]
             for (c, cell) in line.iter_mut().enumerate() {
                 let crect = egui::Rect::from_min_max(at(xs[c], ys[r]), at(xs[c + 1], ys[r + 1]));
                 let a = aligns.get(c).copied().unwrap_or(Align::None);
+                // 編集中でなく、検索もしていない、見えていないセルは、文字の位置を計算せずに飛ばす
+                // (操作に使うセルの矩形だけ記録する)
+                if !cell.active && !cx.find_on() && !ui.is_rect_visible(crect) {
+                    if let Some(ed) = cx.ed.as_mut() {
+                        ed.rects.push(crect);
+                    }
+                    continue;
+                }
+                #[cfg(test)]
+                TABLE_POS_CALLS.with(|c| c.set(c.get() + 1));
                 let ink = if cell.rich.text.is_empty() { None } else { ref_ink_center(&ctx, &cell.galley, &[], usize::MAX) };
                 let pos = snap_pos(cell_text_pos(crect, cell.galley.size(), ink, a, TABLE_PAD.x), ctx.pixels_per_point());
                 let here = cell.li.zip(cell.block).and_then(|(li, b)| {
@@ -8433,6 +8449,36 @@ short
     }
 
     // ---- プレビューの検索 (段 1) ----
+
+    /// 編集できる表でも、検索していないとき、見えていないセルの文字の位置は計算しない
+    #[test]
+    fn editable_table_skips_offscreen_cells_unless_finding() {
+        let mut src = String::from("| h |\n|---|\n");
+        for i in 0..200 {
+            src.push_str(&format!("| c{i} |\n"));
+        }
+        let mut h = H::new(&src);
+        h.settle();
+        TABLE_POS_CALLS.with(|c| c.set(0));
+        h.frame(vec![], None);
+        let n = TABLE_POS_CALLS.with(|c| c.get());
+        assert!(n < 60, "見えているセルだけ: {n}");
+        h.find = find_of("c", false);
+        h.settle();
+        TABLE_POS_CALLS.with(|c| c.set(0));
+        h.frame(vec![], None);
+        assert!(TABLE_POS_CALLS.with(|c| c.get()) >= 201, "検索中は全セル");
+        assert_eq!(h.hits.len(), 200);
+        // セルをクリックして編集に入れる (操作が壊れていない)
+        h.find = None;
+        h.settle();
+        let y = h.top + 12.0 + 40.0;
+        h.frame(h.ptr(30.0, y, None), None);
+        h.frame(h.ptr(30.0, y, Some(true)), None);
+        h.frame(h.ptr(30.0, y, Some(false)), None);
+        h.settle();
+        assert!(h.info.is_some(), "セルをクリックして編集に入れる");
+    }
 
     fn find_of(q: &str, cs: bool) -> Option<PreviewFind> {
         Some(PreviewFind { query: q.into(), case_sensitive: cs, current: None, scroll_to_current: false, paint: true })
