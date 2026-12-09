@@ -219,6 +219,7 @@ impl JsonView {
         self.error = None;
         self.st.rows = None;
         self.st.sel_node = None;
+        self.blocks = None;
     }
 
     /// 今の誤り
@@ -248,7 +249,7 @@ impl JsonView {
             }
         }
         self.tried = Some((rev, lenient));
-        match parse::parse(text, Opts { lenient }) {
+        match parse::parse(text, Opts { lenient, ..Opts::default() }) {
             Ok(doc) => {
                 self.error = None;
                 let src = text.to_string();
@@ -376,7 +377,12 @@ impl JsonView {
     fn reveal_at(&mut self, byte: usize) {
         let Some(p) = &self.parsed else { return };
         let (doc, ids) = (&p.doc, &p.ids);
-        let Some(n) = doc.node_at(byte) else { return };
+        // 値の無い所 (根の外の空白など) なら、選択を外す (前の値を指したままにしない)
+        let Some(n) = doc.node_at(byte) else {
+            self.st.selected = None;
+            self.st.sel_node = None;
+            return;
+        };
         if self.st.sel_node != Some(n) {
             self.st.selected = Some((ids[n as usize], path_string(&segs_of(doc, &p.src, n))));
             self.st.sel_node = Some(n);
@@ -991,6 +997,19 @@ mod tests {
         // ソースが見えていない (caret が None) なら追わない
         run(&mut v, None);
         assert_eq!(v.st.sel_node, Some(sel));
+        // 同じ値の中でも、カーソルが動けば、たたんだ親を開き直す
+        run(&mut v, Some(s.find('1').unwrap() + 1));
+        let p = v.parsed.as_ref().unwrap();
+        assert!(v.st.is_open(1, p.ids[a as usize]));
+        assert_eq!(v.st.sel_node, Some(sel));
+        // 値の無い所 (根の外の空白) へ動かすと、選択を外す
+        run(&mut v, Some(s.len()));
+        assert_eq!(v.st.sel_node, None);
+        assert!(v.st.selected.is_none());
+        // ツリーを出さなくなったら、位置の表も手放す
+        assert!(v.blocks.is_some());
+        v.forget();
+        assert!(v.blocks.is_none());
     }
 
     #[test]

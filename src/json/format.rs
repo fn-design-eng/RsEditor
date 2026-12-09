@@ -139,6 +139,10 @@ impl Iterator for Tokens<'_> {
                 {
                     self.i += 1;
                 }
+                // 1 つだけの `/` など (解析が通った本文には無い) でも、必ず先へ進む
+                if self.i == s {
+                    self.i += self.b[s..].iter().skip(1).position(|&c| c & 0xC0 != 0x80).map_or(self.b.len() - s, |k| k + 1);
+                }
                 Tok::Atom(s, self.i)
             }
         };
@@ -218,7 +222,7 @@ impl Sink {
     }
 }
 
-/// 本文を整形・圧縮する。`cursor` は整形前のカーソルのバイト位置
+/// 本文を整形・圧縮する。`cursor` は整形前のカーソルの文字位置 (大きさを確かめた後でバイト位置にする)
 pub fn reformat(text: &str, lenient: bool, style: Style, cursor: usize) -> Result<Formatted, Error> {
     reformat_max(text, lenient, style, cursor, MAX_OUTPUT_BYTES)
 }
@@ -227,15 +231,14 @@ fn reformat_max(text: &str, lenient: bool, style: Style, cursor: usize, max: usi
     if text.len() > MAX_INPUT_BYTES {
         return Err(Error::InputTooLarge);
     }
-    // 値の数を、表を作らずに数える (値は、文字列・数値などの字句か、開き括弧で始まる。キーも数えるので多めになる)
-    let values = tokens(text).filter(|(_, t)| matches!(t, Tok::Atom(..) | Tok::Open(_))).take(MAX_VALUES + 1).count();
-    if values > MAX_VALUES {
-        return Err(Error::InputTooLarge);
-    }
     // カーソルの移り先: カーソルがあった値の書き始め (原文の位置)。整形では字句を並べ直すだけなので、
     // その位置から始まる字句を書いた所が、整形後の同じ値の書き始め
     let target = {
-        let before = parse::parse(text, Opts { lenient }).map_err(|e| syntax(text, e))?;
+        // 値の数の上限は、解析が表に足す前に確かめる (値の詰まった本文で、表がメモリを使い切らないように)
+        let opts = Opts { lenient, max_nodes: Some(MAX_VALUES) };
+        let before = parse::parse(text, opts).map_err(|e| if e.too_many { Error::InputTooLarge } else { syntax(text, e) })?;
+        // カーソルの文字位置をバイト位置にするのは、解析が通った後 (大きすぎる・誤りなら、本文をたどらない)
+        let cursor = crate::search::char_to_byte(text, cursor);
         before.node_at(cursor).map(|k| before.head(k))
         // 解析の結果は、ここで手放す (書く間に持たない)
     };
@@ -456,7 +459,7 @@ mod tests {
         );
         // 整形の結果をもう一度整形しても変わらず、解析も通る
         assert_eq!(fmtc(&out, Style::Spaces2), out);
-        assert!(parse::parse(&out, Opts { lenient: true }).is_ok());
+        assert!(parse::parse(&out, Opts { lenient: true, ..Opts::default() }).is_ok());
         // 値の前の行の途中のコメント
         assert_eq!(
             fmtc("{\"a\": /* x */ 1}", Style::Spaces2),
@@ -517,6 +520,12 @@ mod tests {
         let many = format!("[{}0]", "0,".repeat(MAX_VALUES));
         assert!(many.len() <= MAX_INPUT_BYTES);
         assert_eq!(reformat(&many, false, Style::Minify, 0), Err(Error::InputTooLarge));
+        // キーは数えない (メンバーが上限の半分を超えても、値の数が上限以下なら通す)
+        let obj = format!("{{{}\"z\":0}}", (0..MAX_VALUES / 2 + 10).map(|i| format!("\"{i}\":0,")).collect::<String>());
+        assert!(reformat_max(&obj, false, Style::Minify, 0, MAX_OUTPUT_BYTES).is_ok());
+        // 書き方の誤りは、多すぎるとは言わない
+        assert!(matches!(reformat("/", false, Style::Spaces2, 0), Err(Error::Syntax { .. })));
+        assert_eq!(tokens("/ /").count(), 2, "1 つだけの / でも先へ進む");
     }
 
     #[test]
@@ -536,6 +545,10 @@ mod tests {
         assert_eq!(&f.text[f.cursor..f.cursor + 3], "\"b\"");
         // 外 (値の無い所) は先頭
         let f = reformat("  [1]", false, Style::Spaces2, 0).unwrap();
-        assert_eq!(f.cursor, 0);
+        assert_eq!(f.cursor, 0);        // カーソルは文字位置で受ける (前に全角の文字があっても、同じ値へ)
+        let s = r#"{"あいう":1,"b":2}"#;
+        let at = s.chars().position(|c| c == '2').unwrap();
+        let f = reformat(s, false, Style::Spaces2, at).unwrap();
+        assert!(f.text[f.cursor..].starts_with("\"b\": 2"), "{:?}", &f.text[f.cursor..]);
     }
 }
