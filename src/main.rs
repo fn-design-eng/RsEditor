@@ -2756,10 +2756,12 @@ impl ImeGuard {
                 } if !(modifiers.ctrl || modifiers.command || modifiers.alt) => {
                     if self.composing {
                         let idle = self.last_ime_at.is_some_and(|t| time - t >= Self::STUCK_SECS);
-                        if idle && self.os_composing != Some(true) && !ime_after[k] {
+                        if idle && self.os_composing == Some(false) && !ime_after[k] {
                             // 変換中のまま固まっている (IME の通知が途絶え、OS の IME には未確定の文字が無い):
                             // 変換を終えてから、本物の Tab として通す (表のセルの移動などが止められないように)。
                             // 候補を考えている間は OS に未確定の文字があるので、ここには来ない。
+                            // OS の状態が分からないときは通さない (候補を選ぶ Shift+Tab が字下げを消さないように。
+                            // 固まりは Enter で解ける)。
                             // 同じ入力の後ろに変換の通知があれば、IME は動いているので候補を選んだ Tab として捨てる
                             self.release_stuck(&mut out);
                             out.push(e);
@@ -16608,9 +16610,15 @@ body
         let mut ev = vec![tab(Modifiers::NONE)];
         g.filter(10.0, &mut ev);
         assert!(ev.is_empty() && g.composing);
-        // 変換中のまま固まっている (IME の通知が途絶え、OS は変換中でない・分からない): 次の入力まで保留し、
-        // 変換の通知が続かなければ、変換を終えて Tab を通す
-        for os in [Some(false), None] {
+        // OS の状態が分からない: 候補を選ぶ Shift+Tab かもしれないので、固まりを解かずに取り除く
+        let mut g = ImeGuard::default();
+        g.filter(1.0, &mut vec![preedit("よそく")]);
+        g.os_composing = None;
+        let mut ev = vec![tab(Modifiers::SHIFT)];
+        g.filter(10.0, &mut ev);
+        assert!(ev.is_empty() && g.composing && !g.released);
+        // 変換中のまま固まっている (IME の通知が途絶え、OS は変換中でない): 変換を終えて Tab を通す
+        for os in [Some(false)] {
             let mut g = ImeGuard::default();
             g.filter(1.0, &mut vec![preedit("よそく")]);
             g.os_composing = os;
