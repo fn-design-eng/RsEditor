@@ -1,0 +1,796 @@
+//! JSON のツリーの表示 (今は読み取りだけ)。
+//!
+//! - 折りたたみの状態・選択は、ノードの識別子 (根からのキー・番号をたどったハッシュ。同じ名前のキーは
+//!   何番目かも含める) で覚える。本文を直して解析し直しても保たれる
+//! - 描くのは見えている行だけ (`ScrollArea::show_rows`)。子の多いノードは `CHILD_PAGE` 件ずつ出す
+//! - 解析に失敗したら、誤りの場所を上に出し、前に読めたツリーを薄く残す
+//! - 大きなファイル (`AUTO_MAX_BYTES` を超える) は自動では解析し直さず、ボタンで解析する
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+
+use eframe::egui;
+use egui::text::{LayoutJob, TextFormat};
+use egui::{Color32, FontId};
+
+use super::parse::{self, decode_str, JsonDoc, Kind, Opts, NONE};
+use super::{path_string, segs_of};
+
+/// これより大きい本文は、入力のたびには解析し直さない
+pub const AUTO_MAX_BYTES: usize = 10 * 1024 * 1024;
+/// 入力が止まってから解析し直すまでの待ち (秒)
+pub const DEBOUNCE_SECS: f64 = 0.2;
+/// 子をいくつずつ出すか
+pub const CHILD_PAGE: u32 = 1000;
+/// 値・キーをツリーに出す長さ (文字数)。長いものは「…」で切る
+const PREVIEW_CHARS: usize = 200;
+/// 最初に開いておく深さ (根と、その子のオブジェクト・配列まで)
+const DEFAULT_OPEN_DEPTH: u32 = 2;
+
+/// 解析の誤り (行・列は 1 から)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ErrInfo {
+    pub byte: usize,
+    pub line: usize,
+    pub col: usize,
+    pub msg: String,
+}
+
+/// 解析できた結果。`src` は解析した本文 (ツリーの文字はここから取る。本文がその後に変わっても安全)
+struct Parsed {
+    rev: u64,
+    src: String,
+    doc: JsonDoc,
+    /// ノードごとの識別子 (`node_ids`)
+    ids: Vec<u64>,
+}
+
+/// ノードごとの識別子。親の識別子と、親から見た段 (メンバーならキーと、同じ名前のキーの何番目か、
+/// 要素なら番号) から作る。前順に並んでいるので、親は子より先に決まる
+fn node_ids(doc: &JsonDoc, src: &str) -> Vec<u64> {
+    let h = |parts: &dyn Fn(&mut std::collections::hash_map::DefaultHasher)| {
+        let mut x = std::collections::hash_map::DefaultHasher::new();
+        parts(&mut x);
+        x.finish()
+    };
+    let mut ids = vec![0u64; doc.nodes.len()];
+    if doc.nodes.is_empty() {
+        return ids;
+    }
+    ids[0] = h(&|x| "$".hash(x));
+    for (i, n) in doc.nodes.iter().enumerate() {
+        if !(n.kind.is_container() && n.len > 0) {
+            continue;
+        }
+        let pid = ids[i];
+        let mut seen: HashMap<String, u32> = HashMap::new();
+        for c in doc.children(i as u32) {
+            let cn = &doc.nodes[c as usize];
+            ids[c as usize] = match cn.key_span() {
+                Some(k) => {
+                    let key = decode_str(&src[k]);
+                    let nth = seen.entry(key.clone()).or_insert(0);
+                    let ord = *nth;
+                    *nth += 1;
+                    h(&|x| (pid, 0u8, key.as_str(), ord).hash(x))
+                }
+                None => h(&|x| (pid, 1u8, cn.index).hash(x)),
+            };
+        }
+    }
+    ids
+}
+
+/// ツリーの行
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Row {
+    Node(u32),
+    /// 子の続き (`parent` の子を `shown` 件まで出した)
+    More { parent: u32, shown: u32 },
+}
+
+struct TreeState {
+    /// 深さがこれより浅いオブジェクト・配列を、既定で開く
+    depth_default: u32,
+    /// 既定と逆にしたもの (識別子)
+    toggled: HashSet<u64>,
+    /// 子を何件まで出すか (識別子。無ければ `CHILD_PAGE`)
+    limits: HashMap<u64, u32>,
+    /// 選んだノードの識別子と、そのパス (`$.a[1]` の形。上の帯に出す)
+    selected: Option<(u64, String)>,
+    /// `selected` に当たる、今の解析結果のノード
+    sel_node: Option<u32>,
+    /// 開閉・件数を変えるたびに増やす (行の一覧の作り直しの判定)
+    ver: u64,
+    /// 行の一覧 (解析の版, `ver`, 行)
+    rows: Option<(u64, u64, Vec<Row>)>,
+}
+
+impl Default for TreeState {
+    fn default() -> Self {
+        TreeState {
+            depth_default: DEFAULT_OPEN_DEPTH,
+            toggled: HashSet::new(),
+            limits: HashMap::new(),
+            selected: None,
+            sel_node: None,
+            ver: 0,
+            rows: None,
+        }
+    }
+}
+
+impl TreeState {
+    fn is_open(&self, depth: u32, id: u64) -> bool {
+        (depth < self.depth_default) ^ self.toggled.contains(&id)
+    }
+
+    fn set_open(&mut self, depth: u32, id: u64, open: bool) {
+        if (depth < self.depth_default) == open {
+            self.toggled.remove(&id);
+        } else {
+            self.toggled.insert(id);
+        }
+    }
+
+    fn limit(&self, id: u64) -> u32 {
+        self.limits.get(&id).copied().unwrap_or(CHILD_PAGE)
+    }
+}
+
+/// JSON のタブのツリーの状態。文書 (`Doc`) が持つ
+#[derive(Default)]
+pub struct JsonView {
+    parsed: Option<Parsed>,
+    /// 最後に解析を試みた (本文の版, コメントを許すか)
+    tried: Option<(u64, bool)>,
+    /// `tried` の解析の誤り
+    error: Option<ErrInfo>,
+    st: TreeState,
+}
+
+/// 描画に渡すもの
+pub struct Input<'a> {
+    pub text: &'a str,
+    pub rev: u64,
+    /// 最後の入力からの秒数
+    pub idle_secs: f64,
+    /// コメントと末尾の `,` を許す (.jsonc)
+    pub lenient: bool,
+    pub font_size: f32,
+    pub salt: egui::Id,
+}
+
+/// 描画の結果
+#[derive(Debug, Default, PartialEq)]
+pub struct Out {
+    /// 行を選んだ: ソースのカーソルをこのバイト位置へ (ソースが見えていれば。表示モードは変えない)
+    pub select: Option<usize>,
+    /// 「ソースで表示」・誤りの場所: ソースを見せて、このバイト位置へ移る
+    pub reveal: Option<usize>,
+    /// この秒数の後に描き直す (入力が止まるのを待って解析し直す)
+    pub repaint_after: Option<f64>,
+}
+
+/// 行の操作 (描き終えてからまとめて行う)
+enum Act {
+    Toggle(u32),
+    Select(u32),
+    Reveal(u32),
+    More(u32),
+    Subtree(u32, bool),
+    CopyPath(u32),
+    CopyValue(u32),
+}
+
+impl JsonView {
+    /// ツリーを出さない間は、解析結果を手放す (開閉・選択は覚えておく)
+    pub fn forget(&mut self) {
+        self.parsed = None;
+        self.tried = None;
+        self.error = None;
+        self.st.rows = None;
+        self.st.sel_node = None;
+    }
+
+    /// 今の誤り
+    #[cfg(test)]
+    pub fn error(&self) -> Option<&ErrInfo> {
+        self.error.as_ref()
+    }
+
+    /// ツリーにしてある本文の版 (まだ無ければ `None`)
+    #[cfg(test)]
+    pub fn tree_rev(&self) -> Option<u64> {
+        self.parsed.as_ref().map(|p| p.rev)
+    }
+
+    /// 必要なら解析し直す。入力の途中なら、あと何秒待つかを返す。
+    /// `force` はボタンでの更新 (大きなファイルでも、入力の途中でもすぐ解析する)
+    pub fn refresh(&mut self, text: &str, rev: u64, idle_secs: f64, lenient: bool, force: bool) -> Option<f64> {
+        if self.tried == Some((rev, lenient)) {
+            return None;
+        }
+        if !force {
+            if text.len() > AUTO_MAX_BYTES {
+                return None;
+            }
+            if self.tried.is_some() && idle_secs < DEBOUNCE_SECS {
+                return Some(DEBOUNCE_SECS - idle_secs);
+            }
+        }
+        self.tried = Some((rev, lenient));
+        match parse::parse(text, Opts { lenient }) {
+            Ok(doc) => {
+                self.error = None;
+                let src = text.to_string();
+                let ids = node_ids(&doc, &src);
+                self.st.sel_node = self
+                    .st
+                    .selected
+                    .as_ref()
+                    .and_then(|(id, _)| ids.iter().position(|x| x == id))
+                    .map(|i| i as u32);
+                self.parsed = Some(Parsed { rev, src, doc, ids });
+                self.st.rows = None;
+            }
+            Err(e) => {
+                let (line, col) = parse::line_col(text, e.byte);
+                self.error = Some(ErrInfo { byte: e.byte, line, col, msg: e.msg });
+            }
+        }
+        None
+    }
+
+    /// 上の帯とツリーを描く
+    pub fn show(&mut self, ui: &mut egui::Ui, inp: &Input) -> Out {
+        let mut out = Out {
+            repaint_after: self.refresh(inp.text, inp.rev, inp.idle_secs, inp.lenient, false),
+            ..Out::default()
+        };
+        let big = inp.text.len() > AUTO_MAX_BYTES;
+
+        // 上の帯: 開閉のボタンと、選んだ所のパス
+        ui.horizontal(|ui| {
+            if ui.button("すべて展開").clicked() {
+                self.st.depth_default = u32::MAX;
+                self.st.toggled.clear();
+                self.st.ver += 1;
+            }
+            if ui.button("すべてたたむ").clicked() {
+                self.st.depth_default = 1;
+                self.st.toggled.clear();
+                self.st.ver += 1;
+            }
+            // 選んだ所が今のツリーにあるときだけ出す (本文から消えたら隠す。識別子は覚えておき、戻れば選び直す)
+            if let Some((_, p)) = self.st.selected.as_ref().filter(|_| self.st.sel_node.is_some()) {
+                if ui.button("パスをコピー").clicked() {
+                    ui.ctx().copy_text(p.clone());
+                }
+                ui.add(egui::Label::new(egui::RichText::new(p.as_str()).monospace()).truncate());
+            }
+        });
+        if big && self.tried != Some((inp.rev, inp.lenient)) {
+            ui.horizontal(|ui| {
+                let mb = inp.text.len() as f64 / (1024.0 * 1024.0);
+                ui.label(
+                    egui::RichText::new(format!("大きなファイル ({mb:.1} MB) のため、ツリーは自動では更新しません"))
+                        .weak(),
+                );
+                if ui.button("ツリーを更新").clicked() {
+                    self.refresh(inp.text, inp.rev, inp.idle_secs, inp.lenient, true);
+                }
+            });
+        }
+        // 解析が今の本文に追いついているか (古いツリー・古い誤りの位置へは移らない)
+        let current = self.tried == Some((inp.rev, inp.lenient));
+        // 誤りは、今の本文の解析のものだけを出す (直した後に古い位置を出さない)
+        if let Some(e) = self.error.as_ref().filter(|_| current) {
+            let red = if ui.visuals().dark_mode { Color32::from_rgb(255, 120, 110) } else { Color32::from_rgb(190, 30, 20) };
+            let text = format!("⚠ {} 行 {} 列: {}", e.line, e.col, e.msg);
+            let r = ui
+                .add(egui::Label::new(egui::RichText::new(text).color(red)).sense(egui::Sense::click()))
+                .on_hover_text("クリックで、ソースのその位置へ移る");
+            if r.clicked() {
+                out.reveal = Some(e.byte);
+            }
+        }
+        ui.separator();
+
+        let Some(p) = &self.parsed else {
+            if self.error.is_none() && big {
+                ui.label(egui::RichText::new("「ツリーを更新」を押すと、ツリーを作ります").weak());
+            }
+            return out;
+        };
+        // 行の一覧 (解析し直したか、開閉を変えたときだけ作り直す)
+        let fresh = self.st.rows.as_ref().is_some_and(|(r, v, _)| *r == p.rev && *v == self.st.ver);
+        if !fresh {
+            let rows = build_rows(&p.doc, &p.ids, &self.st);
+            self.st.rows = Some((p.rev, self.st.ver, rows));
+        }
+        let rows = &self.st.rows.as_ref().expect("作ったばかり").2;
+        let current = current && self.error.is_none() && p.rev == inp.rev;
+        let acts = draw_tree(ui, p, rows, self.st.sel_node, inp, !current);
+        for a in acts {
+            self.apply(ui.ctx(), a, &mut out, current);
+        }
+        out
+    }
+
+    /// 行の操作をする。`current` はツリーが今の本文のものか (違えば、ソースの位置へは移らない)
+    fn apply(&mut self, ctx: &egui::Context, a: Act, out: &mut Out, current: bool) {
+        let Some(p) = &self.parsed else { return };
+        let (doc, src, ids) = (&p.doc, p.src.as_str(), &p.ids);
+        let node_of = |n: u32| &doc.nodes[n as usize];
+        // 行を選んだときに移る位置 (メンバーならキーの先頭)
+        let at = |n: u32| {
+            let x = node_of(n);
+            x.key_span().map_or(x.start as usize, |k| k.start)
+        };
+        match a {
+            Act::Toggle(n) => {
+                let (depth, id) = (node_of(n).depth, ids[n as usize]);
+                let open = self.st.is_open(depth, id);
+                self.st.set_open(depth, id, !open);
+                self.st.ver += 1;
+            }
+            Act::Select(n) | Act::Reveal(n) => {
+                if self.st.sel_node != Some(n) {
+                    self.st.selected = Some((ids[n as usize], path_string(&segs_of(doc, src, n))));
+                    self.st.sel_node = Some(n);
+                }
+                if current {
+                    if matches!(a, Act::Select(_)) {
+                        out.select = Some(at(n));
+                    } else {
+                        out.reveal = Some(at(n));
+                    }
+                }
+            }
+            Act::More(n) => {
+                let id = ids[n as usize];
+                let lim = self.st.limit(id).saturating_add(CHILD_PAGE);
+                self.st.limits.insert(id, lim);
+                self.st.ver += 1;
+            }
+            Act::Subtree(n, open) => {
+                // 前順に並んでいるので、子孫は n の直後から、深さが n 以下になる手前まで
+                let d0 = node_of(n).depth;
+                let mut m = n as usize;
+                while m < doc.nodes.len() && (m == n as usize || doc.nodes[m].depth > d0) {
+                    let x = &doc.nodes[m];
+                    if x.kind.is_container() && x.len > 0 {
+                        self.st.set_open(x.depth, ids[m], open);
+                    }
+                    m += 1;
+                }
+                self.st.ver += 1;
+            }
+            Act::CopyPath(n) => ctx.copy_text(path_string(&segs_of(doc, src, n))),
+            Act::CopyValue(n) => ctx.copy_text(src[node_of(n).span()].to_string()),
+        }
+    }
+}
+
+/// 開いているノードをたどって、行の一覧を作る (再帰を使わない)
+fn build_rows(doc: &JsonDoc, ids: &[u64], st: &TreeState) -> Vec<Row> {
+    struct Frame {
+        parent: u32,
+        cur: u32,
+        shown: u32,
+        limit: u32,
+    }
+    let mut rows = Vec::new();
+    if doc.nodes.is_empty() {
+        return rows;
+    }
+    rows.push(Row::Node(0));
+    let mut stack: Vec<Frame> = Vec::new();
+    let root = &doc.nodes[0];
+    if root.kind.is_container() && root.len > 0 && st.is_open(0, ids[0]) {
+        stack.push(Frame { parent: 0, cur: root.first_child, shown: 0, limit: st.limit(ids[0]) });
+    }
+    while let Some(top) = stack.last_mut() {
+        if top.cur == NONE {
+            stack.pop();
+            continue;
+        }
+        if top.shown >= top.limit {
+            rows.push(Row::More { parent: top.parent, shown: top.shown });
+            stack.pop();
+            continue;
+        }
+        let c = top.cur;
+        let node = &doc.nodes[c as usize];
+        top.cur = node.next;
+        top.shown += 1;
+        rows.push(Row::Node(c));
+        let id = ids[c as usize];
+        if node.kind.is_container() && node.len > 0 && st.is_open(node.depth, id) {
+            stack.push(Frame { parent: c, cur: node.first_child, shown: 0, limit: st.limit(id) });
+        }
+    }
+    rows
+}
+
+/// 色 (キー・文字列・数値・true/false/null・件数や記号)
+struct Pal {
+    key: Color32,
+    string: Color32,
+    number: Color32,
+    lit: Color32,
+    weak: Color32,
+}
+
+fn pal(ui: &egui::Ui) -> Pal {
+    let weak = ui.visuals().weak_text_color();
+    if ui.visuals().dark_mode {
+        Pal {
+            key: Color32::from_rgb(0x9C, 0xDC, 0xFE),
+            string: Color32::from_rgb(0xCE, 0x91, 0x78),
+            number: Color32::from_rgb(0xB5, 0xCE, 0xA8),
+            lit: Color32::from_rgb(0x56, 0x9C, 0xD6),
+            weak,
+        }
+    } else {
+        Pal {
+            key: Color32::from_rgb(0x04, 0x51, 0xA5),
+            string: Color32::from_rgb(0xA3, 0x15, 0x15),
+            number: Color32::from_rgb(0x09, 0x86, 0x58),
+            lit: Color32::from_rgb(0x00, 0x00, 0xFF),
+            weak,
+        }
+    }
+}
+
+/// 1 行に出せる形にする (改行・タブを記号にし、長ければ切る)
+fn one_line(s: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i >= PREVIEW_CHARS {
+            out.push('…');
+            break;
+        }
+        match c {
+            '\n' => out.push('↵'),
+            '\r' => {}
+            '\t' => out.push('⇥'),
+            c if c.is_control() => out.push('·'),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// 文字列の原文の先頭だけを戻して 1 行にする (長い文字列を毎回すべて戻さない)
+fn str_preview(raw: &str) -> String {
+    let mut end = raw.len().min(PREVIEW_CHARS * 4 + 16);
+    while !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    let cut = end < raw.len();
+    let mut s = one_line(&decode_str(&raw[..end]));
+    if cut && !s.ends_with('…') {
+        s.push('…');
+    }
+    s
+}
+
+/// ノードの行の文字 (キーと値)
+fn row_job(doc: &JsonDoc, src: &str, n: u32, font: &FontId, pal: &Pal) -> LayoutJob {
+    let node = &doc.nodes[n as usize];
+    let mut job = LayoutJob::default();
+    let add = |job: &mut LayoutJob, s: &str, c: Color32| job.append(s, 0.0, TextFormat::simple(font.clone(), c));
+    if let Some(k) = node.key_span() {
+        add(&mut job, &str_preview(&src[k]), pal.key);
+        add(&mut job, ": ", pal.weak);
+    } else if node.parent != NONE {
+        add(&mut job, &format!("{}: ", node.index), pal.weak);
+    }
+    match node.kind {
+        Kind::Object => add(&mut job, &format!("{{{} 個}}", node.len), pal.weak),
+        Kind::Array => add(&mut job, &format!("[{} 件]", node.len), pal.weak),
+        Kind::String => add(&mut job, &format!("\"{}\"", str_preview(&src[node.span()])), pal.string),
+        Kind::Number => add(&mut job, &one_line(&src[node.span()]), pal.number),
+        Kind::True | Kind::False | Kind::Null => add(&mut job, &src[node.span()], pal.lit),
+    }
+    job
+}
+
+/// ツリーを描き、行の操作を返す。`dim` は古い・誤りのある間 (薄く描く)
+fn draw_tree(ui: &mut egui::Ui, p: &Parsed, rows: &[Row], sel: Option<u32>, inp: &Input, dim: bool) -> Vec<Act> {
+    let mut acts = Vec::new();
+    let (doc, src) = (&p.doc, p.src.as_str());
+    let font = FontId::monospace(inp.font_size);
+    let row_h = ui.fonts(|f| f.row_height(&font)) + 4.0;
+    let indent_w = inp.font_size * 1.2;
+    let tri_w = inp.font_size * 1.1;
+    let pal = pal(ui);
+    if dim {
+        ui.multiply_opacity(0.5);
+    }
+    // 行の間を詰める (show_rows が見える範囲を決める行の高さと、実際に描く行の高さをそろえるため、呼ぶ前に)
+    ui.spacing_mut().item_spacing.y = 0.0;
+    egui::ScrollArea::both()
+        .id_salt(inp.salt)
+        .auto_shrink([false, false])
+        .show_rows(ui, row_h, rows.len(), |ui, range| {
+            let full_w = ui.available_width();
+            for i in range {
+                match rows[i] {
+                    Row::Node(n) => {
+                        let node = &doc.nodes[n as usize];
+                        let x0 = node.depth as f32 * indent_w;
+                        let galley = ui.fonts(|f| f.layout_job(row_job(doc, src, n, &font, &pal)));
+                        let w = (x0 + tri_w + galley.size().x + 8.0).max(full_w);
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, row_h), egui::Sense::click());
+                        let painter = ui.painter();
+                        if sel == Some(n) {
+                            painter.rect_filled(rect, 2.0, ui.visuals().selection.bg_fill);
+                        } else if resp.hovered() {
+                            painter.rect_filled(rect, 2.0, ui.visuals().widgets.hovered.weak_bg_fill);
+                        }
+                        let has_kids = node.kind.is_container() && node.len > 0;
+                        // 開いているか: 次の行がこのノードの子 (か、その続き) なら開いている
+                        let open = has_kids
+                            && match rows.get(i + 1) {
+                                Some(Row::Node(m)) => doc.nodes[*m as usize].parent == n,
+                                Some(Row::More { parent, .. }) => *parent == n,
+                                None => false,
+                            };
+                        let tri = egui::Rect::from_min_size(egui::pos2(rect.left() + x0, rect.top()), egui::vec2(tri_w, row_h));
+                        if has_kids {
+                            let c = tri.center();
+                            let s = inp.font_size * 0.3;
+                            let pts = if open {
+                                vec![egui::pos2(c.x - s, c.y - s * 0.6), egui::pos2(c.x + s, c.y - s * 0.6), egui::pos2(c.x, c.y + s * 0.7)]
+                            } else {
+                                vec![egui::pos2(c.x - s * 0.6, c.y - s), egui::pos2(c.x + s * 0.7, c.y), egui::pos2(c.x - s * 0.6, c.y + s)]
+                            };
+                            painter.add(egui::Shape::convex_polygon(pts, pal.weak, egui::Stroke::NONE));
+                        }
+                        let gy = rect.center().y - galley.size().y / 2.0;
+                        painter.galley(egui::pos2(tri.right(), gy), galley, pal.weak);
+                        let on_tri = resp.interact_pointer_pos().is_some_and(|q| q.x < tri.right() && q.x >= tri.left() - 2.0);
+                        if resp.clicked() {
+                            acts.push(if has_kids && on_tri { Act::Toggle(n) } else { Act::Select(n) });
+                        }
+                        if resp.double_clicked() && !on_tri {
+                            acts.push(if has_kids { Act::Toggle(n) } else { Act::Reveal(n) });
+                        }
+                        if resp.secondary_clicked() {
+                            acts.push(Act::Select(n));
+                        }
+                        resp.context_menu(|ui| {
+                            if ui.button("ソースで表示").clicked() {
+                                acts.push(Act::Reveal(n));
+                                ui.close_menu();
+                            }
+                            if ui.button("パスをコピー").clicked() {
+                                acts.push(Act::CopyPath(n));
+                                ui.close_menu();
+                            }
+                            if ui.button("値をコピー").clicked() {
+                                acts.push(Act::CopyValue(n));
+                                ui.close_menu();
+                            }
+                            if has_kids {
+                                ui.separator();
+                                if ui.button("この下をすべて展開").clicked() {
+                                    acts.push(Act::Subtree(n, true));
+                                    ui.close_menu();
+                                }
+                                if ui.button("この下をすべてたたむ").clicked() {
+                                    acts.push(Act::Subtree(n, false));
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    }
+                    Row::More { parent, shown } => {
+                        let pn = &doc.nodes[parent as usize];
+                        let x0 = (pn.depth + 1) as f32 * indent_w + tri_w;
+                        let rest = pn.len.saturating_sub(shown);
+                        let text = format!("… さらに表示 (残り {rest} 件)");
+                        let galley = ui.fonts(|f| {
+                            f.layout_job(LayoutJob::simple_singleline(text, font.clone(), ui.visuals().hyperlink_color))
+                        });
+                        let w = (x0 + galley.size().x + 8.0).max(full_w);
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, row_h), egui::Sense::click());
+                        if resp.hovered() {
+                            ui.painter().rect_filled(rect, 2.0, ui.visuals().widgets.hovered.weak_bg_fill);
+                        }
+                        let gy = rect.center().y - galley.size().y / 2.0;
+                        ui.painter().galley(egui::pos2(rect.left() + x0, gy), galley, pal.weak);
+                        if resp.clicked() {
+                            acts.push(Act::More(parent));
+                        }
+                    }
+                }
+            }
+        });
+    acts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(s: &str) -> (JsonDoc, Vec<u64>, String) {
+        let d = parse::parse(s, Opts::default()).unwrap();
+        let ids = node_ids(&d, s);
+        (d, ids, s.to_string())
+    }
+
+    /// パス (`$.a`) のノードの識別子 (同じ名前のキーなら最初のもの)
+    fn id_of(d: &JsonDoc, ids: &[u64], s: &str, path: &str) -> u64 {
+        let n = (0..d.nodes.len() as u32).find(|&n| path_string(&segs_of(d, s, n)) == path).unwrap();
+        ids[n as usize]
+    }
+
+    #[test]
+    fn default_rows_open_two_levels() {
+        let (d, ids, _) = parsed(r#"{"a": {"b": {"c": 1}}, "d": [1, 2]}"#);
+        let st = TreeState::default();
+        // 根, a, b (a の子。b 自体は深さ 2 なので閉じている), d, 1, 2
+        assert_eq!(build_rows(&d, &ids, &st).len(), 6);
+    }
+
+    #[test]
+    fn toggles_and_expand_all() {
+        let (d, ids, s) = parsed(r#"{"a": {"b": {"c": 1}}, "d": [1, 2]}"#);
+        let mut st = TreeState::default();
+        st.set_open(1, id_of(&d, &ids, &s, "$.d"), false);
+        assert_eq!(build_rows(&d, &ids, &st).len(), 4);
+        st.set_open(2, id_of(&d, &ids, &s, "$.a.b"), true);
+        assert_eq!(build_rows(&d, &ids, &st).len(), 5);
+        // すべて展開
+        st.depth_default = u32::MAX;
+        st.toggled.clear();
+        assert_eq!(build_rows(&d, &ids, &st).len(), d.nodes.len());
+        // すべてたたむ (根だけ開く)
+        st.depth_default = 1;
+        assert_eq!(build_rows(&d, &ids, &st).len(), 3);
+    }
+
+    #[test]
+    fn many_children_are_paged() {
+        let s = format!("[{}]", vec!["0"; 2500].join(","));
+        let (d, ids, _) = parsed(&s);
+        let mut st = TreeState::default();
+        let rows = build_rows(&d, &ids, &st);
+        assert_eq!(rows.len(), 1 + CHILD_PAGE as usize + 1);
+        assert_eq!(rows.last(), Some(&Row::More { parent: 0, shown: CHILD_PAGE }));
+        st.limits.insert(ids[0], CHILD_PAGE * 3);
+        assert_eq!(build_rows(&d, &ids, &st).len(), 1 + 2500, "全部出たら続きの行は無い");
+    }
+
+    #[test]
+    fn ids_tell_duplicate_keys_apart_and_follow_edits() {
+        let (d, ids, _) = parsed(r#"{"a": [1], "a": [2], "b": {"a": [3]}}"#);
+        let mut uniq = ids.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), ids.len(), "同じ名前のキーも、別の場所の同じ名前も別の識別子");
+        // 2 つ目の a だけを閉じる
+        let mut st = TreeState::default();
+        let a2 = d.children(0).nth(1).unwrap();
+        st.set_open(1, ids[a2 as usize], false);
+        // 根, a, 1, a(閉), b, a(b の中。深さ 2 で閉)
+        assert_eq!(build_rows(&d, &ids, &st).len(), 6);
+        // 前にメンバーを足しても、同じ所は同じ識別子
+        let (d2, ids2, _) = parsed(r#"{"z": 0, "a": [1], "a": [2], "b": {"a": [3]}}"#);
+        assert_eq!(ids2[d2.children(0).nth(2).unwrap() as usize], ids[a2 as usize]);
+        // エスケープで書いたキーも、戻した文字で比べる
+        let (d3, ids3, _) = parsed(r#"{"\u0061": [1], "a": [2], "b": {"a": [3]}}"#);
+        assert_eq!(ids3[d3.children(0).nth(1).unwrap() as usize], ids[a2 as usize]);
+    }
+
+    #[test]
+    fn refresh_waits_for_idle_and_keeps_last_tree() {
+        let mut v = JsonView::default();
+        assert_eq!(v.refresh("[1]", 1, 0.0, false, false), None, "最初はすぐ解析する");
+        assert!(v.parsed.is_some());
+        assert!(v.refresh("[1,", 2, 0.05, false, false).is_some(), "入力の途中は待つ");
+        assert_eq!(v.refresh("[1,", 2, 0.5, false, false), None);
+        let e = v.error().unwrap();
+        assert_eq!((e.line, e.col), (1, 4));
+        assert_eq!(v.parsed.as_ref().unwrap().rev, 1, "前に読めたツリーを残す");
+        assert_eq!(v.refresh("[1,2]", 3, 0.5, false, false), None);
+        assert!(v.error().is_none());
+        // コメントの扱いが変わったら (保存先の拡張子が変わった) 同じ版でも解析し直す
+        v.refresh("[1]//c", 4, 1.0, false, false);
+        assert!(v.error().is_some());
+        v.refresh("[1]//c", 4, 1.0, true, false);
+        assert!(v.error().is_none());
+        v.forget();
+        assert!(v.parsed.is_none());
+    }
+
+    #[test]
+    fn big_text_needs_button() {
+        let mut v = JsonView::default();
+        let big = format!("[{}0]", "0,".repeat(AUTO_MAX_BYTES / 2 + 1));
+        assert_eq!(v.refresh(&big, 1, 9.0, false, false), None);
+        assert!(v.parsed.is_none(), "大きいものは自動では解析しない");
+        v.refresh(&big, 1, 0.0, false, true);
+        assert!(v.parsed.is_some());
+    }
+
+    #[test]
+    fn selection_survives_reparse() {
+        let mut v = JsonView::default();
+        v.refresh(r#"{"a": 1, "b": [true]}"#, 1, 1.0, false, false);
+        let p = v.parsed.as_ref().unwrap();
+        let b = p.doc.children(0).nth(1).unwrap();
+        let t = p.doc.children(b).next().unwrap();
+        let mut out = Out::default();
+        let ctx = egui::Context::default();
+        v.apply(&ctx, Act::Select(t), &mut out, true);
+        assert_eq!(v.st.selected.as_ref().unwrap().1, "$.b[0]");
+        assert_eq!(out.select, Some(r#"{"a": 1, "b": ["#.len()));
+        // 前に要素を足しても、同じ所を選んだまま
+        v.refresh(r#"{"z": 0, "a": 1, "b": [true]}"#, 2, 1.0, false, false);
+        let p = v.parsed.as_ref().unwrap();
+        let n = v.st.sel_node.unwrap();
+        assert_eq!(&p.src[p.doc.nodes[n as usize].span()], "true");
+        // メンバーを選ぶと、キーの先頭へ移る
+        let a = p.doc.children(0).nth(1).unwrap();
+        v.apply(&ctx, Act::Select(a), &mut out, true);
+        assert_eq!(out.select, Some(r#"{"z": 0, "#.len()));
+        // ツリーが今の本文のものでなければ、選ぶだけでソースの位置へは移らない
+        let mut out = Out::default();
+        v.apply(&ctx, Act::Select(n), &mut out, false);
+        v.apply(&ctx, Act::Reveal(n), &mut out, false);
+        assert_eq!((out.select, out.reveal), (None, None));
+        assert_eq!(v.st.sel_node, Some(n));
+    }
+
+    #[test]
+    fn subtree_open_close() {
+        let mut v = JsonView::default();
+        v.refresh(r#"{"a": {"b": {"c": {"d": 1}}}, "e": [1]}"#, 1, 1.0, false, false);
+        let a = v.parsed.as_ref().unwrap().doc.children(0).next().unwrap();
+        let ctx = egui::Context::default();
+        let mut out = Out::default();
+        v.apply(&ctx, Act::Subtree(a, true), &mut out, true);
+        let p = v.parsed.as_ref().unwrap();
+        // 根, a, b, c, d, e, 1
+        assert_eq!(build_rows(&p.doc, &p.ids, &v.st).len(), 7);
+        v.apply(&ctx, Act::Subtree(a, false), &mut out, true);
+        let p = v.parsed.as_ref().unwrap();
+        // 根, a, e, 1
+        assert_eq!(build_rows(&p.doc, &p.ids, &v.st).len(), 4);
+    }
+
+    /// 深い入れ子でも、識別子を作る・この下をすべて展開する・行を作るのが、深さの 2 乗にならない
+    #[test]
+    fn deep_nesting_subtree_is_linear() {
+        let n = 200_000;
+        let s = "[".repeat(n) + &"]".repeat(n);
+        let mut v = JsonView::default();
+        let t0 = std::time::Instant::now();
+        v.refresh(&s, 1, 1.0, false, false);
+        let ctx = egui::Context::default();
+        let mut out = Out::default();
+        v.apply(&ctx, Act::Subtree(0, true), &mut out, true);
+        let p = v.parsed.as_ref().unwrap();
+        assert_eq!(build_rows(&p.doc, &p.ids, &v.st).len(), n);
+        v.apply(&ctx, Act::Subtree(0, false), &mut out, true);
+        assert!(t0.elapsed().as_secs() < 20, "{:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn previews_are_one_line_and_short() {
+        assert_eq!(one_line("a\nb\tc"), "a↵b⇥c");
+        let long = "あ".repeat(PREVIEW_CHARS + 10);
+        let p = one_line(&long);
+        assert_eq!(p.chars().count(), PREVIEW_CHARS + 1);
+        assert!(p.ends_with('…'));
+        let raw = format!("\"{}\"", "x".repeat(10_000));
+        let sp = str_preview(&raw);
+        assert!(sp.chars().count() <= PREVIEW_CHARS + 1 && sp.ends_with('…'));
+        assert_eq!(str_preview(r#""a\nb""#), "a↵b");
+    }
+}

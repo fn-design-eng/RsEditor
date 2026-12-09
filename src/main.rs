@@ -5,6 +5,7 @@ mod dataclasys;
 mod encoding;
 mod fileio;
 mod ime;
+mod json;
 mod markdown;
 mod math;
 #[cfg(windows)]
@@ -204,6 +205,8 @@ struct Doc {
     md_untitled: bool,
     /// Markdown の解析結果。`rev` が変わったときだけ解析し直す (`md_refresh`)
     md: Option<MdCache>,
+    /// JSON のツリーの状態 (JSON のタブだけで使う。ツリーを出さない間は解析結果を持たない)
+    json: json::JsonView,
     /// 最後に本文を入力で編集した時刻 (egui の time)。プレビューの解析を、入力が止まるまで待たせる
     last_edit_at: Option<f64>,
 }
@@ -245,10 +248,13 @@ fn save_dialog_name(path: Option<&Path>, title: &str, as_md: bool, md: bool) -> 
     }
 }
 
-/// 文書の保存先に合わせた表示モード。Markdown なら `chosen` (最後に選んだモード)、そうでなければソース
-fn view_mode_for_path(path: Option<&Path>, chosen: ViewMode) -> ViewMode {
+/// 文書の保存先に合わせた表示モード。Markdown なら `md_view`、JSON なら `json_view`
+/// (それぞれ最後に選んだモード)、どちらでもなければソース
+fn view_mode_for_path(path: Option<&Path>, md_view: ViewMode, json_view: ViewMode) -> ViewMode {
     if markdown::is_markdown(path) {
-        chosen
+        md_view
+    } else if json::is_json(path) {
+        json_view
     } else {
         ViewMode::Source
     }
@@ -282,6 +288,7 @@ impl Doc {
             view_mode: ViewMode::Source,
             md_untitled: false,
             md: None,
+            json: Default::default(),
             last_edit_at: None,
         }
     }
@@ -295,10 +302,10 @@ impl Doc {
     }
 
     /// 読み込んだ内容から文書を作る
-    /// `md_view` は、最後に選んだ Markdown の表示モード (Markdown のファイルのときだけ使う)
-    fn from_loaded(id: u64, path: PathBuf, l: fileio::Loaded, md_view: ViewMode) -> Self {
+    /// `md_view`・`json_view` は、最後に選んだ Markdown・JSON の表示モード (そのファイルのときだけ使う)
+    fn from_loaded(id: u64, path: PathBuf, l: fileio::Loaded, md_view: ViewMode, json_view: ViewMode) -> Self {
         let mut d = Doc::blank(id, 0);
-        d.view_mode = view_mode_for_path(Some(&path), md_view);
+        d.view_mode = view_mode_for_path(Some(&path), md_view, json_view);
         d.path = Some(path);
         d.enc = l.enc;
         d.eol = l.eol;
@@ -312,14 +319,24 @@ impl Doc {
         d
     }
 
-    /// Markdown のタブで、プレビューを出す (分割・プレビュー) か
-    fn shows_preview(&self) -> bool {
-        self.is_md() && self.view_mode != ViewMode::Source
+    /// JSON として扱う文書か (保存先の拡張子が .json・.jsonc・.geojson)
+    fn is_json(&self) -> bool {
+        json::is_json(self.path.as_deref())
     }
 
-    /// Markdown のタブで、ソースの編集欄を出す (ソース・分割。Markdown でなければ常に出す) か
+    /// 表示モード (ソース・分割・プレビュー/ツリー) を切り替えられる文書か (Markdown・JSON)
+    fn has_view(&self) -> bool {
+        self.is_md() || self.is_json()
+    }
+
+    /// Markdown・JSON のタブで、プレビュー/ツリーを出す (分割・プレビュー) か
+    fn shows_preview(&self) -> bool {
+        self.has_view() && self.view_mode != ViewMode::Source
+    }
+
+    /// Markdown・JSON のタブで、ソースの編集欄を出す (ソース・分割。どちらでもなければ常に出す) か
     fn shows_source(&self) -> bool {
-        !self.is_md() || self.view_mode != ViewMode::Preview
+        !self.has_view() || self.view_mode != ViewMode::Preview
     }
 
     /// プレビューの解析結果を、必要なら作り直す。`now` は egui の time。
@@ -3496,6 +3513,8 @@ struct Shared {
     open_in_tab: bool,
     /// Markdown のタブで最後に選んだ表示モード (新しく開いた Markdown のタブの初期モード)
     markdown_view: ViewMode,
+    /// JSON のタブで最後に選んだ表示モード (新しく開いた JSON のタブの初期モード)
+    json_view: ViewMode,
     /// Markdown のソース (編集画面) を色分けするか
     markdown_source_color: bool,
     /// プレビューで、行頭に打った記法をすぐブロックに変えるか
@@ -3851,6 +3870,7 @@ impl Shared {
             font_size: self.font_size,
             dark: self.ctx.style().visuals.dark_mode,
             markdown_view: self.markdown_view,
+            json_view: self.json_view,
             markdown_source_color: self.markdown_source_color,
             markdown_autoformat: self.markdown_autoformat,
             new_tab_markdown: self.new_tab_markdown,
@@ -3867,6 +3887,7 @@ impl Shared {
         dataclasys::set_client_setting(&self.dataclasys_client);
         self.open_in_tab = st.open_in_tab;
         self.markdown_view = st.markdown_view;
+        self.json_view = st.json_view;
         self.markdown_source_color = st.markdown_source_color;
         self.markdown_autoformat = st.markdown_autoformat;
         self.new_tab_markdown = st.new_tab_markdown;
@@ -4073,6 +4094,7 @@ impl Core {
                 indent_fullwidth: false,
                 open_in_tab: true,
                 markdown_view: ViewMode::default(),
+                json_view: ViewMode::default(),
                 markdown_source_color: true,
                 markdown_autoformat: true,
                 new_tab_markdown: false,
@@ -8839,7 +8861,7 @@ impl Ctl<'_> {
                 }
                 let notes = load_notes(loaded.lossy, loaded.mixed_eol, loaded.eol);
                 let id = self.alloc_id();
-                let doc = Doc::from_loaded(id, path, loaded, self.sh.markdown_view);
+                let doc = Doc::from_loaded(id, path, loaded, self.sh.markdown_view, self.sh.json_view);
                 // Undo 履歴の件数を、本文の大きさに合わせる
                 reset_editor_state(ctx, editor_id(id), doc.text.len());
                 self.w.status = if follow {
@@ -9266,18 +9288,24 @@ impl Ctl<'_> {
         };
 
         // ここから先は失敗しない処理だけ
-        let md_view = self.sh.markdown_view;
+        let (md_view, json_view) = (self.sh.markdown_view, self.sh.json_view);
         let d = &mut self.docs[idx];
         if d.path.as_deref() != Some(path.as_path()) {
             // 別の場所へ保存した: そこは復号して開いたファイルではない
             d.decrypted = false;
-            // 表示モード: Markdown でなくなればソースへ。Markdown になったときは、最後に選んだモードへ
-            // (すでに Markdown だったタブは、そのタブのモードを保つ)
+            // 表示モード: Markdown・JSON でなくなればソースへ。Markdown・JSON になったときは、
+            // 最後に選んだモードへ (すでに同じ種類だったタブは、そのタブのモードを保つ)
             d.view_mode = if markdown::is_markdown(Some(&path)) {
                 if d.is_md() {
                     d.view_mode
                 } else {
                     md_view
+                }
+            } else if json::is_json(Some(&path)) {
+                if d.is_json() {
+                    d.view_mode
+                } else {
+                    json_view
                 }
             } else {
                 ViewMode::Source
@@ -9483,14 +9511,18 @@ impl Ctl<'_> {
     /// 最後に選んだモードとして設定にも覚える (次に開く Markdown のタブの初期モード)
     fn set_view_mode(&mut self, mode: ViewMode) {
         let d = &mut self.docs[self.w.active];
-        if !d.is_md() {
+        if !d.has_view() {
             return;
         }
         let (os, op) = (d.shows_source(), d.shows_preview());
         d.view_mode = mode;
         let (ns, np) = (d.shows_source(), d.shows_preview());
-        self.w.md_sync.mode_changed(os, op, ns, np);
-        self.sh.markdown_view = mode;
+        if d.is_json() {
+            self.sh.json_view = mode;
+        } else {
+            self.w.md_sync.mode_changed(os, op, ns, np);
+            self.sh.markdown_view = mode;
+        }
         if mode != ViewMode::Preview {
             // ソースの欄を出すので、そこへフォーカスを戻す
             self.w.focus_editor = true;
@@ -9501,7 +9533,7 @@ impl Ctl<'_> {
     /// 検索・置換でソースの一致を見せるため、プレビューだけのタブは分割にする
     fn reveal_source(&mut self) {
         let d = &mut self.docs[self.w.active];
-        if d.view_mode == ViewMode::Preview && d.is_md() {
+        if d.view_mode == ViewMode::Preview && d.has_view() {
             d.view_mode = ViewMode::Split;
         }
     }
@@ -9862,7 +9894,7 @@ impl Ctl<'_> {
             Action::SetView(m) => self.set_view_mode(m),
             Action::CycleView => {
                 let d = &self.docs[self.w.active];
-                if d.is_md() {
+                if d.has_view() {
                     self.set_view_mode(d.view_mode.next());
                 }
             }
@@ -10151,9 +10183,9 @@ impl Ctl<'_> {
                 }
             });
 
-            let (md_active, md_mode) = {
+            let (md_active, md_mode, json_active) = {
                 let d = &self.docs[self.w.active];
-                (d.is_md(), d.view_mode)
+                (d.has_view(), d.view_mode, d.is_json())
             };
             ui.menu_button("表示", |ui| {
                 ui.checkbox(&mut self.sh.wrap, "右端で折り返す");
@@ -10174,12 +10206,13 @@ impl Ctl<'_> {
                         egui::Visuals::light()
                     });
                 }
-                // Markdown のタブの表示モード (Markdown でないタブでは無効)
+                // Markdown・JSON のタブの表示モード (どちらでもないタブでは無効)
                 ui.separator();
                 ui.add_enabled_ui(md_active, |ui| {
-                    ui.label(egui::RichText::new("Markdown の表示 (Ctrl+E で切り替え)").weak());
+                    ui.label(egui::RichText::new("Markdown・JSON の表示 (Ctrl+E で切り替え)").weak());
                     for m in ViewMode::ALL {
-                        if ui.radio(md_active && md_mode == m, m.label()).clicked() {
+                        let label = if json_active { json::mode_label(m) } else { m.label() };
+                        if ui.radio(md_active && md_mode == m, label).clicked() {
                             acts.push(Action::SetView(m));
                             ui.close_menu();
                         }
@@ -10245,13 +10278,15 @@ impl Ctl<'_> {
         });
     }
 
-    /// Markdown のタブの表示モードの切り替えの帯 (右端にボタンを 3 つ)
+    /// Markdown・JSON のタブの表示モードの切り替えの帯 (右端にボタンを 3 つ)
     fn mode_bar(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
         let cur = self.docs[self.w.active].view_mode;
+        let is_json = self.docs[self.w.active].is_json();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             // 右から並べるので、逆順に置く
             for m in ViewMode::ALL.into_iter().rev() {
-                if ui.selectable_label(cur == m, m.label()).clicked() {
+                let label = if is_json { json::mode_label(m) } else { m.label() };
+                if ui.selectable_label(cur == m, label).clicked() {
                     acts.push(Action::SetView(m));
                 }
             }
@@ -11057,8 +11092,8 @@ impl Ctl<'_> {
             if d.shows_source() {
                 let id = editor_id(d.id);
                 ctx.memory_mut(|m| m.request_focus(id));
-            } else {
-                // ソースの欄が無い (プレビューだけ): プレビューに渡す
+            } else if d.is_md() {
+                // ソースの欄が無い (プレビューだけ): プレビューに渡す (JSON のツリーは受け取らない)
                 self.w.focus_preview = true;
             }
         }
@@ -11214,14 +11249,17 @@ impl Ctl<'_> {
     /// 中央の欄。Markdown のタブは表示モードに従い、ソース・プレビュー・左右に並べた分割を描く
     /// (Markdown でないタブは常にソースだけ)
     fn editor(&mut self, ui: &mut egui::Ui) {
-        let (src, prev) = {
+        let (src, prev, is_json) = {
             let d = &mut self.docs[self.w.active];
-            let (src, prev) = (d.shows_source(), d.shows_preview());
-            if !prev {
+            let (src, prev, is_json) = (d.shows_source(), d.shows_preview(), d.is_json());
+            if !prev || is_json {
                 // プレビューを出さないタブは、解析結果を持たない (メモリを空ける)
                 d.md = None;
             }
-            (src, prev)
+            if !prev || !is_json {
+                d.json.forget();
+            }
+            (src, prev, is_json)
         };
         let mut jump = None;
         match (src, prev) {
@@ -11248,22 +11286,66 @@ impl Ctl<'_> {
                 // プレビューは、ソースの編集の後に描く (このフレームの入力を反映した版で解析する)
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(right), |ui| {
                     ui.set_clip_rect(right.intersect(ui.clip_rect()));
-                    jump = self.preview_pane(ui);
+                    jump = if is_json { self.json_pane(ui) } else { self.preview_pane(ui) };
                 });
             }
-            (false, true) => jump = self.preview_pane(ui),
+            (false, true) => jump = if is_json { self.json_pane(ui) } else { self.preview_pane(ui) },
             _ => self.source_editor(ui),
         }
         // 主の側に合わせて、もう一方のスクロール位置を決める (次のフレームで反映する)
         {
             let d = &self.docs[self.w.active];
-            if self.w.md_sync.step(&d.text, d.rev, src && prev) {
+            if self.w.md_sync.step(&d.text, d.rev, src && prev && !is_json) {
                 ui.ctx().request_repaint();
             }
         }
         if let Some(byte) = jump {
             self.jump_from_preview(ui.ctx(), byte);
         }
+    }
+
+    /// JSON のツリーを描く。「ソースで表示」・誤りの場所が選ばれたら、その原文のバイト位置を返す
+    /// (行を選んだだけのときは、ソースが見えていればカーソルだけを移す)
+    fn json_pane(&mut self, ui: &mut egui::Ui) -> Option<usize> {
+        let now = ui.input(|i| i.time);
+        let win = self.w.id;
+        let font_size = self.sh.font_size;
+        let d = &mut self.docs[self.w.active];
+        let inp = json::view::Input {
+            text: &d.text,
+            rev: d.rev,
+            idle_secs: d.last_edit_at.map_or(f64::INFINITY, |t| now - t),
+            lenient: json::is_lenient(d.path.as_deref()),
+            font_size,
+            salt: egui::Id::new(("json_tree", win, d.id)),
+        };
+        let out = d.json.show(ui, &inp);
+        if let Some(wait) = out.repaint_after {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(wait + 0.01));
+        }
+        if let Some(byte) = out.select {
+            if d.shows_source() {
+                self.move_source_cursor(ui.ctx(), byte);
+            }
+        }
+        out.reveal
+    }
+
+    /// ソースのカーソルを原文のバイト位置へ移し、見える所までスクロールする
+    /// (表示モードもフォーカスも変えない。JSON のツリーで行を選んだとき)
+    fn move_source_cursor(&mut self, ctx: &egui::Context, byte: usize) {
+        let d = &mut self.docs[self.w.active];
+        let mut b = byte.min(d.text.len());
+        while !d.text.is_char_boundary(b) {
+            b -= 1;
+        }
+        let c = search::byte_to_char(&d.text, b);
+        d.cursor_idx = c;
+        d.line_col = line_col(&d.text, c);
+        set_editor_sel(ctx, editor_id(d.id), c, c);
+        self.w.scroll_req = Some((d.id, c));
+        ctx.request_repaint();
     }
 
     /// プレビューを描く。ブロックがダブルクリックされたら、その原文のバイト位置を返す
@@ -12614,7 +12696,7 @@ impl Ctl<'_> {
         egui::TopBottomPanel::top(egui::Id::new(("tabs", self.w.id))).show(ctx, |ui| {
             ui.add_enabled_ui(enabled, |ui| self.tab_bar(ui, &mut acts));
         });
-        if self.docs[self.w.active].is_md() {
+        if self.docs[self.w.active].has_view() {
             egui::TopBottomPanel::top(egui::Id::new(("mdbar", self.w.id))).show(ctx, |ui| {
                 ui.add_enabled_ui(enabled, |ui| self.mode_bar(ui, &mut acts));
             });
@@ -15037,6 +15119,79 @@ body
         open(&mut app, &md2);
         let i2 = app.tabs_iter().position(|d| d.path.as_deref() == Some(md2.as_path())).unwrap();
         assert_eq!(app[i2].view_mode, ViewMode::Preview);
+    }
+
+    /// JSON のタブも表示モードを切り替えられ、最後に選んだモードは Markdown とは別に覚える
+    #[test]
+    fn json_view_mode_is_separate_from_markdown() {
+        let t = Tmp::new();
+        let js = t.file("a.json", b"{\"a\": 1}");
+        let md = t.file("b.md", b"# t");
+        let mut app = app();
+        open(&mut app, &js);
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        let ji = app.tabs_iter().position(|d| d.path.as_deref() == Some(js.as_path())).unwrap();
+        let mi = app.tabs_iter().position(|d| d.path.as_deref() == Some(md.as_path())).unwrap();
+        assert!(app[ji].is_json() && !app[ji].is_md() && app[ji].has_view());
+        assert_eq!(app[ji].view_mode, ViewMode::Split, "初回の既定は分割");
+        app.active = ji;
+        app.run(&ctx, Action::CycleView);
+        assert_eq!(app[ji].view_mode, ViewMode::Preview);
+        assert!(app[ji].shows_preview() && !app[ji].shows_source());
+        assert_eq!(app.core.sh.json_view, ViewMode::Preview);
+        assert_eq!(app.core.sh.markdown_view, ViewMode::Split, "Markdown のモードは変えない");
+        assert_eq!(app[mi].view_mode, ViewMode::Split);
+        assert!(!app[ji].dirty);
+        // 新しく開く JSON は、JSON で最後に選んだモード
+        let js2 = t.file("c.jsonc", b"// c\n[1]");
+        open(&mut app, &js2);
+        let i2 = app.tabs_iter().position(|d| d.path.as_deref() == Some(js2.as_path())).unwrap();
+        assert_eq!(app[i2].view_mode, ViewMode::Preview);
+        // 名前を付けて保存: .txt ならソース、.json に戻せば JSON で最後に選んだモード、.md なら Markdown のモード
+        assert!(app.write_doc(&ctx, ji, t.0.join("a.txt"), Then::None, Confirmed::default()));
+        assert_eq!(app[ji].view_mode, ViewMode::Source);
+        assert!(app.write_doc(&ctx, ji, t.0.join("a2.json"), Then::None, Confirmed::default()));
+        assert_eq!(app[ji].view_mode, ViewMode::Preview);
+        assert!(app.write_doc(&ctx, ji, t.0.join("a3.md"), Then::None, Confirmed::default()));
+        assert_eq!(app[ji].view_mode, ViewMode::Split);
+    }
+
+    /// JSON のツリーを描くと解析し、ツリーを出さなくなったら解析結果を手放す
+    #[test]
+    fn json_tree_is_built_and_dropped() {
+        let t = Tmp::new();
+        let js = t.file("a.jsonc", b"// c\n{\"a\": [1, 2]}");
+        let bad = t.file("b.json", b"{\"a\": }");
+        let mut app = app();
+        open(&mut app, &js);
+        open(&mut app, &bad);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        let ji = app.tabs_iter().position(|d| d.path.as_deref() == Some(js.as_path())).unwrap();
+        let bi = app.tabs_iter().position(|d| d.path.as_deref() == Some(bad.as_path())).unwrap();
+        app.active = ji;
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert_eq!(app[ji].json.tree_rev(), Some(app[ji].rev), ".jsonc のコメントは受け付ける");
+        assert!(app[ji].json.error().is_none());
+        app.run(&ctx, Action::SetView(ViewMode::Source));
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert_eq!(app[ji].json.tree_rev(), None, "ソースだけなら持たない");
+        app.active = bi;
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        let e = app[bi].json.error().expect("誤りを出す");
+        assert_eq!((e.line, e.col), (1, 7));
+        // ツリーで選んだ所へ、ソースのカーソルを移す (表示モードは変えない)
+        app.run(&ctx, Action::SetView(ViewMode::Split));
+        app.ctl(|c| c.move_source_cursor(&ctx, 6));
+        assert_eq!(app[bi].cursor_idx, 6);
+        assert_eq!(app[bi].view_mode, ViewMode::Split);
+        // ツリーだけのとき、編集欄へのフォーカスの要求を Markdown のプレビューへ回さない
+        // (残っていると、後で開いた Markdown のプレビューが受け取ってしまう)
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        app.focus_editor = true;
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert!(!app.focus_preview && !app.focus_editor);
     }
 
     /// 名前を付けて保存で拡張子が変わると、モードも変わる
