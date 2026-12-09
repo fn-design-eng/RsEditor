@@ -13,7 +13,7 @@ pub mod view;
 pub use view::JsonView;
 
 use crate::markdown::ViewMode;
-use parse::{decode_str, JsonDoc, NONE};
+use parse::{key_units, JsonDoc, NONE};
 
 /// JSON として扱うファイルか (拡張子 `.json`・`.jsonc`・`.geojson`、大文字小文字を区別しない)
 pub fn is_json(path: Option<&Path>) -> bool {
@@ -37,10 +37,10 @@ pub fn mode_label(m: ViewMode) -> &'static str {
     }
 }
 
-/// パスの 1 段
+/// パスの 1 段。キーは戻した文字の UTF-16 の並び (対になっていないサロゲートも区別するため)
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Seg {
-    Key(String),
+    Key(Vec<u16>),
     Index(u32),
 }
 
@@ -64,7 +64,7 @@ pub fn segs_of(doc: &JsonDoc, src: &str, n: u32) -> Vec<Seg> {
 pub fn seg_of(doc: &JsonDoc, src: &str, n: u32) -> Seg {
     let node = &doc.nodes[n as usize];
     match node.key_span() {
-        Some(k) => Seg::Key(decode_str(&src[k])),
+        Some(k) => Seg::Key(key_units(&src[k])),
         None => Seg::Index(node.index),
     }
 }
@@ -78,12 +78,16 @@ pub fn push_seg(out: &mut String, s: &Seg) {
             out.push(']');
         }
         Seg::Key(k) => {
-            let ident = k.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
-                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+            // 文字に戻す。対になっていないサロゲートは Err (そのコード単位)
+            let cs: Vec<Result<char, u16>> =
+                char::decode_utf16(k.iter().copied()).map(|r| r.map_err(|e| e.unpaired_surrogate())).collect();
+            let ident = cs.first().is_some_and(|c| c.is_ok_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$'))
+                && cs.iter().all(|c| c.is_ok_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$'));
             if ident {
                 out.push('.');
-                out.push_str(k);
+                out.extend(cs.iter().filter_map(|c| c.ok()));
             } else {
+                let k = &cs;
                 out.push('[');
                 push_json_string(out, k);
                 out.push(']');
@@ -101,10 +105,17 @@ pub fn path_string(segs: &[Seg]) -> String {
     s
 }
 
-/// 文字を JSON の文字列 (両端の `"` を含む) として書く
-pub fn push_json_string(out: &mut String, s: &str) {
+/// 文字を JSON の文字列 (両端の `"` を含む) として書く。対になっていないサロゲート (Err) は `\uD800` の形
+fn push_json_string(out: &mut String, s: &[Result<char, u16>]) {
     out.push('"');
-    for c in s.chars() {
+    for c in s {
+        let c = match c {
+            Ok(c) => *c,
+            Err(u) => {
+                out.push_str(&format!("\\u{u:04X}"));
+                continue;
+            }
+        };
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -147,9 +158,23 @@ mod tests {
         let obj = doc.children(a).nth(1).unwrap();
         let bc = doc.children(obj).next().unwrap();
         let segs = segs_of(&doc, s, bc);
-        assert_eq!(segs, vec![Seg::Key("a".into()), Seg::Index(1), Seg::Key("b c".into())]);
+        assert_eq!(segs, vec![key("a"), Seg::Index(1), key("b c")]);
         assert_eq!(path_string(&segs), r#"$.a[1]["b c"]"#);
-        assert_eq!(path_string(&[Seg::Key("x\"y".into())]), r#"$["x\"y"]"#);
+        assert_eq!(path_string(&[key("x\"y")]), r#"$["x\"y"]"#);
+        assert_eq!(path_string(&[key("改行\nあ")]), r#"$["改行\nあ"]"#);
+    }
+
+    fn key(s: &str) -> Seg {
+        Seg::Key(s.encode_utf16().collect())
+    }
+
+    /// 対になっていないサロゲートのキーと「�」のキーは、別のパスになる
+    #[test]
+    fn lone_surrogate_keys_have_distinct_paths() {
+        let s = r#"{"\uD800": 1, "�": 2, "😀": 3}"#;
+        let doc = parse::parse(s, Default::default()).unwrap();
+        let p: Vec<String> = doc.children(0).map(|c| path_string(&segs_of(&doc, s, c))).collect();
+        assert_eq!(p, [r#"$["\uD800"]"#, "$[\"\u{FFFD}\"]", "$[\"😀\"]"]);
     }
 
     #[test]

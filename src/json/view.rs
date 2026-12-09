@@ -467,7 +467,8 @@ fn one_line(s: &str) -> String {
 fn str_preview(raw: &str) -> String {
     let (s, cut) = decode_str_limit(raw, PREVIEW_CHARS);
     let mut s = one_line(&s);
-    if cut && !s.ends_with('…') {
+    if cut {
+        // 続きがあるときは必ず付ける (原文の最後の文字が「…」でも見分けられるように)
         s.push('…');
     }
     s
@@ -802,5 +803,9 @@ mod tests {
         assert_eq!(sp.chars().count(), PREVIEW_CHARS + 1);
         assert!(!sp.contains('\u{FFFD}') && sp.ends_with('…'));
         assert_eq!(str_preview(&format!("\"{}\"", "\\u3042".repeat(PREVIEW_CHARS))), "あ".repeat(PREVIEW_CHARS));
+        // 上限ちょうどの所が「…」でも、続きがあれば「…」を足す
+        let base = format!("{}…", "a".repeat(PREVIEW_CHARS - 1));
+        assert_eq!(str_preview(&format!("\"{base}\"")), base);
+        assert_eq!(str_preview(&format!("\"{base}続き\"")), format!("{base}…"));
     }
 }
