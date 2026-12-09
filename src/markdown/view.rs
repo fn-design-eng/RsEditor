@@ -40,9 +40,9 @@ pub struct ViewOpts {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HitKey {
     pub start: usize,
-    /// ブロックの中で同じ `start` を分けるための番号。ふつうは 0 (1 つのブロックの中の複数の塊は、
-    /// 通算した本文の位置 `PreviewHit::pos` で見分ける。読み取りの表示で画像の前後に分かれていても、
-    /// 編集できる描画で 1 つの塊でも、同じ一致が同じ値になる)。表のセルのブロックが無いときだけ、セルの番号
+    /// ブロックの中で同じ `start` を分けるための番号。ふだんは 0 (表のセルのブロックが無いときだけ、セルの番号)。
+    /// 1 つのブロックの中の複数の塊は、通算した本文の位置 `PreviewHit::pos` で見分ける (読み取りの表示で
+    /// 画像の前後に分かれていても、編集できる描画で 1 つの塊でも、同じ一致が同じ値になる)
     pub idx: usize,
 }
 
@@ -50,10 +50,10 @@ pub struct HitKey {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreviewHit {
     pub key: HitKey,
-    /// 塊の中の文字位置 (char。色付け・置換用。組んだ文字列の位置)
+    /// 塊 (galley) の中の文字位置 (char。色付け・置換用。組んだ文字列の位置で、場所取りの文字も数える)
     pub range: std::ops::Range<usize>,
-    /// 塊の中の「本文だけの」文字位置 (数式・画像・脚注の場所取りの文字を数えない)。読み取りと編集できる描画で
-    /// 同じ一致が同じ値になるので、今の一致 (`PreviewFind::current`) の照合はこちらで行う
+    /// ブロックの中で、塊をまたいで通算した「本文だけの」文字位置 (数式・画像・脚注の場所取りを 0 文字として数える)。
+    /// 読み取りと編集できる描画で同じ一致が同じ値になるので、今の一致 (`PreviewFind::current`) の照合はこちらで行う
     pub pos: std::ops::Range<usize>,
     /// 一致の上端・下端 (スクロールの内容の上端からの距離。スクロール量と同じ座標)
     pub top: f32,
@@ -193,6 +193,10 @@ fn galley_matches(
         .collect();
     let mut skips: Vec<(usize, usize)> = crate::search::bytes_to_chars(text, &ph_bytes);
     skips.extend(atoms.iter().copied().filter(|&(a, b)| a < b));
+    // `ATOM_CHAR` も場所取りと同じ扱い (検索の対象にせず、本文の位置に数えない)
+    if text.contains(super::rich::ATOM_CHAR) {
+        skips.extend(text.chars().enumerate().filter(|&(_, c)| c == super::rich::ATOM_CHAR).map(|(i, _)| (i, i + 1)));
+    }
     skips.sort_unstable();
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(skips.len());
     for (a, b) in skips {
@@ -3733,5 +3737,18 @@ $E = mc^2$ 見出しHx
         let k = |v: &[PreviewHit]| v.iter().map(|h| (h.key, h.pos.clone())).collect::<Vec<_>>();
         assert_eq!(read.find_hits.len(), 2, "{:?}", read.find_hits);
         assert_eq!(k(&read.find_hits), k(&edit.find_hits));
+    }
+
+    /// `ATOM_CHAR` は検索の対象にならず、本文の位置にも数えない
+    #[test]
+    fn atom_char_is_not_counted_in_body_pos() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let galley = ctx.fonts(|f| {
+            f.layout("A\u{FFFC}B".into(), FontId::new(14.0, FontFamily::Proportional), Color32::WHITE, f32::INFINITY)
+        });
+        let (hits, body) = galley_matches(&galley, "B", false, &[]);
+        assert_eq!(body, 2);
+        assert_eq!(hits, vec![(2..3, 1..2)]);
     }
 }
