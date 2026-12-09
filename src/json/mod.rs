@@ -7,6 +7,7 @@
 
 use std::path::Path;
 
+pub mod format;
 pub mod parse;
 pub mod view;
 
