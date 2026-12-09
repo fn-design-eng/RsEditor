@@ -2310,9 +2310,8 @@ mod tests {
     #[test]
     fn old_version_files_are_listed_and_cleaned() {
         let t = Tmp::new();
-        let dead = Session::create_sync(&t.0).unwrap();
-        let dir = dead.dir().to_path_buf();
-        dead.finish(false);
+        // 前の版が作る名前 (3 つの数) のフォルダと、落ちたプロセスが残した `lock`
+        let dir = old_session_dir(&t.0, "12-345-0");
         fs::write(dir.join("doc-1.rsr"), encode(&rec(1, "one"))).unwrap();
         fs::write(dir.join("doc-2.rsr"), encode(&rec(2, "two"))).unwrap();
         fs::write(dir.join("doc-3.rsr.tmp"), encode(&rec(3, "tmp"))).unwrap();
@@ -2330,6 +2329,27 @@ mod tests {
         }
         c.close();
         assert!(!dir.exists(), "前の版の一時ファイル・layout・superseded も片付ける");
+    }
+
+    /// 前の版 (v1.0.9 まで) が作る形の、持ち主が終わった退避のフォルダ
+    fn old_session_dir(root: &Path, name: &str) -> PathBuf {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(LOCK_NAME), b"").unwrap();
+        dir
+    }
+
+    /// 前の版のフォルダどうしで、元を除く根拠が前の版の `superseded` だけでも、元を出さずに片付ける
+    #[test]
+    fn old_superseded_alone_hides_an_old_origin() {
+        let t = Tmp::new();
+        let a = old_session_dir(&t.0, "1-1-0");
+        fs::write(a.join("doc-1.rsr"), encode(&rec(1, "old original"))).unwrap();
+        let b = old_session_dir(&t.0, "2-2-0");
+        fs::write(b.join(OLD_SUPERSEDED_NAME), "1-1-0/doc-1.rsr\n").unwrap();
+        let me = Session::create_sync(&t.0).unwrap();
+        assert!(claim_orphans(&t.0, me.dir()).is_empty(), "移し終えた元は出さない");
+        assert!(!a.join("doc-1.rsr").exists(), "移し終えた元を消す");
     }
 
     /// 前の版の `superseded` に載った元は、移し終えたものとして出さない

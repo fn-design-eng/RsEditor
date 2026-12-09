@@ -24221,7 +24221,14 @@ x");
         let mut v: Vec<(u64, String)> = std::fs::read_dir(rec_dir(app))
             .unwrap()
             .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "txt") && e.file_name() != "layout.txt")
+            .filter(|e| {
+                // 確定した文書 (`doc-<数>.txt`) だけ (並び・一時ファイルなどは数えない)
+                e.file_name().to_str().is_some_and(|n| {
+                    n.strip_prefix("doc-")
+                        .and_then(|r| r.strip_suffix(".txt"))
+                        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+                })
+            })
             .map(|e| {
                 let r = recovery::decode(&std::fs::read(e.path()).unwrap()).unwrap();
                 (r.doc_id, r.text)
@@ -24762,7 +24769,11 @@ x");
         assert!(recovery::claim_orphans(&root, other.dir()).is_empty());
         rec_tick(&mut app, REC_T * 1.0);
         std::fs::remove_dir(&blocker).unwrap();
-        rec_tick(&mut app, REC_T * 1.0 + RECOVERY_RETRY_SECS.max(recovery::IDLE_SECS));
+        // 復元した文書の移し (書き直して元を消す) も、ふつうの退避と同じく、最後の変更から
+        // IDLE_SECS 待つ (待つ間も元は残るので、落ちても失わない)
+        rec_tick(&mut app, recovery::IDLE_SECS - 1.0);
+        assert!(file.exists(), "待つ間は元を残す");
+        rec_tick(&mut app, recovery::IDLE_SECS.max(REC_T * 1.0 + RECOVERY_RETRY_SECS));
         assert!(!file.exists(), "書き直せたら元を消す");
         let rec = recovery::decode(&std::fs::read(&blocker).unwrap()).unwrap();
         assert_eq!(rec.restored_from, Some(recovery::file_key(&file)));
@@ -24789,7 +24800,11 @@ x");
         assert!(recovery::claim_orphans(&root, other.dir()).is_empty(), "握ったまま");
         rec_tick(&mut app, REC_T * 1.0);
         std::fs::remove_dir(&blocker).unwrap();
-        rec_tick(&mut app, REC_T * 1.0 + RECOVERY_RETRY_SECS.max(recovery::IDLE_SECS));
+        // 復元した文書の移し (書き直して元を消す) も、ふつうの退避と同じく、最後の変更から
+        // IDLE_SECS 待つ (待つ間も元は残るので、落ちても失わない)
+        rec_tick(&mut app, recovery::IDLE_SECS - 1.0);
+        assert!(file.exists(), "待つ間は元を残す");
+        rec_tick(&mut app, recovery::IDLE_SECS.max(REC_T * 1.0 + RECOVERY_RETRY_SECS));
         assert!(!file.exists());
         assert!(!dead.exists());
     }
