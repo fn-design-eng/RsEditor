@@ -7,12 +7,17 @@
 //! ```text
 //! recovery\<pid>-<起動時刻ms>\
 //!   lock            持ち主のプロセスが開いたままにする (ほかのプロセスは開けない)
-//!   layout          ウィンドウとタブの並び (退避した文書の id)
-//!   doc-<id>.rsr    文書 1 つ分 (見出しの行 + 空行 + 本文の UTF-8)
+//!   layout.txt      ウィンドウとタブの並び (退避した文書の id)
+//!   doc-<id>.txt    文書 1 つ分 (見出しの行 + 空行 + 本文の UTF-8)
 //! ```
 //!
-//! - 書くのは専用のスレッド (UI を止めない)。一時ファイルに書いてから置き換えるので、
-//!   書きかけで落ちても前の版が残る。書く・消すは同じスレッドが順に処理する (前後が入れ替わらない)。
+//! - 書くのは専用のスレッド (UI を止めない)。一時ファイル (`doc-<id>~tmp.txt` など) に書いてから
+//!   置き換えるので、書きかけで落ちても前の版が残る。書く・消すは同じスレッドが順に処理する
+//!   (前後が入れ替わらない)。
+//! - 一時ファイルは、置き換え先と同じ拡張子にする (改名の前後で拡張子が変わらない)。作ったファイルを
+//!   見慣れない拡張子へ改名する動きは、ウイルス対策ソフトがランサムウェアの動きとして見張っている。
+//! - v1.0.9 までは `doc-<id>.rsr`・`layout`・`superseded` (一時ファイルは名前 + `.tmp`) に書いていた。
+//!   前の版の退避分も、復元の一覧に出す・片付けるために読む (書くのは新しい名前だけ)。
 //! - `lock` を独占して開けたフォルダは、持ち主のプロセスが終わっている (落ちた) もの。開けたプロセスが
 //!   そのまま握るので、2 つのプロセスが同じ退避分を同時に復元することはない。プロセス番号の使い回しにも
 //!   左右されない。開けない (共有違反) のは、動いているプロセスの分なので触らない。
@@ -27,19 +32,31 @@ use std::sync::mpsc;
 
 /// これより大きい文書 (本文の UTF-8 のバイト数) は退避しない
 pub const MAX_BYTES: usize = 50 * 1024 * 1024;
-/// 最後の変更からこの秒数たったら書く (打っている間は書かない)
-pub const IDLE_SECS: f64 = 2.0;
+/// 最後の変更からこの秒数たったら書く (打っている間は書かない)。
+/// 書く回数を減らし、ウイルス対策ソフトに見張られる書き込み・改名を少なくする
+pub const IDLE_SECS: f64 = 30.0;
 /// 打ち続けていても、退避していない変更がこの秒数を超えたら書く (止まらずに打ち続けた場合の保険)
-pub const MAX_DELAY_SECS: f64 = 60.0;
+pub const MAX_DELAY_SECS: f64 = 300.0;
 
 /// ファイルの先頭の行
 const MAGIC: &str = "RsEditorRecovery 1";
-const DOC_EXT: &str = "rsr";
+/// 文書の退避のファイルの拡張子
+const DOC_EXT: &str = "txt";
+/// v1.0.9 までの文書の退避のファイルの拡張子 (読むだけ)
+const OLD_DOC_EXT: &str = "rsr";
 const LOCK_NAME: &str = "lock";
-const LAYOUT_NAME: &str = "layout";
+const LAYOUT_NAME: &str = "layout.txt";
+/// v1.0.9 までの並びのファイル (読むだけ)
+const OLD_LAYOUT_NAME: &str = "layout";
 /// 移し終えたのに、消すことも印を付けることもできなかった元の退避のファイルの名前
 /// (`file_key`) の一覧。元が無くなるまで残し、走査ではこの一覧の元を出さない
-const SUPERSEDED_NAME: &str = "superseded";
+const SUPERSEDED_NAME: &str = "superseded.txt";
+/// v1.0.9 までの `superseded` (読むだけ。前の版のフォルダにある)
+const OLD_SUPERSEDED_NAME: &str = "superseded";
+/// 一時ファイルの印。拡張子の前に入れる (`doc-1~tmp.txt`)
+const TMP_MARK: &str = "~tmp";
+/// いまの版の退避のフォルダの名前の末尾 (`<pid>-<時刻ms>-<n>-txt`)。前の版のフォルダと見分ける
+const SESSION_TAG: &str = "txt";
 
 /// 退避の置き場所 (`%LOCALAPPDATA%\RsEditor\recovery`)。環境変数が無ければ `None` (退避しない)
 pub fn default_root() -> Option<PathBuf> {
@@ -309,14 +326,19 @@ fn doc_file(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("doc-{id}.{DOC_EXT}"))
 }
 
-/// RsEditor が書く退避のファイル (`doc-<数>.rsr`) か
+/// RsEditor が書く退避のファイル (`doc-<数>.txt`、v1.0.9 までの `doc-<数>.rsr`) か
 fn is_doc_file(p: &Path) -> bool {
     p.file_name().and_then(|n| n.to_str()).is_some_and(is_doc_name)
 }
 
 fn is_doc_name(name: &str) -> bool {
+    is_doc_ext_name(name, DOC_EXT) || is_doc_ext_name(name, OLD_DOC_EXT)
+}
+
+/// `doc-<数>.<ext>` か
+fn is_doc_ext_name(name: &str, ext: &str) -> bool {
     name.strip_prefix("doc-")
-        .and_then(|r| r.strip_suffix(&format!(".{DOC_EXT}")))
+        .and_then(|r| r.strip_suffix(&format!(".{ext}")))
         .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
 }
 
@@ -361,8 +383,13 @@ fn key_path(root: &Path, key: &str) -> PathBuf {
 /// `superseded` の一覧を読む
 /// 無ければ空。読めない・大きすぎるときは `Err` (中身が分からない: 消さずに残す)
 fn read_superseded(dir: &Path) -> Result<Vec<String>, ()> {
-    let p = dir.join(SUPERSEDED_NAME);
-    match fs::metadata(&p) {
+    let mut all = read_superseded_file(&dir.join(SUPERSEDED_NAME))?;
+    all.extend(read_superseded_file(&dir.join(OLD_SUPERSEDED_NAME))?);
+    Ok(all)
+}
+
+fn read_superseded_file(p: &Path) -> Result<Vec<String>, ()> {
+    match fs::metadata(p) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(_) => return Err(()),
         Ok(m) if m.len() > MAX_SUPERSEDED_BYTES => return Err(()),
@@ -399,12 +426,18 @@ const MAX_FILE_BYTES: u64 = MAX_BYTES as u64 + MAX_HEADER_BYTES as u64;
 /// 見出しの大きさの上限 (Windows の最長のパスを 16 進で書いても収まる)
 const MAX_HEADER_BYTES: usize = 512 * 1024;
 
-/// RsEditor が作る退避のフォルダの名前 (`<pid>-<時刻ms>-<n>`) か。それ以外のフォルダには触らない
+/// RsEditor が作る退避のフォルダの名前か。それ以外のフォルダには触らない。
+/// いまの版は `<pid>-<時刻ms>-<n>-txt`、v1.0.9 までは `<pid>-<時刻ms>-<n>`。
+/// 前の版は 4 つに分かれる名前を自分のフォルダと見なさないので、前の版を後から起動しても、
+/// いまの版のフォルダ (`doc-<id>.txt` を知らない) を「文書の無いフォルダ」として片付けない
 fn is_session_name(name: &std::ffi::OsStr) -> bool {
     let Some(s) = name.to_str() else {
         return false;
     };
-    let parts: Vec<&str> = s.split('-').collect();
+    let mut parts: Vec<&str> = s.split('-').collect();
+    if parts.len() == 4 && parts[3] == SESSION_TAG {
+        parts.pop();
+    }
     parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
@@ -414,13 +447,34 @@ fn is_own_file(p: &Path) -> bool {
     let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    // 一時ファイルは、RsEditor が書くものの名前 + `.tmp` だけ
-    let base = name.strip_suffix(".tmp").unwrap_or(name);
+    // 一時ファイルは、いまの版が書く名前の拡張子の前に `~tmp` を入れたもの (`doc-1~tmp.txt`)、
+    // または v1.0.9 までが書いた名前 + `.tmp` (`doc-1.rsr.tmp`)。どちらの版も作らない名前
+    // (`doc-1.txt.tmp` など) は消さない
+    let is_new = |n: &str| n == LAYOUT_NAME || n == SUPERSEDED_NAME || is_doc_ext_name(n, DOC_EXT);
+    let is_old = |n: &str| n == OLD_LAYOUT_NAME || n == OLD_SUPERSEDED_NAME || is_doc_ext_name(n, OLD_DOC_EXT);
     name == LOCK_NAME
-        || base == LAYOUT_NAME
-        || base == SUPERSEDED_NAME
-        || is_doc_name(base)
+        || is_new(name)
+        || is_old(name)
+        || untmp_name(name).is_some_and(|b| is_new(&b))
+        || name.strip_suffix(".tmp").is_some_and(is_old)
         || is_done_name(name)
+}
+
+/// 一時ファイルの名前 (`doc-1.txt` → `doc-1~tmp.txt`、拡張子が無ければ末尾に `~tmp`)。
+/// 改名の前後で拡張子が変わらない
+fn tmp_name(name: &str) -> String {
+    match name.rfind('.') {
+        Some(i) if i > 0 => format!("{}{TMP_MARK}{}", &name[..i], &name[i..]),
+        _ => format!("{name}{TMP_MARK}"),
+    }
+}
+
+/// 一時ファイルの名前なら、置き換え先の名前
+fn untmp_name(name: &str) -> Option<String> {
+    match name.rfind('.') {
+        Some(i) if i > 0 => name[..i].strip_suffix(TMP_MARK).map(|b| format!("{b}{}", &name[i..])),
+        _ => name.strip_suffix(TMP_MARK).map(str::to_owned),
+    }
 }
 
 /// 退避のファイルを、プロセスをまたいで指す名前 (`<フォルダ名>/<ファイル名>`)。
@@ -434,11 +488,14 @@ pub fn file_key(file: &Path) -> String {
     format!("{}/{}", name(file.parent()), name(Some(file)))
 }
 
-/// 一時ファイルに書いてから置き換える (書きかけで落ちても、前の版が残る)
+/// 一時ファイルに書いてから置き換える (書きかけで落ちても、前の版が残る)。
+/// 一時ファイルは置き換え先と同じ拡張子にする (改名で拡張子を変えない)
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "名前が無い"))?;
+    let tmp = path.with_file_name(tmp_name(name));
     let r = (|| {
         let mut f = File::create(&tmp)?;
         f.write_all(bytes)?;
@@ -499,7 +556,8 @@ fn cleanup_held(dir: &Path, lock: File) {
     for p in entries.iter().filter(|p| {
         is_own_file(p)
             && p.file_name().is_some_and(|n| n != LOCK_NAME)
-            && !(keep_superseded && p.file_name().is_some_and(|n| n == SUPERSEDED_NAME))
+            && !(keep_superseded
+                && p.file_name().is_some_and(|n| n == SUPERSEDED_NAME || n == OLD_SUPERSEDED_NAME))
     }) {
         let _ = fs::remove_file(p);
     }
@@ -712,7 +770,7 @@ impl Session {
             .map_or(0, |d| d.as_millis());
         let mut last = io::Error::new(io::ErrorKind::Other, "退避のフォルダを作れない");
         for n in 0..8 {
-            let dir = root.join(format!("{pid}-{ms}-{n}"));
+            let dir = root.join(format!("{pid}-{ms}-{n}-{SESSION_TAG}"));
             if let Err(e) = fs::create_dir(&dir) {
                 last = e;
                 continue;
@@ -1081,7 +1139,7 @@ fn read_docs(
         .iter()
         .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(is_done_name))
     {
-        if surely_absent(&m.with_extension(DOC_EXT)) {
+        if surely_absent(&m.with_extension(DOC_EXT)) && surely_absent(&m.with_extension(OLD_DOC_EXT)) {
             let _ = fs::remove_file(m);
         }
     }
@@ -1190,7 +1248,10 @@ pub fn claim_orphans_full(root: &Path, own: &Path) -> (Vec<Claimed>, Vec<PathBuf
             cleanup_held(&dir, lock);
             continue;
         }
-        let layout = read_layout(&dir.join(LAYOUT_NAME));
+        let layout = match read_layout(&dir.join(LAYOUT_NAME)) {
+            l if l.is_empty() => read_layout(&dir.join(OLD_LAYOUT_NAME)),
+            l => l,
+        };
         // 並びの順 (並びに無いものは後ろ、その中は退避した順)
         let pos = |id: u64| {
             layout
@@ -1276,7 +1337,7 @@ mod tests {
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.ends_with(".rsr"))
+            .filter(|n| is_doc_name(n))
             .collect();
         v.sort();
         v
@@ -1312,7 +1373,7 @@ mod tests {
                     fingerprint: Some(fp.clone()),
                     plain_digest: Some(u64::MAX - 1),
                     disk_unverified: i % 2 == 1,
-                    restored_from: Some("123-4-0/doc-5.rsr".into()),
+                    restored_from: Some("123-4-0/doc-5.txt".into()),
                     cursor: 3,
                     saved_at: 42,
                     text: "本文\n\n二行目\r\n=x".into(),
@@ -1374,21 +1435,21 @@ mod tests {
             s.write_doc(rec(1, "one v2"), 0);
             s.write_layout(vec![vec![2, 1]]);
             s.flush();
-            assert_eq!(docs_in(s.dir()), vec!["doc-1.rsr", "doc-2.rsr"]);
-            let back = decode(&fs::read(s.dir().join("doc-1.rsr")).unwrap()).unwrap();
+            assert_eq!(docs_in(s.dir()), vec!["doc-1.txt", "doc-2.txt"]);
+            let back = decode(&fs::read(s.dir().join("doc-1.txt")).unwrap()).unwrap();
             assert_eq!(back.text, "one v2");
             assert_eq!(
-                decode_layout(&fs::read_to_string(s.dir().join("layout")).unwrap()),
+                decode_layout(&fs::read_to_string(s.dir().join(LAYOUT_NAME)).unwrap()),
                 vec![vec![2, 1]]
             );
             // 一時ファイルは残らない
             assert!(!fs::read_dir(s.dir())
                 .unwrap()
                 .flatten()
-                .any(|e| e.file_name().to_string_lossy().ends_with(".tmp")));
+                .any(|e| e.file_name().to_string_lossy().contains(TMP_MARK)));
             s.remove_doc(1);
             s.flush();
-            assert_eq!(docs_in(s.dir()), vec!["doc-2.rsr"]);
+            assert_eq!(docs_in(s.dir()), vec!["doc-2.txt"]);
             let dir = s.dir().to_path_buf();
             s.finish(true);
             assert!(!dir.exists());
@@ -1402,7 +1463,7 @@ mod tests {
         s.write_doc(rec(1, "keep"), 0);
         let dir = s.dir().to_path_buf();
         s.finish(false);
-        assert_eq!(docs_in(&dir), vec!["doc-1.rsr"]);
+        assert_eq!(docs_in(&dir), vec!["doc-1.txt"]);
         // 次の起動では、終わったプロセスの分として見える
         let me = Session::create_sync(&t.0).unwrap();
         let found = claim_orphans(&t.0, me.dir());
@@ -1422,7 +1483,7 @@ mod tests {
         // 自分のフォルダも出さない
         me.write_doc(rec(5, "mine"), 0);
         assert!(claim_orphans(&t.0, me.dir()).is_empty());
-        assert!(other.dir().join("doc-1.rsr").exists());
+        assert!(other.dir().join("doc-1.txt").exists());
         // 終わったら出る
         let odir = other.dir().to_path_buf();
         other.finish(false);
@@ -1458,11 +1519,11 @@ mod tests {
         dead.write_doc(rec(1, "good"), 0);
         let dir = dead.dir().to_path_buf();
         dead.finish(false);
-        fs::write(dir.join("doc-2.rsr"), b"garbage").unwrap();
+        fs::write(dir.join("doc-2.txt"), b"garbage").unwrap();
         let mut half = encode(&rec(3, "half written"));
         half.truncate(half.len() - 3);
-        fs::write(dir.join("doc-3.rsr"), &half).unwrap();
-        fs::write(dir.join("doc-4.rsr.tmp"), encode(&rec(4, "tmp"))).unwrap();
+        fs::write(dir.join("doc-3.txt"), &half).unwrap();
+        fs::write(dir.join("doc-4~tmp.txt"), encode(&rec(4, "tmp"))).unwrap();
         let me = Session::create_sync(&t.0).unwrap();
         let found = claim_orphans(&t.0, me.dir());
         assert_eq!(found.len(), 1);
@@ -1490,7 +1551,7 @@ mod tests {
         let dead = Session::create_sync(&t.0).unwrap();
         let dir = dead.dir().to_path_buf();
         dead.finish(false);
-        fs::write(dir.join("doc-2.rsr"), b"garbage").unwrap();
+        fs::write(dir.join("doc-2.txt"), b"garbage").unwrap();
         let me = Session::create_sync(&t.0).unwrap();
         assert!(claim_orphans(&t.0, me.dir()).is_empty());
         assert!(!dir.exists());
@@ -1511,9 +1572,9 @@ mod tests {
         let me = Session::create_sync(&t.0).unwrap();
         let young = t.0.join("123-0-0");
         fs::create_dir(&young).unwrap();
-        fs::write(young.join("doc-1.rsr"), encode(&rec(1, "x"))).unwrap();
+        fs::write(young.join("doc-1.txt"), encode(&rec(1, "x"))).unwrap();
         assert!(claim_orphans(&t.0, me.dir()).is_empty());
-        assert!(young.join("doc-1.rsr").exists());
+        assert!(young.join("doc-1.txt").exists());
         assert!(!young.join(LOCK_NAME).exists(), "lock を作らない");
         // 古くなったら、終わったプロセスの分として取る
         age_dir(&young);
@@ -1537,7 +1598,7 @@ mod tests {
         dead.write_doc(rec(1, "precious"), 0);
         let dir = dead.dir().to_path_buf();
         dead.finish(false);
-        let f = dir.join("doc-1.rsr");
+        let f = dir.join("doc-1.txt");
         let me = Session::create_sync(&t.0).unwrap();
         {
             // 読み取りを共有しないで開いている
@@ -1555,7 +1616,7 @@ mod tests {
         let t = Tmp::new();
         let a = Session::create_sync(&t.0).unwrap();
         a.write_doc(rec(1, "original"), 0);
-        let orig = a.dir().join("doc-1.rsr");
+        let orig = a.dir().join("doc-1.txt");
         a.finish(false);
         let b = Session::create_sync(&t.0).unwrap();
         b.write_doc(
@@ -1579,7 +1640,7 @@ mod tests {
         for thread in [false, true] {
             let s = Session::create_with(&t.0, thread).unwrap();
             s.write_doc(rec(1, "a"), 5);
-            fs::create_dir(s.dir().join("doc-2.rsr")).unwrap();
+            fs::create_dir(s.dir().join("doc-2.txt")).unwrap();
             s.write_doc(rec(2, "b"), 6);
             s.flush();
             assert_eq!(s.poll_results(), vec![(1, 5, true), (2, 6, false)]);
@@ -1650,7 +1711,7 @@ mod tests {
         me.write_restored(Record { doc_id: 9, ..got.rec }, 0, got.file);
         me.flush();
         assert!(!f1.exists());
-        assert_eq!(docs_in(me.dir()), vec!["doc-9.rsr"]);
+        assert_eq!(docs_in(me.dir()), vec!["doc-9.txt"]);
         c.close();
         assert!(!dir.exists());
     }
@@ -1662,7 +1723,7 @@ mod tests {
         let old = t.0.join("old.rsr");
         fs::write(&old, b"x").unwrap();
         // 書く先にフォルダがあって書けない
-        fs::create_dir(me.dir().join("doc-3.rsr")).unwrap();
+        fs::create_dir(me.dir().join("doc-3.txt")).unwrap();
         me.write_restored(rec(3, "y"), 7, old.clone());
         assert!(old.exists());
         assert_eq!(me.poll_results(), vec![(3, 7, false)], "書けなかったことを知らせる");
@@ -1708,7 +1769,7 @@ mod tests {
         let t = Tmp::new();
         let a = Session::create_sync(&t.0).unwrap();
         a.write_doc(rec(1, "original"), 0);
-        let orig = a.dir().join("doc-1.rsr");
+        let orig = a.dir().join("doc-1.txt");
         a.finish(false);
         let b = Session::create_sync(&t.0).unwrap();
         let mut bytes = encode(&Record {
@@ -1716,7 +1777,7 @@ mod tests {
             ..rec(9, "original text")
         });
         bytes.truncate(bytes.len() - 4);
-        fs::write(b.dir().join("doc-9.rsr"), bytes).unwrap();
+        fs::write(b.dir().join("doc-9.txt"), bytes).unwrap();
         b.finish(false);
         // 置き場に移したファイルも根拠にしない
         let me = Session::create_sync(&t.0).unwrap();
@@ -1750,6 +1811,9 @@ mod tests {
         assert!(claim_orphans(&t.0, me.dir()).is_empty());
         assert!(odd.join("note.txt").exists());
         assert!(is_session_name(std::ffi::OsStr::new("12-345-0")));
+        assert!(is_session_name(std::ffi::OsStr::new("12-345-0-txt")));
+        assert!(!is_session_name(std::ffi::OsStr::new("12-345-0-rsr")));
+        assert!(!is_session_name(std::ffi::OsStr::new("12-345-txt")));
         assert!(!is_session_name(std::ffi::OsStr::new("12-345")));
         assert!(!is_session_name(std::ffi::OsStr::new("a-1-2")));
         assert!(!is_session_name(std::ffi::OsStr::new("broken")));
@@ -1784,8 +1848,8 @@ mod tests {
         s.write_doc(rec(1, "a"), 0);
         s.write_doc(rec(2, "b"), 0);
         s.flush();
-        let f1 = s.dir().join("doc-1.rsr");
-        let f2 = s.dir().join("doc-2.rsr");
+        let f1 = s.dir().join("doc-1.txt");
+        let f2 = s.dir().join("doc-2.txt");
         {
             let _b1 = fs::OpenOptions::new().read(true).share_mode(0).open(&f1).unwrap();
             let _b2 = fs::OpenOptions::new().read(true).share_mode(0).open(&f2).unwrap();
@@ -1814,14 +1878,14 @@ mod tests {
         let mut c = claim_orphans(&t.0, me.dir()).remove(0);
         let old = c.docs[0].file.clone();
         let got = c.take(&old).unwrap();
-        fs::create_dir(me.dir().join("doc-9.rsr")).unwrap();
+        fs::create_dir(me.dir().join("doc-9.txt")).unwrap();
         me.write_restored(Record { doc_id: 9, ..got.rec.clone() }, 0, old.clone());
         me.close_claimed(c);
         assert!(old.exists());
         let other = Session::create_sync(&t.0).unwrap();
         #[cfg(windows)]
         assert!(claim_orphans(&t.0, other.dir()).is_empty(), "握ったまま");
-        fs::remove_dir(me.dir().join("doc-9.rsr")).unwrap();
+        fs::remove_dir(me.dir().join("doc-9.txt")).unwrap();
         me.write_restored(Record { doc_id: 9, ..got.rec }, 1, old.clone());
         assert!(!old.exists());
         assert!(!ddir.exists(), "移しが済んだので片付けた");
@@ -1871,7 +1935,7 @@ mod tests {
         let t = Tmp::new();
         let a = Session::create_sync(&t.0).unwrap();
         a.write_doc(rec(1, "original"), 0);
-        let orig = a.dir().join("doc-1.rsr");
+        let orig = a.dir().join("doc-1.txt");
         a.finish(false);
         let long = PathBuf::from(format!("D:/{}", "x".repeat(30000)));
         let b = Session::create_sync(&t.0).unwrap();
@@ -1897,7 +1961,7 @@ mod tests {
         let dead = Session::create_sync(&t.0).unwrap();
         let dir = dead.dir().to_path_buf();
         dead.finish(false);
-        let f = File::create(dir.join("doc-5.rsr")).unwrap();
+        let f = File::create(dir.join("doc-5.txt")).unwrap();
         f.set_len(MAX_FILE_BYTES + 1).unwrap();
         drop(f);
         let me = Session::create_sync(&t.0).unwrap();
@@ -1909,6 +1973,11 @@ mod tests {
     #[test]
     fn only_own_file_names_are_handled() {
         assert!(is_doc_name("doc-12.rsr"));
+        assert!(is_doc_name("doc-12.txt"));
+        assert!(!is_doc_name("doc-.txt"));
+        assert!(!is_doc_name("notes.txt"));
+        assert!(!is_doc_name("doc-1a.txt"));
+        assert!(!is_doc_name("doc-1~tmp.txt"));
         assert!(!is_doc_name("doc-.rsr"));
         assert!(!is_doc_name("notes.rsr"));
         assert!(!is_doc_name("doc-1a.rsr"));
@@ -1916,19 +1985,19 @@ mod tests {
         let dead = Session::create_sync(&t.0).unwrap();
         let dir = dead.dir().to_path_buf();
         dead.finish(false);
-        fs::write(dir.join("notes.rsr"), b"mine").unwrap();
-        fs::write(dir.join("notes.tmp"), b"mine").unwrap();
+        fs::write(dir.join("notes.txt"), b"mine").unwrap();
+        fs::write(dir.join("notes~tmp.txt"), b"mine").unwrap();
         let me = Session::create_sync(&t.0).unwrap();
         assert!(claim_orphans(&t.0, me.dir()).is_empty());
-        assert_eq!(fs::read(dir.join("notes.rsr")).unwrap(), b"mine");
-        assert_eq!(fs::read(dir.join("notes.tmp")).unwrap(), b"mine");
+        assert_eq!(fs::read(dir.join("notes.txt")).unwrap(), b"mine");
+        assert_eq!(fs::read(dir.join("notes~tmp.txt")).unwrap(), b"mine");
         assert!(!dir.join(LOCK_NAME).exists(), "lock は消した");
         // 自分のフォルダの終了でも消さない
         let s = Session::create_sync(&t.0).unwrap();
-        fs::write(s.dir().join("notes.rsr"), b"mine").unwrap();
+        fs::write(s.dir().join("notes.txt"), b"mine").unwrap();
         let sd = s.dir().to_path_buf();
         s.finish(true);
-        assert!(sd.join("notes.rsr").exists());
+        assert!(sd.join("notes.txt").exists());
     }
 
     /// 移した後に元を消せないまま終わっても、次の起動で古い版を出さない。
@@ -1940,7 +2009,7 @@ mod tests {
         let t = Tmp::new();
         let a = Session::create_sync(&t.0).unwrap();
         a.write_doc(rec(1, "old version"), 0);
-        let orig = a.dir().join("doc-1.rsr");
+        let orig = a.dir().join("doc-1.txt");
         a.finish(false);
         let me = Session::create_sync(&t.0).unwrap();
         let mut c = claim_orphans(&t.0, me.dir()).remove(0);
@@ -1971,7 +2040,7 @@ mod tests {
         let t = Tmp::new();
         let a = Session::create_sync(&t.0).unwrap();
         a.write_doc(rec(1, "original"), 0);
-        let orig = a.dir().join("doc-1.rsr");
+        let orig = a.dir().join("doc-1.txt");
         a.finish(false);
         let b = Session::create_sync(&t.0).unwrap();
         b.write_doc(Record { restored_from: Some(file_key(&orig)), ..rec(9, "original") }, 0);
@@ -2001,7 +2070,7 @@ mod tests {
         let t = Tmp::new();
         let a = Session::create_sync(&t.0).unwrap();
         a.write_doc(rec(1, "original"), 0);
-        let orig = a.dir().join("doc-1.rsr");
+        let orig = a.dir().join("doc-1.txt");
         a.finish(false);
         let b = Session::create_sync(&t.0).unwrap();
         b.write_doc(Record { restored_from: Some(file_key(&orig)), ..rec(9, "original") }, 0);
@@ -2038,7 +2107,7 @@ mod tests {
         let t = Tmp::new();
         let a = Session::create_sync(&t.0).unwrap();
         a.write_doc(rec(1, "original"), 0);
-        let orig = a.dir().join("doc-1.rsr");
+        let orig = a.dir().join("doc-1.txt");
         a.finish(false);
         let b = Session::create_sync(&t.0).unwrap();
         b.write_doc(Record { restored_from: Some(file_key(&orig)), ..rec(9, "original") }, 0);
@@ -2050,7 +2119,7 @@ mod tests {
         // Q は B だけを握れる。B は出さず、残す
         let q = Session::create_sync(&t.0).unwrap();
         assert!(claim_orphans(&t.0, q.dir()).is_empty());
-        assert!(bdir.join("doc-9.rsr").exists());
+        assert!(bdir.join("doc-9.txt").exists());
         drop(held_a);
         // A を握れれば、A を片付けて B を出す
         let found = claim_orphans(&t.0, q.dir());
@@ -2066,7 +2135,7 @@ mod tests {
         let t = Tmp::new();
         let a = Session::create_sync(&t.0).unwrap();
         a.write_doc(rec(1, "x"), 0);
-        let orig = a.dir().join("doc-1.rsr");
+        let orig = a.dir().join("doc-1.txt");
         a.finish(false);
         // 調べられない状態は作りにくいので、状態の関数だけを確かめる
         assert_eq!(mark_state(&orig), Some(false));
@@ -2095,7 +2164,7 @@ mod tests {
         a.finish(false);
         let me = Session::create_sync(&t.0).unwrap();
         assert!(claim_orphans(&t.0, me.dir()).is_empty());
-        assert!(adir.join("doc-1.rsr").exists());
+        assert!(adir.join("doc-1.txt").exists());
         fs::remove_file(d.join(SUPERSEDED_NAME)).unwrap();
         assert_eq!(claim_orphans(&t.0, me.dir()).len(), 1);
     }
@@ -2124,7 +2193,7 @@ mod tests {
         let t = Tmp::new();
         let a = Session::create_sync(&t.0).unwrap();
         a.write_doc(rec(1, "old"), 0);
-        let orig = a.dir().join("doc-1.rsr");
+        let orig = a.dir().join("doc-1.txt");
         a.finish(false);
         let me = Session::create_sync(&t.0).unwrap();
         let mut c = claim_orphans(&t.0, me.dir()).remove(0);
@@ -2162,7 +2231,7 @@ mod tests {
         let t = Tmp::new();
         let a = Session::create_sync(&t.0).unwrap();
         a.write_doc(rec(1, "old"), 0);
-        let orig = a.dir().join("doc-1.rsr");
+        let orig = a.dir().join("doc-1.txt");
         a.finish(false);
         let b = Session::create_sync(&t.0).unwrap();
         fs::write(b.dir().join(SUPERSEDED_NAME), file_key(&orig) + "
@@ -2171,5 +2240,135 @@ mod tests {
         assert!(claim_orphans(&t.0, me.dir()).is_empty());
         assert!(!orig.exists());
         drop(b);
+    }
+
+    /// 片付けで消すのは、どちらかの版が実際に作る名前だけ
+    #[test]
+    fn own_files_are_only_names_either_version_makes() {
+        for n in [
+            "lock", "layout.txt", "superseded.txt", "doc-7.txt", "layout~tmp.txt", "superseded~tmp.txt",
+            "doc-7~tmp.txt", "layout", "superseded", "doc-7.rsr", "layout.tmp", "superseded.tmp",
+            "doc-7.rsr.tmp", "doc-7.done",
+        ] {
+            assert!(is_own_file(Path::new(n)), "{n}");
+        }
+        for n in ["doc-7.txt.tmp", "doc-7~tmp.rsr", "layout~tmp", "lock.tmp", "notes.txt", "notes~tmp.txt", "layout.txt.tmp"] {
+            assert!(!is_own_file(Path::new(n)), "{n}");
+        }
+    }
+
+    /// いまの版のフォルダは、前の版が自分のフォルダと見なさない名前 (前の版の判定は 3 つの数)
+    #[test]
+    fn new_session_folders_are_invisible_to_the_old_version() {
+        let old_is_session = |s: &str| {
+            let parts: Vec<&str> = s.split('-').collect();
+            parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        };
+        let t = Tmp::new();
+        let s = Session::create_sync(&t.0).unwrap();
+        let name = s.dir().file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(!old_is_session(&name), "{name}");
+        assert!(is_session_name(std::ffi::OsStr::new(&name)));
+        s.finish(true);
+    }
+
+    /// 一時ファイルは、置き換え先と同じ拡張子 (改名で拡張子が変わらない)
+    #[test]
+    fn temp_names_keep_the_extension() {
+        assert_eq!(tmp_name("doc-1.txt"), "doc-1~tmp.txt");
+        assert_eq!(tmp_name("layout.txt"), "layout~tmp.txt");
+        assert_eq!(tmp_name("lock"), "lock~tmp");
+        assert_eq!(untmp_name("doc-1~tmp.txt").as_deref(), Some("doc-1.txt"));
+        assert_eq!(untmp_name("superseded~tmp.txt").as_deref(), Some("superseded.txt"));
+        assert_eq!(untmp_name("doc-1.txt"), None);
+        assert_eq!(untmp_name("notes.txt"), None);
+        for name in [LAYOUT_NAME, SUPERSEDED_NAME, "doc-7.txt"] {
+            let ext = |n: &str| Path::new(n).extension().map(|e| e.to_owned());
+            assert_eq!(ext(&tmp_name(name)), ext(name), "{name}");
+        }
+    }
+
+    /// 書くのは新しい名前だけ (`.rsr`・拡張子の無い `layout`・`.tmp` を作らない)
+    #[test]
+    fn writes_only_txt_names() {
+        let t = Tmp::new();
+        let s = Session::create_sync(&t.0).unwrap();
+        s.write_doc(rec(1, "one"), 0);
+        s.write_layout(vec![vec![1]]);
+        let mut names: Vec<String> = fs::read_dir(s.dir())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["doc-1.txt", "layout.txt", "lock"]);
+        s.finish(true);
+    }
+
+    /// v1.0.9 までの退避分 (`doc-<id>.rsr`・`layout`・`superseded`・`.tmp`) も、復元の一覧に
+    /// 並びのとおり出し、片付けで消す
+    #[test]
+    fn old_version_files_are_listed_and_cleaned() {
+        let t = Tmp::new();
+        // 前の版が作る名前 (3 つの数) のフォルダと、落ちたプロセスが残した `lock`
+        let dir = old_session_dir(&t.0, "12-345-0");
+        fs::write(dir.join("doc-1.rsr"), encode(&rec(1, "one"))).unwrap();
+        fs::write(dir.join("doc-2.rsr"), encode(&rec(2, "two"))).unwrap();
+        fs::write(dir.join("doc-3.rsr.tmp"), encode(&rec(3, "tmp"))).unwrap();
+        fs::write(dir.join("layout"), encode_layout(&[vec![2, 1]])).unwrap();
+        fs::write(dir.join("layout.tmp"), b"2").unwrap();
+        fs::write(dir.join("superseded"), b"").unwrap();
+        let me = Session::create_sync(&t.0).unwrap();
+        let mut found = claim_orphans(&t.0, me.dir());
+        assert_eq!(found.len(), 1);
+        let ids: Vec<u64> = found[0].docs.iter().map(|f| f.rec.doc_id).collect();
+        assert_eq!(ids, vec![2, 1], "前の版の layout の並び");
+        let mut c = found.remove(0);
+        for f in c.docs.iter().map(|f| f.file.clone()).collect::<Vec<_>>() {
+            assert!(c.discard(&f).unwrap());
+        }
+        c.close();
+        assert!(!dir.exists(), "前の版の一時ファイル・layout・superseded も片付ける");
+    }
+
+    /// 前の版 (v1.0.9 まで) が作る形の、持ち主が終わった退避のフォルダ
+    fn old_session_dir(root: &Path, name: &str) -> PathBuf {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(LOCK_NAME), b"").unwrap();
+        dir
+    }
+
+    /// 前の版のフォルダどうしで、元を除く根拠が前の版の `superseded` だけでも、元を出さずに片付ける
+    #[test]
+    fn old_superseded_alone_hides_an_old_origin() {
+        let t = Tmp::new();
+        let a = old_session_dir(&t.0, "1-1-0");
+        fs::write(a.join("doc-1.rsr"), encode(&rec(1, "old original"))).unwrap();
+        let b = old_session_dir(&t.0, "2-2-0");
+        fs::write(b.join(OLD_SUPERSEDED_NAME), "1-1-0/doc-1.rsr\n").unwrap();
+        let me = Session::create_sync(&t.0).unwrap();
+        assert!(claim_orphans(&t.0, me.dir()).is_empty(), "移し終えた元は出さない");
+        assert!(!a.join("doc-1.rsr").exists(), "移し終えた元を消す");
+    }
+
+    /// 前の版の `superseded` に載った元は、移し終えたものとして出さない
+    #[test]
+    fn old_version_superseded_list_is_read() {
+        let t = Tmp::new();
+        let a = Session::create_sync(&t.0).unwrap();
+        a.write_doc(rec(1, "original"), 0);
+        let orig = a.dir().join("doc-1.txt");
+        a.finish(false);
+        let b = Session::create_sync(&t.0).unwrap();
+        let bdir = b.dir().to_path_buf();
+        b.finish(false);
+        fs::write(bdir.join("doc-9.rsr"), encode(&Record { restored_from: Some(file_key(&orig)), ..rec(9, "moved") })).unwrap();
+        fs::write(bdir.join(OLD_SUPERSEDED_NAME), file_key(&orig) + "\n").unwrap();
+        let me = Session::create_sync(&t.0).unwrap();
+        let found = claim_orphans(&t.0, me.dir());
+        let texts: Vec<&str> = found.iter().flat_map(|c| c.docs.iter().map(|f| f.rec.text.as_str())).collect();
+        assert_eq!(texts, vec!["moved"]);
+        assert!(!orig.exists());
     }
 }
