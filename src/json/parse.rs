@@ -456,62 +456,113 @@ impl P<'_> {
     }
 }
 
-/// 文字列の原文 (両端の `"` を含む) を、エスケープを戻した文字にする。
-/// 対になっていないサロゲートは U+FFFD にする
-pub fn decode_str(raw: &str) -> String {
-    let inner = raw.strip_prefix('"').unwrap_or(raw);
-    let inner = inner.strip_suffix('"').unwrap_or(inner);
-    if !inner.contains('\\') {
-        return inner.to_string();
-    }
-    let mut out = String::with_capacity(inner.len());
-    let mut it = inner.chars().peekable();
-    let hex4 = |it: &mut std::iter::Peekable<std::str::Chars>| -> Option<u32> {
+/// 文字列を戻したときの 1 つ分
+enum Piece {
+    Ch(char),
+    /// 対になっていないサロゲート (`\uD800` だけなど)
+    Lone(u16),
+}
+
+/// 文字列の中身 (両端の `"` を除いたもの) のエスケープを戻しながら、1 文字ずつ `f` に渡す。
+/// `f` が `false` を返したら止める
+fn walk(inner: &str, mut f: impl FnMut(Piece) -> bool) {
+    let hex4 = |it: &mut std::str::Chars| -> Option<u32> {
         let mut v = 0u32;
         for _ in 0..4 {
             v = v * 16 + it.next()?.to_digit(16)?;
         }
         Some(v)
     };
+    let mut it = inner.chars();
     while let Some(c) = it.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match it.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('r') => out.push('\r'),
-            Some('b') => out.push('\u{8}'),
-            Some('f') => out.push('\u{c}'),
-            Some('u') => {
-                let Some(hi) = hex4(&mut it) else {
-                    out.push('\u{FFFD}');
-                    continue;
-                };
-                if (0xD800..0xDC00).contains(&hi) {
-                    // 後ろに下位のサロゲートが続けば 1 文字にする
-                    let mut look = it.clone();
-                    if look.next() == Some('\\') && look.next() == Some('u') {
-                        if let Some(lo) = hex4(&mut look) {
-                            if (0xDC00..0xE000).contains(&lo) {
-                                let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
-                                out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+        let p = if c != '\\' {
+            Piece::Ch(c)
+        } else {
+            match it.next() {
+                Some('n') => Piece::Ch('\n'),
+                Some('t') => Piece::Ch('\t'),
+                Some('r') => Piece::Ch('\r'),
+                Some('b') => Piece::Ch('\u{8}'),
+                Some('f') => Piece::Ch('\u{c}'),
+                Some('u') => match hex4(&mut it) {
+                    None => Piece::Ch('\u{FFFD}'),
+                    Some(hi) if (0xD800..0xDC00).contains(&hi) => {
+                        // 後ろに下位のサロゲートが続けば 1 文字にする
+                        let mut look = it.clone();
+                        let lo = if look.next() == Some('\\') && look.next() == Some('u') {
+                            hex4(&mut look).filter(|lo| (0xDC00..0xE000).contains(lo))
+                        } else {
+                            None
+                        };
+                        match lo {
+                            Some(lo) => {
                                 it = look;
-                                continue;
+                                let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+                                Piece::Ch(char::from_u32(cp).unwrap_or('\u{FFFD}'))
                             }
+                            None => Piece::Lone(hi as u16),
                         }
                     }
-                    out.push('\u{FFFD}');
-                } else {
-                    out.push(char::from_u32(hi).unwrap_or('\u{FFFD}'));
-                }
+                    Some(u) if (0xDC00..0xE000).contains(&u) => Piece::Lone(u as u16),
+                    Some(u) => Piece::Ch(char::from_u32(u).unwrap_or('\u{FFFD}')),
+                },
+                Some(o) => Piece::Ch(o),
+                None => break,
             }
-            Some(o) => out.push(o),
-            None => {}
+        };
+        if !f(p) {
+            return;
         }
     }
-    out
+}
+
+/// 文字列の原文から、両端の `"` を除く
+fn inner_of(raw: &str) -> &str {
+    let inner = raw.strip_prefix('"').unwrap_or(raw);
+    inner.strip_suffix('"').unwrap_or(inner)
+}
+
+/// 文字列の原文 (両端の `"` を含む) を、エスケープを戻した文字にする。
+/// 対になっていないサロゲートは U+FFFD にする
+pub fn decode_str(raw: &str) -> String {
+    decode_str_limit(raw, usize::MAX).0
+}
+
+/// `decode_str` の、先頭から `max` 文字までの版。続きがあれば `true` も返す
+/// (長い文字列を、表示のために毎回すべて戻さない。エスケープの途中では切らない)
+pub fn decode_str_limit(raw: &str, max: usize) -> (String, bool) {
+    let mut out = String::new();
+    let (mut n, mut cut) = (0usize, false);
+    walk(inner_of(raw), |p| {
+        if n >= max {
+            cut = true;
+            return false;
+        }
+        out.push(match p {
+            Piece::Ch(c) => c,
+            Piece::Lone(_) => '\u{FFFD}',
+        });
+        n += 1;
+        true
+    });
+    (out, cut)
+}
+
+/// キーを比べるための形 (戻した文字の UTF-16 の並び)。`"a"` と `"\u0061"` は同じになり、
+/// 対になっていないサロゲートどうし (`"\uD800"` と `"\uD801"`) は別になる
+pub fn key_units(raw: &str) -> Vec<u16> {
+    let mut v = Vec::new();
+    walk(inner_of(raw), |p| {
+        match p {
+            Piece::Ch(c) => {
+                let mut b = [0u16; 2];
+                v.extend_from_slice(c.encode_utf16(&mut b));
+            }
+            Piece::Lone(u) => v.push(u),
+        }
+        true
+    });
+    v
 }
 
 #[cfg(test)]
@@ -632,5 +683,23 @@ mod tests {
         assert_eq!(decode_str(r#""\u3042\ud83d\ude00""#), "あ😀");
         assert_eq!(decode_str(r#""\ud83dx""#), "\u{FFFD}x");
         assert_eq!(decode_str(r#""plain""#), "plain");
+        assert_eq!(decode_str(r#""\udc00a""#), "\u{FFFD}a");
+    }
+
+    #[test]
+    fn decode_with_limit_stops_between_escapes() {
+        let raw = r#""\u3042\u3044\ud83d\ude00""#;
+        assert_eq!(decode_str_limit(raw, 2), ("あい".to_string(), true));
+        assert_eq!(decode_str_limit(raw, 3), ("あい😀".to_string(), false));
+        assert_eq!(decode_str_limit(raw, 9), ("あい😀".to_string(), false));
+        assert_eq!(decode_str_limit(r#""""#, 0), (String::new(), false));
+    }
+
+    #[test]
+    fn key_units_keep_lone_surrogates_apart() {
+        assert_eq!(key_units(r#""a""#), key_units(r#""\u0061""#));
+        assert_ne!(key_units(r#""\ud800""#), key_units(r#""\ud801""#));
+        assert_eq!(key_units(r#""\ud83d\ude00""#), key_units("\"😀\""));
+        assert_eq!(decode_str(r#""\ud800""#), decode_str(r#""\ud801""#), "表示ではどちらも U+FFFD");
     }
 }
