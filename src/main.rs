@@ -2572,6 +2572,11 @@ struct ImeGuard {
     os_composing: Option<bool>,
     /// 変換中のまま固まった状態を解除した (記録に書くための印。書いたら呼び出し側が下ろす)
     released: bool,
+    /// 今の変換の間に Tab の押下 (予測変換の候補を選ぶ) を取り除いたか
+    dropped_tab_in_composition: bool,
+    /// 直近の Commit の後に、まだ取り除ける Tab の数 (候補を選んだ Tab が確定の後に届くことがある。
+    /// 今の変換の間にすでに Tab を取り除いていたときは 0)
+    commit_tab_budget: u32,
     /// 変換を始めたときの選択中の文書 (変換の途中でタブが切り替わったかを見る)
     doc: Option<u64>,
     /// 変換の途中でタブが切り替わったので、その変換は確定したものとして終えた。切り替え前の変換に
@@ -2621,6 +2626,19 @@ impl ImeGuard {
     /// 空の Preedit を挿入し、egui に未確定文字列を消させる。後から本物の Commit が来ても、
     /// egui は消した位置 (カーソルが元の位置と同じ) へ確定文字列を挿入するので影響しない。
     /// この挿入した空の Preedit は、上の偽の確定の判定には数えない。
+    /// 変換中のまま固まった状態を解除する。未確定文字列は本文に残る (消さない)。
+    /// egui の IME の状態は Disabled で戻す
+    fn release_stuck(&mut self, out: &mut Vec<egui::Event>) {
+        self.composing = false;
+        self.preedit.clear();
+        self.segs.clear();
+        self.ends_since_preedit = None;
+        self.dropped_enter_in_composition = false;
+        self.dropped_tab_in_composition = false;
+        self.released = true;
+        out.push(egui::Event::Ime(egui::ImeEvent::Disabled));
+    }
+
     fn filter(&mut self, time: f64, events: &mut Vec<egui::Event>) {
         let mut out = Vec::with_capacity(events.len() + 1);
         for e in events.drain(..) {
@@ -2643,11 +2661,13 @@ impl ImeGuard {
                     self.stale = false;
                     self.ends_since_preedit = None;
                     self.dropped_enter_in_composition = false;
+                    self.dropped_tab_in_composition = false;
                     out.push(e);
                 }
                 egui::Event::Ime(egui::ImeEvent::Preedit(t)) if !t.is_empty() => {
                     if !self.composing {
                         self.dropped_enter_in_composition = false;
+                        self.dropped_tab_in_composition = false;
                     }
                     self.ends_since_preedit = Some(0);
                     self.composing = true;
@@ -2690,6 +2710,9 @@ impl ImeGuard {
                             1
                         };
                         self.dropped_enter_in_composition = false;
+                        // Tab も同じ: 変換の間に取り除いていなければ、確定の後に遅れて届く Tab を 1 回だけ取り除く
+                        self.commit_tab_budget = if self.dropped_tab_in_composition { 0 } else { 1 };
+                        self.dropped_tab_in_composition = false;
                         if let Some(t) = &mut self.enter_held_since {
                             *t = time; // 猶予は確定からの時間で数える
                         }
@@ -2704,9 +2727,27 @@ impl ImeGuard {
                     pressed: true,
                     modifiers,
                     ..
-                } if self.composing
-                    && !(modifiers.ctrl || modifiers.command || modifiers.alt)
-                    && self.os_composing != Some(false) => {}
+                } if !(modifiers.ctrl || modifiers.command || modifiers.alt) => {
+                    if self.composing {
+                        let idle = self.last_ime_at.is_some_and(|t| time - t >= Self::STUCK_SECS);
+                        if idle && self.os_composing != Some(true) {
+                            // 変換中のまま固まっている: 変換を終えてから、本物の Tab として通す
+                            // (表のセルの移動などが、変換中として止められないように)
+                            self.release_stuck(&mut out);
+                            out.push(e);
+                        } else {
+                            self.dropped_tab_in_composition = true;
+                        }
+                        continue;
+                    }
+                    // 確定の直後 (猶予の間) の Tab は 1 回だけ取り除く (候補を選んだ Tab が確定の後に届いた)
+                    let after_commit = self.last_commit.is_some_and(|c| time - c <= Self::GRACE);
+                    if after_commit && self.commit_tab_budget > 0 {
+                        self.commit_tab_budget -= 1;
+                        continue;
+                    }
+                    out.push(e);
+                }
                 egui::Event::Key {
                     key: Key::Enter,
                     pressed: false,
@@ -2728,16 +2769,9 @@ impl ImeGuard {
                     if self.composing {
                         let idle = self.last_ime_at.is_some_and(|t| time - t >= Self::STUCK_SECS);
                         if idle && self.os_composing != Some(true) {
-                            // 変換中のまま固まっている: 変換を終える。未確定文字列は本文に残る (消さない)。
-                            // egui の IME の状態は Disabled で戻す。この Enter は確定のつもりで押されたものなので、
+                            // 変換中のまま固まっている: 変換を終える。この Enter は確定のつもりで押されたものなので、
                             // 改行としては通さない (押し続けの繰り返しも同じ押下の続きとして捨てる)
-                            self.composing = false;
-                            self.preedit.clear();
-                            self.segs.clear();
-                            self.ends_since_preedit = None;
-                            self.dropped_enter_in_composition = false;
-                            self.released = true;
-                            out.push(egui::Event::Ime(egui::ImeEvent::Disabled));
+                            self.release_stuck(&mut out);
                             self.enter_held_since = Some(time);
                             continue;
                         } else {
@@ -16480,10 +16514,38 @@ body
         g.filter(1.1, &mut ev);
         assert_eq!(ev, vec![tab(Modifiers::CTRL)], "変換中の Tab・Shift+Tab は取り除く");
         assert!(g.composing);
-        g.os_composing = Some(false); // OS は変換中でない (固まっている): 本物の Tab として通す
-        let mut ev = vec![tab(Modifiers::NONE)];
+        // 候補を選んだ後の確定では、遅れた Tab を取り除かない (選んだ Tab はもう取り除いた)。
+        // 確定の後に押した Tab は本物
+        let mut ev = vec![egui::Event::Ime(egui::ImeEvent::Commit("予測".into())), tab(Modifiers::NONE)];
         g.filter(1.2, &mut ev);
-        assert_eq!(ev, vec![tab(Modifiers::NONE)]);
+        assert_eq!(ev.len(), 2, "確定と本物の Tab: {ev:?}");
+        // 候補を選んだ Tab が確定の後に届いた: その 1 回だけ取り除く。猶予の後の Tab は本物
+        let mut g = ImeGuard::default();
+        g.filter(1.0, &mut vec![preedit("よそく")]);
+        let mut ev = vec![egui::Event::Ime(egui::ImeEvent::Commit("予測".into())), tab(Modifiers::NONE), tab(Modifiers::NONE)];
+        g.filter(1.1, &mut ev);
+        assert_eq!(ev, vec![egui::Event::Ime(egui::ImeEvent::Commit("予測".into())), tab(Modifiers::NONE)], "遅れた 1 回だけ取り除く");
+        let mut ev = vec![tab(Modifiers::NONE)];
+        g.filter(1.5, &mut ev);
+        assert_eq!(ev.len(), 1, "猶予の後は本物の Tab");
+        // OS の IME はまだ変換中: 候補を考えている間は、時間が経っても取り除く
+        let mut g = ImeGuard::default();
+        g.filter(1.0, &mut vec![preedit("よそく")]);
+        g.os_composing = Some(true);
+        let mut ev = vec![tab(Modifiers::NONE)];
+        g.filter(10.0, &mut ev);
+        assert!(ev.is_empty() && g.composing);
+        // 変換中のまま固まっている (IME の通知が途絶え、OS は変換中でない・分からない): 変換を終えて Tab を通す
+        for os in [Some(false), None] {
+            let mut g = ImeGuard::default();
+            g.filter(1.0, &mut vec![preedit("よそく")]);
+            g.os_composing = os;
+            let mut ev = vec![tab(Modifiers::SHIFT)];
+            g.filter(10.0, &mut ev);
+            assert!(!g.composing && g.released, "{os:?}");
+            assert_eq!(ev, vec![egui::Event::Ime(egui::ImeEvent::Disabled), tab(Modifiers::SHIFT)], "{os:?}");
+        }
+        // 変換中でなければ通す
         let mut g = ImeGuard::default();
         let mut ev = vec![tab(Modifiers::NONE)];
         g.filter(1.0, &mut ev);
