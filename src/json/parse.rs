@@ -524,6 +524,7 @@ fn inner_of(raw: &str) -> &str {
 
 /// 文字列の原文 (両端の `"` を含む) を、エスケープを戻した文字にする。
 /// 対になっていないサロゲートは U+FFFD にする
+#[cfg(test)]
 pub fn decode_str(raw: &str) -> String {
     decode_str_limit(raw, usize::MAX).0
 }
