@@ -63,6 +63,8 @@ pub struct PreviewFind {
     pub current: Option<(HitKey, std::ops::Range<usize>)>,
     /// このフレームで、今の一致が見えるようにスクロールする
     pub scroll_to_current: bool,
+    /// 一致に色を付ける (検索バーが開いているとき。閉じていても、F3 で続けられるよう一覧は作る)
+    pub paint: bool,
 }
 
 /// 描画の結果
@@ -159,27 +161,49 @@ struct Cx<'a> {
     find_seq: usize,
 }
 
-/// 組んだ塊の中の、検索語の一致 (文字位置の範囲)。数式・画像・脚注の場所取りの文字 (透明) を含む一致は除く
+/// 組んだ塊の中の、検索語の一致 (文字位置の範囲。昇順)。数式・画像・脚注の場所取りの文字 (透明) と
+/// `ATOM_CHAR` は検索の対象にしない: そこで文字列を区切り、各区間の中で探す
+/// (区間をまたいで探すと、場所取りの文字と連なった本文の一致が、重ならない一致の列挙に食われる)
 fn galley_matches(galley: &Galley, query: &str, case_sensitive: bool) -> Vec<std::ops::Range<usize>> {
     let text = galley.job.text.as_str();
-    let mut bytes: Vec<(usize, usize)> = Vec::new();
-    crate::search::for_each_match(text, query, case_sensitive, |s, e| {
-        bytes.push((s, e));
-        true
-    });
-    if bytes.is_empty() {
-        return Vec::new();
+    // 検索の対象にする区間 (バイト範囲)
+    let mut segs: Vec<(usize, usize)> = Vec::new();
+    let mut from = 0usize;
+    let cut = |segs: &mut Vec<(usize, usize)>, from: &mut usize, s: usize, e: usize| {
+        if *from < s {
+            segs.push((*from, s));
+        }
+        *from = (*from).max(e);
+    };
+    for sec in galley.job.sections.iter().filter(|s| is_math_ph(&s.format)) {
+        cut(&mut segs, &mut from, sec.byte_range.start, sec.byte_range.end);
     }
-    let ph: Vec<std::ops::Range<usize>> =
-        galley.job.sections.iter().filter(|s| is_math_ph(&s.format)).map(|s| s.byte_range.clone()).collect();
-    bytes.retain(|&(s, e)| {
-        !ph.iter().any(|r| s < r.end && r.start < e) && !text[s..e].contains(super::rich::ATOM_CHAR)
-    });
+    cut(&mut segs, &mut from, text.len(), text.len());
+    let mut bytes: Vec<(usize, usize)> = Vec::new();
+    for (s0, e0) in segs {
+        let seg = &text[s0..e0];
+        let mut base = 0usize;
+        for part in seg.split(super::rich::ATOM_CHAR) {
+            crate::search::for_each_match(part, query, case_sensitive, |s, e| {
+                bytes.push((s0 + base + s, s0 + base + e));
+                true
+            });
+            base += part.len() + super::rich::ATOM_CHAR.len_utf8();
+        }
+    }
     crate::search::bytes_to_chars(text, &bytes).into_iter().map(|(a, b)| a..b).collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// 検索の背景として作った図形の数 (テスト用。見えない行の図形を作らないことの確認)
+    static FIND_SHAPES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// 最後に求めた今の一致の矩形と、そのときの見えている範囲 (テスト用)
+    static FIND_CUR: std::cell::Cell<Option<(egui::Rect, egui::Rect)>> = const { std::cell::Cell::new(None) };
+}
+
 impl Cx<'_> {
-    /// 検索の色付けをするか
+    /// 検索の一致の一覧を作るか (検索語があるとき。バーが閉じていても作る: F3 で続けられるように)
     fn find_on(&self) -> bool {
         self.opts.find.is_some()
     }
@@ -196,8 +220,10 @@ impl Cx<'_> {
     }
 
     /// 組んだ塊 (`origin` はその左上の画面上の位置) の中の一致を `find_hits` に記録し、背景を描く。
-    /// `slot` があればそこへ (本文の下に)、なければ今の位置に描く
-    fn find_galley(&mut self, painter: &egui::Painter, slot: Option<egui::layers::ShapeIdx>, galley: &Galley, origin: egui::Pos2) {
+    /// `slot` があればそこへ (本文の下に)、なければ今の位置に描く。
+    /// 行の走査は 1 回だけ (一致と行を順に対応づける)。背景の図形は、見えている範囲 (`ui.clip_rect()`) に
+    /// かかるものだけ作る。今の一致が横スクロールの枠からはみ出していれば、枠を動かして見せる
+    fn find_galley(&mut self, ui: &egui::Ui, slot: Option<egui::layers::ShapeIdx>, galley: &Galley, origin: egui::Pos2) {
         let opts = self.opts;
         let Some(f) = opts.find.as_ref() else { return };
         let Some(start) = self.find_start else { return };
@@ -208,23 +234,52 @@ impl Cx<'_> {
         if ranges.is_empty() {
             return;
         }
-        let dark = painter.ctx().style().visuals.dark_mode;
-        let (normal, current) = crate::match_colors(dark);
-        let origin = snap_pos(origin, painter.ctx().pixels_per_point());
+        let painter = ui.painter();
+        let (normal, current) = crate::match_colors(ui.visuals().dark_mode);
+        let origin = snap_pos(origin, ui.ctx().pixels_per_point());
+        let clip = ui.clip_rect();
+        let rows = &galley.rows;
+        // 各行の先頭の文字位置
+        let mut offs: Vec<usize> = Vec::with_capacity(rows.len());
+        let mut o = 0usize;
+        for row in rows {
+            offs.push(o);
+            o += row.char_count_including_newline();
+        }
         let mut shapes = Vec::new();
+        let mut cur_rect: Option<egui::Rect> = None;
+        let mut ri = 0usize;
         for r in ranges {
-            let rects = crate::preedit_rects(galley, (r.start, r.end));
-            let (mut top, mut bottom) = (origin.y, origin.y);
             let is_cur = f.current.as_ref().is_some_and(|(k, cr)| *k == key && *cr == r);
-            for (i, rc) in rects.iter().enumerate() {
-                let rc = rc.translate(origin.to_vec2());
-                if i == 0 {
-                    (top, bottom) = (rc.top(), rc.bottom());
-                } else {
-                    top = top.min(rc.top());
-                    bottom = bottom.max(rc.bottom());
+            while ri + 1 < rows.len() && offs[ri + 1] <= r.start {
+                ri += 1;
+            }
+            let (mut top, mut bottom) = (origin.y, origin.y);
+            for (j, row) in rows.iter().enumerate().skip(ri) {
+                if offs[j] >= r.end && j > ri {
+                    break;
                 }
-                shapes.push(egui::Shape::rect_filled(rc, 0.0, if is_cur { current } else { normal }));
+                if j == ri {
+                    top = origin.y + row.rect.min.y;
+                }
+                bottom = origin.y + row.rect.max.y;
+                let (a, b) = (r.start.max(offs[j]), r.end.min(offs[j] + row.char_count_excluding_newline()));
+                if a >= b {
+                    continue;
+                }
+                // `x_offset` は galley の中の x (行をずらした分を含む)。行の左端は足さない
+                let rc = egui::Rect::from_min_max(
+                    egui::pos2(origin.x + row.x_offset(a - offs[j]), origin.y + row.rect.min.y),
+                    egui::pos2(origin.x + row.x_offset(b - offs[j]), origin.y + row.rect.max.y),
+                );
+                if is_cur {
+                    cur_rect = Some(cur_rect.map_or(rc, |c| c.union(rc)));
+                }
+                if f.paint && rc.intersects(clip) {
+                    #[cfg(test)]
+                    FIND_SHAPES.with(|c| c.set(c.get() + 1));
+                    shapes.push(egui::Shape::rect_filled(rc, 0.0, if is_cur { current } else { normal }));
+                }
             }
             self.out.find_hits.push(PreviewHit { key, range: r, top: top - self.content_top, bottom: bottom - self.content_top });
         }
@@ -232,6 +287,16 @@ impl Cx<'_> {
             Some(i) => painter.set(i, egui::Shape::Vec(shapes)),
             None => {
                 painter.extend(shapes);
+            }
+        }
+        #[cfg(test)]
+        if let Some(rc) = cur_rect {
+            FIND_CUR.with(|c| c.set(Some((rc, clip))));
+        }
+        // 横にはみ出した今の一致を見せる (縦の目標は今見えている範囲にして、縦は動かさない)
+        if let Some(rc) = cur_rect.filter(|_| f.scroll_to_current) {
+            if rc.left() < clip.left() || rc.right() > clip.right() {
+                ui.scroll_to_rect(egui::Rect::from_x_y_ranges(rc.x_range(), clip.y_range()), None);
             }
         }
     }
@@ -1019,7 +1084,7 @@ fn add_job(
     let bg_idx = marks.iter().any(|m| m.kind == MarkKind::Code).then(|| ui.painter().add(egui::Shape::Noop));
     let find_slot = cx.find_slot(ui.painter());
     let r = ui.add(Label::new(galley.clone()).selectable(true));
-    cx.find_galley(&ui.painter().clone(), find_slot, &galley, r.rect.min);
+    cx.find_galley(ui, find_slot, &galley, r.rect.min);
     if !marks.is_empty() && ui.is_rect_visible(r.rect) {
         let (bg, lines) = mark_shapes(snap_pos(r.rect.min, ui.ctx().pixels_per_point()), &galley, marks);
         if let Some(i) = bg_idx {
@@ -1575,7 +1640,7 @@ fn render_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, id: egui::Id) {
                                 let galley = ui.fonts(|f| f.layout_job(job));
                                 let slot = cx.find_slot(ui.painter());
                                 let r = ui.add(Label::new(galley.clone()).wrap_mode(TextWrapMode::Extend).selectable(true));
-                                cx.find_galley(&ui.painter().clone(), slot, &galley, r.rect.min);
+                                cx.find_galley(ui, slot, &galley, r.rect.min);
                                 return;
                             }
                             let label = match job {
@@ -1964,17 +2029,26 @@ fn render_table(
             for (c, (galley, links, marks, maths)) in line.iter().enumerate() {
                 let cell = egui::Rect::from_min_max(at(xs[c], ys[r]), at(xs[c + 1], ys[r + 1]));
                 let a = aligns.get(c).copied().unwrap_or(Align::None);
+                let pos = cell_text_pos(cell, galley.size(), cell_ink_center(ui.ctx(), galley, maths), a, TABLE_PAD.x);
                 if cx.find_on() {
-                    // 検索: 見えていないセルも一致を記録する (次・前の移動のため)
-                    let pos = cell_text_pos(cell, galley.size(), cell_ink_center(ui.ctx(), galley, maths), a, TABLE_PAD.x);
-                    cx.find_galley(&p, None, galley, pos);
+                    // 一致のキーは、編集できる表と同じ (セルのブロックの開始位置・番号 0)
+                    match cells.get(r).and_then(|row| row.get(c)) {
+                        Some(b) => cx.find_scope(Some(b.src.start)),
+                        None => {
+                            cx.find_scope(Some(src_start));
+                            cx.find_seq = r * ncol + c;
+                        }
+                    }
                 }
                 if !ui.is_rect_visible(cell) {
+                    // 見えていないセルも一致を記録する (次・前の移動のため)
+                    cx.find_galley(ui, None, galley, pos);
                     continue;
                 }
-                let pos = cell_text_pos(cell, galley.size(), cell_ink_center(ui.ctx(), galley, maths), a, TABLE_PAD.x);
                 let (bg, lines) = mark_shapes(pos, galley, marks);
                 p.extend(bg);
+                // コードの背景 → 検索の背景 → 文字の順
+                cx.find_galley(ui, None, galley, pos);
                 p.galley(pos, galley.clone(), text);
                 p.extend(lines);
                 paint_maths(&mut *cx.math, ui, id.with(("table_math", r, c)), galley, pos, maths);
@@ -3289,7 +3363,7 @@ $E = mc^2$ 見出しHx
         let doc = crate::markdown::parse("# 見出し abc\n\nAlpha abc Abc\n\n| h | abc |\n|---|---|\n| abc | x |\n\n```\nabc code\n```\n");
         let ctx = egui::Context::default();
         let f = |q: &str, cs: bool| ViewOpts {
-            find: Some(PreviewFind { query: q.into(), case_sensitive: cs, current: None, scroll_to_current: false }),
+            find: Some(PreviewFind { query: q.into(), case_sensitive: cs, current: None, scroll_to_current: false, paint: true }),
             ..ViewOpts { font_size: 14.0, base_dir: None, scroll_to: None, set_scroll_y: None, find: None }
         };
         let out = run_with(&ctx, &doc, 3, &f("abc", false)).pop().unwrap();
@@ -3300,5 +3374,136 @@ $E = mc^2$ 見出しHx
         assert_eq!(out.find_hits.len(), 5);
         let out = run_with(&ctx, &doc, 3, &f("", false)).pop().unwrap();
         assert!(out.find_hits.is_empty());
+    }
+
+    fn flat(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Shape> {
+        fn go(s: &egui::Shape, out: &mut Vec<egui::Shape>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|x| go(x, out)),
+                other => out.push(other.clone()),
+            }
+        }
+        let mut out = Vec::new();
+        shapes.iter().for_each(|c| go(&c.shape, &mut out));
+        out
+    }
+
+    /// 画面の大きさを決めて動かす。(出力, 最後のフレームの図形)
+    fn run_screen(ctx: &egui::Context, doc: &MdDoc, frames: usize, opts: &ViewOpts, w: f32, h: f32) -> (PreviewOutput, Vec<egui::Shape>) {
+        let mut res = None;
+        for _ in 0..frames {
+            let mut out = None;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h))),
+                ..Default::default()
+            };
+            let full = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    out = Some(show(ui, doc, opts, egui::Id::new("t")));
+                });
+            });
+            res = Some((out.unwrap(), flat(&full.shapes)));
+        }
+        res.unwrap()
+    }
+
+    fn find_opts(q: &str, current: Option<(HitKey, std::ops::Range<usize>)>, scroll: bool) -> ViewOpts {
+        ViewOpts {
+            font_size: 14.0,
+            base_dir: None,
+            scroll_to: None,
+            set_scroll_y: None,
+            find: Some(PreviewFind { query: q.into(), case_sensitive: false, current, scroll_to_current: scroll, paint: true }),
+        }
+    }
+
+    /// 一致が何万件あっても、背景の図形は見えている範囲の行だけ作る (一覧は全件)
+    #[test]
+    fn find_makes_shapes_only_for_visible_rows() {
+        let mut src = String::from("```\n");
+        for _ in 0..3000 {
+            src.push_str("x line\n");
+        }
+        src.push_str("```\n");
+        let doc = crate::markdown::parse(&src);
+        let ctx = egui::Context::default();
+        FIND_SHAPES.with(|c| c.set(0));
+        let (out, _) = run_screen(&ctx, &doc, 1, &find_opts("x", None, false), 800.0, 600.0);
+        assert_eq!(out.find_hits.len(), 3000);
+        let n = FIND_SHAPES.with(|c| c.get());
+        assert!(n > 0 && n < 100, "見えている行だけ: {n}");
+        let tops: Vec<f32> = out.find_hits.iter().map(|h| h.top).collect();
+        assert!(tops.windows(2).all(|w| w[0] < w[1]), "行ごとに下へ進む");
+    }
+
+    /// 場所取りの文字と連なった本文の一致が、場所取りの区間に食われない
+    #[test]
+    fn find_not_eaten_by_math_placeholder() {
+        let doc = crate::markdown::parse("$x$iii\n");
+        let ctx = egui::Context::default();
+        let (out, _) = run_screen(&ctx, &doc, 3, &find_opts("iii", None, false), 800.0, 600.0);
+        assert_eq!(out.find_hits.len(), 1, "{:?}", out.find_hits);
+        assert_eq!(out.find_hits[0].range, 2..5);
+    }
+
+    /// コードの背景 → 検索の背景 → 文字の順 (表のセルのインラインコード)
+    #[test]
+    fn find_background_over_inline_code_background_in_table() {
+        let doc = crate::markdown::parse("| h |\n|---|\n| `abc` |\n");
+        let ctx = egui::Context::default();
+        let (out, shapes) = run_screen(&ctx, &doc, 3, &find_opts("abc", None, false), 800.0, 600.0);
+        assert_eq!(out.find_hits.len(), 1);
+        let (normal, _) = crate::match_colors(true);
+        let code_bg = egui::Visuals::dark().code_bg_color;
+        let fill = |c: egui::Color32| shapes.iter().position(|s| matches!(s, egui::Shape::Rect(r) if r.fill == c));
+        let (Some(ic), Some(if_)) = (fill(code_bg), fill(normal)) else { panic!("図形が無い") };
+        assert!(ic < if_, "コード背景 {ic} が検索の背景 {if_} より先");
+    }
+
+    /// 読み取りの表と編集できる表で、同じセルの HitKey が同じになる
+    #[test]
+    fn find_key_same_in_read_and_edit_tables() {
+        let src = "| h | abc |\n|---|---|\n| abc | x |\n";
+        let doc = crate::markdown::parse(src);
+        let ctx = egui::Context::default();
+        let (out, _) = run_screen(&ctx, &doc, 3, &find_opts("abc", None, false), 800.0, 600.0);
+        let read: Vec<HitKey> = out.find_hits.iter().map(|h| h.key).collect();
+        assert_eq!(read.len(), 2);
+        assert_ne!(read[0], read[1]);
+        let mut keys = Vec::new();
+        let ctx = egui::Context::default();
+        let opts = find_opts("abc", None, false);
+        for _ in 0..3 {
+            let ein = EditIn { text: src, editable: true, autoformat: true, ..Default::default() };
+            let full_out = {
+                let mut o = None;
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        o = Some(show_edit(ui, &doc, &opts, &ein, egui::Id::new("t")));
+                    });
+                });
+                o.unwrap()
+            };
+            keys = full_out.find_hits.iter().map(|h| h.key).collect();
+        }
+        assert_eq!(keys, read);
+    }
+
+    /// 横スクロールで隠れたコードブロックの一致を、今の一致にすると見える
+    #[test]
+    fn find_scrolls_horizontally_to_current() {
+        let long = "x".repeat(400);
+        let doc = crate::markdown::parse(&format!("```\n{long} needle\n```\n"));
+        let ctx = egui::Context::default();
+        let (out, _) = run_screen(&ctx, &doc, 2, &find_opts("needle", None, false), 400.0, 300.0);
+        let h = out.find_hits[0].clone();
+        let opts = find_opts("needle", Some((h.key, h.range.clone())), true);
+        // 要求つきで動かす
+        run_screen(&ctx, &doc, 1, &opts, 400.0, 300.0);
+        for _ in 0..40 {
+            run_screen(&ctx, &doc, 1, &ViewOpts { find: opts.find.clone().map(|f| PreviewFind { scroll_to_current: false, ..f }), ..opts.clone() }, 400.0, 300.0);
+        }
+        let (r, c) = FIND_CUR.with(|c| c.get()).unwrap();
+        assert!(r.left() >= c.left() - 1.0 && r.right() <= c.right() + 1.0, "横に見える: {r:?} {c:?}");
     }
 }

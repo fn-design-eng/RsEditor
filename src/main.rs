@@ -11182,7 +11182,6 @@ impl Ctl<'_> {
             let d = &self.docs[self.w.active];
             if d.shows_source() {
                 let id = editor_id(d.id);
-                self.w.last_pane.insert(d.id, FindPane::Source);
                 ctx.memory_mut(|m| m.request_focus(id));
             } else {
                 // ソースの欄が無い (プレビューだけ): プレビューに渡す
@@ -11444,8 +11443,9 @@ impl Ctl<'_> {
         // RsEditor でコピーした段落の貼り付け
         let blocks_clip = if pasting { clipboard_private(BLOCKS_CLIP_FORMAT) } else { None };
         let d = &mut self.docs[self.w.active];
-        // 検索の色付け・今の一致へのスクロール (検索バーが開いていて、検索語があるとき)
-        let find = if self.w.find.open && !self.w.find.query.is_empty() {
+        // 検索の一致の一覧・今の一致へのスクロール (検索語があるとき。バーが閉じていても一覧は作り、
+        // F3 で続けられるようにする。色を付けるのはバーが開いているときだけ)
+        let find = if !self.w.find.query.is_empty() {
             let (q, cs) = (self.w.find.query.clone(), self.w.find.case_sensitive);
             let st = self.w.pv_find.entry(d.id).or_default();
             if st.query != q || st.case_sensitive != cs {
@@ -11457,6 +11457,7 @@ impl Ctl<'_> {
                 case_sensitive: cs,
                 current: st.current.clone(),
                 scroll_to_current: std::mem::take(&mut st.scroll),
+                paint: self.w.find.open,
             })
         } else {
             self.w.pv_find.remove(&d.id);
@@ -15676,6 +15677,62 @@ body
         assert_eq!(app[0].view_mode, ViewMode::Split);
         app.last_pane.insert(id, FindPane::Source);
         assert!(!app.ctl(|c| c.find_in_preview()));
+    }
+
+    /// プレビューだけの表示で検索バーを閉じても、検索語が残っていれば F3 で続けられる
+    #[test]
+    fn md_find_continues_after_closing_bar_in_preview() {
+        let t = Tmp::new();
+        let md = t.file("a.md", "abc\n\nabc\n".as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        app.find.open = true;
+        app.find.query = "abc".into();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        app.run(&ctx, Action::FindNext);
+        assert_eq!(app.status, "2 件中 1 件目を選択しました");
+        app.run(&ctx, Action::CloseFind);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        assert!(!app.find.open);
+        app.run(&ctx, Action::FindNext);
+        assert_eq!(app.status, "2 件中 2 件目を選択しました", "{}", app.status);
+        assert_eq!(app[0].view_mode, ViewMode::Preview);
+    }
+
+    /// 自動のフォーカス戻し (検索バーを閉じたとき) では、最後に触ったペインを変えない
+    #[test]
+    fn md_auto_focus_return_keeps_last_pane() {
+        let t = Tmp::new();
+        let md = t.file("a.md", "abc\n\nabc\n".as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        app.run(&ctx, Action::SetView(ViewMode::Split));
+        app.find.open = true;
+        app.find.query = "abc".into();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let id = app[0].id;
+        app.last_pane.insert(id, FindPane::Preview);
+        app.run(&ctx, Action::CloseFind);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        assert_eq!(app.last_pane.get(&id), Some(&FindPane::Preview));
+        app.run(&ctx, Action::OpenFind(false));
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        assert!(app.ctl(|c| c.find_in_preview()));
     }
 
     /// 文書を編集した状態にする (編集欄の変更と同じ手順)
