@@ -11555,7 +11555,12 @@ impl Ctl<'_> {
             }
             // バーが閉じている間に押された F3: 作り直した一覧で移る。選んだ一致へは、次のフレームで 1 回だけ検索して
             // スクロールする
-            if let Some(forward) = st.pending.take() {
+            // 解析が本文に追いついていない間 (入力の直後) は、古い解析結果で「見つかりません」を確定しないよう、
+            // 要求を持ったまま次のフレームでもう一度検索する
+            if st.pending.is_some() && md.rev != d.rev {
+                st.refresh = true;
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+            } else if let Some(forward) = st.pending.take() {
                 match st.step(forward) {
                     Some((n, next)) => {
                         self.w.status = format!("{} 件中 {} 件目を選択しました", n, next + 1);
@@ -15799,6 +15804,36 @@ body
             frame(&ctx, &mut app, &mut time, vec![], false);
         }
         assert!(app.status.starts_with("3 件中"), "{}", app.status);
+    }
+
+    /// 編集直後 (プレビューの解析が古い間) に、バーを閉じた状態で F3 を押しても、古い解析結果で
+    /// 「見つかりません」を確定しない。解析が追いついてから移る
+    #[test]
+    fn md_find_pending_waits_for_fresh_parse() {
+        let t = Tmp::new();
+        let md = t.file("a.md", "x\n".as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        app.run(&ctx, Action::SetView(ViewMode::Split));
+        app.find.query = "abc".into();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let id = app[0].id;
+        app.last_pane.insert(id, FindPane::Preview);
+        // ソースに最初の一致を入力した直後
+        app[0].text = "abc\n".into();
+        app[0].edited();
+        app[0].last_edit_at = Some(time);
+        app.run(&ctx, Action::FindNext);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert_ne!(app.status, "見つかりません", "{}", app.status);
+        for _ in 0..12 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        assert_eq!(app.status, "1 件中 1 件目を選択しました", "{}", app.status);
     }
 
     /// 閉じた文書の検索・ペインの記録は消える

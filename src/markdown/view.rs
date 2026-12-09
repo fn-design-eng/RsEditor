@@ -40,6 +40,9 @@ pub struct ViewOpts {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HitKey {
     pub start: usize,
+    /// ブロックの中で同じ `start` を分けるための番号。ふつうは 0 (1 つのブロックの中の複数の塊は、
+    /// 通算した本文の位置 `PreviewHit::pos` で見分ける。読み取りの表示で画像の前後に分かれていても、
+    /// 編集できる描画で 1 つの塊でも、同じ一致が同じ値になる)。表のセルのブロックが無いときだけ、セルの番号
     pub idx: usize,
 }
 
@@ -162,6 +165,8 @@ struct Cx<'a> {
     find_start: Option<usize>,
     /// 同じブロックの中で、何番目の塊か (`HitKey::idx`)
     find_seq: usize,
+    /// 同じブロックの中で、これまでに記録した塊の本文の長さの合計 (`PreviewHit::pos` の通算のずらし)
+    find_body: usize,
 }
 
 /// 組んだ塊の中の、検索語の一致 (組んだ文字列の文字位置の範囲, 本文だけの文字位置の範囲。昇順)。
@@ -174,7 +179,7 @@ fn galley_matches(
     query: &str,
     case_sensitive: bool,
     atoms: &[(usize, usize)],
-) -> Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+) -> (Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>, usize) {
     #[cfg(test)]
     FIND_SEARCHES.with(|c| c.set(c.get() + 1));
     let text = galley.job.text.as_str();
@@ -199,8 +204,7 @@ fn galley_matches(
     // 検索の対象にする区間 (バイト範囲)
     let mut segs: Vec<(usize, usize)> = Vec::new();
     let mut from = 0usize;
-    for &(a, b) in &merged {
-        let (ba, bb) = (crate::search::char_to_byte(text, a), crate::search::char_to_byte(text, b));
+    for (ba, bb) in char_ranges_to_bytes(text, &merged) {
         if from < ba {
             segs.push((from, ba));
         }
@@ -230,13 +234,39 @@ fn galley_matches(
         }
         acc + merged.get(j).map_or(0, |m| p.saturating_sub(m.0))
     };
-    crate::search::bytes_to_chars(text, &bytes)
+    let hits = crate::search::bytes_to_chars(text, &bytes)
         .into_iter()
         .map(|(a, b)| {
             let (pa, pb) = (a - before(a), b - before(b));
             (a..b, pa..pb)
         })
-        .collect()
+        .collect();
+    // この塊の本文の長さ (検索の対象にしない文字を除く)。後ろの塊の `pos` をずらすのに使う
+    let skipped: usize = merged.iter().map(|m| m.1 - m.0).sum();
+    (hits, text.chars().count() - skipped)
+}
+
+/// 文字位置の範囲 (昇順・重ならない) をバイト位置の範囲に直す。文字列を 1 回だけ走査する
+fn char_ranges_to_bytes(text: &str, ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(ranges.len());
+    let mut it = text.char_indices().map(|(b, _)| b).chain(std::iter::once(text.len()));
+    let mut ci = 0usize; // `it` が次に返す文字の番号
+    let mut last = 0usize; // 直前に返したバイト位置
+    let mut at = |target: usize| -> usize {
+        while ci <= target {
+            match it.next() {
+                Some(b) => last = b,
+                None => return text.len(),
+            }
+            ci += 1;
+        }
+        last
+    };
+    for &(a, b) in ranges {
+        let (ba, bb) = (at(a), at(b));
+        out.push((ba, bb));
+    }
+    out
 }
 
 /// 塊の中を検索した回数 (テスト用)
@@ -267,6 +297,7 @@ impl Cx<'_> {
     fn find_scope(&mut self, start: Option<usize>) {
         self.find_start = start;
         self.find_seq = 0;
+        self.find_body = 0;
     }
 
     /// 検索の色付けの場所を、本文の下に取っておく (検索中でなければ `None`)
@@ -290,10 +321,13 @@ impl Cx<'_> {
         let Some(f) = opts.find.as_ref() else { return };
         let Some(start) = self.find_start else { return };
         let idx = self.find_seq;
-        self.find_seq += 1;
         let key = HitKey { start, idx };
         let atoms: Vec<(usize, usize)> = marks.iter().filter(|m| m.kind == MarkKind::Atom).map(|m| (m.start, m.end)).collect();
-        let ranges = galley_matches(galley, &f.query, f.case_sensitive, &atoms);
+        let (ranges, body_len) = galley_matches(galley, &f.query, f.case_sensitive, &atoms);
+        let body_off = self.find_body;
+        self.find_body += body_len;
+        // ブロックの中で通算した本文の位置にする
+        let ranges: Vec<_> = ranges.into_iter().map(|(r, p)| (r, p.start + body_off..p.end + body_off)).collect();
         if ranges.is_empty() {
             return;
         }
@@ -1021,6 +1055,7 @@ pub fn show_edit(ui: &mut egui::Ui, doc: &MdDoc, opts: &ViewOpts, edit: &EditIn,
         ed: edit.editable.then(|| edit::EdRt::begin(ui.ctx(), doc, opts, edit, id_salt)),
         find_start: None,
         find_seq: 0,
+        find_body: 0,
     };
     // ドラッグは文字の選択に使うので、ドラッグでスクロールしない (ホイール・スクロールバーで動かす)
     let mut area = egui::ScrollArea::vertical().id_salt(id_salt).auto_shrink([false, false]).drag_to_scroll(false);
@@ -3628,5 +3663,75 @@ $E = mc^2$ 見出しHx
         assert_eq!(k(&read.find_hits), k(&edit_hits));
         // 組んだ文字列の位置 (range) は、描き方で違ってよい
         assert_eq!(read.find_hits[0].pos, 1..7, "画像を数えない");
+    }
+
+    /// 文字位置の範囲 → バイト位置の範囲 (1 回の走査) は、`char_to_byte` と同じ結果になる
+    #[test]
+    fn char_ranges_to_bytes_matches_char_to_byte() {
+        let text = "aあbい𝒳c漢dd";
+        let n = text.chars().count();
+        let ranges = vec![(0, 1), (1, 3), (3, 4), (5, 7), (7, n)];
+        let want: Vec<(usize, usize)> =
+            ranges.iter().map(|&(a, b)| (crate::search::char_to_byte(text, a), crate::search::char_to_byte(text, b))).collect();
+        assert_eq!(char_ranges_to_bytes(text, &ranges), want);
+        assert_eq!(char_ranges_to_bytes(text, &[(n, n)]), vec![(text.len(), text.len())]);
+        assert!(char_ranges_to_bytes(text, &[]).is_empty());
+    }
+
+    /// 数式と本文を交互に並べた長い段落でも一致を出せる
+    #[test]
+    fn find_in_long_paragraph_with_many_maths() {
+        let mut src = String::new();
+        for _ in 0..300 {
+            src.push_str("$x$ ab ");
+        }
+        let doc = crate::markdown::parse(&src);
+        let ctx = egui::Context::default();
+        let (out, _) = run_screen(&ctx, &doc, 3, &find_opts("ab", None, false), 800.0, 600.0);
+        assert_eq!(out.find_hits.len(), 300);
+        assert_eq!(out.find_hits[1].pos.start - out.find_hits[0].pos.start, 4, "本文だけの位置: 数式は数えない");
+    }
+
+    /// 読み込める画像が段落の途中にあっても、読み取りと編集できる描画で一致の (key, pos) が同じになる
+    #[test]
+    fn find_key_same_around_loaded_image() {
+        let dir = std::env::temp_dir().join(format!("rs_editor_find_img_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("a.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="red"/></svg>"#,
+        )
+        .unwrap();
+        let src = "前 needle ![図](a.svg) needle 後\n";
+        let doc = crate::markdown::parse(src);
+        let mut opts = find_opts("needle", None, false);
+        opts.base_dir = Some(dir.clone());
+        let run = |editable: bool| {
+            let ctx = egui::Context::default();
+            egui_extras::install_image_loaders(&ctx);
+            let mut last = None;
+            for _ in 0..8 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 600.0))),
+                    max_texture_side: Some(16384),
+                    ..Default::default()
+                };
+                let ein = EditIn { text: src, editable, autoformat: true, ..Default::default() };
+                let mut out = None;
+                let _ = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| out = Some(show_edit(ui, &doc, &opts, &ein, egui::Id::new("t"))));
+                });
+                last = out;
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            last.unwrap()
+        };
+        let read = run(false);
+        let edit = run(true);
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(read.image_rects.len(), 1, "画像として描かれていない");
+        let k = |v: &[PreviewHit]| v.iter().map(|h| (h.key, h.pos.clone())).collect::<Vec<_>>();
+        assert_eq!(read.find_hits.len(), 2, "{:?}", read.find_hits);
+        assert_eq!(k(&read.find_hits), k(&edit.find_hits));
     }
 }
