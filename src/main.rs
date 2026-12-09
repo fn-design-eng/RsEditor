@@ -11495,8 +11495,14 @@ impl Ctl<'_> {
             let (q, cs) = (self.w.find.query.clone(), self.w.find.case_sensitive);
             let open = self.w.find.open;
             let st = self.w.pv_find.entry(d.id).or_default();
-            let refresh = std::mem::take(&mut st.refresh);
-            if !open && !refresh {
+            let stale = d.md.as_ref().is_some_and(|m| m.rev != d.rev);
+            if !open && st.pending.is_some() && stale {
+                // バーが閉じていて F3 を待っている間、解析が本文に追いついていないフレームは、検索も一覧の更新も
+                // 今の一致の照合もしない (古い一覧で今の一致を消さないため)。追いついてから 1 回だけ検索する
+                st.refresh = true;
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                None
+            } else if !open && !std::mem::take(&mut st.refresh) {
                 None
             } else {
                 if st.query != q || st.case_sensitive != cs {
@@ -15834,6 +15840,53 @@ body
             frame(&ctx, &mut app, &mut time, vec![], false);
         }
         assert_eq!(app.status, "1 件中 1 件目を選択しました", "{}", app.status);
+    }
+
+    /// 解析が古い間は、バーが閉じて F3 を待っていても、一覧と今の一致を更新しない。
+    /// 選んだ一致を消して元に戻した直後に F3 を押しても、再解析の後に次 (3 件目) へ進む
+    #[test]
+    fn md_find_keeps_current_until_fresh_parse() {
+        let t = Tmp::new();
+        let orig = "abc\n\nabc\n\nabc\n";
+        let md = t.file("a.md", orig.as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        app.run(&ctx, Action::SetView(ViewMode::Split));
+        app.find.open = true;
+        app.find.query = "abc".into();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let id = app[0].id;
+        app.last_pane.insert(id, FindPane::Preview);
+        app.run(&ctx, Action::FindNext);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        app.run(&ctx, Action::FindNext);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert_eq!(app.status, "3 件中 2 件目を選択しました");
+        app.run(&ctx, Action::CloseFind);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        // 2 件目を消して、プレビューに反映させる
+        app[0].text = "abc\n\nxyz\n\nabc\n".into();
+        app[0].edited();
+        app[0].last_edit_at = Some(time);
+        for _ in 0..10 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        // 元に戻した直後 (再解析の前) に F3
+        app[0].text = orig.into();
+        app[0].edited();
+        app[0].last_edit_at = Some(time);
+        app.run(&ctx, Action::FindNext);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        for _ in 0..12 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        assert_eq!(app.status, "3 件中 3 件目を選択しました", "{}", app.status);
     }
 
     /// 閉じた文書の検索・ペインの記録は消える
