@@ -146,6 +146,8 @@ impl Iterator for Children<'_> {
 pub struct ParseError {
     pub byte: usize,
     pub msg: String,
+    /// 値の数が `Opts::max_nodes` を超えた (書き方の誤りではない)
+    pub too_many: bool,
 }
 
 /// 解析の設定
@@ -153,6 +155,8 @@ pub struct ParseError {
 pub struct Opts {
     /// コメント (`//`・`/* */`) と末尾の余分な `,` を受け付ける (JSONC)
     pub lenient: bool,
+    /// 値の数の上限 (超えたら、表をそれ以上大きくせずに `too_many` の誤りを返す)。`None` なら無し
+    pub max_nodes: Option<usize>,
 }
 
 /// バイト位置の行と列 (どちらも 1 から。列は文字の数で数える)
@@ -180,15 +184,23 @@ struct P<'a> {
     text: &'a str,
     i: usize,
     lenient: bool,
+    max_nodes: usize,
     nodes: Vec<Node>,
 }
 
 /// 解析する。空 (空白とコメントだけ) のときも誤りを返す
 pub fn parse(text: &str, opts: Opts) -> Result<JsonDoc, ParseError> {
     if text.len() >= NONE as usize {
-        return Err(ParseError { byte: 0, msg: "ファイルが大きすぎるため、ツリーにできません".into() });
+        return Err(ParseError { byte: 0, msg: "ファイルが大きすぎるため、ツリーにできません".into(), too_many: false });
     }
-    let mut p = P { s: text.as_bytes(), text, i: 0, lenient: opts.lenient, nodes: Vec::new() };
+    let mut p = P {
+        s: text.as_bytes(),
+        text,
+        i: 0,
+        lenient: opts.lenient,
+        max_nodes: opts.max_nodes.unwrap_or(usize::MAX),
+        nodes: Vec::new(),
+    };
     // 先頭の BOM は読み飛ばす
     if text.starts_with('\u{FEFF}') {
         p.i = 3;
@@ -199,7 +211,7 @@ pub fn parse(text: &str, opts: Opts) -> Result<JsonDoc, ParseError> {
 
 impl P<'_> {
     fn err<T>(&self, byte: usize, msg: impl Into<String>) -> Result<T, ParseError> {
-        Err(ParseError { byte, msg: msg.into() })
+        Err(ParseError { byte, msg: msg.into(), too_many: false })
     }
 
     fn peek(&self) -> Option<u8> {
@@ -247,6 +259,14 @@ impl P<'_> {
                 _ => return Ok(()),
             }
         }
+    }
+
+    /// ノードをもう 1 つ足せるか (値の数の上限。書き方を確かめた後、足す直前に呼ぶ)
+    fn room(&self, start: usize) -> Result<(), ParseError> {
+        if self.nodes.len() >= self.max_nodes {
+            return Err(ParseError { byte: start, msg: "値が多すぎます".into(), too_many: true });
+        }
+        Ok(())
     }
 
     /// 新しいノードを足して、親につなぐ
@@ -299,6 +319,7 @@ impl P<'_> {
             };
             if let Some(obj) = open {
                 let kind = if obj { Kind::Object } else { Kind::Array };
+                self.room(start)?;
                 let n = self.add(&mut stack, kind, start, key.take());
                 self.i += 1;
                 stack.push(Frame { node: n, last_child: NONE, obj });
@@ -316,6 +337,7 @@ impl P<'_> {
                 }
             } else {
                 let kind = self.scalar()?;
+                self.room(start)?;
                 let n = self.add(&mut stack, kind, start, key.take());
                 self.nodes[n as usize].end = self.i as u32;
             }
@@ -625,6 +647,17 @@ mod tests {
         parse(s, Opts::default()).unwrap_or_else(|e| panic!("{s:?}: {e:?}"))
     }
 
+    /// 値の数の上限: ちょうどなら通り、超えれば too_many、書き方の誤りは誤りのまま
+    #[test]
+    fn max_nodes_is_checked_just_before_adding() {
+        let o = Opts { lenient: false, max_nodes: Some(2) };
+        assert!(parse("[0]", o).is_ok());
+        assert!(parse("[0,1]", o).unwrap_err().too_many);
+        let e = parse("[0,", o).unwrap_err();
+        assert!(!e.too_many, "{e:?}");
+        assert!(!parse("[0,x]", o).unwrap_err().too_many);
+    }
+
     fn bad(s: &str) -> ParseError {
         parse(s, Opts::default()).expect_err(s)
     }
@@ -704,7 +737,7 @@ mod tests {
 
     #[test]
     fn lenient_accepts_comments_and_trailing_commas() {
-        let o = Opts { lenient: true };
+        let o = Opts { lenient: true, ..Opts::default() };
         let s = "// head\n{ /* a */ \"a\": [1, 2,], // c\n \"b\": 3, }";
         let d = parse(s, o).unwrap();
         assert_eq!(d.nodes[0].len, 2);

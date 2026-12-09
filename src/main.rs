@@ -11396,9 +11396,8 @@ impl Ctl<'_> {
         if !d.is_json() || !d.shows_source() {
             return;
         }
-        let cursor = search::char_to_byte(&d.text, d.cursor_idx);
         let lenient = json::is_lenient(d.path.as_deref());
-        let f = match json::format::reformat(&d.text, lenient, style, cursor) {
+        let f = match json::format::reformat(&d.text, lenient, style, d.cursor_idx) {
             Ok(f) => f,
             Err(e) => {
                 let what = if style == json::format::Style::Minify {
