@@ -146,6 +146,9 @@ pub struct EditIn<'a> {
     pub blocks: Option<&'a str>,
     /// 行頭に打った記法 (`# `・`- `・`1. `・`> `、Enter での ``` と `---`) をすぐブロックに変える
     pub autoformat: bool,
+    /// 編集欄へのフォーカスの指示 (ソースの欄を出していないとき)。何も編集していない空の文書なら、
+    /// 最初の空の段落を作って入る (新しいタブをプレビューだけで開いたとき、すぐ打てるように)
+    pub focus: bool,
 }
 
 /// 編集中のブロックの場所
@@ -1548,6 +1551,14 @@ impl<'a> EdRt<'a> {
     /// `pane` はスクロール領域の見える範囲
     pub(super) fn finish(mut self, ctx: &egui::Context, out: &mut PreviewOutput, pane: egui::Rect) {
         self.msel_step(ctx);
+        if self.trans.is_none()
+            && self.st.is_none()
+            && self.input.focus
+            && self.input.editable
+            && self.input.text.trim().is_empty()
+        {
+            self.trans = Some(Trans::Phantom(self.input.text.len()));
+        }
         let (pressed, pos) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.interact_pos()));
         let popup_open = self.st.as_ref().is_some_and(|a| a.link_popup.is_some() || a.img_popup.is_some());
         if self.trans.is_none() && pressed && !popup_open {
@@ -5445,6 +5456,8 @@ mod tests {
         blocks_clip: Option<String>,
         /// 記法の自動変換を切る
         no_auto: bool,
+        /// 次のフレームで、編集欄へのフォーカスの指示を渡す
+        focus: bool,
     }
 
     impl H {
@@ -5473,6 +5486,7 @@ mod tests {
                 bcopy: None,
                 blocks_clip: None,
                 no_auto: false,
+                focus: false,
             };
             h.frame(vec![], None);
             h.frame(vec![], None);
@@ -5490,6 +5504,7 @@ mod tests {
                 ..Default::default()
             };
             let opts = ViewOpts { font_size: 14.0, base_dir: None, scroll_to: None, set_scroll_y: self.scroll.take() };
+            let focus = std::mem::take(&mut self.focus);
             let ein = EditIn {
                 text: &self.text,
                 editable: true,
@@ -5500,6 +5515,7 @@ mod tests {
                 clip: self.clip.as_ref(),
                 blocks: self.blocks_clip.as_deref(),
                 autoformat: !self.no_auto,
+                focus,
             };
             let mut out = None;
             let mut top = 0.0;
@@ -5594,6 +5610,29 @@ mod tests {
     }
 
     const DOC: &str = "# 見出し\n\nAlpha beta\n\nGamma\n";
+
+    /// 編集欄へのフォーカスの指示: 空の文書なら最初の空の段落に入り、クリックせずに打てる
+    #[test]
+    fn focus_on_empty_doc_starts_a_paragraph() {
+        // 指示が無ければ、打っても何も入らない
+        let mut h = H::new("");
+        h.type_text("abc");
+        assert_eq!(h.text, "");
+        // 指示があれば、そのまま打てる
+        let mut h = H::new("");
+        h.focus = true;
+        h.frame(vec![], None);
+        h.frame(vec![], None);
+        h.type_text("abc");
+        assert_eq!(h.text.trim_end(), "abc");
+        // 空でない文書では、指示があっても編集を始めない (どこに入るかを勝手に決めない)
+        let mut h = H::new("x\n");
+        h.focus = true;
+        h.frame(vec![], None);
+        h.frame(vec![], None);
+        h.type_text("y");
+        assert_eq!(h.text, "x\n");
+    }
 
     #[test]
     fn press_and_drag_on_other_block_selects() {
