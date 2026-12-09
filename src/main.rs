@@ -1974,10 +1974,12 @@ fn preedit_rects(galley: &egui::Galley, range: (usize, usize)) -> Vec<egui::Rect
         let len = row.char_count_excluding_newline();
         let (a, b) = (range.0.max(offset), range.1.min(offset + len));
         if a < b {
+            // `x_offset` は galley の中の x (行をずらした分を含む)。行の左端を足すと、
+            // ぶら下げインデントで右へずらした行 (折り返しの 2 行目以降) で二重にずれる
             let (x0, x1) = (row.x_offset(a - offset), row.x_offset(b - offset));
             out.push(egui::Rect::from_min_max(
-                egui::pos2(row.rect.min.x + x0, row.rect.min.y),
-                egui::pos2(row.rect.min.x + x1, row.rect.max.y),
+                egui::pos2(x0, row.rect.min.y),
+                egui::pos2(x1, row.rect.max.y),
             ));
         }
         offset += row.char_count_including_newline();
@@ -2694,6 +2696,17 @@ impl ImeGuard {
                         out.push(e);
                     }
                 }
+                // 変換中の Tab (予測変換の候補を選ぶ・Shift+Tab で戻る) は IME の操作なので、本文に入れない。
+                // Ctrl+Tab (タブの切り替え) は通す。OS の IME が変換中でないと分かっているとき
+                // (変換中のまま固まっている) は、本物の Tab として通す
+                egui::Event::Key {
+                    key: Key::Tab,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if self.composing
+                    && !(modifiers.ctrl || modifiers.command || modifiers.alt)
+                    && self.os_composing != Some(false) => {}
                 egui::Event::Key {
                     key: Key::Enter,
                     pressed: false,
@@ -12288,10 +12301,10 @@ impl Ctl<'_> {
             let active_doc = self.docs.get(self.w.active).map(|d| d.id);
             self.w.ime_guard.note_active(active_doc);
             let mut raw_part = raw_input.events.split_off(raw_start.min(raw_input.events.len()));
-            // 変換中のまま固まっていないかを見分けるため、Enter が来たときだけ OS の IME の状態を調べる
+            // 変換中のまま固まっていないかを見分けるため、Enter・Tab が来たときだけ OS の IME の状態を調べる
             let enter_down = raw_part
                 .iter()
-                .any(|e| matches!(e, egui::Event::Key { key: Key::Enter, pressed: true, .. }));
+                .any(|e| matches!(e, egui::Event::Key { key: Key::Enter | Key::Tab, pressed: true, .. }));
             self.w.ime_guard.os_composing = (enter_down && self.w.ime_guard.composing)
                 .then(|| ime::os_composing(self.w.hwnd))
                 .flatten();
@@ -16459,6 +16472,22 @@ body
         assert!(!ev.iter().any(is_enter), "確定のつもりの Enter で改行しない");
         assert!(ev.contains(&egui::Event::Ime(egui::ImeEvent::Disabled)));
         assert!(!ev.contains(&preedit("")), "未確定文字列は消さない");
+        // 変換中の Tab (予測変換の候補を選ぶ) は本文に入れない。Ctrl+Tab と、変換中でない Tab は通す
+        let tab = |m: Modifiers| egui::Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: m };
+        let mut g = ImeGuard::default();
+        g.filter(1.0, &mut vec![preedit("よそく")]);
+        let mut ev = vec![tab(Modifiers::NONE), tab(Modifiers::SHIFT), tab(Modifiers::CTRL)];
+        g.filter(1.1, &mut ev);
+        assert_eq!(ev, vec![tab(Modifiers::CTRL)], "変換中の Tab・Shift+Tab は取り除く");
+        assert!(g.composing);
+        g.os_composing = Some(false); // OS は変換中でない (固まっている): 本物の Tab として通す
+        let mut ev = vec![tab(Modifiers::NONE)];
+        g.filter(1.2, &mut ev);
+        assert_eq!(ev, vec![tab(Modifiers::NONE)]);
+        let mut g = ImeGuard::default();
+        let mut ev = vec![tab(Modifiers::NONE)];
+        g.filter(1.0, &mut ev);
+        assert_eq!(ev.len(), 1, "変換中でなければ通す");
         // 時間が短いと解除しない (変換中の Enter は取り除く)
         let mut g = ImeGuard::default();
         g.filter(1.0, &mut vec![preedit("ながい")]);
@@ -28084,6 +28113,27 @@ mod hang_tests {
     }
 
     const LONG: &str = "abcd abcd abcd abcd abcd abcd abcd abcd abcd abcd";
+
+    /// 未確定文字列の範囲は、ぶら下げインデントでずらした行 (折り返しの 2 行目以降) でも文字の位置に重なる
+    #[test]
+    fn preedit_rects_on_hanging_rows_match_glyphs() {
+        let f = fonts();
+        let text = format!("    {LONG}\nxx");
+        let g = hang_wrapped_lines(&f, job(&text, 200.0), false);
+        let rows = rows_of(&g, 0);
+        assert!(rows.len() >= 2);
+        // 2 行目の先頭から 2 文字 (galley 全体での文字の位置)
+        let start: usize = rows[0].char_count_including_newline();
+        let r = preedit_rects(&g, (start, start + 2));
+        assert_eq!(r.len(), 1);
+        let row = &rows[1];
+        assert!(row.rect.min.x > 0.0, "2 行目はずらしてある");
+        assert!((r[0].min.x - row.glyphs[0].pos.x).abs() < 0.01, "{} {}", r[0].min.x, row.glyphs[0].pos.x);
+        assert!((r[0].max.x - row.glyphs[2].pos.x).abs() < 0.01, "{} {}", r[0].max.x, row.glyphs[2].pos.x);
+        // ずらしていない 1 行目も文字の位置に重なる
+        let r = preedit_rects(&g, (4, 6));
+        assert!((r[0].min.x - rows[0].glyphs[4].pos.x).abs() < 0.01);
+    }
 
     #[test]
     fn hang_plain_indent_follows_leading_spaces() {

@@ -1161,6 +1161,14 @@ impl<'a> EdRt<'a> {
         let key = id_salt.with("md_edit_state");
         let te_id = id_salt.with("md_edit_te");
         let mut st: Option<Active> = ctx.data(|d| d.get_temp::<Option<Active>>(key)).flatten();
+        // 編集欄へのフォーカスの指示: 何も編集していない空の文書なら、このフレームのうちに最初の空の段落を
+        // 作って入る (同じフレームの入力から受け取る。次のフレームに回すと、最初の入力を取りこぼし、
+        // 後から開いた検索欄のフォーカスを取り返してしまう)
+        if st.is_none() && input.focus && input.editable && input.text.trim().is_empty() {
+            let mut a = Active::phantom(input.text.len(), None);
+            a.focus_req = true;
+            st = Some(a);
+        }
         let base_dir = opts.base_dir.clone();
         let leaves = ops::collect_leaves(&doc.blocks, &|b| eligible(b, base_dir.as_deref()));
         let by_start: HashMap<usize, usize> =
@@ -1551,14 +1559,6 @@ impl<'a> EdRt<'a> {
     /// `pane` はスクロール領域の見える範囲
     pub(super) fn finish(mut self, ctx: &egui::Context, out: &mut PreviewOutput, pane: egui::Rect) {
         self.msel_step(ctx);
-        if self.trans.is_none()
-            && self.st.is_none()
-            && self.input.focus
-            && self.input.editable
-            && self.input.text.trim().is_empty()
-        {
-            self.trans = Some(Trans::Phantom(self.input.text.len()));
-        }
         let (pressed, pos) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.interact_pos()));
         let popup_open = self.st.as_ref().is_some_and(|a| a.link_popup.is_some() || a.img_popup.is_some());
         if self.trans.is_none() && pressed && !popup_open {
@@ -5619,12 +5619,20 @@ mod tests {
         h.type_text("abc");
         assert_eq!(h.text, "");
         // 指示があれば、そのまま打てる
+        // 指示と同じフレームの入力から受け取る (最初の 1 文字を取りこぼさない)
         let mut h = H::new("");
         h.focus = true;
-        h.frame(vec![], None);
-        h.frame(vec![], None);
         h.type_text("abc");
         assert_eq!(h.text.trim_end(), "abc");
+        // 指示の次のフレームで検索欄などへフォーカスが移ったら、本文は取り返さない
+        let mut h = H::new("");
+        h.other = Some(egui::Id::new("other_field"));
+        h.focus = true;
+        h.frame(vec![], None);
+        h.ctx.memory_mut(|m| m.request_focus(egui::Id::new("other_field")));
+        h.frame(vec![], None);
+        h.type_text("q");
+        assert_eq!(h.text, "", "ほかの欄へ移した後の入力は本文に入らない");
         // 空でない文書では、指示があっても編集を始めない (どこに入るかを勝手に決めない)
         let mut h = H::new("x\n");
         h.focus = true;
