@@ -2585,6 +2585,8 @@ struct ImeGuard {
     os_composing: Option<bool>,
     /// 変換中のまま固まった状態を解除した (記録に書くための印。書いたら呼び出し側が下ろす)
     released: bool,
+    /// 解除のきっかけになったキー (記録に書く)
+    released_by: &'static str,
     /// 直近の Commit の後に、まだ取り除ける Tab の数 (候補を選んだ Tab が確定の後に届くことがある)。
     /// Enter で確定したときは 0 (確定の後の Tab は、表のセルの移動などの本物の Tab)
     commit_tab_budget: u32,
@@ -2647,7 +2649,8 @@ impl ImeGuard {
     /// この挿入した空の Preedit は、上の偽の確定の判定には数えない。
     /// 変換中のまま固まった状態を解除する。未確定文字列は本文に残る (消さない)。
     /// egui の IME の状態は Disabled で戻す
-    fn release_stuck(&mut self, out: &mut Vec<egui::Event>) {
+    fn release_stuck(&mut self, out: &mut Vec<egui::Event>, key: &'static str) {
+        self.released_by = key;
         self.composing = false;
         self.preedit.clear();
         self.segs.clear();
@@ -2763,7 +2766,7 @@ impl ImeGuard {
                             // OS の状態が分からないときは通さない (候補を選ぶ Shift+Tab が字下げを消さないように。
                             // 固まりは Enter で解ける)。
                             // 同じ入力の後ろに変換の通知があれば、IME は動いているので候補を選んだ Tab として捨てる
-                            self.release_stuck(&mut out);
+                            self.release_stuck(&mut out, "Tab");
                             out.push(e);
                         }
                         continue;
@@ -2801,7 +2804,7 @@ impl ImeGuard {
                         if idle && self.os_composing != Some(true) {
                             // 変換中のまま固まっている: 変換を終える。この Enter は確定のつもりで押されたものなので、
                             // 改行としては通さない (押し続けの繰り返しも同じ押下の続きとして捨てる)
-                            self.release_stuck(&mut out);
+                            self.release_stuck(&mut out, "Enter");
                             self.enter_held_since = Some(time);
                             continue;
                         } else {
@@ -12394,9 +12397,10 @@ impl Ctl<'_> {
             self.w.ime_guard.filter(time, &mut raw_part);
             if std::mem::take(&mut self.w.ime_guard.released) {
                 self.sh.trace(&format!(
-                    "window {}: IME 変換中のまま {} 秒以上 Ime イベントが無いときに Enter が来たので、変換中の状態を解除した (OS の IME: {:?})",
+                    "window {}: IME 変換中のまま {} 秒以上 Ime イベントが無いときに {} が来たので、変換中の状態を解除した (OS の IME: {:?})",
                     self.w.id,
                     ImeGuard::STUCK_SECS,
+                    self.w.ime_guard.released_by,
                     self.w.ime_guard.os_composing
                 ));
             }
@@ -16624,7 +16628,7 @@ body
             g.os_composing = os;
             let mut ev = vec![tab(Modifiers::SHIFT), egui::Event::Text("x".into())];
             g.filter(10.0, &mut ev);
-            assert!(!g.composing && g.released, "{os:?}");
+            assert!(!g.composing && g.released && g.released_by == "Tab", "{os:?}");
             assert_eq!(
                 ev,
                 vec![egui::Event::Ime(egui::ImeEvent::Disabled), tab(Modifiers::SHIFT), egui::Event::Text("x".into())],
@@ -16689,6 +16693,7 @@ body
             let mut ev = vec![enter_ev()];
             g.filter(10.0, &mut ev);
             assert!(!g.composing && g.released && !ev.iter().any(is_enter), "{os:?}");
+            assert_eq!(g.released_by, "Enter");
         }
         // 解除の後、押し直した本物の Enter は通る
         let mut g = ImeGuard::default();
