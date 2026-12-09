@@ -82,6 +82,8 @@ pub struct Record {
     /// 前回の保存の直後に、保存先を確かめられなかった (`Doc::disk_unverified`)。
     /// 復元しても、次の保存の前に確認する
     pub disk_unverified: bool,
+    /// 保存先の無い Markdown の文書 (`Doc::md_untitled`)。復元しても Markdown として扱う
+    pub markdown: bool,
     /// 復元して移した文書なら、元の退避のファイル (`file_key`)
     pub restored_from: Option<String>,
     /// カーソルの位置 (文字の番号)
@@ -207,6 +209,7 @@ pub fn encode(r: &Record) -> Vec<u8> {
     );
     kv("digest", &r.plain_digest.map(|d| d.to_string()).unwrap_or_default());
     kv("unverified", b(r.disk_unverified));
+    kv("markdown", b(r.markdown));
     kv("from", &r.restored_from.as_deref().map(one_line).unwrap_or_default());
     kv("cursor", &r.cursor.to_string());
     kv("saved", &r.saved_at.to_string());
@@ -281,6 +284,8 @@ pub fn decode(bytes: &[u8]) -> Result<Record, String> {
             "1" => true,
             _ => return Err("unverified の値が違う".into()),
         },
+        // 後から足した項目: 無ければ Markdown でない
+        markdown: opt("markdown") == "1",
         restored_from: Some(opt("from")).filter(|v| !v.is_empty()).map(str::to_owned),
         cursor: num("cursor")? as usize,
         saved_at: num("saved")?,
@@ -1325,6 +1330,7 @@ mod tests {
             fingerprint: None,
             plain_digest: None,
             disk_unverified: false,
+            markdown: false,
             restored_from: None,
             cursor: 0,
             saved_at: 1000 + id,
@@ -1341,6 +1347,20 @@ mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    /// `markdown` の印: 書いて読める。印の無い前の版の退避は Markdown でない
+    #[test]
+    fn markdown_flag_round_trip_and_old_format() {
+        let r = Record { markdown: true, ..rec(1, "# x") };
+        assert!(decode(&encode(&r)).unwrap().markdown);
+        let plain = encode(&rec(2, "y"));
+        let s = String::from_utf8(plain).unwrap();
+        assert!(s.contains("\nmarkdown=0\n"));
+        let old = s.replace("markdown=0\n", "");
+        let back = decode(old.as_bytes()).unwrap();
+        assert!(!back.markdown);
+        assert_eq!(back.text, "y");
     }
 
     #[test]
@@ -1373,6 +1393,7 @@ mod tests {
                     fingerprint: Some(fp.clone()),
                     plain_digest: Some(u64::MAX - 1),
                     disk_unverified: i % 2 == 1,
+                    markdown: false,
                     restored_from: Some("123-4-0/doc-5.txt".into()),
                     cursor: 3,
                     saved_at: 42,

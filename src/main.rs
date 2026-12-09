@@ -199,6 +199,9 @@ struct Doc {
     /// Markdown のタブの表示モード (Markdown でないタブでは使わず、常にソース)。
     /// 文書が持つので、タブを別のウィンドウへ移しても保たれる
     view_mode: ViewMode,
+    /// 保存先の無い文書を Markdown として扱うか (「新しいタブを Markdown で開く」で作ったタブ)。
+    /// 保存先が決まった後は、保存先の拡張子で決める (`is_md`)
+    md_untitled: bool,
     /// Markdown の解析結果。`rev` が変わったときだけ解析し直す (`md_refresh`)
     md: Option<MdCache>,
     /// 最後に本文を入力で編集した時刻 (egui の time)。プレビューの解析を、入力が止まるまで待たせる
@@ -220,6 +223,25 @@ fn should_reparse(cache_rev: Option<u64>, rev: u64, idle_secs: f64) -> bool {
     match cache_rev {
         None => true,
         Some(r) => r != rev && idle_secs >= MD_DEBOUNCE_SECS,
+    }
+}
+
+/// 名前を付けて保存の画面に最初に入れておく名前。
+/// - `as_md` (「Markdown として保存」): 今の名前の拡張子を .md にする (.md・.markdown ならそのまま)
+/// - 保存先の無い文書: `title` に、Markdown なら .md、そうでなければ .txt を付ける
+/// - それ以外: 今の名前のまま
+fn save_dialog_name(path: Option<&Path>, title: &str, as_md: bool, md: bool) -> String {
+    match path {
+        Some(p) => {
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| title.to_string());
+            if as_md && !markdown::is_markdown(Some(p)) {
+                let stem = p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or(name);
+                format!("{stem}.md")
+            } else {
+                name
+            }
+        }
+        None => format!("{title}.{}", if md { "md" } else { "txt" }),
     }
 }
 
@@ -258,8 +280,17 @@ impl Doc {
             stats: None,
             row_lines: None,
             view_mode: ViewMode::Source,
+            md_untitled: false,
             md: None,
             last_edit_at: None,
+        }
+    }
+
+    /// Markdown として扱う文書か (保存先の拡張子が .md・.markdown、または保存先の無い Markdown の文書)
+    fn is_md(&self) -> bool {
+        match &self.path {
+            Some(p) => markdown::is_markdown(Some(p)),
+            None => self.md_untitled,
         }
     }
 
@@ -283,12 +314,12 @@ impl Doc {
 
     /// Markdown のタブで、プレビューを出す (分割・プレビュー) か
     fn shows_preview(&self) -> bool {
-        markdown::is_markdown(self.path.as_deref()) && self.view_mode != ViewMode::Source
+        self.is_md() && self.view_mode != ViewMode::Source
     }
 
     /// Markdown のタブで、ソースの編集欄を出す (ソース・分割。Markdown でなければ常に出す) か
     fn shows_source(&self) -> bool {
-        !markdown::is_markdown(self.path.as_deref()) || self.view_mode != ViewMode::Preview
+        !self.is_md() || self.view_mode != ViewMode::Preview
     }
 
     /// プレビューの解析結果を、必要なら作り直す。`now` は egui の time。
@@ -2292,6 +2323,8 @@ enum Action {
     Open,
     Save,
     SaveAs,
+    /// 「Markdown として保存」: 名前を付けて保存を、名前を .md・種類を Markdown にして開く
+    SaveAsMarkdown,
     /// タブのクリック: 文書の id で選ぶ (番号は実行時に引き直す。同じフレームで先に積んだ
     /// 並べ替え・復元で並びが変わっても、押した文書を選ぶ)。複数選択は解く
     SelectTab(u64),
@@ -2976,6 +3009,8 @@ struct WinUi {
     /// 変換中の IME まわりの異常の記録 (状態が変わったときだけ書くため、前回の状態を覚える)
     ime_diag: ImeDiag,
     focus_editor: bool,
+    /// 「Markdown として保存」の途中 (保存の画面の名前と種類を Markdown にする)
+    save_as_md: bool,
     last_title: String,
     find: FindState,
     /// このフレームの検索の現在位置 (件数の表示と強調で共有する)
@@ -3267,6 +3302,7 @@ impl WinUi {
             ime_guard: ImeGuard::default(),
             ime_diag: ImeDiag::default(),
             focus_editor: true,
+            save_as_md: false,
             last_title: String::new(),
             find: FindState::default(),
             find_pos: FindPos::default(),
@@ -3410,6 +3446,8 @@ struct Shared {
     markdown_source_color: bool,
     /// プレビューで、行頭に打った記法をすぐブロックに変えるか
     markdown_autoformat: bool,
+    /// 新しいタブを Markdown の文書として開くか
+    new_tab_markdown: bool,
     /// settings.ini の `dataclasys_client` (メニューには無い。空なら自動)
     dataclasys_client: String,
     /// 最後にフォーカスのあった本物のエディタのウィンドウ (他から開いたファイルの行き先)
@@ -3761,6 +3799,7 @@ impl Shared {
             markdown_view: self.markdown_view,
             markdown_source_color: self.markdown_source_color,
             markdown_autoformat: self.markdown_autoformat,
+            new_tab_markdown: self.new_tab_markdown,
         }
     }
 
@@ -3776,6 +3815,7 @@ impl Shared {
         self.markdown_view = st.markdown_view;
         self.markdown_source_color = st.markdown_source_color;
         self.markdown_autoformat = st.markdown_autoformat;
+        self.new_tab_markdown = st.new_tab_markdown;
         self.font_size = st.font_size;
         if self.ctx.style().visuals.dark_mode != st.dark {
             self.ctx.set_visuals(if st.dark {
@@ -3906,6 +3946,7 @@ impl Doc {
             fingerprint: self.fingerprint.clone(),
             plain_digest: self.plain_digest,
             disk_unverified: self.disk_unverified,
+            markdown: self.path.is_none() && self.md_untitled,
             restored_from: None,
             cursor: self.cursor_idx,
             saved_at: recovery::now_secs(),
@@ -3918,6 +3959,7 @@ impl Doc {
     /// 保存のときに「ファイルが変更されています」の確認が出る
     fn from_recovered(id: u64, untitled_no: usize, r: recovery::Record) -> Self {
         let mut d = Doc::blank(id, untitled_no);
+        d.md_untitled = r.path.is_none() && r.markdown;
         d.path = r.path;
         d.text = r.text;
         d.enc = r.enc;
@@ -3979,6 +4021,7 @@ impl Core {
                 markdown_view: ViewMode::default(),
                 markdown_source_color: true,
                 markdown_autoformat: true,
+                new_tab_markdown: false,
                 dataclasys_client: String::new(),
                 last_focused: None,
                 ext_rx: None,
@@ -8517,7 +8560,12 @@ impl Ctl<'_> {
     fn new_doc(&mut self) {
         self.sh.untitled_counter += 1;
         let id = self.alloc_id();
-        self.docs.push(Doc::blank(id, self.sh.untitled_counter));
+        let mut d = Doc::blank(id, self.sh.untitled_counter);
+        if self.sh.new_tab_markdown {
+            d.md_untitled = true;
+            d.view_mode = self.sh.markdown_view;
+        }
+        self.docs.push(d);
         self.w.active = self.docs.len() - 1;
         self.w.focus_editor = true;
     }
@@ -8845,15 +8893,20 @@ impl Ctl<'_> {
         let path = match (&d.path, save_as) {
             (Some(p), false) => p.clone(),
             _ => {
-                let name = if d.path.is_some() {
-                    d.title()
+                // 「Markdown として保存」か、Markdown の文書: 名前を .md に、種類を Markdown にして開く
+                let as_md = self.w.save_as_md;
+                let md = as_md || d.is_md();
+                let name = save_dialog_name(d.path.as_deref(), &d.title(), as_md, md);
+                let mut dlg = rfd::FileDialog::new().set_file_name(name);
+                // 最初の種類が、開いたときに選ばれている種類
+                dlg = if md {
+                    dlg.add_filter("Markdown", &["md", "markdown"])
+                        .add_filter("テキストファイル", &["txt"])
                 } else {
-                    format!("{}.txt", d.title())
+                    dlg.add_filter("テキストファイル", &["txt"])
+                        .add_filter("Markdown", &["md", "markdown"])
                 };
-                let mut dlg = rfd::FileDialog::new()
-                    .set_file_name(name)
-                    .add_filter("テキストファイル", &["txt"])
-                    .add_filter("すべてのファイル", &["*"]);
+                dlg = dlg.add_filter("すべてのファイル", &["*"]);
                 if let Some(dir) = d.path.as_ref().and_then(|p| p.parent()) {
                     dlg = dlg.set_directory(dir);
                 }
@@ -9167,7 +9220,7 @@ impl Ctl<'_> {
             // 表示モード: Markdown でなくなればソースへ。Markdown になったときは、最後に選んだモードへ
             // (すでに Markdown だったタブは、そのタブのモードを保つ)
             d.view_mode = if markdown::is_markdown(Some(&path)) {
-                if markdown::is_markdown(d.path.as_deref()) {
+                if d.is_md() {
                     d.view_mode
                 } else {
                     md_view
@@ -9376,7 +9429,7 @@ impl Ctl<'_> {
     /// 最後に選んだモードとして設定にも覚える (次に開く Markdown のタブの初期モード)
     fn set_view_mode(&mut self, mode: ViewMode) {
         let d = &mut self.docs[self.w.active];
-        if !markdown::is_markdown(d.path.as_deref()) {
+        if !d.is_md() {
             return;
         }
         let (os, op) = (d.shows_source(), d.shows_preview());
@@ -9394,7 +9447,7 @@ impl Ctl<'_> {
     /// 検索・置換でソースの一致を見せるため、プレビューだけのタブは分割にする
     fn reveal_source(&mut self) {
         let d = &mut self.docs[self.w.active];
-        if d.view_mode == ViewMode::Preview && markdown::is_markdown(d.path.as_deref()) {
+        if d.view_mode == ViewMode::Preview && d.is_md() {
             d.view_mode = ViewMode::Split;
         }
     }
@@ -9702,6 +9755,7 @@ impl Ctl<'_> {
             act,
             Action::Save
                 | Action::SaveAs
+                | Action::SaveAsMarkdown
                 | Action::CloseActive
                 | Action::NextTab
                 | Action::PrevTab
@@ -9754,7 +9808,7 @@ impl Ctl<'_> {
             Action::SetView(m) => self.set_view_mode(m),
             Action::CycleView => {
                 let d = &self.docs[self.w.active];
-                if markdown::is_markdown(d.path.as_deref()) {
+                if d.is_md() {
                     self.set_view_mode(d.view_mode.next());
                 }
             }
@@ -9765,6 +9819,11 @@ impl Ctl<'_> {
             }
             Action::SaveAs => {
                 self.save_then(ctx, self.w.active, true, Then::None);
+            }
+            Action::SaveAsMarkdown => {
+                self.w.save_as_md = true;
+                self.save_then(ctx, self.w.active, true, Then::None);
+                self.w.save_as_md = false;
             }
             Action::SelectTab(id) => {
                 if let Some(i) = self.index_of(id) {
@@ -9955,7 +10014,7 @@ impl Ctl<'_> {
     fn menu_bar(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
         egui::menu::bar(ui, |ui| {
             ui.menu_button("ファイル", |ui| {
-                let items: [(&str, &str, fn() -> Action); 7] = [
+                let items: [(&str, &str, fn() -> Action); 8] = [
                     ("新規タブ", "Ctrl+N", || Action::New),
                     ("新しいウィンドウ", "Ctrl+Shift+N", || Action::NewWindow),
                     ("開く...", "Ctrl+O", || Action::Open),
@@ -9963,11 +10022,12 @@ impl Ctl<'_> {
                     ("名前を付けて保存...", "Ctrl+Shift+S", || {
                         Action::SaveAs
                     }),
+                    ("Markdown として保存...", "", || Action::SaveAsMarkdown),
                     ("タブを閉じる", "Ctrl+W", || Action::CloseActive),
                     ("終了 (すべてのウィンドウ)", "", || Action::Exit),
                 ];
                 for (i, (label, key, act)) in items.into_iter().enumerate() {
-                    if i == 6 {
+                    if i == 7 {
                         ui.separator();
                     }
                     if ui
@@ -10039,7 +10099,7 @@ impl Ctl<'_> {
 
             let (md_active, md_mode) = {
                 let d = &self.docs[self.w.active];
-                (markdown::is_markdown(d.path.as_deref()), d.view_mode)
+                (d.is_md(), d.view_mode)
             };
             ui.menu_button("表示", |ui| {
                 ui.checkbox(&mut self.sh.wrap, "右端で折り返す");
@@ -10075,6 +10135,8 @@ impl Ctl<'_> {
                 ui.checkbox(&mut self.sh.markdown_source_color, "Markdown のソースを色分け");
                 ui.checkbox(&mut self.sh.markdown_autoformat, "プレビューで記法をすぐ変換")
                     .on_hover_text("プレビューで行頭に「# 」「- 」「1. 」「> 」などを打つと、見出し・リスト・引用にする\n(変わった直後の Ctrl+Z で、打った文字に戻る)");
+                ui.checkbox(&mut self.sh.new_tab_markdown, "新しいタブを Markdown で開く")
+                    .on_hover_text("新規タブ (Ctrl+N) を、最初から Markdown の文書として開く\n(保存の画面では、名前が .md になる。開いてあるタブは変わらない)");
             });
             self.format_menu(ui, acts);
         });
@@ -11591,12 +11653,12 @@ impl Ctl<'_> {
         let d = &mut self.docs[self.w.active];
         let id = editor_id(d.id);
         // Markdown の文書へ表計算ソフト (Excel など) から貼り付けたら、表の原文にする
-        if !composing && markdown::is_markdown(d.path.as_deref()) {
+        if !composing && d.is_md() {
             md_paste_table_in_source(ui.ctx(), id, &d.text);
         }
         // 自動インデント付きの改行 (egui の TextEdit が処理する前に Enter を取り除いて挿入する)
         if auto_indent && !composing {
-            let deferred = apply_auto_indent(ui.ctx(), id, &d.text, indent_fullwidth, markdown::is_markdown(d.path.as_deref()));
+            let deferred = apply_auto_indent(ui.ctx(), id, &d.text, indent_fullwidth, d.is_md());
             if !deferred.is_empty() {
                 // 本文を書き換える入力の後ろの Enter は、次のフレームで (更新後の本文で) 処理する。
                 // (`raw_input_hook` がすでに持ち越していれば、その前に処理する分として前へ足す)
@@ -11615,6 +11677,7 @@ impl Ctl<'_> {
         // 行数は版が変わったときだけ数え直す
         let (_, line_count) = d.stats();
         // 以降は欄ごとに独立して借りる (本文を TextEdit に渡しながら、キャッシュも更新するため)
+        let is_md = d.is_md();
         let Doc {
             text,
             find_cache,
@@ -11622,15 +11685,13 @@ impl Ctl<'_> {
             cursor_idx,
             line_col: line_col_pos,
             id: doc_id,
-            path: doc_path,
             rev: doc_rev,
             ..
         } = &mut *d;
         let doc_id = *doc_id;
         let doc_rev = *doc_rev;
         // Markdown のソースの色分け (設定が有効な Markdown のタブだけ)
-        let md_color_on = self.sh.markdown_source_color && markdown::is_markdown(doc_path.as_deref());
-        let is_md = markdown::is_markdown(doc_path.as_deref());
+        let md_color_on = self.sh.markdown_source_color && is_md;
         let md_cache = &mut self.w.md_src_color;
         let find_cache = if find_on { find_cache.as_ref() } else { None };
         let byte_ranges: &[(usize, usize)] = find_cache.map_or(&[], |c| c.byte_ranges.as_slice());
@@ -12491,7 +12552,7 @@ impl Ctl<'_> {
         egui::TopBottomPanel::top(egui::Id::new(("tabs", self.w.id))).show(ctx, |ui| {
             ui.add_enabled_ui(enabled, |ui| self.tab_bar(ui, &mut acts));
         });
-        if markdown::is_markdown(self.docs[self.w.active].path.as_deref()) {
+        if self.docs[self.w.active].is_md() {
             egui::TopBottomPanel::top(egui::Id::new(("mdbar", self.w.id))).show(ctx, |ui| {
                 ui.add_enabled_ui(enabled, |ui| self.mode_bar(ui, &mut acts));
             });
@@ -14934,6 +14995,101 @@ body
         assert_eq!(app[0].view_mode, ViewMode::Source, ".md でなくなったらソース");
         app[0].view_mode = ViewMode::Split; // (あり得ない状態でも .md 以外ならソースとして扱う)
         assert!(!app[0].shows_preview() && app[0].shows_source());
+    }
+
+    /// 「新しいタブを Markdown で開く」: 新規タブが保存先の無い Markdown の文書になる
+    #[test]
+    fn new_tab_markdown_setting() {
+        let t = Tmp::new();
+        let mut app = app();
+        let ctx = app.core.sh.ctx.clone();
+        // 設定が切れているときは、今までどおりテキスト
+        app.run(&ctx, Action::New);
+        let i = app.active;
+        assert!(!app[i].is_md() && app[i].view_mode == ViewMode::Source);
+        // 設定を入れると、新しいタブは最後に選んだモードの Markdown
+        app.core.sh.new_tab_markdown = true;
+        app.core.sh.markdown_view = ViewMode::Preview;
+        app.run(&ctx, Action::New);
+        let j = app.active;
+        assert!(app[j].is_md() && app[j].path.is_none());
+        assert_eq!(app[j].view_mode, ViewMode::Preview);
+        assert!(app[j].shows_preview() && !app[j].shows_source());
+        // 前に開いたタブは変わらない
+        assert!(!app[i].is_md());
+        // Ctrl+E の切り替えも使える
+        app.run(&ctx, Action::CycleView);
+        assert_eq!(app[j].view_mode, ViewMode::Source);
+        app.run(&ctx, Action::SetView(ViewMode::Split));
+        assert_eq!(app[j].view_mode, ViewMode::Split);
+        // .md へ保存: タブのモードを保つ
+        assert!(app.write_doc(&ctx, j, t.0.join("a.md"), Then::None, Confirmed::default()));
+        assert!(app[j].is_md() && app[j].view_mode == ViewMode::Split);
+        // .txt へ保存し直すと、Markdown でなくなる (保存先の拡張子で決まる)
+        assert!(app.write_doc(&ctx, j, t.0.join("a.txt"), Then::None, Confirmed::default()));
+        assert!(!app[j].is_md() && app[j].view_mode == ViewMode::Source);
+        // 設定を切ると、次の新しいタブはテキスト
+        app.core.sh.new_tab_markdown = false;
+        app.run(&ctx, Action::New);
+        assert!(!app[app.active].is_md());
+    }
+
+    /// 保存先の無い Markdown の文書を .txt へ保存すると、Markdown でなくなる
+    #[test]
+    fn untitled_markdown_saved_as_txt_becomes_text() {
+        let t = Tmp::new();
+        let mut app = app();
+        let ctx = app.core.sh.ctx.clone();
+        app.core.sh.new_tab_markdown = true;
+        app.run(&ctx, Action::New);
+        let j = app.active;
+        assert!(app[j].is_md() && app[j].view_mode == ViewMode::Split);
+        assert!(app.write_doc(&ctx, j, t.0.join("b.txt"), Then::None, Confirmed::default()));
+        assert!(!app[j].is_md());
+        assert_eq!(app[j].view_mode, ViewMode::Source);
+        assert!(!app[j].shows_preview() && app[j].shows_source());
+    }
+
+    /// 名前を付けて保存の画面に最初に入れる名前
+    #[test]
+    fn save_dialog_names() {
+        let p = PathBuf::from(r"D:\x\a.txt");
+        let m = PathBuf::from(r"D:\x\b.markdown");
+        let n = PathBuf::from(r"D:\x\noext");
+        // 名前を付けて保存: 保存先があれば今の名前のまま
+        assert_eq!(save_dialog_name(Some(&p), "a.txt", false, false), "a.txt");
+        assert_eq!(save_dialog_name(Some(&m), "b.markdown", false, true), "b.markdown");
+        // 保存先が無ければ、Markdown なら .md、そうでなければ .txt
+        assert_eq!(save_dialog_name(None, "無題 1", false, false), "無題 1.txt");
+        assert_eq!(save_dialog_name(None, "無題 1", false, true), "無題 1.md");
+        // Markdown として保存: 拡張子を .md にする (.md・.markdown はそのまま)
+        assert_eq!(save_dialog_name(Some(&p), "a.txt", true, true), "a.md");
+        assert_eq!(save_dialog_name(Some(&m), "b.markdown", true, true), "b.markdown");
+        assert_eq!(save_dialog_name(Some(&n), "noext", true, true), "noext.md");
+        assert_eq!(save_dialog_name(None, "無題 2", true, true), "無題 2.md");
+    }
+
+    /// 保存先の無い Markdown の文書は、自動退避から復元しても Markdown のまま
+    #[test]
+    fn recovered_untitled_markdown_stays_markdown() {
+        let mut app = app();
+        let ctx = app.core.sh.ctx.clone();
+        app.core.sh.new_tab_markdown = true;
+        app.run(&ctx, Action::New);
+        let j = app.active;
+        edit(&mut app, j, |s| s.push_str("# t"));
+        let rec = app[j].recovery_record();
+        assert!(rec.markdown);
+        let bytes = recovery::encode(&rec);
+        let back = recovery::decode(&bytes).unwrap();
+        assert!(back.markdown);
+        let d = Doc::from_recovered(99, 3, back);
+        assert!(d.is_md());
+        // 保存先のある文書は、印を書かない (拡張子で決まる)
+        let mut d2 = Doc::blank(5, 0);
+        d2.path = Some(PathBuf::from(r"D:\x\a.txt"));
+        d2.md_untitled = true;
+        assert!(!d2.recovery_record().markdown && !d2.is_md());
     }
 
     // ---- 書式の帯の段階 (dev14) ----
@@ -27336,6 +27492,7 @@ x");
                     fingerprint: path.and_then(fileio::fingerprint_digested),
                     plain_digest: None,
                     disk_unverified: false,
+                    markdown: false,
                     restored_from: None,
                     cursor: 0,
                     saved_at: recovery::now_secs(),
@@ -27603,6 +27760,7 @@ x");
                 fingerprint: None,
                 plain_digest: None,
                 disk_unverified: true,
+                markdown: false,
                 restored_from: None,
                 cursor: 4,
                 saved_at: recovery::now_secs(),

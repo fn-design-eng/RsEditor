@@ -26,6 +26,8 @@ pub struct Settings {
     pub markdown_source_color: bool,
     /// プレビューで、行頭に打った Markdown の記法 (`# `・`- ` など) をすぐブロックに変える
     pub markdown_autoformat: bool,
+    /// 新しいタブ (新規タブ・最後のタブを閉じた後の空のタブ) を Markdown の文書として開く
+    pub new_tab_markdown: bool,
     /// DataClasys のクライアント (`CLSUClient.exe`) のパス。メニューには出さず、settings.ini だけで
     /// 指定する。空なら自動 (インストール先から探す)
     pub dataclasys_client: String,
@@ -57,6 +59,7 @@ impl Default for Settings {
             markdown_view: ViewMode::default(),
             markdown_source_color: true,
             markdown_autoformat: true,
+            new_tab_markdown: false,
             dataclasys_client: String::new(),
         }
     }
@@ -135,6 +138,11 @@ impl Settings {
                         s.markdown_autoformat = x;
                     }
                 }
+                "new_tab_markdown" => {
+                    if let Some(x) = b() {
+                        s.new_tab_markdown = x;
+                    }
+                }
                 "dataclasys_client" => {
                     s.dataclasys_client = sanitize_path_value(v);
                 }
@@ -153,7 +161,7 @@ impl Settings {
 
     pub fn to_text(&self) -> String {
         format!(
-            "wrap={}\nshow_line_numbers={}\nauto_indent={}\nindent_fullwidth={}\nopen_in_tab={}\nfont_size={}\ndark={}\nmarkdown_view={}\nmarkdown_source_color={}\nmarkdown_autoformat={}\ndataclasys_client={}\n",
+            "wrap={}\nshow_line_numbers={}\nauto_indent={}\nindent_fullwidth={}\nopen_in_tab={}\nfont_size={}\ndark={}\nmarkdown_view={}\nmarkdown_source_color={}\nmarkdown_autoformat={}\nnew_tab_markdown={}\ndataclasys_client={}\n",
             self.wrap,
             self.show_line_numbers,
             self.auto_indent,
@@ -164,6 +172,7 @@ impl Settings {
             self.markdown_view.as_str(),
             self.markdown_source_color,
             self.markdown_autoformat,
+            self.new_tab_markdown,
             sanitize_path_value(&self.dataclasys_client)
         )
     }
@@ -205,6 +214,9 @@ impl Settings {
         }
         if self.markdown_autoformat != base.markdown_autoformat {
             target.markdown_autoformat = self.markdown_autoformat;
+        }
+        if self.new_tab_markdown != base.new_tab_markdown {
+            target.new_tab_markdown = self.new_tab_markdown;
         }
         if self.dataclasys_client != base.dataclasys_client {
             target.dataclasys_client = self.dataclasys_client.clone();
@@ -370,6 +382,7 @@ mod tests {
             markdown_view: ViewMode::Preview,
             markdown_source_color: false,
             markdown_autoformat: false,
+            new_tab_markdown: true,
             dataclasys_client: r"C:\Program Files\日本語 dir\a=b\CLSUClient.exe".into(),
         };
         assert!(s.save_to(&p));
@@ -595,7 +608,7 @@ mod tests {
             ..Settings::default()
         };
         let text = evil.to_text();
-        assert_eq!(text.lines().count(), 11, "{text:?}");
+        assert_eq!(text.lines().count(), 12, "{text:?}");
         let back = Settings::parse(&text);
         assert!(back.wrap && back.dark, "ほかの項目は壊れない");
         assert!(!back.dataclasys_client.contains('\n') && !back.dataclasys_client.contains('\r'));
