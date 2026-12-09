@@ -55,6 +55,8 @@ const SUPERSEDED_NAME: &str = "superseded.txt";
 const OLD_SUPERSEDED_NAME: &str = "superseded";
 /// 一時ファイルの印。拡張子の前に入れる (`doc-1~tmp.txt`)
 const TMP_MARK: &str = "~tmp";
+/// いまの版の退避のフォルダの名前の末尾 (`<pid>-<時刻ms>-<n>-txt`)。前の版のフォルダと見分ける
+const SESSION_TAG: &str = "txt";
 
 /// 退避の置き場所 (`%LOCALAPPDATA%\RsEditor\recovery`)。環境変数が無ければ `None` (退避しない)
 pub fn default_root() -> Option<PathBuf> {
@@ -330,11 +332,14 @@ fn is_doc_file(p: &Path) -> bool {
 }
 
 fn is_doc_name(name: &str) -> bool {
-    [DOC_EXT, OLD_DOC_EXT].iter().any(|ext| {
-        name.strip_prefix("doc-")
-            .and_then(|r| r.strip_suffix(&format!(".{ext}")))
-            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
-    })
+    is_doc_ext_name(name, DOC_EXT) || is_doc_ext_name(name, OLD_DOC_EXT)
+}
+
+/// `doc-<数>.<ext>` か
+fn is_doc_ext_name(name: &str, ext: &str) -> bool {
+    name.strip_prefix("doc-")
+        .and_then(|r| r.strip_suffix(&format!(".{ext}")))
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// 移し終えた (復元して別のフォルダへ移した) のに消せなかった退避のファイルの印
@@ -421,12 +426,18 @@ const MAX_FILE_BYTES: u64 = MAX_BYTES as u64 + MAX_HEADER_BYTES as u64;
 /// 見出しの大きさの上限 (Windows の最長のパスを 16 進で書いても収まる)
 const MAX_HEADER_BYTES: usize = 512 * 1024;
 
-/// RsEditor が作る退避のフォルダの名前 (`<pid>-<時刻ms>-<n>`) か。それ以外のフォルダには触らない
+/// RsEditor が作る退避のフォルダの名前か。それ以外のフォルダには触らない。
+/// いまの版は `<pid>-<時刻ms>-<n>-txt`、v1.0.9 までは `<pid>-<時刻ms>-<n>`。
+/// 前の版は 4 つに分かれる名前を自分のフォルダと見なさないので、前の版を後から起動しても、
+/// いまの版のフォルダ (`doc-<id>.txt` を知らない) を「文書の無いフォルダ」として片付けない
 fn is_session_name(name: &std::ffi::OsStr) -> bool {
     let Some(s) = name.to_str() else {
         return false;
     };
-    let parts: Vec<&str> = s.split('-').collect();
+    let mut parts: Vec<&str> = s.split('-').collect();
+    if parts.len() == 4 && parts[3] == SESSION_TAG {
+        parts.pop();
+    }
     parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
@@ -436,17 +447,16 @@ fn is_own_file(p: &Path) -> bool {
     let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    // 一時ファイルは、RsEditor が書くものの名前の拡張子の前に `~tmp` を入れたもの
-    // (v1.0.9 までは、名前 + `.tmp`)
-    let base = untmp_name(name)
-        .or_else(|| name.strip_suffix(".tmp").map(str::to_owned))
-        .unwrap_or_else(|| name.to_owned());
+    // 一時ファイルは、いまの版が書く名前の拡張子の前に `~tmp` を入れたもの (`doc-1~tmp.txt`)、
+    // または v1.0.9 までが書いた名前 + `.tmp` (`doc-1.rsr.tmp`)。どちらの版も作らない名前
+    // (`doc-1.txt.tmp` など) は消さない
+    let is_new = |n: &str| n == LAYOUT_NAME || n == SUPERSEDED_NAME || is_doc_ext_name(n, DOC_EXT);
+    let is_old = |n: &str| n == OLD_LAYOUT_NAME || n == OLD_SUPERSEDED_NAME || is_doc_ext_name(n, OLD_DOC_EXT);
     name == LOCK_NAME
-        || base == LAYOUT_NAME
-        || base == OLD_LAYOUT_NAME
-        || base == SUPERSEDED_NAME
-        || base == OLD_SUPERSEDED_NAME
-        || is_doc_name(&base)
+        || is_new(name)
+        || is_old(name)
+        || untmp_name(name).is_some_and(|b| is_new(&b))
+        || name.strip_suffix(".tmp").is_some_and(is_old)
         || is_done_name(name)
 }
 
@@ -760,7 +770,7 @@ impl Session {
             .map_or(0, |d| d.as_millis());
         let mut last = io::Error::new(io::ErrorKind::Other, "退避のフォルダを作れない");
         for n in 0..8 {
-            let dir = root.join(format!("{pid}-{ms}-{n}"));
+            let dir = root.join(format!("{pid}-{ms}-{n}-{SESSION_TAG}"));
             if let Err(e) = fs::create_dir(&dir) {
                 last = e;
                 continue;
@@ -1801,6 +1811,9 @@ mod tests {
         assert!(claim_orphans(&t.0, me.dir()).is_empty());
         assert!(odd.join("note.txt").exists());
         assert!(is_session_name(std::ffi::OsStr::new("12-345-0")));
+        assert!(is_session_name(std::ffi::OsStr::new("12-345-0-txt")));
+        assert!(!is_session_name(std::ffi::OsStr::new("12-345-0-rsr")));
+        assert!(!is_session_name(std::ffi::OsStr::new("12-345-txt")));
         assert!(!is_session_name(std::ffi::OsStr::new("12-345")));
         assert!(!is_session_name(std::ffi::OsStr::new("a-1-2")));
         assert!(!is_session_name(std::ffi::OsStr::new("broken")));
@@ -2227,6 +2240,36 @@ mod tests {
         assert!(claim_orphans(&t.0, me.dir()).is_empty());
         assert!(!orig.exists());
         drop(b);
+    }
+
+    /// 片付けで消すのは、どちらかの版が実際に作る名前だけ
+    #[test]
+    fn own_files_are_only_names_either_version_makes() {
+        for n in [
+            "lock", "layout.txt", "superseded.txt", "doc-7.txt", "layout~tmp.txt", "superseded~tmp.txt",
+            "doc-7~tmp.txt", "layout", "superseded", "doc-7.rsr", "layout.tmp", "superseded.tmp",
+            "doc-7.rsr.tmp", "doc-7.done",
+        ] {
+            assert!(is_own_file(Path::new(n)), "{n}");
+        }
+        for n in ["doc-7.txt.tmp", "doc-7~tmp.rsr", "layout~tmp", "lock.tmp", "notes.txt", "notes~tmp.txt", "layout.txt.tmp"] {
+            assert!(!is_own_file(Path::new(n)), "{n}");
+        }
+    }
+
+    /// いまの版のフォルダは、前の版が自分のフォルダと見なさない名前 (前の版の判定は 3 つの数)
+    #[test]
+    fn new_session_folders_are_invisible_to_the_old_version() {
+        let old_is_session = |s: &str| {
+            let parts: Vec<&str> = s.split('-').collect();
+            parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        };
+        let t = Tmp::new();
+        let s = Session::create_sync(&t.0).unwrap();
+        let name = s.dir().file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(!old_is_session(&name), "{name}");
+        assert!(is_session_name(std::ffi::OsStr::new(&name)));
+        s.finish(true);
     }
 
     /// 一時ファイルは、置き換え先と同じ拡張子 (改名で拡張子が変わらない)
