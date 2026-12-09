@@ -24194,6 +24194,10 @@ x");
 
     // ---- 保存していない編集の自動退避と復元 ----
 
+    /// テストの時刻の単位。テストは、最後の変更から書くまでを 2 として書いてある
+    /// (`recovery::IDLE_SECS` を変えても、同じ関係で試す)
+    const REC_T: f64 = recovery::IDLE_SECS / 2.0;
+
     /// 自動退避を (書き込みをその場で行う形で) 始めた `TestApp`。時刻は 0 に固定する
     fn rec_app(t: &Tmp) -> TestApp {
         let mut app = app();
@@ -24217,7 +24221,7 @@ x");
         let mut v: Vec<(u64, String)> = std::fs::read_dir(rec_dir(app))
             .unwrap()
             .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "rsr"))
+            .filter(|e| e.path().extension().is_some_and(|x| x == "txt") && e.file_name() != "layout.txt")
             .map(|e| {
                 let r = recovery::decode(&std::fs::read(e.path()).unwrap()).unwrap();
                 (r.doc_id, r.text)
@@ -24232,23 +24236,23 @@ x");
         let t = Tmp::new();
         let mut app = rec_app(&t);
         let id = app[0].id;
-        rec_tick(&mut app, 0.0);
+        rec_tick(&mut app, REC_T * 0.0);
         assert!(rec_files(&app).is_empty(), "変更の無い文書は書かない");
         edit(&mut app, 0, |s| s.push_str("abc"));
-        rec_tick(&mut app, 0.5);
-        rec_tick(&mut app, 2.4);
-        assert!(rec_files(&app).is_empty(), "最後の変更から 2 秒たつまで書かない");
-        rec_tick(&mut app, 2.5);
+        rec_tick(&mut app, REC_T * 0.5);
+        rec_tick(&mut app, REC_T * 2.4);
+        assert!(rec_files(&app).is_empty(), "最後の変更から IDLE_SECS たつまで書かない");
+        rec_tick(&mut app, REC_T * 2.5);
         assert_eq!(rec_files(&app), vec![(id, "abc".into())]);
-        // 打ち直した: また 2 秒待ってから書き直す
+        // 打ち直した: また IDLE_SECS 待ってから書き直す
         edit(&mut app, 0, |s| s.push_str("d"));
-        rec_tick(&mut app, 3.0);
-        rec_tick(&mut app, 4.9);
+        rec_tick(&mut app, REC_T * 3.0);
+        rec_tick(&mut app, REC_T * 4.9);
         assert_eq!(rec_files(&app), vec![(id, "abc".into())]);
-        rec_tick(&mut app, 5.0);
+        rec_tick(&mut app, REC_T * 5.0);
         assert_eq!(rec_files(&app), vec![(id, "abcd".into())]);
         // 並びも書く
-        let layout = std::fs::read_to_string(rec_dir(&app).join("layout")).unwrap();
+        let layout = std::fs::read_to_string(rec_dir(&app).join("layout.txt")).unwrap();
         assert_eq!(layout.trim(), id.to_string());
     }
 
@@ -24282,23 +24286,23 @@ x");
         edit(&mut app, 0, |s| s.push_str(" world"));
         edit(&mut app, 1, |s| s.push_str("one"));
         edit(&mut app, 2, |s| s.push_str("two"));
-        rec_tick(&mut app, 7.0);
-        rec_tick(&mut app, 10.0);
+        rec_tick(&mut app, REC_T * 7.0);
+        rec_tick(&mut app, REC_T * 10.0);
         assert_eq!(rec_files(&app).len(), 3);
         // 保存した文書の退避分は消える
         let ctx = app.core.sh.ctx.clone();
         assert!(app.write_doc(&ctx, 0, p.clone(), Then::None, Confirmed::default()));
-        rec_tick(&mut app, 11.0);
+        rec_tick(&mut app, REC_T * 11.0);
         assert_eq!(rec_files(&app).len(), 2);
         // 元の内容に戻した (変更なし) 文書の退避分は消える
         edit(&mut app, 1, |s| s.clear());
         assert!(!app[1].dirty);
-        rec_tick(&mut app, 12.0);
+        rec_tick(&mut app, REC_T * 12.0);
         assert_eq!(rec_files(&app).len(), 1);
         // 「保存せずに閉じる」で閉じた文書の退避分は消える
         let id2 = app[2].id;
         app.run(&ctx, Action::DiscardAndClose(id2));
-        rec_tick(&mut app, 13.0);
+        rec_tick(&mut app, REC_T * 13.0);
         assert!(rec_files(&app).is_empty());
         assert!(app.core.sh.rec_docs.get(&id2).is_none());
     }
@@ -24309,11 +24313,11 @@ x");
         let mut app = rec_app(&t);
         app.new_doc();
         edit(&mut app, 1, |s| s.push_str("bye"));
-        rec_tick(&mut app, 1.0);
-        rec_tick(&mut app, 5.0);
+        rec_tick(&mut app, REC_T * 1.0);
+        rec_tick(&mut app, REC_T * 5.0);
         assert_eq!(rec_files(&app).len(), 1);
         app.close_now(1);
-        rec_tick(&mut app, 6.0);
+        rec_tick(&mut app, REC_T * 6.0);
         assert!(rec_files(&app).is_empty());
     }
 
@@ -24323,8 +24327,8 @@ x");
         let mut app = rec_app(&t);
         app[0].decrypted = true;
         edit(&mut app, 0, |s| s.push_str("secret"));
-        rec_tick(&mut app, 1.0);
-        rec_tick(&mut app, 10.0);
+        rec_tick(&mut app, REC_T * 1.0);
+        rec_tick(&mut app, REC_T * 10.0);
         assert!(rec_files(&app).is_empty(), "復号して開いた文書は、平文をディスクに残さない");
     }
 
@@ -24333,14 +24337,14 @@ x");
         let t = Tmp::new();
         let mut app = rec_app(&t);
         edit(&mut app, 0, |s| s.push_str("small"));
-        rec_tick(&mut app, 1.0);
-        rec_tick(&mut app, 5.0);
+        rec_tick(&mut app, REC_T * 1.0);
+        rec_tick(&mut app, REC_T * 5.0);
         assert_eq!(rec_files(&app).len(), 1);
         // 大きくなったら、退避分を消して、もう書かない
         edit(&mut app, 0, |s| s.push_str(&"x".repeat(recovery::MAX_BYTES)));
-        rec_tick(&mut app, 10.0);
+        rec_tick(&mut app, REC_T * 10.0);
         assert!(rec_files(&app).is_empty());
-        rec_tick(&mut app, 20.0);
+        rec_tick(&mut app, REC_T * 20.0);
         assert!(rec_files(&app).is_empty());
     }
 
@@ -24349,8 +24353,8 @@ x");
         let t = Tmp::new();
         let mut app = rec_app(&t);
         edit(&mut app, 0, |s| s.push_str("x"));
-        rec_tick(&mut app, 1.0);
-        rec_tick(&mut app, 5.0);
+        rec_tick(&mut app, REC_T * 1.0);
+        rec_tick(&mut app, REC_T * 5.0);
         let dir = rec_dir(&app);
         assert_eq!(rec_files(&app).len(), 1);
         // 「保存せずに終了」でウィンドウが無くなった
@@ -24368,11 +24372,11 @@ x");
         let t = Tmp::new();
         let mut app = rec_app(&t);
         edit(&mut app, 0, |s| s.push_str("x"));
-        rec_tick(&mut app, 1.0);
-        rec_tick(&mut app, 5.0);
+        rec_tick(&mut app, REC_T * 1.0);
+        rec_tick(&mut app, REC_T * 5.0);
         let dir = rec_dir(&app);
         app.core.end_recovery();
-        assert!(dir.join(format!("doc-{}.rsr", app[0].id)).exists());
+        assert!(dir.join(format!("doc-{}.txt", app[0].id)).exists());
     }
 
     /// 終わったプロセスの退避分を作る (グループごとの文書の本文)。並びは `groups` のとおり
@@ -24469,7 +24473,7 @@ x");
         assert!(app.core.sh.recovery_offer.is_none());
         assert!(!dead.exists());
         // 復元した文書は、そのまま退避の対象 (書き直さない)
-        rec_tick(&mut app, 10.0);
+        rec_tick(&mut app, REC_T * 10.0);
         assert_eq!(rec_files(&app).len(), 1);
     }
 
@@ -24490,7 +24494,7 @@ x");
         assert_eq!(std::fs::read_dir(&t.0).unwrap().flatten().filter(|e| e.path().is_file()).count(), 1);
         assert_eq!(std::fs::read(&p).unwrap(), b"new");
         assert!(!app[0].dirty);
-        rec_tick(&mut app, 10.0);
+        rec_tick(&mut app, REC_T * 10.0);
         assert!(rec_files(&app).is_empty(), "保存したら退避分は消える");
     }
 
@@ -24595,8 +24599,8 @@ x");
         assert!(recovery::claim_orphans(&root, other.dir()).is_empty());
         // 自分のフォルダ (動いている) も、ほかのプロセスには出ない
         edit(&mut app, 0, |s| s.push('z'));
-        rec_tick(&mut app, 1.0);
-        rec_tick(&mut app, 5.0);
+        rec_tick(&mut app, REC_T * 1.0);
+        rec_tick(&mut app, REC_T * 5.0);
         assert_eq!(rec_files(&app).len(), 1);
         assert!(recovery::claim_orphans(&root, other.dir()).is_empty());
     }
@@ -24608,21 +24612,21 @@ x");
         let mut app = rec_app(&t);
         let id = app[0].id;
         edit(&mut app, 0, |s| s.push_str("keep me"));
-        rec_tick(&mut app, 1.0);
+        rec_tick(&mut app, REC_T * 1.0);
         // 書く先をふさぐ
-        let blocker = rec_dir(&app).join(format!("doc-{id}.rsr"));
+        let blocker = rec_dir(&app).join(format!("doc-{id}.txt"));
         std::fs::create_dir(&blocker).unwrap();
-        rec_tick(&mut app, 4.0);
-        rec_tick(&mut app, 4.5);
+        rec_tick(&mut app, REC_T * 4.0);
+        rec_tick(&mut app, REC_T * 4.5);
         let tr = app.core.sh.rec_docs[&id].clone();
         assert_eq!(tr.written_gen, None);
         assert!(tr.retry_at.is_some(), "書けなかったので、書き直す時刻を決める");
         std::fs::remove_dir(&blocker).unwrap();
-        rec_tick(&mut app, 5.0);
+        rec_tick(&mut app, REC_T * 4.5 + 0.5);
         assert!(rec_files(&app).is_empty(), "すぐには書き直さない");
-        rec_tick(&mut app, 4.5 + RECOVERY_RETRY_SECS);
+        rec_tick(&mut app, REC_T * 4.5 + RECOVERY_RETRY_SECS);
         assert_eq!(rec_files(&app), vec![(id, "keep me".into())]);
-        rec_tick(&mut app, 20.0);
+        rec_tick(&mut app, REC_T * 20.0);
         assert_eq!(app.core.sh.rec_docs[&id].written_gen, Some(app[0].generation));
     }
 
@@ -24633,14 +24637,14 @@ x");
         let mut app = rec_app(&t);
         let id = app[0].id;
         edit(&mut app, 0, |s| s.push_str("a"));
-        rec_tick(&mut app, 1.0);
+        rec_tick(&mut app, REC_T * 1.0);
         // まだ結果が届いていない書き込みがある
         app.core.sh.rec_docs.get_mut(&id).unwrap().in_flight = Some(999);
-        rec_tick(&mut app, 10.0);
+        rec_tick(&mut app, REC_T * 10.0);
         assert!(rec_files(&app).is_empty());
         // 結果が届いたら (ここでは別の世代の結果を捨てる形で) 最新の版を書く
         app.core.sh.rec_docs.get_mut(&id).unwrap().in_flight = None;
-        rec_tick(&mut app, 11.0);
+        rec_tick(&mut app, REC_T * 11.0);
         assert_eq!(rec_files(&app), vec![(id, "a".into())]);
     }
 
@@ -24747,7 +24751,7 @@ x");
         let file = offer_files(&app)[0].clone();
         // 自分のフォルダの書く先をふさぐ (次に振られる id の名前)
         let next_id = app.core.sh.next_id + 1;
-        let blocker = rec_dir(&app).join(format!("doc-{next_id}.rsr"));
+        let blocker = rec_dir(&app).join(format!("doc-{next_id}.txt"));
         std::fs::create_dir(&blocker).unwrap();
         app.run(&ctx, Action::RecoverDoc(file.clone()));
         assert_eq!(app[0].id, next_id);
@@ -24756,9 +24760,9 @@ x");
         // 握っている間は、ほかのプロセスには出ない
         let other = recovery::Session::create_sync(&root).unwrap();
         assert!(recovery::claim_orphans(&root, other.dir()).is_empty());
-        rec_tick(&mut app, 1.0);
+        rec_tick(&mut app, REC_T * 1.0);
         std::fs::remove_dir(&blocker).unwrap();
-        rec_tick(&mut app, 1.0 + RECOVERY_RETRY_SECS);
+        rec_tick(&mut app, REC_T * 1.0 + RECOVERY_RETRY_SECS.max(recovery::IDLE_SECS));
         assert!(!file.exists(), "書き直せたら元を消す");
         let rec = recovery::decode(&std::fs::read(&blocker).unwrap()).unwrap();
         assert_eq!(rec.restored_from, Some(recovery::file_key(&file)));
@@ -24776,16 +24780,16 @@ x");
         let ctx = app.core.sh.ctx.clone();
         let file = offer_files(&app)[0].clone();
         let next_id = app.core.sh.next_id + 1;
-        let blocker = rec_dir(&app).join(format!("doc-{next_id}.rsr"));
+        let blocker = rec_dir(&app).join(format!("doc-{next_id}.txt"));
         std::fs::create_dir(&blocker).unwrap();
         app.run(&ctx, Action::RecoverAll);
         assert!(app.modal().is_none());
         assert!(file.exists());
         let other = recovery::Session::create_sync(&root).unwrap();
         assert!(recovery::claim_orphans(&root, other.dir()).is_empty(), "握ったまま");
-        rec_tick(&mut app, 1.0);
+        rec_tick(&mut app, REC_T * 1.0);
         std::fs::remove_dir(&blocker).unwrap();
-        rec_tick(&mut app, 1.0 + RECOVERY_RETRY_SECS);
+        rec_tick(&mut app, REC_T * 1.0 + RECOVERY_RETRY_SECS.max(recovery::IDLE_SECS));
         assert!(!file.exists());
         assert!(!dead.exists());
     }
@@ -24803,13 +24807,13 @@ x");
         let ctx = app.core.sh.ctx.clone();
         let file = offer_files(&app)[0].clone();
         let next_id = app.core.sh.next_id + 1;
-        let blocker = rec_dir(&app).join(format!("doc-{next_id}.rsr"));
+        let blocker = rec_dir(&app).join(format!("doc-{next_id}.txt"));
         std::fs::create_dir(&blocker).unwrap();
         app.run(&ctx, Action::RecoverDoc(file.clone()));
         assert!(file.exists());
-        rec_tick(&mut app, 1.0);
+        rec_tick(&mut app, REC_T * 1.0);
         app.run(&ctx, Action::DiscardAndClose(next_id));
-        rec_tick(&mut app, 2.0);
+        rec_tick(&mut app, REC_T * 2.0);
         assert!(!file.exists(), "利用者が捨てたので、元も片付ける");
         std::fs::remove_dir(&blocker).unwrap();
         app.core.end_recovery();
@@ -24830,10 +24834,10 @@ x");
         let ctx = app.core.sh.ctx.clone();
         let file = offer_files(&app)[0].clone();
         let next_id = app.core.sh.next_id + 1;
-        let blocker = rec_dir(&app).join(format!("doc-{next_id}.rsr"));
+        let blocker = rec_dir(&app).join(format!("doc-{next_id}.txt"));
         std::fs::create_dir(&blocker).unwrap();
         app.run(&ctx, Action::RecoverDoc(file.clone()));
-        rec_tick(&mut app, 1.0);
+        rec_tick(&mut app, REC_T * 1.0);
         assert!(file.exists());
         std::fs::remove_dir(&blocker).unwrap();
         app.run(&ctx, Action::ExitNow);
@@ -24858,12 +24862,12 @@ x");
         let ctx = app.core.sh.ctx.clone();
         let file = offer_files(&app)[0].clone();
         let next_id = app.core.sh.next_id + 1;
-        std::fs::create_dir(rec_dir(&app).join(format!("doc-{next_id}.rsr"))).unwrap();
+        std::fs::create_dir(rec_dir(&app).join(format!("doc-{next_id}.txt"))).unwrap();
         app.run(&ctx, Action::RecoverDoc(file.clone()));
-        rec_tick(&mut app, 1.0);
+        rec_tick(&mut app, REC_T * 1.0);
         app[0].enc = Enc::Utf8;
         assert!(app.write_doc(&ctx, 0, p.clone(), Then::None, Confirmed::default()));
-        rec_tick(&mut app, 2.0);
+        rec_tick(&mut app, REC_T * 2.0);
         assert!(!file.exists());
     }
 }
