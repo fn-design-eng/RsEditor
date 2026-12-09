@@ -10,8 +10,11 @@ use std::ops::Range;
 /// 描いたブロック: (原文のバイト範囲, 上端, 下端)
 pub type BlockPos = (Range<usize>, f32, f32);
 
-/// 補間に使う点 (バイト位置, 縦位置)。どちらも前の点以上になるようにそろえる
-fn anchors(blocks: &[BlockPos]) -> Vec<(usize, f32)> {
+/// 補間に使う点 (バイト位置, 縦位置)
+type Anchor = (usize, f32);
+
+/// 補間に使う点を作る。どちらも前の点以上になるようにそろえる
+fn anchors(blocks: &[BlockPos]) -> Vec<Anchor> {
     let mut pts: Vec<(usize, f32)> = Vec::with_capacity(blocks.len() * 2 + 1);
     let mut push = |b: usize, y: f32| {
         let (pb, py) = pts.last().copied().unwrap_or((0, 0.0));
@@ -27,7 +30,11 @@ fn anchors(blocks: &[BlockPos]) -> Vec<(usize, f32)> {
 
 /// 原文のバイト位置に対応するプレビューの縦位置。ブロックが無ければ 0
 pub fn src_to_preview_y(blocks: &[BlockPos], byte: usize) -> f32 {
-    let pts = anchors(blocks);
+    y_at(&anchors(blocks), byte)
+}
+
+/// 補間の点 `pts` で、バイト位置 `byte` の縦位置
+fn y_at(pts: &[(usize, f32)], byte: usize) -> f32 {
     let (Some(first), Some(last)) = (pts.first(), pts.last()) else { return 0.0 };
     if byte <= first.0 {
         return first.1;
@@ -47,7 +54,11 @@ pub fn src_to_preview_y(blocks: &[BlockPos], byte: usize) -> f32 {
 
 /// プレビューの縦位置に対応する原文のバイト位置 (`src_to_preview_y` の逆)。ブロックが無ければ 0
 pub fn preview_y_to_src(blocks: &[BlockPos], y: f32) -> usize {
-    let pts = anchors(blocks);
+    byte_at(&anchors(blocks), y)
+}
+
+/// 補間の点 `pts` で、縦位置 `y` のバイト位置
+fn byte_at(pts: &[(usize, f32)], y: f32) -> usize {
     let (Some(first), Some(last)) = (pts.first(), pts.last()) else { return 0 };
     if y <= first.1 {
         return first.0;
@@ -117,7 +128,8 @@ pub struct SrcSnap {
 
 /// プレビューの、最後に描いたときの様子
 pub struct PrevSnap {
-    pub blocks: Vec<BlockPos>,
+    /// 描いたブロック (JSON のツリーは毎フレーム作り直さず、共有して渡す)
+    pub blocks: Arc<Vec<BlockPos>>,
     pub off: f32,
     pub view_h: f32,
     pub content_h: f32,
@@ -150,6 +162,9 @@ pub struct MdSync {
     sig: Option<Sig>,
     /// 分割でなくても 1 回だけ合わせる (表示モードを切り替えた直後)
     align_once: bool,
+    /// プレビューのブロックの補間の点 (同じブロックの表のあいだ作り置く。JSON のツリーは表を共有して渡すので、
+    /// スクロールのたびに全行をたどり直さない)
+    prev_pts: Option<(Arc<Vec<BlockPos>>, Vec<Anchor>)>,
 }
 
 /// ソースの欄の各表示行を (文字位置の範囲, 上端, 下端) にしたもの (縦位置は galley の中)
@@ -253,19 +268,23 @@ impl MdSync {
         }
         self.sig = Some(sig);
         let rows = src_rows(&src.galley);
+        if !self.prev_pts.as_ref().is_some_and(|(b, _)| Arc::ptr_eq(b, &prev.blocks)) {
+            self.prev_pts = Some((prev.blocks.clone(), anchors(&prev.blocks)));
+        }
+        let pts = &self.prev_pts.as_ref().expect("作ったばかり").1;
         let src_max = (src.content_h - src.view_h).max(0.0);
         let prev_max = (prev.content_h - prev.view_h).max(0.0);
         match leader {
             Side::Source => {
                 let top = preview_y_to_src(&rows, src.off - src.gy0);
                 let byte = char_to_byte(text, top);
-                let t = src_to_preview_y(&prev.blocks, byte);
+                let t = y_at(pts, byte);
                 let mut tt = follower_target(src.off, src_max, t, prev_max);
                 // ソースで見えているカーソルは、プレビューでも見えるようにする
                 // (ソースが先頭・末尾にある (スクロールできない場合も) ときも、先頭・末尾に合わせるより優先する)
                 let cy = src_to_preview_y(&rows, src.caret) + src.gy0;
                 if cy >= src.off && cy <= src.off + src.view_h {
-                    let cp = src_to_preview_y(&prev.blocks, char_to_byte(text, src.caret));
+                    let cp = y_at(pts, char_to_byte(text, src.caret));
                     if cp < tt || cp > tt + prev.view_h * 0.9 {
                         tt = (cp - prev.view_h * 0.3).clamp(0.0, prev_max);
                     }
@@ -276,7 +295,7 @@ impl MdSync {
                 }
             }
             Side::Preview => {
-                let byte = preview_y_to_src(&prev.blocks, prev.off);
+                let byte = byte_at(pts, prev.off);
                 let ch = byte_to_char(text, byte);
                 let y = src_to_preview_y(&rows, ch) + src.gy0;
                 let tt = follower_target(prev.off, prev_max, y, src_max);
@@ -415,7 +434,7 @@ mod tests {
         let blocks: Vec<BlockPos> = (0..60).map(|i| (i * 8..i * 8 + 7, 24.0 * i as f32 + 2.0, 24.0 * i as f32 + 2.0 + 20.0)).collect();
         let (prev_h, prev_view) = (60.0 * 24.0, 200.0);
         let src = |off: f32| SrcSnap { galley: galley.clone(), gy0: 0.0, off, view_h: 100.0, content_h: gh, caret: 0 };
-        let prev = |off: f32| PrevSnap { blocks: blocks.clone(), off, view_h: prev_view, content_h: prev_h, rev: 7 };
+        let prev = |off: f32| PrevSnap { blocks: blocks.clone().into(), off, view_h: prev_view, content_h: prev_h, rev: 7 };
         let mut s = MdSync::default();
         s.note_src(1, src(0.0), false, false);
         s.note_prev(1, prev(0.0), false);
@@ -468,7 +487,7 @@ mod tests {
         let (prev_h, prev_view) = (60.0 * 24.0, 200.0);
         let caret = text.find("line 50").unwrap(); // ASCII なので文字位置 = バイト位置
         let src = SrcSnap { galley: galley.clone(), gy0: 0.0, off: 0.0, view_h: gh + 10.0, content_h: gh, caret };
-        let prev = PrevSnap { blocks, off: 0.0, view_h: prev_view, content_h: prev_h, rev: 7 };
+        let prev = PrevSnap { blocks: blocks.into(), off: 0.0, view_h: prev_view, content_h: prev_h, rev: 7 };
         let mut s = MdSync::default();
         s.note_src(1, src, false, true);
         s.note_prev(1, prev, false);
@@ -480,7 +499,7 @@ mod tests {
         let mut s = MdSync::default();
         let src = SrcSnap { galley, gy0: 0.0, off: 0.0, view_h: gh + 10.0, content_h: gh, caret: 3 };
         s.note_src(1, src, false, true);
-        s.note_prev(1, PrevSnap { blocks: vec![(0..6, 2.0, 22.0)], off: 0.0, view_h: prev_view, content_h: prev_h, rev: 7 }, false);
+        s.note_prev(1, PrevSnap { blocks: vec![(0..6, 2.0, 22.0)].into(), off: 0.0, view_h: prev_view, content_h: prev_h, rev: 7 }, false);
         assert!(!s.step(&text, 7, true));
     }
 
@@ -503,7 +522,7 @@ mod tests {
         let galley = galley_of(&text);
         let gh = galley.size().y;
         let blocks: Vec<BlockPos> = (0..60).map(|i| (i * 8..i * 8 + 7, 24.0 * i as f32 + 2.0, 24.0 * i as f32 + 2.0 + 20.0)).collect();
-        let prev = |off: f32, content_h: f32| PrevSnap { blocks: blocks.clone(), off, view_h: 200.0, content_h, rev: 7 };
+        let prev = |off: f32, content_h: f32| PrevSnap { blocks: blocks.clone().into(), off, view_h: 200.0, content_h, rev: 7 };
         let mut s = MdSync::default();
         s.note_src(1, SrcSnap { galley: galley.clone(), gy0: 0.0, off: gh - 100.0, view_h: 100.0, content_h: gh, caret: 0 }, false, true);
         s.note_prev(1, prev(1270.0, 1470.0), true);

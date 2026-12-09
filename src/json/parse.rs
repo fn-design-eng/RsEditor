@@ -67,6 +67,56 @@ pub struct JsonDoc {
 }
 
 impl JsonDoc {
+    /// ノードの書き始めの位置 (メンバーならキーの先頭、それ以外は値の先頭)。
+    /// 前順に並べたノードでは、この位置は減らない
+    pub fn head(&self, n: u32) -> usize {
+        let x = &self.nodes[n as usize];
+        if x.key_start != NONE {
+            x.key_start as usize
+        } else {
+            x.start as usize
+        }
+    }
+
+    /// バイト位置 `byte` を含む、いちばん深いノード (どれにも入らなければ `None`)。
+    /// オブジェクト・配列は閉じ括弧の手前まで、それ以外は値の直後 (`1|` の位置) までを含むとみなす
+    pub fn node_at(&self, byte: usize) -> Option<u32> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        // 書き始めが byte 以下の、最後のノードから親へたどる
+        let mut lo = 0usize;
+        let mut hi = self.nodes.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.head(mid as u32) <= byte {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == 0 {
+            return None;
+        }
+        let mut cur = (lo - 1) as u32;
+        loop {
+            let x = &self.nodes[cur as usize];
+            let end = x.end as usize;
+            let inside = if x.kind.is_container() {
+                byte < end
+            } else {
+                byte <= end
+            };
+            if inside {
+                return Some(cur);
+            }
+            if x.parent == NONE {
+                return None;
+            }
+            cur = x.parent;
+        }
+    }
+
     /// `n` の子を順に
     pub fn children(&self, n: u32) -> Children<'_> {
         let first = self.nodes.get(n as usize).map_or(NONE, |x| x.first_child);
@@ -454,6 +504,7 @@ impl P<'_> {
             }
         }
     }
+
 }
 
 /// 文字列を戻したときの 1 つ分
@@ -660,6 +711,41 @@ mod tests {
         assert!(parse("/* open", o).unwrap_err().msg.contains("*/"));
         assert!(parse("[,]", o).is_err(), "値の無い , は受け付けない");
         assert!(parse("// only", o).unwrap_err().msg.contains("空"));
+    }
+
+    #[test]
+    fn node_at_finds_the_deepest_value() {
+        let s = r#"{"a": [1, {"b": "xy"}], "c": 2}"#;
+        let d = ok(s);
+        let at = |b: usize| {
+            d.node_at(b)
+                .map(|n| &s[d.head(n)..d.nodes[n as usize].end as usize])
+        };
+        assert_eq!(at(0), Some(s), "根の {{");
+        assert_eq!(
+            at(1),
+            Some(r#""a": [1, {"b": "xy"}]"#),
+            "キーの上はメンバー"
+        );
+        assert_eq!(at(s.find('1').unwrap()), Some("1"));
+        assert_eq!(
+            at(s.find('1').unwrap() + 1),
+            Some("1"),
+            "値の直後も、その値"
+        );
+        assert_eq!(
+            at(s.find("xy").unwrap()),
+            Some(r#""b": "xy""#),
+            "文字列の中は、そのメンバー"
+        );
+        assert_eq!(
+            at(s.find(", \"c\"").unwrap() + 1),
+            Some(s),
+            "メンバーの間の空白は親"
+        );
+        assert_eq!(at(s.len()), None, "外");
+        let d2 = ok("  [1]");
+        assert_eq!(d2.node_at(0), None);
     }
 
     #[test]

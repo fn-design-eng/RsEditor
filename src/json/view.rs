@@ -8,6 +8,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
+use std::sync::Arc;
 
 use eframe::egui;
 use egui::text::{LayoutJob, TextFormat};
@@ -147,7 +149,14 @@ pub struct JsonView {
     /// `tried` の解析の誤り
     error: Option<ErrInfo>,
     st: TreeState,
+    /// 最後にツリーで追ったソースのカーソル (本文の版, 文字位置)
+    followed: Option<(u64, usize)>,
+    /// 行ごとの位置の表 (解析の版, 開閉の版, 行の高さ, 表)。どれかが変わったときだけ作り直す
+    blocks: Option<(u64, u64, u32, Arc<Vec<BlockPos>>)>,
 }
+
+/// 行の (原文のバイト範囲, 上端, 下端)
+pub type BlockPos = (Range<usize>, f32, f32);
 
 /// 描画に渡すもの
 pub struct Input<'a> {
@@ -159,6 +168,23 @@ pub struct Input<'a> {
     pub lenient: bool,
     pub font_size: f32,
     pub salt: egui::Id,
+    /// ソースのカーソルの文字位置 (ソースが見えているときだけ。動いたら、その場所をツリーで選んで見せる)
+    pub caret: Option<usize>,
+    /// このフレームで、ツリーのスクロール量をこの値にする (分割のときのスクロールの連動)
+    pub set_scroll_y: Option<f32>,
+}
+
+/// 描いたツリーの様子 (分割のときのスクロールの連動に使う)
+#[derive(Debug, Default, PartialEq)]
+pub struct TreeSnap {
+    /// 行ごとの (原文のバイト範囲, 上端, 下端)。縦位置はスクロールの内容の上端から
+    pub blocks: Arc<Vec<BlockPos>>,
+    /// 縦のスクロール量・見える高さ・内容の高さ
+    pub off: f32,
+    pub view_h: f32,
+    pub content_h: f32,
+    /// ツリーの元にした本文の版
+    pub rev: u64,
 }
 
 /// 描画の結果
@@ -170,6 +196,8 @@ pub struct Out {
     pub reveal: Option<usize>,
     /// この秒数の後に描き直す (入力が止まるのを待って解析し直す)
     pub repaint_after: Option<f64>,
+    /// 描いたツリーの様子 (ツリーを描いたときだけ)
+    pub snap: Option<TreeSnap>,
 }
 
 /// 行の操作 (描き終えてからまとめて行う)
@@ -303,19 +331,80 @@ impl JsonView {
             }
             return out;
         };
-        // 行の一覧 (解析し直したか、開閉を変えたときだけ作り直す)
+        // 行の一覧は、解析し直したか、開閉を変えたときだけ作り直す (カーソルを追って開いた後で)
+        let current = current && self.error.is_none() && p.rev == inp.rev;
+        // ソースのカーソルが動いたら、その場所の値を選び、見えるように親を開く
+        if let Some(caret) = inp.caret.filter(|_| current) {
+            if self.followed != Some((inp.rev, caret)) {
+                self.followed = Some((inp.rev, caret));
+                let byte = crate::search::char_to_byte(inp.text, caret);
+                self.reveal_at(byte);
+            }
+        }
+        let Some(p) = &self.parsed else { return out };
         let fresh = self.st.rows.as_ref().is_some_and(|(r, v, _)| *r == p.rev && *v == self.st.ver);
         if !fresh {
             let rows = build_rows(&p.doc, &p.ids, &self.st);
             self.st.rows = Some((p.rev, self.st.ver, rows));
         }
         let rows = &self.st.rows.as_ref().expect("作ったばかり").2;
-        let current = current && self.error.is_none() && p.rev == inp.rev;
-        let acts = draw_tree(ui, p, rows, self.st.sel_node, inp, !current);
+        let (acts, drawn) = draw_tree(ui, p, rows, self.st.sel_node, inp, !current);
+        // 位置の表 (分割のときのスクロールの連動用)。行の一覧・行の高さが変わったときだけ作る
+        let key = (p.rev, self.st.ver, drawn.row_h.to_bits());
+        let blocks = match &self.blocks {
+            Some((r, v, h, b)) if (*r, *v, *h) == key => b.clone(),
+            _ => {
+                let b = Arc::new(row_blocks(&p.doc, rows, drawn.row_h));
+                self.blocks = Some((key.0, key.1, key.2, b.clone()));
+                b
+            }
+        };
+        out.snap = Some(TreeSnap {
+            blocks,
+            off: drawn.off,
+            view_h: drawn.view_h,
+            content_h: drawn.content_h,
+            rev: p.rev,
+        });
         for a in acts {
             self.apply(ui.ctx(), a, &mut out, current);
         }
         out
+    }
+
+    /// バイト位置 `byte` にある値を選び、ツリーで見えるようにする (親を開き、子の続きの中なら件数を増やす)
+    fn reveal_at(&mut self, byte: usize) {
+        let Some(p) = &self.parsed else { return };
+        let (doc, ids) = (&p.doc, &p.ids);
+        let Some(n) = doc.node_at(byte) else { return };
+        if self.st.sel_node != Some(n) {
+            self.st.selected = Some((ids[n as usize], path_string(&segs_of(doc, &p.src, n))));
+            self.st.sel_node = Some(n);
+        }
+        // 親をたどって開く (同じ値の中でカーソルが動いたときも、たたまれていれば開く)。
+        // 子の続き (CHILD_PAGE 件ごと) の先にあるなら、そこまで出す。変えたときだけ行の一覧を作り直す
+        let mut changed = false;
+        let mut child = n;
+        let mut cur = doc.nodes[n as usize].parent;
+        while cur != NONE {
+            let x = &doc.nodes[cur as usize];
+            let id = ids[cur as usize];
+            if !self.st.is_open(x.depth, id) {
+                self.st.set_open(x.depth, id, true);
+                changed = true;
+            }
+            let need =
+                (doc.nodes[child as usize].index / CHILD_PAGE + 1).saturating_mul(CHILD_PAGE);
+            if self.st.limit(id) < need {
+                self.st.limits.insert(id, need);
+                changed = true;
+            }
+            child = cur;
+            cur = x.parent;
+        }
+        if changed {
+            self.st.ver += 1;
+        }
     }
 
     /// 行の操作をする。`current` はツリーが今の本文のものか (違えば、ソースの位置へは移らない)
@@ -495,8 +584,16 @@ fn row_job(doc: &JsonDoc, src: &str, n: u32, font: &FontId, pal: &Pal) -> Layout
     job
 }
 
+/// 描いたツリーの様子
+struct Drawn {
+    row_h: f32,
+    off: f32,
+    view_h: f32,
+    content_h: f32,
+}
+
 /// ツリーを描き、行の操作を返す。`dim` は古い・誤りのある間 (薄く描く)
-fn draw_tree(ui: &mut egui::Ui, p: &Parsed, rows: &[Row], sel: Option<u32>, inp: &Input, dim: bool) -> Vec<Act> {
+fn draw_tree(ui: &mut egui::Ui, p: &Parsed, rows: &[Row], sel: Option<u32>, inp: &Input, dim: bool) -> (Vec<Act>, Drawn) {
     let mut acts = Vec::new();
     let (doc, src) = (&p.doc, p.src.as_str());
     let font = FontId::monospace(inp.font_size);
@@ -509,9 +606,11 @@ fn draw_tree(ui: &mut egui::Ui, p: &Parsed, rows: &[Row], sel: Option<u32>, inp:
     }
     // 行の間を詰める (show_rows が見える範囲を決める行の高さと、実際に描く行の高さをそろえるため、呼ぶ前に)
     ui.spacing_mut().item_spacing.y = 0.0;
-    egui::ScrollArea::both()
-        .id_salt(inp.salt)
-        .auto_shrink([false, false])
+    let mut area = egui::ScrollArea::both().id_salt(inp.salt).auto_shrink([false, false]);
+    if let Some(y) = inp.set_scroll_y {
+        area = area.vertical_scroll_offset(y);
+    }
+    let shown = area
         .show_rows(ui, row_h, rows.len(), |ui, range| {
             let full_w = ui.available_width();
             for i in range {
@@ -611,7 +710,36 @@ fn draw_tree(ui: &mut egui::Ui, p: &Parsed, rows: &[Row], sel: Option<u32>, inp:
                 }
             }
         });
-    acts
+    let drawn = Drawn {
+        row_h,
+        off: shown.state.offset.y,
+        view_h: shown.inner_rect.height(),
+        content_h: shown.content_size.y,
+    };
+    (acts, drawn)
+}
+
+/// 行ごとの原文の範囲と縦位置。範囲は行の書き始めから、開いているなら最初の子の書き始め、
+/// 閉じているなら値の終わりまで (前順なので、範囲は前の行より後ろになる)
+fn row_blocks(doc: &JsonDoc, rows: &[Row], row_h: f32) -> Vec<BlockPos> {
+    let mut blocks = Vec::with_capacity(rows.len());
+    let mut prev_end = 0usize;
+    for (i, r) in rows.iter().enumerate() {
+        let range = match *r {
+            Row::Node(n) => {
+                let start = doc.head(n).max(prev_end);
+                let end = match rows.get(i + 1) {
+                    Some(Row::Node(m)) if doc.nodes[*m as usize].parent == n => doc.head(*m),
+                    _ => doc.nodes[n as usize].end as usize,
+                };
+                start..end.max(start)
+            }
+            Row::More { .. } => prev_end..prev_end,
+        };
+        prev_end = range.end;
+        blocks.push((range, i as f32 * row_h, (i + 1) as f32 * row_h));
+    }
+    blocks
 }
 
 #[cfg(test)]
@@ -784,6 +912,85 @@ mod tests {
         assert_eq!(build_rows(&p.doc, &p.ids, &v.st).len(), n);
         v.apply(&ctx, Act::Subtree(0, false), &mut out, true);
         assert!(t0.elapsed().as_secs() < 20, "{:?}", t0.elapsed());
+    }
+
+    /// ソースのカーソルの場所を選び、親を開き、子の続きの先なら件数を増やす
+    #[test]
+    fn caret_reveals_the_value() {
+        let items = (0..2500)
+            .map(|i| format!("{{\"i\": {i}}}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let s = format!("{{\"a\": {{\"b\": {{\"c\": [{items}]}}}}}}");
+        let mut v = JsonView {
+            st: TreeState {
+                depth_default: 1,
+                ..TreeState::default()
+            },
+            ..JsonView::default()
+        };
+        v.refresh(&s, 1, 1.0, false, false);
+        let byte = s.find("\"i\": 2100").unwrap();
+        v.reveal_at(byte);
+        let p = v.parsed.as_ref().unwrap();
+        let n = v.st.sel_node.unwrap();
+        assert_eq!(
+            &p.src[p.doc.head(n)..p.doc.nodes[n as usize].end as usize],
+            "\"i\": 2100"
+        );
+        assert_eq!(v.st.selected.as_ref().unwrap().1, "$.a.b.c[2100].i");
+        let rows = build_rows(&p.doc, &p.ids, &v.st);
+        assert!(rows.contains(&Row::Node(n)), "見える行の中にある");
+        // 子の続きは 3,000 件まで出す (2,100 番目を含む)
+        let c = p.doc.nodes[n as usize].parent;
+        let arr = p.doc.nodes[c as usize].parent;
+        assert_eq!(v.st.limit(p.ids[arr as usize]), 3000);
+    }
+
+    #[test]
+    fn caret_is_followed_only_when_it_moves() {
+        let s = r#"{"a": {"b": 1}, "c": 2}"#;
+        let ctx = egui::Context::default();
+        let mut v = JsonView::default();
+        let run = |v: &mut JsonView, caret: Option<usize>| {
+            let mut out = Out::default();
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let inp = Input {
+                        text: s,
+                        rev: 1,
+                        idle_secs: 1.0,
+                        lenient: false,
+                        font_size: 14.0,
+                        salt: egui::Id::new("t"),
+                        caret,
+                        set_scroll_y: None,
+                    };
+                    out = v.show(ui, &inp);
+                });
+            });
+            out
+        };
+        let out = run(&mut v, Some(s.find('1').unwrap()));
+        let snap = out.snap.expect("ツリーを描いた");
+        assert_eq!(snap.rev, 1);
+        assert!(
+            snap.blocks.windows(2).all(|w| w[0].0.end <= w[1].0.start),
+            "範囲は前の行より後ろ"
+        );
+        let sel = v.st.sel_node.unwrap();
+        let p = v.parsed.as_ref().unwrap();
+        assert_eq!(&p.src[p.doc.nodes[sel as usize].span()], "1");
+        // 開いた a をたたんでも、カーソルが動かなければ開き直さない
+        let a = p.doc.children(0).next().unwrap();
+        let mut o = Out::default();
+        v.apply(&ctx, Act::Toggle(a), &mut o, true);
+        run(&mut v, Some(s.find('1').unwrap()));
+        let p = v.parsed.as_ref().unwrap();
+        assert!(!v.st.is_open(1, p.ids[a as usize]));
+        // ソースが見えていない (caret が None) なら追わない
+        run(&mut v, None);
+        assert_eq!(v.st.sel_node, Some(sel));
     }
 
     #[test]

@@ -2398,6 +2398,8 @@ enum Action {
     SetView(ViewMode),
     /// Markdown のタブの表示モードを ソース → 分割 → プレビュー の順に切り替える (Ctrl+E)
     CycleView,
+    /// JSON のタブの本文を整形・圧縮する (表示の帯のボタン)
+    JsonFormat(json::format::Style),
     /// タブのドラッグで並べ替える。文書 `doc` を、並び `order` (文書の id) の中での位置へ動かす。
     /// 位置は実行するときに、いま残っている文書だけで数え直す (同じフレームの先の操作でタブが
     /// 閉じられても、前後のタブとの関係を保つ)。選択中の文書は変えない
@@ -9517,10 +9519,10 @@ impl Ctl<'_> {
         let (os, op) = (d.shows_source(), d.shows_preview());
         d.view_mode = mode;
         let (ns, np) = (d.shows_source(), d.shows_preview());
+        self.w.md_sync.mode_changed(os, op, ns, np);
         if d.is_json() {
             self.sh.json_view = mode;
         } else {
-            self.w.md_sync.mode_changed(os, op, ns, np);
             self.sh.markdown_view = mode;
         }
         if mode != ViewMode::Preview {
@@ -9892,6 +9894,7 @@ impl Ctl<'_> {
                 ctx.request_repaint();
             }
             Action::SetView(m) => self.set_view_mode(m),
+            Action::JsonFormat(style) => self.json_reformat(ctx, style),
             Action::CycleView => {
                 let d = &self.docs[self.w.active];
                 if d.has_view() {
@@ -10282,14 +10285,48 @@ impl Ctl<'_> {
     fn mode_bar(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
         let cur = self.docs[self.w.active].view_mode;
         let is_json = self.docs[self.w.active].is_json();
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // 右から並べるので、逆順に置く
-            for m in ViewMode::ALL.into_iter().rev() {
-                let label = if is_json { json::mode_label(m) } else { m.label() };
-                if ui.selectable_label(cur == m, label).clicked() {
-                    acts.push(Action::SetView(m));
-                }
+        // 整形・圧縮の取り消し (Ctrl+Z) はソースの欄で受けるので、ソースが見えているときだけ使える
+        let can_format = self.docs[self.w.active].shows_source();
+        // 左端に JSON の整形・圧縮、右端に表示モードのボタン (1 行に並べる)
+        ui.horizontal(|ui| {
+            if is_json {
+                ui.add_enabled_ui(can_format, |ui| {
+                    ui.menu_button("整形", |ui| {
+                        use json::format::Style;
+                        let items = [
+                            ("空白 2 つで字下げ", Style::Spaces2),
+                            ("空白 4 つで字下げ", Style::Spaces4),
+                            ("タブで字下げ", Style::Tab),
+                        ];
+                        for (label, st) in items {
+                            if ui.button(label).clicked() {
+                                acts.push(Action::JsonFormat(st));
+                                ui.close_menu();
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("JSON を字下げして読みやすくする (Ctrl+Z で元に戻せる)");
+                    if ui
+                        .button("圧縮")
+                        .on_hover_text("空白と改行を取り除いて 1 行にする (Ctrl+Z で元に戻せる)")
+                        .clicked()
+                    {
+                        acts.push(Action::JsonFormat(json::format::Style::Minify));
+                    }
+                })
+                .response
+                .on_disabled_hover_text("ソースか分割の表示で使えます (Ctrl+Z で元に戻せるように)");
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // 右から並べるので、逆順に置く
+                for m in ViewMode::ALL.into_iter().rev() {
+                    let label = if is_json { json::mode_label(m) } else { m.label() };
+                    if ui.selectable_label(cur == m, label).clicked() {
+                        acts.push(Action::SetView(m));
+                    }
+                }
+            });
         });
     }
 
@@ -11295,7 +11332,7 @@ impl Ctl<'_> {
         // 主の側に合わせて、もう一方のスクロール位置を決める (次のフレームで反映する)
         {
             let d = &self.docs[self.w.active];
-            if self.w.md_sync.step(&d.text, d.rev, src && prev && !is_json) {
+            if self.w.md_sync.step(&d.text, d.rev, src && prev) {
                 ui.ctx().request_repaint();
             }
         }
@@ -11310,6 +11347,9 @@ impl Ctl<'_> {
         let now = ui.input(|i| i.time);
         let win = self.w.id;
         let font_size = self.sh.font_size;
+        let doc_id = self.docs[self.w.active].id;
+        // 分割のときのスクロールの連動 (Markdown のプレビューと同じ仕組み)
+        let set_scroll_y = self.w.md_sync.take_prev_set(doc_id);
         let d = &mut self.docs[self.w.active];
         let inp = json::view::Input {
             text: &d.text,
@@ -11318,8 +11358,24 @@ impl Ctl<'_> {
             lenient: json::is_lenient(d.path.as_deref()),
             font_size,
             salt: egui::Id::new(("json_tree", win, d.id)),
+            caret: d.shows_source().then_some(d.cursor_idx),
+            set_scroll_y,
         };
-        let out = d.json.show(ui, &inp);
+        let mut out = d.json.show(ui, &inp);
+        if let Some(snap) = out.snap.take() {
+            self.w.md_sync.note_prev(
+                doc_id,
+                markdown::sync::PrevSnap {
+                    blocks: snap.blocks,
+                    off: snap.off,
+                    view_h: snap.view_h,
+                    content_h: snap.content_h,
+                    rev: snap.rev,
+                },
+                set_scroll_y.is_some(),
+            );
+        }
+        let d = &self.docs[self.w.active];
         if let Some(wait) = out.repaint_after {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_secs_f64(wait + 0.01));
@@ -11330,6 +11386,58 @@ impl Ctl<'_> {
             }
         }
         out.reveal
+    }
+
+    /// JSON のタブの本文を整形・圧縮する。Ctrl+Z 1 回で元に戻せる。
+    /// 書き方に誤りがある・コメントがあって圧縮できないときは、何も変えずに理由を出す
+    fn json_reformat(&mut self, ctx: &egui::Context, style: json::format::Style) {
+        let d = &mut self.docs[self.w.active];
+        // ツリーだけの表示では、Ctrl+Z を受けるソースの欄が無いので行わない
+        if !d.is_json() || !d.shows_source() {
+            return;
+        }
+        let cursor = search::char_to_byte(&d.text, d.cursor_idx);
+        let lenient = json::is_lenient(d.path.as_deref());
+        let f = match json::format::reformat(&d.text, lenient, style, cursor) {
+            Ok(f) => f,
+            Err(e) => {
+                let what = if style == json::format::Style::Minify {
+                    "圧縮"
+                } else {
+                    "整形"
+                };
+                self.push_modal(Modal::Info(format!(
+                    "{what}できません。\n\n{}",
+                    e.message()
+                )));
+                return;
+            }
+        };
+        let what = if style == json::format::Style::Minify {
+            "圧縮"
+        } else {
+            "整形"
+        };
+        if f.text == d.text {
+            self.w.status = format!("{what}済みです (変わりません)");
+            return;
+        }
+        let cur = search::byte_to_char(&f.text, f.cursor);
+        if !replace_text_with_undo(ctx, editor_id(d.id), &mut d.text, f.text, (cur, cur)) {
+            self.push_modal(Modal::Info(replace_error_message(
+                &search::ReplaceError::OutOfMemory,
+            )));
+            return;
+        }
+        d.edited();
+        d.update_dirty();
+        d.cursor_idx = cur;
+        d.line_col = line_col(&d.text, cur);
+        self.w.scroll_req = Some((d.id, cur));
+        // 直後の Ctrl+Z が本文の取り消しに届くように、ソースの欄へフォーカスを戻す
+        self.w.focus_editor = true;
+        self.w.status = format!("{what}しました (Ctrl+Z で元に戻せます)");
+        ctx.request_repaint();
     }
 
     /// ソースのカーソルを原文のバイト位置へ移し、見える所までスクロールする
@@ -11411,7 +11519,7 @@ impl Ctl<'_> {
         self.w.md_sync.note_prev(
             d.id,
             markdown::sync::PrevSnap {
-                blocks: out.block_pos.clone(),
+                blocks: out.block_pos.clone().into(),
                 off: out.scroll_y,
                 view_h: out.view_h,
                 content_h: out.content_h,
@@ -15192,6 +15300,56 @@ body
         app.focus_editor = true;
         frame(&ctx, &mut app, &mut time, vec![], false);
         assert!(!app.focus_preview && !app.focus_editor);
+    }
+
+    /// JSON の整形・圧縮: 本文を書き換えて変更ありにし、カーソルは同じ値へ。誤りがあれば何も変えない
+    #[test]
+    fn json_reformat_action() {
+        let t = Tmp::new();
+        let js = t.file("a.json", b"{\"a\":[1,2],\"b\":\"x\"}");
+        let bad = t.file("b.json", b"{\"a\" 1}");
+        let jc = t.file("c.jsonc", b"// c\n[1]");
+        let mut app = app();
+        open(&mut app, &js);
+        open(&mut app, &bad);
+        open(&mut app, &jc);
+        let ctx = app.core.sh.ctx.clone();
+        let pos = |app: &TestApp, p: &Path| app.tabs_iter().position(|d| d.path.as_deref() == Some(p)).unwrap();
+        let ji = pos(&app, &js);
+        app.active = ji;
+        // カーソルを "x" の上に置いて整形
+        let at = app[ji].text.find("\"x\"").unwrap();
+        app[ji].cursor_idx = at;
+        app.run(&ctx, Action::JsonFormat(json::format::Style::Spaces2));
+        assert_eq!(app[ji].text, "{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": \"x\"\n}");
+        assert!(app[ji].dirty);
+        assert!(app.focus_editor, "Ctrl+Z が届くように、ソースへフォーカスを戻す");
+        let c = app[ji].cursor_idx;
+        assert!(app[ji].text[c..].starts_with("\"b\": \"x\""), "カーソルは同じ値 (のメンバーのキーの先頭) へ");
+        // 圧縮すると元に戻る (変更ありは、保存した内容と同じになるので消える)
+        app.run(&ctx, Action::JsonFormat(json::format::Style::Minify));
+        assert_eq!(app[ji].text, "{\"a\":[1,2],\"b\":\"x\"}");
+        assert!(!app[ji].dirty);
+        // 書き方の誤り: 何も変えず、理由を出す
+        let bi = pos(&app, &bad);
+        app.active = bi;
+        app.run(&ctx, Action::JsonFormat(json::format::Style::Spaces4));
+        assert_eq!(app[bi].text, "{\"a\" 1}");
+        assert!(matches!(app.modal(), Some(Modal::Info(m)) if m.contains("1 行 6 列")));
+        app.window_mut().ui.modals.clear();
+        // コメントのある .jsonc は、整形はできて圧縮はできない
+        let ci = pos(&app, &jc);
+        app.active = ci;
+        app.run(&ctx, Action::JsonFormat(json::format::Style::Minify));
+        assert!(matches!(app.modal(), Some(Modal::Info(m)) if m.contains("コメント")));
+        assert_eq!(app[ci].text, "// c\n[1]");
+        app.window_mut().ui.modals.clear();
+        app.run(&ctx, Action::JsonFormat(json::format::Style::Tab));
+        assert_eq!(app[ci].text, "// c\n[\n\t1\n]");
+        // ツリーだけの表示では行わない (Ctrl+Z を受けるソースの欄が無いので)
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        app.run(&ctx, Action::JsonFormat(json::format::Style::Spaces2));
+        assert_eq!(app[ci].text, "// c\n[\n\t1\n]");
     }
 
     /// 名前を付けて保存で拡張子が変わると、モードも変わる
