@@ -1,0 +1,636 @@
+//! JSON の解析 (自前の小さなパーサ)。
+//!
+//! - 値ごとに原文のバイト範囲を持つ (ツリーとソースの位置の対応づけのため)
+//! - オブジェクトのキーは書いた順のまま、同じ名前のキーもそのまま残す
+//! - 深い入れ子でもスタックが溢れないよう、再帰を使わずに読む
+//! - `.jsonc` では `//`・`/* */` のコメントと、末尾の余分な `,` を受け付ける
+//!
+//! ノードは 1 本の配列 (`JsonDoc::nodes`) に、先頭から順 (前順) に並べる。`nodes[0]` が根。
+
+use std::ops::Range;
+
+/// 子・兄弟・親が無いことを表す番号
+pub const NONE: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Object,
+    Array,
+    String,
+    Number,
+    True,
+    False,
+    Null,
+}
+
+impl Kind {
+    pub fn is_container(self) -> bool {
+        matches!(self, Kind::Object | Kind::Array)
+    }
+}
+
+/// 値 1 つ。位置はすべて原文のバイト位置 (メモリを抑えるため u32)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Node {
+    pub kind: Kind,
+    /// 値の範囲 (文字列は両端の `"` を含む。オブジェクト・配列は括弧を含む)
+    pub start: u32,
+    pub end: u32,
+    /// オブジェクトのメンバーなら、キーの文字列の範囲 (両端の `"` を含む)。それ以外は `NONE`
+    pub key_start: u32,
+    pub key_end: u32,
+    pub parent: u32,
+    pub first_child: u32,
+    pub next: u32,
+    /// 子の数 (オブジェクト・配列のとき)
+    pub len: u32,
+    /// 親の中で何番目か (0 から)
+    pub index: u32,
+    /// 根からの深さ (根は 0)
+    pub depth: u32,
+}
+
+impl Node {
+    pub fn span(&self) -> Range<usize> {
+        self.start as usize..self.end as usize
+    }
+
+    pub fn key_span(&self) -> Option<Range<usize>> {
+        (self.key_start != NONE).then_some(self.key_start as usize..self.key_end as usize)
+    }
+}
+
+/// 解析した JSON。`nodes` は空にならない (根が必ずある)
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JsonDoc {
+    pub nodes: Vec<Node>,
+}
+
+impl JsonDoc {
+    /// `n` の子を順に
+    pub fn children(&self, n: u32) -> Children<'_> {
+        let first = self.nodes.get(n as usize).map_or(NONE, |x| x.first_child);
+        Children { doc: self, cur: first }
+    }
+}
+
+pub struct Children<'a> {
+    doc: &'a JsonDoc,
+    cur: u32,
+}
+
+impl Iterator for Children<'_> {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        if self.cur == NONE {
+            return None;
+        }
+        let c = self.cur;
+        self.cur = self.doc.nodes[c as usize].next;
+        Some(c)
+    }
+}
+
+/// 解析の誤り。`byte` は原文のバイト位置 (行・列は `line_col` で求める)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParseError {
+    pub byte: usize,
+    pub msg: String,
+}
+
+/// 解析の設定
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Opts {
+    /// コメント (`//`・`/* */`) と末尾の余分な `,` を受け付ける (JSONC)
+    pub lenient: bool,
+}
+
+/// バイト位置の行と列 (どちらも 1 から。列は文字の数で数える)
+pub fn line_col(text: &str, byte: usize) -> (usize, usize) {
+    let mut b = byte.min(text.len());
+    while !text.is_char_boundary(b) {
+        b -= 1;
+    }
+    let before = &text[..b];
+    let line = before.matches('\n').count() + 1;
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    let col = before[line_start..].chars().count() + 1;
+    (line, col)
+}
+
+/// 開いている括弧 1 つ
+struct Frame {
+    node: u32,
+    last_child: u32,
+    obj: bool,
+}
+
+struct P<'a> {
+    s: &'a [u8],
+    text: &'a str,
+    i: usize,
+    lenient: bool,
+    nodes: Vec<Node>,
+}
+
+/// 解析する。空 (空白とコメントだけ) のときも誤りを返す
+pub fn parse(text: &str, opts: Opts) -> Result<JsonDoc, ParseError> {
+    if text.len() >= NONE as usize {
+        return Err(ParseError { byte: 0, msg: "ファイルが大きすぎるため、ツリーにできません".into() });
+    }
+    let mut p = P { s: text.as_bytes(), text, i: 0, lenient: opts.lenient, nodes: Vec::new() };
+    // 先頭の BOM は読み飛ばす
+    if text.starts_with('\u{FEFF}') {
+        p.i = 3;
+    }
+    p.run()?;
+    Ok(JsonDoc { nodes: p.nodes })
+}
+
+impl P<'_> {
+    fn err<T>(&self, byte: usize, msg: impl Into<String>) -> Result<T, ParseError> {
+        Err(ParseError { byte, msg: msg.into() })
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.s.get(self.i).copied()
+    }
+
+    /// 今の位置の 1 文字 (誤りの文言に使う)
+    fn cur_char(&self) -> String {
+        self.text[self.i..].chars().next().map_or_else(String::new, |c| c.to_string())
+    }
+
+    /// 空白 (と、許すときはコメント) を読み飛ばす
+    fn ws(&mut self) -> Result<(), ParseError> {
+        loop {
+            match self.peek() {
+                Some(b' ' | b'\t' | b'\n' | b'\r') => self.i += 1,
+                Some(b'/') if self.s.get(self.i + 1) == Some(&b'/') => {
+                    if !self.lenient {
+                        return self.err(self.i, "JSON ではコメントを書けません (.jsonc なら書けます)");
+                    }
+                    while let Some(c) = self.peek() {
+                        if c == b'\n' {
+                            break;
+                        }
+                        self.i += 1;
+                    }
+                }
+                Some(b'/') if self.s.get(self.i + 1) == Some(&b'*') => {
+                    if !self.lenient {
+                        return self.err(self.i, "JSON ではコメントを書けません (.jsonc なら書けます)");
+                    }
+                    let start = self.i;
+                    self.i += 2;
+                    loop {
+                        match self.peek() {
+                            None => return self.err(start, "コメント /* が */ で閉じていません"),
+                            Some(b'*') if self.s.get(self.i + 1) == Some(&b'/') => {
+                                self.i += 2;
+                                break;
+                            }
+                            Some(_) => self.i += 1,
+                        }
+                    }
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    /// 新しいノードを足して、親につなぐ
+    fn add(&mut self, stack: &mut [Frame], kind: Kind, start: usize, key: Option<(usize, usize)>) -> u32 {
+        let idx = self.nodes.len() as u32;
+        let (parent, index, depth) = match stack.last() {
+            Some(f) => (f.node, self.nodes[f.node as usize].len, stack.len() as u32),
+            None => (NONE, 0, 0),
+        };
+        let (ks, ke) = key.map_or((NONE, NONE), |(a, b)| (a as u32, b as u32));
+        self.nodes.push(Node {
+            kind,
+            start: start as u32,
+            end: start as u32,
+            key_start: ks,
+            key_end: ke,
+            parent,
+            first_child: NONE,
+            next: NONE,
+            len: 0,
+            index,
+            depth,
+        });
+        if let Some(f) = stack.last_mut() {
+            if f.last_child == NONE {
+                self.nodes[f.node as usize].first_child = idx;
+            } else {
+                self.nodes[f.last_child as usize].next = idx;
+            }
+            f.last_child = idx;
+            self.nodes[f.node as usize].len += 1;
+        }
+        idx
+    }
+
+    fn run(&mut self) -> Result<(), ParseError> {
+        let mut stack: Vec<Frame> = Vec::new();
+        let mut key: Option<(usize, usize)> = None;
+        self.ws()?;
+        if self.peek().is_none() {
+            return self.err(self.i, "空です (値がありません)");
+        }
+        'value: loop {
+            // ここでは値が 1 つ来るはず
+            let start = self.i;
+            let open = match self.peek() {
+                Some(b'{') => Some(true),
+                Some(b'[') => Some(false),
+                _ => None,
+            };
+            if let Some(obj) = open {
+                let kind = if obj { Kind::Object } else { Kind::Array };
+                let n = self.add(&mut stack, kind, start, key.take());
+                self.i += 1;
+                stack.push(Frame { node: n, last_child: NONE, obj });
+                self.ws()?;
+                let close = if obj { b'}' } else { b']' };
+                if self.peek() == Some(close) {
+                    // 空のオブジェクト・配列
+                    self.i += 1;
+                    self.close(&mut stack);
+                } else if obj {
+                    key = Some(self.member_key()?);
+                    continue 'value;
+                } else {
+                    continue 'value;
+                }
+            } else {
+                let kind = self.scalar()?;
+                let n = self.add(&mut stack, kind, start, key.take());
+                self.nodes[n as usize].end = self.i as u32;
+            }
+            // 値の後: `,` か閉じ括弧 (一番外なら終わり)
+            loop {
+                self.ws()?;
+                let Some(f) = stack.last() else {
+                    if self.peek().is_some() {
+                        return self.err(self.i, format!("値の後に余分な「{}」があります", self.cur_char()));
+                    }
+                    return Ok(());
+                };
+                let (obj, open_at) = (f.obj, self.nodes[f.node as usize].start as usize);
+                let close = if obj { b'}' } else { b']' };
+                match self.peek() {
+                    Some(b',') => {
+                        let comma = self.i;
+                        self.i += 1;
+                        self.ws()?;
+                        if self.peek() == Some(close) {
+                            if !self.lenient {
+                                return self.err(comma, "最後の要素の後に余分な「,」があります");
+                            }
+                            self.i += 1;
+                            self.close(&mut stack);
+                            continue;
+                        }
+                        if obj {
+                            key = Some(self.member_key()?);
+                        }
+                        continue 'value;
+                    }
+                    Some(c) if c == close => {
+                        self.i += 1;
+                        self.close(&mut stack);
+                    }
+                    None => {
+                        let (l, c) = line_col(self.text, open_at);
+                        let (o, cl) = if obj { ('{', '}') } else { ('[', ']') };
+                        return self.err(self.i, format!("{l} 行 {c} 列の「{o}」が「{cl}」で閉じていません"));
+                    }
+                    Some(_) => {
+                        let want = if obj { "「,」か「}」" } else { "「,」か「]」" };
+                        return self.err(self.i, format!("{want}が必要です (「{}」があります)", self.cur_char()));
+                    }
+                }
+            }
+        }
+    }
+
+    /// 開いている括弧を閉じる (今の位置は閉じ括弧の直後)
+    fn close(&mut self, stack: &mut Vec<Frame>) {
+        if let Some(f) = stack.pop() {
+            self.nodes[f.node as usize].end = self.i as u32;
+        }
+    }
+
+    /// オブジェクトのメンバーのキーと `:` を読む。キーの範囲を返す (後ろの空白も読み飛ばす)
+    fn member_key(&mut self) -> Result<(usize, usize), ParseError> {
+        let ks = self.i;
+        match self.peek() {
+            Some(b'"') => {}
+            None => return self.err(self.i, "キーが必要です (ファイルの終わりです)"),
+            Some(_) => return self.err(self.i, format!("キーは \"...\" で書きます (「{}」があります)", self.cur_char())),
+        }
+        self.string()?;
+        let ke = self.i;
+        self.ws()?;
+        if self.peek() != Some(b':') {
+            return self.err(self.i, "キーの後に「:」が必要です");
+        }
+        self.i += 1;
+        self.ws()?;
+        Ok((ks, ke))
+    }
+
+    /// 文字列・数値・true・false・null を読む
+    fn scalar(&mut self) -> Result<Kind, ParseError> {
+        match self.peek() {
+            Some(b'"') => {
+                self.string()?;
+                Ok(Kind::String)
+            }
+            Some(b'-' | b'0'..=b'9') => {
+                self.number()?;
+                Ok(Kind::Number)
+            }
+            Some(b't') => self.word("true", Kind::True),
+            Some(b'f') => self.word("false", Kind::False),
+            Some(b'n') => self.word("null", Kind::Null),
+            None => self.err(self.i, "値が必要です (ファイルの終わりです)"),
+            Some(b'}' | b']' | b',') => self.err(self.i, format!("値が必要です (「{}」があります)", self.cur_char())),
+            Some(b'\'') => self.err(self.i, "文字列は '...' ではなく \"...\" で書きます"),
+            Some(c) if c.is_ascii_alphabetic() => {
+                self.err(self.i, "値として読めない語があります (true・false・null は小文字で書きます)")
+            }
+            Some(_) => self.err(self.i, format!("値として読めない「{}」があります", self.cur_char())),
+        }
+    }
+
+    fn word(&mut self, w: &str, kind: Kind) -> Result<Kind, ParseError> {
+        let end = self.i + w.len();
+        let follows_ident = self.s.get(end).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
+        if self.s.get(self.i..end) == Some(w.as_bytes()) && !follows_ident {
+            self.i = end;
+            Ok(kind)
+        } else {
+            self.err(self.i, "値として読めない語があります (true・false・null は小文字で書きます)")
+        }
+    }
+
+    fn number(&mut self) -> Result<(), ParseError> {
+        let start = self.i;
+        let digits = |p: &mut Self| {
+            let s = p.i;
+            while p.peek().is_some_and(|c| c.is_ascii_digit()) {
+                p.i += 1;
+            }
+            p.i - s
+        };
+        if self.peek() == Some(b'-') {
+            self.i += 1;
+        }
+        match self.peek() {
+            Some(b'0') => {
+                self.i += 1;
+                if self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    return self.err(start, "数値の先頭に 0 を付けられません");
+                }
+            }
+            Some(b'1'..=b'9') => {
+                digits(self);
+            }
+            _ => return self.err(start, "数値が正しくありません"),
+        }
+        if self.peek() == Some(b'.') {
+            self.i += 1;
+            if digits(self) == 0 {
+                return self.err(start, "数値の小数点の後に数字が必要です");
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.i += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.i += 1;
+            }
+            if digits(self) == 0 {
+                return self.err(start, "数値の指数の後に数字が必要です");
+            }
+        }
+        Ok(())
+    }
+
+    /// `"` で始まる文字列を読む (今の位置は閉じる `"` の直後になる)
+    fn string(&mut self) -> Result<(), ParseError> {
+        let start = self.i;
+        self.i += 1;
+        loop {
+            match self.peek() {
+                None => return self.err(start, "文字列が「\"」で閉じていません"),
+                Some(b'"') => {
+                    self.i += 1;
+                    return Ok(());
+                }
+                Some(b'\\') => {
+                    let esc = self.i;
+                    self.i += 1;
+                    match self.peek() {
+                        Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => self.i += 1,
+                        Some(b'u') => {
+                            self.i += 1;
+                            for _ in 0..4 {
+                                if !self.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
+                                    return self.err(esc, "\\u の後には 16 進数の 4 桁が必要です");
+                                }
+                                self.i += 1;
+                            }
+                        }
+                        _ => return self.err(esc, "文字列の中の「\\」の使い方が正しくありません"),
+                    }
+                }
+                Some(c) if c < 0x20 => {
+                    return self.err(self.i, "文字列の中に改行・タブなどの制御文字があります (\\n・\\t で書きます)");
+                }
+                Some(_) => self.i += 1,
+            }
+        }
+    }
+}
+
+/// 文字列の原文 (両端の `"` を含む) を、エスケープを戻した文字にする。
+/// 対になっていないサロゲートは U+FFFD にする
+pub fn decode_str(raw: &str) -> String {
+    let inner = raw.strip_prefix('"').unwrap_or(raw);
+    let inner = inner.strip_suffix('"').unwrap_or(inner);
+    if !inner.contains('\\') {
+        return inner.to_string();
+    }
+    let mut out = String::with_capacity(inner.len());
+    let mut it = inner.chars().peekable();
+    let hex4 = |it: &mut std::iter::Peekable<std::str::Chars>| -> Option<u32> {
+        let mut v = 0u32;
+        for _ in 0..4 {
+            v = v * 16 + it.next()?.to_digit(16)?;
+        }
+        Some(v)
+    };
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('b') => out.push('\u{8}'),
+            Some('f') => out.push('\u{c}'),
+            Some('u') => {
+                let Some(hi) = hex4(&mut it) else {
+                    out.push('\u{FFFD}');
+                    continue;
+                };
+                if (0xD800..0xDC00).contains(&hi) {
+                    // 後ろに下位のサロゲートが続けば 1 文字にする
+                    let mut look = it.clone();
+                    if look.next() == Some('\\') && look.next() == Some('u') {
+                        if let Some(lo) = hex4(&mut look) {
+                            if (0xDC00..0xE000).contains(&lo) {
+                                let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+                                out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                                it = look;
+                                continue;
+                            }
+                        }
+                    }
+                    out.push('\u{FFFD}');
+                } else {
+                    out.push(char::from_u32(hi).unwrap_or('\u{FFFD}'));
+                }
+            }
+            Some(o) => out.push(o),
+            None => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok(s: &str) -> JsonDoc {
+        parse(s, Opts::default()).unwrap_or_else(|e| panic!("{s:?}: {e:?}"))
+    }
+
+    fn bad(s: &str) -> ParseError {
+        parse(s, Opts::default()).expect_err(s)
+    }
+
+    #[test]
+    fn scalars() {
+        for (s, k) in [
+            ("1", Kind::Number),
+            ("-0.5e+10", Kind::Number),
+            ("\"a\"", Kind::String),
+            ("true", Kind::True),
+            ("false", Kind::False),
+            (" null ", Kind::Null),
+        ] {
+            let d = ok(s);
+            assert_eq!(d.nodes.len(), 1);
+            assert_eq!(d.nodes[0].kind, k);
+            assert_eq!(&s[d.nodes[0].span()], s.trim());
+        }
+    }
+
+    #[test]
+    fn structure_and_spans() {
+        let s = r#"{"a": [1, {"b": null}], "a": "x", "c": {}}"#;
+        let d = ok(s);
+        let root = &d.nodes[0];
+        assert_eq!(root.kind, Kind::Object);
+        assert_eq!(root.span(), 0..s.len());
+        assert_eq!(root.len, 3);
+        let kids: Vec<u32> = d.children(0).collect();
+        let keys: Vec<&str> = kids.iter().map(|&k| &s[d.nodes[k as usize].key_span().unwrap()]).collect();
+        assert_eq!(keys, ["\"a\"", "\"a\"", "\"c\""], "書いた順・同じ名前のキーも残す");
+        let arr = &d.nodes[kids[0] as usize];
+        assert_eq!(arr.kind, Kind::Array);
+        assert_eq!(&s[arr.span()], r#"[1, {"b": null}]"#);
+        assert_eq!(arr.len, 2);
+        let inner: Vec<u32> = d.children(kids[0]).collect();
+        assert_eq!(d.nodes[inner[1] as usize].index, 1);
+        assert_eq!(d.nodes[inner[1] as usize].depth, 2);
+        assert_eq!(d.nodes[inner[1] as usize].parent, kids[0]);
+        let c = &d.nodes[kids[2] as usize];
+        assert_eq!((c.kind, c.len, &s[c.span()]), (Kind::Object, 0, "{}"));
+    }
+
+    #[test]
+    fn deep_nesting_does_not_overflow() {
+        let n = 200_000;
+        let s = "[".repeat(n) + &"]".repeat(n);
+        let d = ok(&s);
+        assert_eq!(d.nodes.len(), n);
+        assert_eq!(d.nodes[n - 1].depth as usize, n - 1);
+    }
+
+    #[test]
+    fn errors_point_at_the_place() {
+        let e = bad("{\"a\": 1,\n \"b\" 2}");
+        assert_eq!(line_col("{\"a\": 1,\n \"b\" 2}", e.byte), (2, 6));
+        assert!(e.msg.contains(':'));
+        assert!(bad("").msg.contains("空"));
+        assert!(bad("[1, 2").msg.contains("閉じていません"));
+        assert!(bad("[1,]").msg.contains(","));
+        assert!(bad("{\"a\":1,}").msg.contains(","));
+        assert!(bad("01").msg.contains("0"));
+        assert!(bad("1.").msg.contains("小数点"));
+        assert!(bad("\"a\nb\"").msg.contains("制御文字"));
+        assert!(bad("\"\\x\"").msg.contains("\\"));
+        assert!(bad("\"\\u12\"").msg.contains("4 桁"));
+        assert!(bad("True").msg.contains("小文字"));
+        assert!(bad("nulls").msg.contains("小文字"));
+        assert!(bad("{a:1}").msg.contains("キー"));
+        assert!(bad("['a']").msg.contains("'"));
+        assert!(bad("1 2").msg.contains("余分"));
+        assert!(bad("\"abc").msg.contains("閉じて"));
+        assert!(bad("// x\n1").msg.contains("コメント"));
+        assert!(bad("[1 2]").msg.contains("「,」か「]」"));
+    }
+
+    #[test]
+    fn lenient_accepts_comments_and_trailing_commas() {
+        let o = Opts { lenient: true };
+        let s = "// head\n{ /* a */ \"a\": [1, 2,], // c\n \"b\": 3, }";
+        let d = parse(s, o).unwrap();
+        assert_eq!(d.nodes[0].len, 2);
+        assert!(parse("/* open", o).unwrap_err().msg.contains("*/"));
+        assert!(parse("[,]", o).is_err(), "値の無い , は受け付けない");
+        assert!(parse("// only", o).unwrap_err().msg.contains("空"));
+    }
+
+    #[test]
+    fn bom_is_skipped() {
+        let s = "\u{FEFF}{\"a\":1}";
+        let d = ok(s);
+        assert_eq!(&s[d.nodes[0].span()], "{\"a\":1}");
+    }
+
+    #[test]
+    fn line_col_counts_chars() {
+        let s = "あい\nうえお";
+        assert_eq!(line_col(s, 0), (1, 1));
+        assert_eq!(line_col(s, 3), (1, 2));
+        assert_eq!(line_col(s, "あい\nう".len()), (2, 2));
+        assert_eq!(line_col(s, 1), (1, 1), "文字の途中は前の文字の境目に丸める");
+    }
+
+    #[test]
+    fn decode_strings() {
+        assert_eq!(decode_str(r#""a\nb\"c\\d\/""#), "a\nb\"c\\d/");
+        assert_eq!(decode_str(r#""\u3042\ud83d\ude00""#), "あ😀");
+        assert_eq!(decode_str(r#""\ud83dx""#), "\u{FFFD}x");
+        assert_eq!(decode_str(r#""plain""#), "plain");
+    }
+}

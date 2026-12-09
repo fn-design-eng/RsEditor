@@ -22,6 +22,8 @@ pub struct Settings {
     pub dark: bool,
     /// Markdown のタブで最後に選んだ表示モード (新しく開いた .md の初期モード)
     pub markdown_view: ViewMode,
+    /// JSON のタブで最後に選んだ表示モード (新しく開いた JSON のファイルの初期モード)
+    pub json_view: ViewMode,
     /// Markdown のソース (編集画面) を色分けする
     pub markdown_source_color: bool,
     /// プレビューで、行頭に打った Markdown の記法 (`# `・`- ` など) をすぐブロックに変える
@@ -57,6 +59,7 @@ impl Default for Settings {
             font_size: 15.0,
             dark: true,
             markdown_view: ViewMode::default(),
+            json_view: ViewMode::default(),
             markdown_source_color: true,
             markdown_autoformat: true,
             new_tab_markdown: false,
@@ -128,6 +131,11 @@ impl Settings {
                         s.markdown_view = x;
                     }
                 }
+                "json_view" => {
+                    if let Some(x) = ViewMode::from_str(v) {
+                        s.json_view = x;
+                    }
+                }
                 "markdown_source_color" => {
                     if let Some(x) = b() {
                         s.markdown_source_color = x;
@@ -161,7 +169,7 @@ impl Settings {
 
     pub fn to_text(&self) -> String {
         format!(
-            "wrap={}\nshow_line_numbers={}\nauto_indent={}\nindent_fullwidth={}\nopen_in_tab={}\nfont_size={}\ndark={}\nmarkdown_view={}\nmarkdown_source_color={}\nmarkdown_autoformat={}\nnew_tab_markdown={}\ndataclasys_client={}\n",
+            "wrap={}\nshow_line_numbers={}\nauto_indent={}\nindent_fullwidth={}\nopen_in_tab={}\nfont_size={}\ndark={}\nmarkdown_view={}\njson_view={}\nmarkdown_source_color={}\nmarkdown_autoformat={}\nnew_tab_markdown={}\ndataclasys_client={}\n",
             self.wrap,
             self.show_line_numbers,
             self.auto_indent,
@@ -170,6 +178,7 @@ impl Settings {
             self.font_size,
             self.dark,
             self.markdown_view.as_str(),
+            self.json_view.as_str(),
             self.markdown_source_color,
             self.markdown_autoformat,
             self.new_tab_markdown,
@@ -208,6 +217,9 @@ impl Settings {
         }
         if self.markdown_view != base.markdown_view {
             target.markdown_view = self.markdown_view;
+        }
+        if self.json_view != base.json_view {
+            target.json_view = self.json_view;
         }
         if self.markdown_source_color != base.markdown_source_color {
             target.markdown_source_color = self.markdown_source_color;
@@ -380,6 +392,7 @@ mod tests {
             font_size: 22.5,
             dark: false,
             markdown_view: ViewMode::Preview,
+            json_view: ViewMode::Source,
             markdown_source_color: false,
             markdown_autoformat: false,
             new_tab_markdown: true,
@@ -563,6 +576,24 @@ mod tests {
     }
 
     #[test]
+    fn json_view_round_trips_and_merges() {
+        assert_eq!(Settings::default().json_view, ViewMode::Split, "既定は分割");
+        for m in ViewMode::ALL {
+            let s = Settings { json_view: m, ..Settings::default() };
+            assert_eq!(Settings::parse(&s.to_text()).json_view, m);
+        }
+        assert_eq!(Settings::parse("json_view=bogus\n").json_view, ViewMode::Split, "不正な値は既定");
+        // Markdown のモードとは別に覚える
+        let s = Settings::parse("markdown_view=source\njson_view=preview\n");
+        assert_eq!((s.markdown_view, s.json_view), (ViewMode::Source, ViewMode::Preview));
+        let base = Settings::default();
+        let mine = Settings { json_view: ViewMode::Source, ..base.clone() };
+        let mut target = Settings { markdown_view: ViewMode::Preview, ..base.clone() };
+        mine.apply_changes_onto(&base, &mut target);
+        assert_eq!((target.json_view, target.markdown_view), (ViewMode::Source, ViewMode::Preview));
+    }
+
+    #[test]
     fn markdown_source_color_round_trips_and_merges() {
         assert!(Settings::default().markdown_source_color, "既定は色分けあり");
         assert!(Settings::parse("wrap=false
@@ -608,7 +639,7 @@ mod tests {
             ..Settings::default()
         };
         let text = evil.to_text();
-        assert_eq!(text.lines().count(), 12, "{text:?}");
+        assert_eq!(text.lines().count(), 13, "{text:?}");
         let back = Settings::parse(&text);
         assert!(back.wrap && back.dark, "ほかの項目は壊れない");
         assert!(!back.dataclasys_client.contains('\n') && !back.dataclasys_client.contains('\r'));
