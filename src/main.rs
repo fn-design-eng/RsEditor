@@ -3011,6 +3011,8 @@ struct WinUi {
     focus_editor: bool,
     /// 「Markdown として保存」の途中 (保存の画面の名前と種類を Markdown にする)
     save_as_md: bool,
+    /// 編集欄へのフォーカスの指示を、プレビューへ渡す (ソースの欄を出していないとき)
+    focus_preview: bool,
     last_title: String,
     find: FindState,
     /// このフレームの検索の現在位置 (件数の表示と強調で共有する)
@@ -3303,6 +3305,7 @@ impl WinUi {
             ime_diag: ImeDiag::default(),
             focus_editor: true,
             save_as_md: false,
+            focus_preview: false,
             last_title: String::new(),
             find: FindState::default(),
             find_pos: FindPos::default(),
@@ -10999,8 +11002,14 @@ impl Ctl<'_> {
             self.w.focus_editor = false;
             ctx.memory_mut(|m| m.request_focus(find_query_id(self.w.id)));
         } else if std::mem::take(&mut self.w.focus_editor) {
-            let id = editor_id(self.docs[self.w.active].id);
-            ctx.memory_mut(|m| m.request_focus(id));
+            let d = &self.docs[self.w.active];
+            if d.shows_source() {
+                let id = editor_id(d.id);
+                ctx.memory_mut(|m| m.request_focus(id));
+            } else {
+                // ソースの欄が無い (プレビューだけ): プレビューに渡す
+                self.w.focus_preview = true;
+            }
         }
     }
 
@@ -11218,6 +11227,7 @@ impl Ctl<'_> {
         let composing = self.w.ime_guard.composing;
         let segs = self.w.ime_guard.segs.clone();
         let format_cmd = self.w.format_cmd.take();
+        let focus = std::mem::take(&mut self.w.focus_preview);
         // 貼り付けがあるフレームだけ、クリップボードが表計算ソフトのものかを調べる
         let pasting = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
         let sheet = pasting && clipboard_is_spreadsheet();
@@ -11250,6 +11260,7 @@ impl Ctl<'_> {
             clip: clip.as_ref(),
             blocks: blocks_clip.as_deref(),
             autoformat: self.sh.markdown_autoformat,
+            focus,
         };
         let out = view::show_edit(ui, &md.doc, &opts, &edit_in, salt);
         // 段落のコピー: 文字・HTML・RsEditor の段落の 3 つの形で (入れられなければ文字だけ)
@@ -15015,6 +15026,11 @@ body
         assert!(app[j].is_md() && app[j].path.is_none());
         assert_eq!(app[j].view_mode, ViewMode::Preview);
         assert!(app[j].shows_preview() && !app[j].shows_source());
+        // ソースの欄が無いので、編集欄へのフォーカスの指示はプレビューへ渡す (すぐ打てる)
+        assert!(app.focus_editor);
+        app.ctl(|c| c.apply_focus(&ctx));
+        assert!(app.focus_preview && !app.focus_editor);
+        app.focus_preview = false;
         // 前に開いたタブは変わらない
         assert!(!app[i].is_md());
         // Ctrl+E の切り替えも使える
