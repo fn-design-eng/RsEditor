@@ -30,6 +30,39 @@ pub struct ViewOpts {
     /// このフレームで縦のスクロール量をこの値にする (分割のスクロール位置の同期)。
     /// `scroll_to` があるときは無視する
     pub set_scroll_y: Option<f32>,
+    /// 検索 (Ctrl+F) の一致の色付け・今の一致へのスクロール。検索バーが閉じている・検索語が空なら `None`
+    pub find: Option<PreviewFind>,
+}
+
+/// 描いた文字の塊 (galley) を見分けるもの。ビューの種類に依らない (置換・JSON のツリーの編集にも使う)
+/// - `start`: 塊を描いたブロック (葉・表のセルのブロック) の原文の開始バイト位置
+/// - `idx`: そのブロックの中での塊の番号 (描いた順。画像で段落が分かれたときなど、1 つのブロックに複数ある)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HitKey {
+    pub start: usize,
+    pub idx: usize,
+}
+
+/// プレビューの検索の一致 1 件
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreviewHit {
+    pub key: HitKey,
+    /// 塊の中の文字位置 (char)
+    pub range: std::ops::Range<usize>,
+    /// 一致の上端・下端 (スクロールの内容の上端からの距離。スクロール量と同じ座標)
+    pub top: f32,
+    pub bottom: f32,
+}
+
+/// プレビューの検索の入力
+#[derive(Clone, Debug, Default)]
+pub struct PreviewFind {
+    pub query: String,
+    pub case_sensitive: bool,
+    /// 今選んでいる一致 (濃い色にする)
+    pub current: Option<(HitKey, std::ops::Range<usize>)>,
+    /// このフレームで、今の一致が見えるようにスクロールする
+    pub scroll_to_current: bool,
 }
 
 /// 描画の結果
@@ -64,6 +97,8 @@ pub struct PreviewOutput {
     pub table_copy: Option<TableCopy>,
     /// 段落 (の一部・複数) のコピー (クリップボードに入れる)
     pub blocks_copy: Option<BlocksCopy>,
+    /// 検索の一致 (`ViewOpts::find` があるとき)。描いた順 (= 表示の上から下)
+    pub find_hits: Vec<PreviewHit>,
     /// 描いた画像の範囲 (テスト用)
     #[cfg(test)]
     pub image_rects: Vec<egui::Rect>,
@@ -117,6 +152,89 @@ struct Cx<'a> {
     top_idx: usize,
     /// 段落・見出しの編集の状態 (編集できるときだけ)
     ed: Option<edit::EdRt<'a>>,
+    /// 検索の一致を記録するときの、いま描いているブロックの原文の開始位置 (`HitKey::start`)。
+    /// 原文のないもの (まだ原文にない空の段落など) は `None`
+    find_start: Option<usize>,
+    /// 同じブロックの中で、何番目の塊か (`HitKey::idx`)
+    find_seq: usize,
+}
+
+/// 組んだ塊の中の、検索語の一致 (文字位置の範囲)。数式・画像・脚注の場所取りの文字 (透明) を含む一致は除く
+fn galley_matches(galley: &Galley, query: &str, case_sensitive: bool) -> Vec<std::ops::Range<usize>> {
+    let text = galley.job.text.as_str();
+    let mut bytes: Vec<(usize, usize)> = Vec::new();
+    crate::search::for_each_match(text, query, case_sensitive, |s, e| {
+        bytes.push((s, e));
+        true
+    });
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    let ph: Vec<std::ops::Range<usize>> =
+        galley.job.sections.iter().filter(|s| is_math_ph(&s.format)).map(|s| s.byte_range.clone()).collect();
+    bytes.retain(|&(s, e)| {
+        !ph.iter().any(|r| s < r.end && r.start < e) && !text[s..e].contains(super::rich::ATOM_CHAR)
+    });
+    crate::search::bytes_to_chars(text, &bytes).into_iter().map(|(a, b)| a..b).collect()
+}
+
+impl Cx<'_> {
+    /// 検索の色付けをするか
+    fn find_on(&self) -> bool {
+        self.opts.find.is_some()
+    }
+
+    /// 検索の一致を記録するブロックを切り替える (塊の番号は 0 から)
+    fn find_scope(&mut self, start: Option<usize>) {
+        self.find_start = start;
+        self.find_seq = 0;
+    }
+
+    /// 検索の色付けの場所を、本文の下に取っておく (検索中でなければ `None`)
+    fn find_slot(&self, painter: &egui::Painter) -> Option<egui::layers::ShapeIdx> {
+        self.find_on().then(|| painter.add(egui::Shape::Noop))
+    }
+
+    /// 組んだ塊 (`origin` はその左上の画面上の位置) の中の一致を `find_hits` に記録し、背景を描く。
+    /// `slot` があればそこへ (本文の下に)、なければ今の位置に描く
+    fn find_galley(&mut self, painter: &egui::Painter, slot: Option<egui::layers::ShapeIdx>, galley: &Galley, origin: egui::Pos2) {
+        let opts = self.opts;
+        let Some(f) = opts.find.as_ref() else { return };
+        let Some(start) = self.find_start else { return };
+        let idx = self.find_seq;
+        self.find_seq += 1;
+        let key = HitKey { start, idx };
+        let ranges = galley_matches(galley, &f.query, f.case_sensitive);
+        if ranges.is_empty() {
+            return;
+        }
+        let dark = painter.ctx().style().visuals.dark_mode;
+        let (normal, current) = crate::match_colors(dark);
+        let origin = snap_pos(origin, painter.ctx().pixels_per_point());
+        let mut shapes = Vec::new();
+        for r in ranges {
+            let rects = crate::preedit_rects(galley, (r.start, r.end));
+            let (mut top, mut bottom) = (origin.y, origin.y);
+            let is_cur = f.current.as_ref().is_some_and(|(k, cr)| *k == key && *cr == r);
+            for (i, rc) in rects.iter().enumerate() {
+                let rc = rc.translate(origin.to_vec2());
+                if i == 0 {
+                    (top, bottom) = (rc.top(), rc.bottom());
+                } else {
+                    top = top.min(rc.top());
+                    bottom = bottom.max(rc.bottom());
+                }
+                shapes.push(egui::Shape::rect_filled(rc, 0.0, if is_cur { current } else { normal }));
+            }
+            self.out.find_hits.push(PreviewHit { key, range: r, top: top - self.content_top, bottom: bottom - self.content_top });
+        }
+        match slot {
+            Some(i) => painter.set(i, egui::Shape::Vec(shapes)),
+            None => {
+                painter.extend(shapes);
+            }
+        }
+    }
 }
 
 /// 数式の場所を取る文字 (幅の細い英字。透明で描く)。同じ文字を `MATH_PH_COUNT` 個並べ、
@@ -766,6 +884,8 @@ pub fn show_edit(ui: &mut egui::Ui, doc: &MdDoc, opts: &ViewOpts, edit: &EditIn,
         depth: 0,
         top_idx: 0,
         ed: edit.editable.then(|| edit::EdRt::begin(ui.ctx(), doc, opts, edit, id_salt)),
+        find_start: None,
+        find_seq: 0,
     };
     // ドラッグは文字の選択に使うので、ドラッグでスクロールしない (ホイール・スクロールバーで動かす)
     let mut area = egui::ScrollArea::vertical().id_salt(id_salt).auto_shrink([false, false]).drag_to_scroll(false);
@@ -790,9 +910,29 @@ pub fn show_edit(ui: &mut egui::Ui, doc: &MdDoc, opts: &ViewOpts, edit: &EditIn,
         shown.state.store(ui.ctx(), shown.id);
         ui.ctx().request_repaint();
     }
+    // 検索の今の一致が見えるようにする (見えていれば動かさない)。見出しへのスクロールと同じく、スクロール量を直接決める
+    let mut find_scrolled = false;
+    if let (Some(f), None) = (opts.find.as_ref().filter(|f| f.scroll_to_current), target_y) {
+        if let Some(h) = f.current.as_ref().and_then(|(k, r)| cx.out.find_hits.iter().find(|h| h.key == *k && h.range == *r)) {
+            find_scrolled = true;
+            let view_h = shown.inner_rect.height();
+            let y0 = shown.state.offset.y;
+            const M: f32 = 8.0;
+            if h.top - y0 < M || h.bottom - y0 > view_h - M {
+                // 画面の中ほどに置く
+                let max = (shown.content_size.y - view_h).max(0.0);
+                let y = ((h.top + h.bottom) / 2.0 - view_h / 2.0).clamp(0.0, max);
+                if (y - y0).abs() > 0.5 {
+                    shown.state.offset.y = y;
+                    shown.state.store(ui.ctx(), shown.id);
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+    }
     // 編集中のカーソルが見えるようにする (編集に入った・打った・カーソルを動かしたとき)。
     // 見出しへのスクロールと同じく、スクロール量を直接決める
-    if let Some(r) = cx.ed.as_ref().and_then(|e| e.caret_to_show()).filter(|_| target_y.is_none()) {
+    if let Some(r) = cx.ed.as_ref().and_then(|e| e.caret_to_show()).filter(|_| target_y.is_none() && !find_scrolled) {
         // カーソルの位置 (内容の上端から)。描いたときのスクロール量で求める (egui の編集欄が
         // このフレームで自分でスクロールしていても、二重に動かさないように)
         let drawn_off = shown.inner_rect.top() - cx.content_top;
@@ -877,7 +1017,9 @@ fn add_job(
     let galley = ui.fonts(|f| f.layout_job(job));
     // インラインコードの背景は文字の下に敷く (場所だけ先に取っておく)
     let bg_idx = marks.iter().any(|m| m.kind == MarkKind::Code).then(|| ui.painter().add(egui::Shape::Noop));
+    let find_slot = cx.find_slot(ui.painter());
     let r = ui.add(Label::new(galley.clone()).selectable(true));
+    cx.find_galley(&ui.painter().clone(), find_slot, &galley, r.rect.min);
     if !marks.is_empty() && ui.is_rect_visible(r.rect) {
         let (bg, lines) = mark_shapes(snap_pos(r.rect.min, ui.ctx().pixels_per_point()), &galley, marks);
         if let Some(i) = bg_idx {
@@ -1365,6 +1507,7 @@ fn heading_tail(cx: &mut Cx, ui: &mut egui::Ui, level: u8, inlines: &[Inline], t
 }
 
 fn render_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, id: egui::Id) {
+    cx.find_scope(Some(b.src.start));
     // 脚注から戻るリンク (`#fnref-名前`) の行き先: その脚注を参照している段落
     if let Some(back) = cx.opts.scroll_to.as_deref().and_then(|s| s.strip_prefix("fnref-")) {
         if !cx.out.scrolled && block_refers(b, back) {
@@ -1422,6 +1565,19 @@ fn render_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, id: egui::Id) {
                             let dark = ui.visuals().dark_mode;
                             let job = Highlighter::global(ui.ctx())
                                 .and_then(|h| h.highlight(t, lang, dark, font.clone(), cx.th.text));
+                            if cx.find_on() {
+                                // 検索中: 組んだ塊を自分で持ち、一致を探す
+                                let mut job = match job {
+                                    Some(j) => (*j).clone(),
+                                    None => LayoutJob::simple(t.to_owned(), font, cx.th.text, f32::INFINITY),
+                                };
+                                job.wrap.max_width = f32::INFINITY;
+                                let galley = ui.fonts(|f| f.layout_job(job));
+                                let slot = cx.find_slot(ui.painter());
+                                let r = ui.add(Label::new(galley.clone()).wrap_mode(TextWrapMode::Extend).selectable(true));
+                                cx.find_galley(&ui.painter().clone(), slot, &galley, r.rect.min);
+                                return;
+                            }
                             let label = match job {
                                 Some(job) => Label::new((*job).clone()),
                                 None => Label::new(RichText::new(t).font(font).color(cx.th.text)),
@@ -1808,6 +1964,11 @@ fn render_table(
             for (c, (galley, links, marks, maths)) in line.iter().enumerate() {
                 let cell = egui::Rect::from_min_max(at(xs[c], ys[r]), at(xs[c + 1], ys[r + 1]));
                 let a = aligns.get(c).copied().unwrap_or(Align::None);
+                if cx.find_on() {
+                    // 検索: 見えていないセルも一致を記録する (次・前の移動のため)
+                    let pos = cell_text_pos(cell, galley.size(), cell_ink_center(ui.ctx(), galley, maths), a, TABLE_PAD.x);
+                    cx.find_galley(&p, None, galley, pos);
+                }
                 if !ui.is_rect_visible(cell) {
                     continue;
                 }
@@ -1925,7 +2086,7 @@ mod tests {
     }
 
     fn run(ctx: &egui::Context, doc: &MdDoc, frames: usize) -> Vec<PreviewOutput> {
-        run_with(ctx, doc, frames, &ViewOpts { font_size: 14.0, base_dir: None, scroll_to: None, set_scroll_y: None })
+        run_with(ctx, doc, frames, &ViewOpts { font_size: 14.0, base_dir: None, scroll_to: None, set_scroll_y: None, find: None })
     }
 
     fn run_with(ctx: &egui::Context, doc: &MdDoc, frames: usize, opts: &ViewOpts) -> Vec<PreviewOutput> {
@@ -2090,7 +2251,7 @@ mod tests {
         // 画像の読み込みを入れた文脈 (実ファイルは無い → 読み込み失敗で代替の文字になる)
         let ctx = egui::Context::default();
         egui_extras::install_image_loaders(&ctx);
-        let opts = ViewOpts { font_size: 14.0, base_dir: Some(std::path::PathBuf::from(r"D:\x\none")), scroll_to: None, set_scroll_y: None };
+        let opts = ViewOpts { font_size: 14.0, base_dir: Some(std::path::PathBuf::from(r"D:\x\none")), scroll_to: None, set_scroll_y: None, find: None };
         for _ in 0..3 {
             for o in run_with(&ctx, &link_doc(), 2, &opts) {
                 assert!(o.open_link.is_none());
@@ -2124,7 +2285,7 @@ mod tests {
         .unwrap();
         let ctx = egui::Context::default();
         egui_extras::install_image_loaders(&ctx);
-        let opts = ViewOpts { font_size: 14.0, base_dir: Some(dir.clone()), scroll_to: None, set_scroll_y: None };
+        let opts = ViewOpts { font_size: 14.0, base_dir: Some(dir.clone()), scroll_to: None, set_scroll_y: None, find: None };
         for _ in 0..5 {
             run_with(&ctx, &link_doc(), 2, &opts);
             std::thread::sleep(std::time::Duration::from_millis(30));
@@ -2138,7 +2299,7 @@ mod tests {
         let doc = MdDoc { blocks: vec![h("表"), para(vec![t("x")]), h("表"), h("Other Name")] };
         let ctx = egui::Context::default();
         let go = |name: &str| {
-            let opts = ViewOpts { font_size: 14.0, base_dir: None, scroll_to: Some(name.into()), set_scroll_y: None };
+            let opts = ViewOpts { font_size: 14.0, base_dir: None, scroll_to: Some(name.into()), set_scroll_y: None, find: None };
             run_with(&ctx, &doc, 1, &opts)[0].scrolled
         };
         assert!(go("表"));
@@ -2153,7 +2314,7 @@ mod tests {
         let doc = MdDoc {
             blocks: vec![para(vec![Inline::Text { text: "リンクの文字".into(), style: link_style("https://example.com") }])],
         };
-        let opts = ViewOpts { font_size: 14.0, base_dir: None, scroll_to: None, set_scroll_y: None };
+        let opts = ViewOpts { font_size: 14.0, base_dir: None, scroll_to: None, set_scroll_y: None, find: None };
         let click = |ctrl: bool| -> Vec<PreviewOutput> {
             let ctx = egui::Context::default();
             let mods = if ctrl { egui::Modifiers::COMMAND | egui::Modifiers::CTRL } else { egui::Modifiers::NONE };
@@ -2214,7 +2375,7 @@ mod tests {
             });
             out.unwrap()
         };
-        let plain = ViewOpts { font_size: 14.0, base_dir: None, scroll_to: None, set_scroll_y: None };
+        let plain = ViewOpts { font_size: 14.0, base_dir: None, scroll_to: None, set_scroll_y: None, find: None };
         frame(&plain);
         let o = frame(&plain);
         assert_eq!(o.block_pos.len(), 40);
@@ -2432,7 +2593,7 @@ mod tests {
         blocks.extend((0..40).map(|i| para(vec![t(&format!("末尾 {i}"))])));
         let doc = MdDoc { blocks };
         let ctx = egui::Context::default();
-        let plain = ViewOpts { font_size: 14.0, base_dir: None, scroll_to: None, set_scroll_y: None };
+        let plain = ViewOpts { font_size: 14.0, base_dir: None, scroll_to: None, set_scroll_y: None, find: None };
         tall_frame(&ctx, &doc, &plain, 300.0);
         let o = tall_frame(&ctx, &doc, &plain, 300.0);
         assert_eq!(o.scroll_y, 0.0);
@@ -2459,7 +2620,7 @@ mod tests {
         let doc = MdDoc { blocks };
         let ctx = egui::Context::default();
         egui_extras::install_image_loaders(&ctx);
-        let opts = ViewOpts { font_size: 14.0, base_dir: Some(dir.clone()), scroll_to: None, set_scroll_y: None };
+        let opts = ViewOpts { font_size: 14.0, base_dir: Some(dir.clone()), scroll_to: None, set_scroll_y: None, find: None };
         let mut last = None;
         for _ in 0..8 {
             let raw = egui::RawInput {
@@ -2553,7 +2714,7 @@ mod tests {
     }
 
     fn measure_frame(ctx: &egui::Context, doc: &MdDoc, size: f32) -> Measured {
-        let opts = ViewOpts { font_size: size, base_dir: None, scroll_to: None, set_scroll_y: None };
+        let opts = ViewOpts { font_size: size, base_dir: None, scroll_to: None, set_scroll_y: None, find: None };
         let mut last = None;
         for _ in 0..4 {
             MATH_PAINTS.with(|v| v.borrow_mut().clear());
@@ -2936,7 +3097,7 @@ $E = mc^2$ 見出しHx
             events,
             ..Default::default()
         };
-        let opts = ViewOpts { font_size: 14.0, base_dir: None, scroll_to: None, set_scroll_y: None };
+        let opts = ViewOpts { font_size: 14.0, base_dir: None, scroll_to: None, set_scroll_y: None, find: None };
         let mut out = None;
         let _ = ctx.run(raw, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| out = Some(show(ui, doc, &opts, egui::Id::new("t"))));
@@ -3087,7 +3248,7 @@ $E = mc^2$ 見出しHx
         for ppp in PPPS {
             let paints = |editable: bool| {
                 let ctx = real_ctx(ppp);
-                let opts = ViewOpts { font_size: 14.0, base_dir: None, scroll_to: None, set_scroll_y: None };
+                let opts = ViewOpts { font_size: 14.0, base_dir: None, scroll_to: None, set_scroll_y: None, find: None };
                 let ein = EditIn { text: src, editable, ..Default::default() };
                 for _ in 0..4 {
                     MATH_PAINTS.with(|v| v.borrow_mut().clear());
@@ -3120,5 +3281,24 @@ $E = mc^2$ 見出しHx
         let empty = h("P\n\n- a\n- \n");
         let two = h("P\n\n- a\n- b\n");
         assert!((empty - two).abs() < 2.0, "空の項目も文字のある項目と同じ高さ: {one} {empty} {two}");
+    }
+
+    /// 読み取りの表示でも、段落・見出し・表のセル・コードブロックの一致が上から順に出る
+    #[test]
+    fn find_hits_read_only() {
+        let doc = crate::markdown::parse("# 見出し abc\n\nAlpha abc Abc\n\n| h | abc |\n|---|---|\n| abc | x |\n\n```\nabc code\n```\n");
+        let ctx = egui::Context::default();
+        let f = |q: &str, cs: bool| ViewOpts {
+            find: Some(PreviewFind { query: q.into(), case_sensitive: cs, current: None, scroll_to_current: false }),
+            ..ViewOpts { font_size: 14.0, base_dir: None, scroll_to: None, set_scroll_y: None, find: None }
+        };
+        let out = run_with(&ctx, &doc, 3, &f("abc", false)).pop().unwrap();
+        assert_eq!(out.find_hits.len(), 6, "{:?}", out.find_hits);
+        let tops: Vec<f32> = out.find_hits.iter().map(|x| x.top).collect();
+        assert!(tops.windows(2).all(|w| w[0] <= w[1]), "{tops:?}");
+        let out = run_with(&ctx, &doc, 3, &f("abc", true)).pop().unwrap();
+        assert_eq!(out.find_hits.len(), 5);
+        let out = run_with(&ctx, &doc, 3, &f("", false)).pop().unwrap();
+        assert!(out.find_hits.is_empty());
     }
 }
