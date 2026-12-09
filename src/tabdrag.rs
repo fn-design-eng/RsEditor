@@ -347,6 +347,15 @@ pub struct DragSession {
     /// OS の移動ループを始めようとした回数と、最後に試した時刻 (秒)
     pub native_attempts: u32,
     pub last_attempt: f64,
+    /// 最後に投函に失敗した時刻 (秒)。失敗が続いても、頼み直すのは 50ms おき
+    /// (その間も、こちらでカーソルに付ける追従は続ける)
+    pub last_failed: f64,
+    /// ボタンを放したのに、OS の移動ループがまだ動いていると気づいた時刻 (秒)。ループが
+    /// 自分で終わるのを待つ (取り消すと、OS はウィンドウをループを始めた位置へ戻してしまう)
+    pub release_wait: Option<f64>,
+    /// 待ち始めたときに分かっていた、放した位置 (解放の通知の位置)。待つ間に押し直されても
+    /// (`real_release` は押すと消える)、この位置で判定する
+    pub release_pos: Option<Pos2>,
     /// OS の移動ループが実際に動いたのを確かめたか
     pub native_seen: bool,
     /// ドラッグを始めた場所 (Esc で取り消したときに戻す先)。同じドラッグの中で切り離し直しても、
@@ -468,8 +477,13 @@ pub trait Sys: Send {
     fn restore_window(&self, hwnd: isize);
     /// OS のウィンドウ移動ループを始める (`ReleaseCapture` + `WM_NCLBUTTONDOWN(HTCAPTION)` の投函。
     /// winit の `drag_window` と同じ中身だが、フォーカスを待たず、egui の命令の往復も要らない)。
-    /// 投函するだけなので、ループは外側のメッセージポンプから動く
-    fn start_move_loop(&self, hwnd: isize);
+    /// 投函するだけなので、ループは外側のメッセージポンプから動く。
+    /// OS は、投函したときのカーソルの位置を基準にして、そこからの動きの分だけウィンドウを動かす。
+    /// そのため、同じカーソルの位置で、ウィンドウの外枠の左上を (カーソル - `grab`) に置いてから
+    /// 投函する (別々に読むと、その間の動きの分だけ、ウィンドウがずれたまま運ばれる)。
+    /// 投函できたら true。カーソルが読めない・置けないときは、何もせず false。
+    /// 置いた後で投函に失敗したときも false (ウィンドウは置いた位置のまま)
+    fn start_move_loop(&self, hwnd: isize, grab: Vec2) -> bool;
     /// ウィンドウ (`hwnd`) が実在し、表示されているか (`IsWindowVisible`。最小化中も true)。
     /// 無効なハンドルは false。ホストの見張り (`Core::watchdog_tick`) が使う
     fn is_visible(&self, hwnd: isize) -> bool;
@@ -504,6 +518,16 @@ pub trait Sys: Send {
     /// 最大化しているウィンドウ (`hwnd`) を、元の大きさへ戻す (`ShowWindow(SW_RESTORE)`)。
     /// 最大化から運び出すときに使う (この後で `set_window_outer` で置き直す)
     fn unmaximize(&self, hwnd: isize);
+    /// ウィンドウ `hwnd` をクロークする (`on`) / 解く (DWM: 表示したまま画面に映さない)。
+    /// 着地先を、新しい大きさで描き終えるまで映さないために使う (白い一瞬・古い大きさの絵を見せない)
+    /// 成功したら true
+    fn cloak(&self, hwnd: isize, on: bool) -> bool;
+    /// ウィンドウ `hwnd` の幅を 1 ピクセル変える (呼ぶたびに広げる・戻すを交互に。位置・重なり順・
+    /// アクティブは変えない)。ホストの更新を先に回すために使う: winit は 1 回の巡回で描き直し
+    /// (`WM_PAINT`) を 1 つしか配らず、描き直しを続ける他のウィンドウが先に選ばれ続けると、
+    /// ホストの番が秒単位で来ない (`RedrawWindow` で知らせても同じ列に並ぶだけ)。大きさが
+    /// 変わった知らせ (`WM_SIZE`) なら、eframe はそのウィンドウをその場で描く (`RepaintNow`)
+    fn kick_paint(&self, hwnd: isize);
 }
 
 /// タブの列の当たり (`topmost_bar_hit`) が決まった後の最終確認: カーソルの真上を実際に覆っている
@@ -870,6 +894,48 @@ impl Sys for WinSys {
         }
     }
 
+    fn kick_paint(&self, hwnd: isize) {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+            SWP_NOZORDER,
+        };
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        // SAFETY: 大きさを読んで、幅を 1 ピクセル変えるだけ。無効なハンドルなら失敗するだけ
+        unsafe {
+            if GetWindowRect(hwnd, &mut r) == 0 {
+                return;
+            }
+            let w = r.right - r.left;
+            let h = (r.bottom - r.top).max(1);
+            let nw = if w % 2 == 0 { w + 1 } else { (w - 1).max(2) };
+            SetWindowPos(
+                hwnd,
+                0,
+                0,
+                0,
+                nw,
+                h,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    fn cloak(&self, hwnd: isize, on: bool) -> bool {
+        use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
+        let v: i32 = on as i32;
+        // SAFETY: 4 バイトの BOOL を渡すだけ。無効なハンドルなら失敗するだけ
+        let hr = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK as u32,
+                &v as *const i32 as *const core::ffi::c_void,
+                std::mem::size_of::<i32>() as u32,
+            )
+        };
+        hr >= 0
+    }
+
     fn hide_window(&self, hwnd: isize) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             SetWindowPos, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
@@ -977,21 +1043,29 @@ impl Sys for WinSys {
         }
     }
 
-    fn start_move_loop(&self, hwnd: isize) {
+    fn start_move_loop(&self, hwnd: isize, grab: Vec2) -> bool {
         use windows_sys::Win32::Foundation::POINT;
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetCursorPos, PostMessageW, HTCAPTION, WM_NCLBUTTONDOWN,
+            GetCursorPos, PostMessageW, SetWindowPos, HTCAPTION, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+            WM_NCLBUTTONDOWN,
         };
-        // SAFETY: 有効な POINT へ書き込ませ、メッセージを投函するだけ (無効なハンドルなら失敗するだけ)
+        // SAFETY: 有効な POINT へ書き込ませ、位置を変え、メッセージを投函するだけ (無効なハンドルなら失敗するだけ)
         unsafe {
             let mut p = POINT { x: 0, y: 0 };
-            GetCursorPos(&mut p);
+            if GetCursorPos(&mut p) == 0 {
+                return false;
+            }
+            // 基準になるカーソルの位置と、ウィンドウの位置を揃える
+            let (x, y) = follow_target(Pos2::new(p.x as f32, p.y as f32), grab);
+            if SetWindowPos(hwnd, 0, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) == 0 {
+                return false;
+            }
             // 元のウィンドウが持っているマウスの取り込みを外す (winit の drag_window と同じ)
             ReleaseCapture();
             // lparam は画面座標の (x, y) を 16 ビットずつ詰めたもの
             let lparam = ((p.x as i16 as u16 as u32) | ((p.y as i16 as u16 as u32) << 16)) as isize;
-            PostMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, lparam);
+            PostMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, lparam) != 0
         }
     }
 }
@@ -1030,9 +1104,15 @@ impl Sys for WinSys {
         None
     }
     fn unmaximize(&self, _: isize) {}
+    fn cloak(&self, _: isize, _: bool) -> bool {
+        false
+    }
+    fn kick_paint(&self, _: isize) {}
     fn hide_closing_window(&self, _: isize) {}
     fn restore_window(&self, _: isize) {}
-    fn start_move_loop(&self, _: isize) {}
+    fn start_move_loop(&self, _: isize, _: Vec2) -> bool {
+        false
+    }
     fn is_visible(&self, _: isize) -> bool {
         true
     }
@@ -1066,6 +1146,14 @@ pub mod fake {
 
     #[derive(Default)]
     pub struct FakeState {
+        /// `cloak` が失敗する (hwnd, on)
+        pub cloak_fails: Vec<(isize, bool)>,
+        /// `kick_paint` を受けたハンドル
+        pub kicks: Vec<isize>,
+        /// `start_move_loop` に渡されたつかんだ位置
+        pub start_grabs: Vec<Vec2>,
+        /// true なら `start_move_loop` が失敗する (何もせず false)
+        pub start_fails: bool,
         pub cursor: Option<Pos2>,
         pub down: bool,
         pub in_move: bool,
@@ -1136,6 +1224,8 @@ pub mod fake {
         Restore(isize),
         /// `unmaximize`
         Unmaximize(isize),
+        /// `cloak` (hwnd, on)
+        Cloak(isize, bool),
     }
 
     #[derive(Clone, Default)]
@@ -1155,6 +1245,10 @@ pub mod fake {
             let mut s = self.0.lock().unwrap();
             s.moves.push((hwnd, x, y));
             s.ops.push(Op::Move(hwnd, x, y));
+            // 外枠が分かっているウィンドウは、大きさを変えずに動かす
+            if let Some((_, r)) = s.window_rects.iter_mut().find(|(h, _)| *h == hwnd) {
+                *r = Rect::from_min_size(Pos2::new(x as f32, y as f32), r.size());
+            }
         }
         fn set_window_rect(&self, hwnd: isize, x: i32, y: i32, cw: i32, ch: i32) {
             let mut s = self.0.lock().unwrap();
@@ -1218,6 +1312,14 @@ pub mod fake {
             s.visible.retain(|h| *h != hwnd);
             s.ops.push(Op::Hide(hwnd));
         }
+        fn kick_paint(&self, hwnd: isize) {
+            self.0.lock().unwrap().kicks.push(hwnd);
+        }
+        fn cloak(&self, hwnd: isize, on: bool) -> bool {
+            let mut s = self.0.lock().unwrap();
+            s.ops.push(Op::Cloak(hwnd, on));
+            !s.cloak_fails.contains(&(hwnd, on))
+        }
         fn hide_closing_window(&self, hwnd: isize) {
             let mut s = self.0.lock().unwrap();
             s.closing_hides.push(hwnd);
@@ -1252,10 +1354,22 @@ pub mod fake {
             s.restores.push(hwnd);
             s.ops.push(Op::Restore(hwnd));
         }
-        fn start_move_loop(&self, hwnd: isize) {
+        fn start_move_loop(&self, hwnd: isize, grab: Vec2) -> bool {
             let mut s = self.0.lock().unwrap();
+            let Some(c) = s.cursor.filter(|_| !s.start_fails) else {
+                return false;
+            };
+            // 本物と同じく、同じカーソルの位置で置いてから投函する
+            let (x, y) = follow_target(c, grab);
+            s.moves.push((hwnd, x, y));
+            s.ops.push(Op::Move(hwnd, x, y));
+            if let Some((_, r)) = s.window_rects.iter_mut().find(|(h, _)| *h == hwnd) {
+                *r = Rect::from_min_size(Pos2::new(x as f32, y as f32), r.size());
+            }
             s.starts.push(hwnd);
+            s.start_grabs.push(grab);
             s.ops.push(Op::Start(hwnd));
+            true
         }
         fn is_visible(&self, hwnd: isize) -> bool {
             self.0.lock().unwrap().visible.contains(&hwnd)
