@@ -2585,6 +2585,9 @@ struct ImeGuard {
     os_composing: Option<bool>,
     /// 変換中のまま固まった状態を解除した (記録に書くための印。書いたら呼び出し側が下ろす)
     released: bool,
+    /// 変換中のまま固まっているように見えるときの Tab。次の入力で、変換の通知 (Preedit / Commit) が続けば
+    /// 候補を選んだ Tab として捨て、続かなければ固まりを解いてから通す (`filter` の先頭で決める)
+    pending_tab: Option<egui::Event>,
     /// 直近の Commit の後に、まだ取り除ける Tab の数 (候補を選んだ Tab が確定の後に届くことがある)。
     /// Enter で確定したときは 0 (確定の後の Tab は、表のセルの移動などの本物の Tab)
     commit_tab_budget: u32,
@@ -2658,6 +2661,16 @@ impl ImeGuard {
         for (k, e) in events.iter().enumerate().rev() {
             ime_after[k] = seen;
             seen |= matches!(e, egui::Event::Ime(egui::ImeEvent::Preedit(_) | egui::ImeEvent::Commit(_)));
+        }
+        // 前の入力で保留した Tab: 変換の通知が続いたら候補を選んだ Tab (捨てる)。続かなければ固まりを解いて通す
+        if let Some(tab) = self.pending_tab.take() {
+            let ime_now = events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Ime(egui::ImeEvent::Preedit(_) | egui::ImeEvent::Commit(_))));
+            if !ime_now && self.composing {
+                self.release_stuck(&mut out);
+                out.push(tab);
+            }
         }
         for (k, e) in events.drain(..).enumerate() {
             if matches!(e, egui::Event::Ime(_)) {
@@ -2748,10 +2761,12 @@ impl ImeGuard {
                     if self.composing {
                         let idle = self.last_ime_at.is_some_and(|t| time - t >= Self::STUCK_SECS);
                         if idle && self.os_composing != Some(true) && !ime_after[k] {
-                            // 変換中のまま固まっている: 変換を終えてから、本物の Tab として通す
-                            // (表のセルの移動などが、変換中として止められないように)
-                            self.release_stuck(&mut out);
-                            out.push(e);
+                            // 変換中のまま固まっているように見える: すぐには決めず、次の入力まで保留する
+                            // (候補を長く考えた後の Tab で、確定の通知が次のフレームに届くことがある)。
+                            // 固まっていれば、変換を終えてから本物の Tab として通す (表のセルの移動などのため)
+                            if self.pending_tab.is_none() {
+                                self.pending_tab = Some(e);
+                            }
                         }
                         continue;
                     }
@@ -2774,6 +2789,8 @@ impl ImeGuard {
                     // (残すと、次の本物の Enter が 1 回だけ取り除かれてしまう)
                     self.enter_held_since = None;
                     self.commit_enter_budget = 0;
+                    // Enter が確定に使われた (押下が IME に取られて、離しただけが届いた場合も)。この後の Tab は本物
+                    self.commit_tab_budget = 0;
                     out.push(e);
                 }
                 egui::Event::Key {
@@ -8990,6 +9007,18 @@ impl Ctl<'_> {
         self.write_doc(ctx, idx, path, then, Confirmed::default())
     }
 
+    /// 名前を付けて保存し、成功したら続きの操作 (`then`) を行う。`md` なら保存の画面の名前・種類を Markdown にする。
+    /// 印は保存の画面のこの 1 回だけに使い、続きの操作 (すべて保存の次の文書など) へ持ち越さない
+    fn save_as_then(&mut self, ctx: &egui::Context, idx: usize, md: bool, then: Then) -> bool {
+        self.w.save_as_md = md;
+        let ok = self.try_save(ctx, idx, true, then);
+        self.w.save_as_md = false;
+        if ok {
+            self.resume(ctx, then);
+        }
+        ok
+    }
+
     /// 保存して、成功したら続きの操作 (`then`) を行う
     fn save_then(&mut self, ctx: &egui::Context, idx: usize, save_as: bool, then: Then) -> bool {
         let ok = self.try_save(ctx, idx, save_as, then);
@@ -9892,9 +9921,7 @@ impl Ctl<'_> {
                 self.save_then(ctx, self.w.active, true, Then::None);
             }
             Action::SaveAsMarkdown => {
-                self.w.save_as_md = true;
-                self.save_then(ctx, self.w.active, true, Then::None);
-                self.w.save_as_md = false;
+                self.save_as_then(ctx, self.w.active, true, Then::None);
             }
             Action::SelectTab(id) => {
                 if let Some(i) = self.index_of(id) {
@@ -9997,9 +10024,7 @@ impl Ctl<'_> {
                 let md_dest = modal_dest_is_markdown(self.w.modals.front());
                 self.pop_modal();
                 if let Some(i) = self.index_of(id) {
-                    self.w.save_as_md = md_dest;
-                    self.save_then(ctx, i, true, then);
-                    self.w.save_as_md = false;
+                    self.save_as_then(ctx, i, md_dest, then);
                 }
             }
             Action::ReloadNow(id, enc) => {
@@ -12369,6 +12394,10 @@ impl Ctl<'_> {
                 .then(|| ime::os_composing(self.w.hwnd))
                 .flatten();
             self.w.ime_guard.filter(time, &mut raw_part);
+            if self.w.ime_guard.pending_tab.is_some() {
+                // 保留した Tab を、次の入力が無くても少し後に決める
+                self.sh.ctx.request_repaint_after(std::time::Duration::from_secs_f64(ImeGuard::GRACE));
+            }
             if std::mem::take(&mut self.w.ime_guard.released) {
                 self.sh.trace(&format!(
                     "window {}: IME 変換中のまま {} 秒以上 Ime イベントが無いときに Enter が来たので、変換中の状態を解除した (OS の IME: {:?})",
@@ -16587,16 +16616,43 @@ body
         let mut ev = vec![tab(Modifiers::NONE)];
         g.filter(10.0, &mut ev);
         assert!(ev.is_empty() && g.composing);
-        // 変換中のまま固まっている (IME の通知が途絶え、OS は変換中でない・分からない): 変換を終えて Tab を通す
+        // 変換中のまま固まっている (IME の通知が途絶え、OS は変換中でない・分からない): 次の入力まで保留し、
+        // 変換の通知が続かなければ、変換を終えて Tab を通す
         for os in [Some(false), None] {
             let mut g = ImeGuard::default();
             g.filter(1.0, &mut vec![preedit("よそく")]);
             g.os_composing = os;
             let mut ev = vec![tab(Modifiers::SHIFT)];
             g.filter(10.0, &mut ev);
+            assert!(ev.is_empty() && g.pending_tab.is_some(), "{os:?}: まず保留");
+            let mut ev = vec![];
+            g.filter(10.05, &mut ev);
             assert!(!g.composing && g.released, "{os:?}");
             assert_eq!(ev, vec![egui::Event::Ime(egui::ImeEvent::Disabled), tab(Modifiers::SHIFT)], "{os:?}");
+            // 保留の後に打った文字は、Tab の後ろに並ぶ
+            let mut g = ImeGuard::default();
+            g.filter(1.0, &mut vec![preedit("よそく")]);
+            g.os_composing = os;
+            g.filter(10.0, &mut vec![tab(Modifiers::NONE)]);
+            let mut ev = vec![egui::Event::Text("x".into())];
+            g.filter(10.02, &mut ev);
+            assert_eq!(ev, vec![egui::Event::Ime(egui::ImeEvent::Disabled), tab(Modifiers::NONE), egui::Event::Text("x".into())], "{os:?}");
+            // 次のフレームで確定が届いた: 候補を選んだ Tab だったので捨てる
+            let mut g = ImeGuard::default();
+            g.filter(1.0, &mut vec![preedit("よそく")]);
+            g.os_composing = os;
+            g.filter(10.0, &mut vec![tab(Modifiers::NONE)]);
+            let mut ev = vec![commit()];
+            g.filter(10.02, &mut ev);
+            assert_eq!(ev, vec![commit()], "{os:?}");
+            assert!(!g.released && g.pending_tab.is_none());
         }
+        // 確定の Enter の押下が IME に取られて、離しただけが届いた: その後の Tab は本物
+        let mut g = ImeGuard::default();
+        g.filter(1.0, &mut vec![preedit("かな")]);
+        let mut ev = vec![commit(), enter_up.clone(), tab(Modifiers::NONE)];
+        g.filter(1.1, &mut ev);
+        assert_eq!(ev, vec![commit(), enter_up.clone(), tab(Modifiers::NONE)]);
         // 候補を長く考えた後の [Tab, Commit]: IME は動いているので、固まりの解除と取り違えない
         for os in [Some(false), None] {
             let mut g = ImeGuard::default();
