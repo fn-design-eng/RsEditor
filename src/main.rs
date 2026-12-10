@@ -1200,11 +1200,11 @@ enum Modal {
     },
     /// 保存した直後に、保存先が書いた内容と一致するか確かめられなかった (他のプログラムが
     /// 直後に書き換えた可能性がある)。文書は変更ありのまま残している。`preserved` は、
-    /// 置き換えの直前に他のプログラムが書いていた版を退避した場所 (あれば)
+    /// 置き換えで退避した元のファイルを残した場所と理由 (あれば)
     Unverified {
         id: u64,
         path: PathBuf,
-        preserved: Option<PathBuf>,
+        preserved: Option<fileio::Kept>,
     },
     /// 未保存の編集を捨てて、指定した文字コードで読み直す
     ConfirmReload { id: u64, enc: Enc },
@@ -7808,11 +7808,16 @@ impl Ctl<'_> {
         if written == fileio::content_digest(b"") {
             return None;
         }
+        let (disk, seen) = fileio::read_with_digest(path)?;
+        // 読み直したら、書いた平文そのものだった (先の確認のときは一時的に読めなかった): 復号は要らない
+        if seen.digest() == Some(written) {
+            fileio::trace(&format!("保存の後: 読み直したら書いた内容だった ({})", path.display()));
+            return Some(seen);
+        }
         let env = dataclasys::Env::system(dataclasys::SAVE_TIMEOUT);
         if !env.available() {
             return None;
         }
-        let (disk, seen) = fileio::read_with_digest(path)?;
         let name = path.file_name().unwrap_or_else(|| std::ffi::OsStr::new("file"));
         let r = dataclasys::is_reencryption_of(&disk, name, written, &env);
         if let Some(n) = r.notice {
@@ -8046,16 +8051,17 @@ impl Ctl<'_> {
         // DataClasys: 保存先を確かめられなかったのは、サーバーが保存の直後に暗号化し直したため
         // かもしれない。ディスクの内容を 1 回だけ読み、復号して書いた内容 (平文) と同じなら、
         // 保存できている。その暗号文の指紋を、保存先の状態として覚える (次の保存の前の確認用)
+        let written_digest = fileio::content_digest(&bytes);
         let reencrypted = match &written {
             fileio::Written::Unverified | fileio::Written::Preserved { fp: None, .. } => {
-                self.saved_then_reencrypted(&path, fileio::content_digest(&bytes))
+                self.saved_then_reencrypted(&path, written_digest)
             }
             _ => None,
         };
         let written = match (written, reencrypted) {
             (fileio::Written::Unverified, Some(fp)) => fileio::Written::Verified(fp),
-            (fileio::Written::Preserved { backup, fp: None }, Some(fp)) => {
-                fileio::Written::Preserved { backup, fp: Some(fp) }
+            (fileio::Written::Preserved { backup, changed, fp: None }, Some(fp)) => {
+                fileio::Written::Preserved { backup, changed, fp: Some(fp) }
             }
             (w, _) => w,
         };
@@ -8068,7 +8074,7 @@ impl Ctl<'_> {
         }
         d.path = Some(path.clone());
         // ディスクに書いた内容 (平文)。次の保存で、暗号化し直されただけかの判定に使う
-        d.plain_digest = Some(fileio::content_digest(&bytes));
+        d.plain_digest = Some(written_digest);
         let mut note = String::new();
         // 保存を「成功」として続き (タブを閉じる・終了) へ進めてよいか。
         // 他のプログラムの版を退避したときは、利用者に知らせて止める
@@ -8082,14 +8088,14 @@ impl Ctl<'_> {
                 d.disk_unverified = false;
             }
             fileio::Written::Unverified => unverified = true,
-            fileio::Written::Preserved { backup, fp } => {
+            fileio::Written::Preserved { backup, changed, fp } => {
                 finished = false;
                 unverified = fp.is_none();
                 if let Some(fp) = fp {
                     d.fingerprint = Some(fp);
                     d.disk_unverified = false;
                 }
-                preserved_at = Some(backup);
+                preserved_at = Some(fileio::Kept { backup, changed });
             }
         }
         if unverified {
@@ -8132,14 +8138,26 @@ impl Ctl<'_> {
             d.eol.label(),
             note
         );
-        if let Some(backup) = preserved_at {
+        if let Some(kept) = preserved_at {
+            let head = if kept.changed {
+                format!(
+                    "保存の直前に、他のプログラムがこのファイルを書き換えていました:\n{}\n\n\
+                     その版 (書き換えられた内容) は消さずに、次のファイルに残しました:\n{}",
+                    path.display(),
+                    kept.backup.display()
+                )
+            } else {
+                format!(
+                    "保存の前のこのファイルの控えを、安全に削除できなかったので、次のファイルに残しました:\n{}\n\n\
+                     (他のプログラムが開いていたなどのためです。内容が変わったとは限りません。\n\
+                     不要なら削除してかまいません)",
+                    kept.backup.display()
+                )
+            };
             self.w.modals.push_back(Modal::Info(format!(
-                "保存の直前に、他のプログラムがこのファイルを書き換えていました:\n{}\n\n\
-                 その版 (書き換えられた内容) は消さずに、次のファイルに残しました:\n{}\n\n\
+                "{head}\n\n\
                  保存先には、いま編集していた内容を書き込みました。\n\
-                 (タブを閉じる・終了する操作は中止しました)",
-                path.display(),
-                backup.display()
+                 (タブを閉じる・終了する操作は中止しました)"
             )));
         }
         finished
@@ -10831,12 +10849,20 @@ impl Ctl<'_> {
                          閉じる・終了する操作は中止しました。",
                         path.display()
                     ));
-                    if let Some(p) = &preserved {
+                    if let Some(k) = &preserved {
                         ui.add_space(4.0);
-                        ui.label(format!(
-                            "また、置き換えの直前に他のプログラムが書いていた版は、次のファイルに残しました:\n{}",
-                            p.display()
-                        ));
+                        ui.label(if k.changed {
+                            format!(
+                                "また、置き換えの直前に他のプログラムが書いていた版は、次のファイルに残しました:\n{}",
+                                k.backup.display()
+                            )
+                        } else {
+                            format!(
+                                "また、保存の前のこのファイルの控えを、安全に削除できなかったので、\n\
+                                 次のファイルに残しました (内容が変わったとは限りません):\n{}",
+                                k.backup.display()
+                            )
+                        });
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -13023,16 +13049,25 @@ mod app_tests {
         /// (復号の途中の空と、空の平文を見分けられないので、空の復号結果は認めない)
         #[test]
         fn reencryption_of_empty_document_right_after_save_stays_unverified() {
-            let _g = install(sync_runner());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls2 = calls.clone();
+            let inner = sync_runner();
+            let runner: Arc<Runner> = Arc::new(move |c, f, to| {
+                calls2.fetch_add(1, Ordering::SeqCst);
+                inner(c, f, to)
+            });
+            let _g = install(runner);
             let t = Tmp::new();
             let p = t.file("e.txt", &encrypt(b"a\r\n"));
             let mut app = app();
             open(&mut app, &p);
+            let opened = calls.load(Ordering::SeqCst);
             let ctx = app.core.sh.ctx.clone();
             edit(&mut app, 0, |s| s.clear());
             crate::fileio::test_hooks::after_replace(|t| std::fs::write(t, reencrypt(b"")).unwrap());
             app.run(&ctx, Action::Save);
             assert!(app[0].disk_unverified);
+            assert_eq!(calls.load(Ordering::SeqCst), opened, "空の文書では復号を試さない (待たない)");
         }
 
         /// 保存の直後の復号の間に、保存先がまた別の内容へ変わったら、保存済みにしない
@@ -14667,6 +14702,23 @@ mod app_tests {
 
     /// ネットワークドライブのように、保存先の属性 (更新日時) だけが読み込み・保存のときと違って
     /// 返っても、内容が同じなら「他で変更された」とは確認せずに保存する
+    /// 保存の後の確認で一時的に開けなくても、読み直して書いた内容そのものなら保存済みにする
+    /// (DataClasys が無くても)
+    #[test]
+    fn unreadable_right_after_save_then_same_content_is_saved() {
+        let t = Tmp::new();
+        let p = t.file("a.txt", b"one\r\n");
+        let mut app = app();
+        open(&mut app, &p);
+        let ctx = app.core.sh.ctx.clone();
+        edit(&mut app, 0, |s| s.push_str("two\n"));
+        crate::fileio::test_hooks::unreadable_after_replace();
+        app.run(&ctx, Action::Save);
+        assert!(app.modal().is_none());
+        assert!(!app[0].dirty && !app[0].disk_unverified);
+        assert_eq!(app[0].fingerprint, crate::fileio::fingerprint_digested(&p));
+    }
+
     #[test]
     fn attribute_only_change_does_not_ask_before_save() {
         let shift = |p: &Path| {
@@ -15134,6 +15186,32 @@ x");
 
     /// 最後の確認と置き換えの間に他のプログラムが書いた版は、消さずに見つけやすい名前で残し、
     /// 知らせて、閉じる・終了する操作を止める。何も無ければ控えは残らない
+    /// 控えを (ほかのプログラムが書き込み用に開いていたので) 念のため残しただけなら、
+    /// 「書き換えていました」とは言わない
+    #[cfg(windows)]
+    #[test]
+    fn backup_kept_only_for_safety_is_reported_without_blaming() {
+        let t = Tmp::new();
+        let p = t.file("f.txt", b"one");
+        let mut app = app();
+        open(&mut app, &p);
+        let ctx = app.core.sh.ctx.clone();
+        edit(&mut app, 0, |s| s.push_str("-mine"));
+        let held = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let h2 = held.clone();
+        fileio::test_hooks::before_replace(move |t| {
+            *h2.borrow_mut() = Some(std::fs::OpenOptions::new().write(true).open(t).unwrap());
+        });
+        app.run(&ctx, Action::Save);
+        drop(held.borrow_mut().take());
+        let Some(Modal::Info(msg)) = app.modal() else {
+            panic!("控えを残したことを知らせるはず");
+        };
+        assert!(msg.contains("安全に削除できなかった"), "{msg}");
+        assert!(!msg.contains("書き換えていました"), "{msg}");
+        assert!(!app[0].dirty);
+    }
+
     #[test]
     fn version_written_before_replace_is_preserved_and_reported() {
         let t = Tmp::new();
@@ -15163,6 +15241,7 @@ x");
         assert_eq!(kept.len(), 1, "{kept:?}");
         assert_eq!(std::fs::read(&kept[0]).unwrap(), b"external version");
         assert!(msg.contains(&kept[0].display().to_string()), "{msg}");
+        assert!(msg.contains("書き換えていました"), "内容が違ったと分かっている: {msg}");
         assert!(!app[0].dirty, "保存先には書けている");
         // 何も起きなければ、控えを残さずに普通に閉じる
         app.run(&ctx, Action::DismissModal);
