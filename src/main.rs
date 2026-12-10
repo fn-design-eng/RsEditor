@@ -7803,21 +7803,23 @@ impl Ctl<'_> {
     /// (要約 `written`) と同じなら、その (暗号文の) 指紋。DataClasys が使えない・違う・
     /// 読めないときは `None`
     fn saved_then_reencrypted(&mut self, path: &Path, written: u64) -> Option<Fingerprint> {
-        // 空の文書は確かめない: 空の復号結果は、復号の途中と見分けられないので認めない
+        // 読み直したら、書いた平文そのものだった (先の確認のときは一時的に読めなかった): 復号は要らない。
+        // (ファイル全体をメモリに読まずに、少しずつ読んで要約を取る)
+        if let Some(now) = fileio::fingerprint_digested(path).filter(|n| n.digest() == Some(written)) {
+            fileio::trace(&format!("保存の後: 読み直したら書いた内容だった ({})", path.display()));
+            return Some(now);
+        }
+        // 空の文書は復号を試さない: 空の復号結果は、復号の途中と見分けられないので認めない
         // (復号を待つだけ無駄に UI を止める)
         if written == fileio::content_digest(b"") {
             return None;
-        }
-        let (disk, seen) = fileio::read_with_digest(path)?;
-        // 読み直したら、書いた平文そのものだった (先の確認のときは一時的に読めなかった): 復号は要らない
-        if seen.digest() == Some(written) {
-            fileio::trace(&format!("保存の後: 読み直したら書いた内容だった ({})", path.display()));
-            return Some(seen);
         }
         let env = dataclasys::Env::system(dataclasys::SAVE_TIMEOUT);
         if !env.available() {
             return None;
         }
+        // 復号に使うので、ここで初めて全体を読む
+        let (disk, seen) = fileio::read_with_digest(path)?;
         let name = path.file_name().unwrap_or_else(|| std::ffi::OsStr::new("file"));
         let r = dataclasys::is_reencryption_of(&disk, name, written, &env);
         if let Some(n) = r.notice {
@@ -8020,7 +8022,8 @@ impl Ctl<'_> {
         } else {
             None
         };
-        let written = match fileio::atomic_write(&path, &bytes, &expect) {
+        let written_digest = fileio::content_digest(&bytes);
+        let written = match fileio::atomic_write_digested(&path, &bytes, written_digest, &expect) {
             Ok(w) => w,
             Err(fileio::WriteError::Conflict) => {
                 // 確認してから書くまでの間に、保存先がまた変わった。何も書き換えていない
@@ -8051,7 +8054,6 @@ impl Ctl<'_> {
         // DataClasys: 保存先を確かめられなかったのは、サーバーが保存の直後に暗号化し直したため
         // かもしれない。ディスクの内容を 1 回だけ読み、復号して書いた内容 (平文) と同じなら、
         // 保存できている。その暗号文の指紋を、保存先の状態として覚える (次の保存の前の確認用)
-        let written_digest = fileio::content_digest(&bytes);
         let reencrypted = match &written {
             fileio::Written::Unverified | fileio::Written::Preserved { fp: None, .. } => {
                 self.saved_then_reencrypted(&path, written_digest)
@@ -14717,6 +14719,13 @@ mod app_tests {
         assert!(app.modal().is_none());
         assert!(!app[0].dirty && !app[0].disk_unverified);
         assert_eq!(app[0].fingerprint, crate::fileio::fingerprint_digested(&p));
+        // 空の文書でも同じ
+        edit(&mut app, 0, |s| s.clear());
+        crate::fileio::test_hooks::unreadable_after_replace();
+        app.run(&ctx, Action::Save);
+        assert!(app.modal().is_none());
+        assert!(!app[0].dirty && !app[0].disk_unverified);
+        assert_eq!(std::fs::read(&p).unwrap(), b"");
     }
 
     #[test]
