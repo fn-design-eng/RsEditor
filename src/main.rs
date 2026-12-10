@@ -29758,6 +29758,46 @@ x");
         assert_eq!(after.0, after.1, "右ボタンでは範囲を選ばない: {caret:?} -> {after:?}");
     }
 
+    /// フォーカスの無い欄を押して、同じ描画で動かしても、押した位置から選ぶ
+    #[test]
+    fn lines_editor_unfocused_press_and_move_same_frame() {
+        let t = Tmp::new();
+        let body: String = (0..100).map(|i| format!("abcdefghij{i}\n")).collect();
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        let (p0, p1, p2) = (egui::pos2(100.0, 300.0), egui::pos2(130.0, 300.0), egui::pos2(160.0, 300.0));
+        let b = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0), b(p0, true)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p2)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(p2, false)]);
+        let want = sel_of(&ctx, &app).unwrap();
+        clock += 1.0;
+        ctx.memory_mut(|m| m.surrender_focus(editor_id(app[0].id)));
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(p0, true), egui::Event::PointerMoved(p1)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p2)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(p2, false)]);
+        assert_eq!(sel_of(&ctx, &app), Some(want));
+    }
+
+    /// ドラッグの途中で切り取ったら、そのドラッグは終わり (放しても残りを選び直さない)
+    #[test]
+    fn lines_editor_cut_during_drag_ends_it() {
+        let t = Tmp::new();
+        let body: String = (0..100).map(|i| format!("abcdefghij{i}\n")).collect();
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        let (p0, p1, p2) = (egui::pos2(100.0, 300.0), egui::pos2(130.0, 300.0), egui::pos2(160.0, 300.0));
+        let b = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0), b(p0, true)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p1)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p2)]);
+        let (a, z) = sel_of(&ctx, &app).unwrap();
+        let before = app[0].text.chars().count();
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Cut]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p2 + egui::vec2(10.0, 0.0))]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(p2 + egui::vec2(10.0, 0.0), false), egui::Event::Text("X".into())]);
+        assert_eq!(app[0].text.chars().count(), before - (z - a) + 1, "切り取った分だけ減り、X が増える");
+    }
+
     /// ダブルクリックで選んで、ボタンを押したまま切り取り、そのままドラッグしても、選択は本文の中
     #[test]
     fn lines_editor_cut_during_word_drag_stays_in_text() {

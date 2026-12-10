@@ -465,6 +465,17 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
     }
 
     mem.pressed_in_stream = false;
+    // 押している印が残っているのに、ボタンが放されていて、放す通知も来ていない (ほかのタブで
+    // 放したときなど): ドラッグを終わりにする
+    if mem.pressing
+        && !ui.input(|i| {
+            i.pointer.primary_down()
+                || i.events.iter().any(|e| matches!(e, Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }))
+        })
+    {
+        mem.pressing = false;
+        mem.dragging = false;
+    }
     // 確認の画面などで欄が使えないときは、入力を受け付けない
     if focused && ui.is_enabled() {
         let filter = EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: false };
@@ -533,13 +544,21 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
                 // 押して放すのが同じ描画に届いたとき (`is_pointer_button_down_on` は偽) も、押したとして扱う
                 ui.memory_mut(|m| m.request_focus(id));
                 if !mem.pressed_in_stream {
-                    let c = char_at(ui, pos);
-                    press_at(text, index, &mut range, &mut mem, c, pos, shift, now);
+                    // 始点は押した位置 (同じ描画に届いた動きの後の位置ではなく)
+                    let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
+                    let c = char_at(ui, origin);
+                    press_at(text, index, &mut range, &mut mem, c, origin, shift, now);
                     // 次の描画からは (フォーカスがあるので) 押している間の動きを入力の列で扱う
                     mem.pressing = ui.input(|i| i.pointer.primary_down());
                     mem.dragging = false;
+                    // 同じ描画のうちに押した所から離れていたら、そこまで選ぶ
+                    if origin.distance(pos) >= 6.0 {
+                        mem.dragging = mem.pressing;
+                        mem.last_press = None;
+                        drag_to(text, index, &mut range, &mem, char_at(ui, pos));
+                    }
                 }
-            } else if resp.dragged() && ui.input(|i| i.pointer.primary_down()) {
+            } else if mem.pressing && resp.dragged() && ui.input(|i| i.pointer.primary_down()) {
                 // ドラッグになったら、続けて押した回数の数えを切る (次の押下をダブルクリックにしない)。
                 // 押している間の動きと放すのは、フォーカスがあれば入力の列の中で届いた順に処理してある。
                 // ここでは、止まったまま欄の外にいるときの広げとスクロールを扱う
@@ -897,8 +916,10 @@ impl Editor<'_> {
         self.text.replace_range(ba..bb, ins);
         self.index.apply_edit(self.text, ba, &removed, ins);
         let caret = a + ins.chars().count();
-        // 本文が変わったら、ダブル・トリプルクリックのドラッグの基準 (変える前の範囲) を捨てる
+        // 本文が変わったら、ドラッグを終わりにする (ダブル・トリプルクリックの基準も、変える前の範囲なので捨てる)
         self.mem.drag_unit = None;
+        self.mem.pressing = false;
+        self.mem.dragging = false;
         let before = *self.range;
         *self.range = CCursorRange::one(CCursor::new(caret));
         self.hist.record(Edit { at: ba, removed, inserted: ins.to_owned() }, before, *self.range, kind, self.now);
@@ -1154,6 +1175,8 @@ impl Editor<'_> {
             // 行の表は作り直す (取り消しは稀なので、差分ごとに直さない)
             *self.index = LineIndex::build(self.text);
             self.mem.drag_unit = None;
+            self.mem.pressing = false;
+            self.mem.dragging = false;
             let n = self.index.total_chars();
             *self.range = CCursorRange::two(CCursor::new(r.secondary.index.min(n)), CCursor::new(r.primary.index.min(n)));
             self.changed = true;
