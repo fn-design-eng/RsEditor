@@ -30,7 +30,7 @@ const STALE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// 途中の内容 (空・先頭だけ) のまま少し止まることがあるため
 const STABLE_POLLS: u32 = 2;
 /// 「文字のファイルか」の判定に使う先頭のバイト数
-const SAMPLE: usize = 4096;
+pub const SAMPLE: usize = 4096;
 
 /// クライアントをファイルに対して実行する処理 (クライアントのパス, 対象ファイル, 待ち時間)。
 /// 実際のクライアントは終了まで待つ。テストでは、ファイルを書き換えるだけの代役を渡す
