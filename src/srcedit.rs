@@ -189,6 +189,8 @@ struct Mem {
     last_area: Option<(egui::Pos2, Rect, [bool; 2])>,
     /// 前に本文を左ボタンで押した (時刻, 位置, 続けて押した回数)。ダブル・トリプルクリックを数える
     last_press: Option<(f64, egui::Pos2, u8)>,
+    /// 本文を左ボタンで押している (押している間に離れたら、続けて押した回数の数えを切る)
+    pressing: bool,
     /// この描画の入力の列の中で、押したのを処理した (欄の方では処理しない)
     pressed_in_stream: bool,
     /// 前の描画の見えている高さ (PageUp / PageDown の量)
@@ -532,7 +534,9 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
                     let c = char_at(ui, pos);
                     press_at(text, index, &mut range, &mut mem, c, pos, shift, now);
                 }
-            } else if resp.dragged() && ui.input(|i| i.pointer.primary_down()) {
+            } else if (resp.dragged() && ui.input(|i| i.pointer.primary_down())) || resp.drag_stopped() {
+                // 放した描画 (`drag_stopped`) でも、放した位置まで選ぶ (最後の移動と放すのが
+                // 同じ描画に届いたとき、選択の終わりが手前に残らないように)
                 // ドラッグになったら、続けて押した回数の数えを切る (次の押下をダブルクリックにしない)
                 mem.last_press = None;
                 let c = char_at(ui, pos);
@@ -952,6 +956,13 @@ impl Editor<'_> {
                 if self.mem.last_press.is_some_and(|(_, p, _)| p.distance(*pos) >= 6.0) {
                     self.mem.last_press = None;
                 }
+                self.mem.pressing = false;
+            }
+            // 押している間に、押した所から離れた (行って戻ってから放しても、ドラッグとみなす)
+            Event::PointerMoved(pos) if self.mem.pressing => {
+                if self.mem.last_press.is_some_and(|(_, p, _)| p.distance(*pos) >= 6.0) {
+                    self.mem.last_press = None;
+                }
             }
             // 本文を左ボタンで押した: 同じ描画の後ろの入力が押した所へ入るよう、ここでキャレットを動かす
             // (位置は前の描画の配置で求める。クリックの細かい処理 (ダブルクリックなど) は、後で欄が行う)
@@ -972,6 +983,7 @@ impl Editor<'_> {
                     let c = self.index.line_start_char(line) + c.min(self.index.line_chars(line));
                     press_at(self.text, self.index, self.range, self.mem, c, *pos, modifiers.shift, self.now);
                     self.mem.pressed_in_stream = true;
+                    self.mem.pressing = true;
                     self.hist.break_group();
                 }
             }
