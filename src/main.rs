@@ -29948,6 +29948,57 @@ x");
         assert!(app[0].text.contains('Z'));
     }
 
+    /// 折り返し: 下矢印は 1 表示の行ずつ (飛ばさない)。下から長い行へ上がると、その最後の表示の行へ。
+    /// 取り消しの後もキャレットが見える所にある
+    #[test]
+    fn lines_editor_wrap_vertical_and_undo() {
+        let t = Tmp::new();
+        let long = "word ".repeat(300);
+        let body = format!("{long}\nEND");
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        // 下矢印を 1 回ずつ押し、毎回 Home の位置 (表示の行の始め) が増えていく = 飛ばさない
+        let mut starts = Vec::new();
+        for _ in 0..20 {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::ArrowDown, Modifiers::NONE)]);
+            frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::Home, Modifiers::NONE)]);
+            let (h, _) = sel_of(&ctx, &app).unwrap();
+            if app[0].line_col.0 == 1 {
+                starts.push(h);
+            }
+        }
+        let gaps: Vec<usize> = starts.windows(2).map(|w| w[1] - w[0]).collect();
+        let first = gaps[0];
+        assert!(gaps.iter().all(|&g| g > 0 && g <= first + 6), "表示の行を飛ばさない: {gaps:?}");
+        // 最後の行から上へ: 長い行の最後の表示の行へ
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::End, Modifiers::COMMAND)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::ArrowUp, Modifiers::NONE)]);
+        let (u, _) = sel_of(&ctx, &app).unwrap();
+        assert!(u > long.len() - 120, "長い行の最後の表示の行: {u}");
+        // 文末で打って取り消し: キャレットは見える所にある
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::End, Modifiers::COMMAND)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text("X".into())]);
+        clock += 2.0;
+        let mut out = frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+        for _ in 0..40 {
+            out = frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        }
+        let o = out.platform_output.ime.expect("キャレットの位置");
+        assert!(o.cursor_rect.min.y > 0.0 && o.cursor_rect.max.y < 600.0, "見える所: {:?}", o.cursor_rect);
+    }
+
+    /// 折り返さないとき: PageDown で文書の端をまたいでも列を保つ。最終行より下のクリックは横の位置で選ぶ
+    #[test]
+    fn lines_editor_nowrap_page_and_below_click() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "abcdef\nabcdef\nabcdef", 9);
+        app.core.sh.wrap = false;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::PageDown, Modifiers::NONE)]);
+        assert_eq!(sel_of(&ctx, &app), Some((16, 16)), "最終行の同じ列");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::PageDown, Modifiers::NONE)]);
+        assert_eq!(sel_of(&ctx, &app), Some((20, 20)), "端の行からは文末");
+    }
+
     /// 変換中の候補窓の位置は、欄全体ではなく、未確定の文字の所の細い矩形にする
     /// (欄全体を渡すと、候補窓が欄の外に出る)
     #[test]
