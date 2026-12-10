@@ -186,6 +186,10 @@ struct Mem {
     /// 前の描画の、本文の左上 (画面上) と見えている範囲。同じ描画にクリックと入力が届いたとき、
     /// 届いた順に、クリックした所へキャレットを動かしてから入力を処理するため
     last_area: Option<(egui::Pos2, Rect)>,
+    /// 前に本文を左ボタンで押した (時刻, 位置, 続けて押した回数)。ダブル・トリプルクリックを数える
+    last_press: Option<(f64, egui::Pos2, u8)>,
+    /// この描画の入力の列の中で、押したのを処理した (欄の方では処理しない)
+    pressed_in_stream: bool,
     /// 前の描画の見えている高さ (PageUp / PageDown の量)
     view_h: f32,
     /// ダブルクリック・トリプルクリックで選んだ範囲 (ドラッグでは、その単位で広げる)
@@ -455,6 +459,7 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
         history(&ctx, id).lock().break_group();
     }
 
+    mem.pressed_in_stream = false;
     // 確認の画面などで欄が使えないときは、入力を受け付けない
     if focused && ui.is_enabled() {
         let filter = EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: false };
@@ -513,33 +518,18 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
             index.line_start_char(line) + c.min(index.line_chars(line))
         };
 
-        // マウス
+        // マウス。押した所の処理 (キャレット・ダブルクリックの単語・トリプルクリックの行) は、
+        // フォーカスがあれば入力の列の中で済ませてある (`pressed_in_stream`)。ここでは、
+        // フォーカスの無い欄を押したときと、ドラッグを扱う
         let (pressed, shift) = ui.input(|i| (i.pointer.primary_pressed(), i.modifiers.shift));
         if let Some(pos) = resp.interact_pointer_pos() {
-            if resp.triple_clicked() {
-                let c = char_at(ui, pos);
-                let line = index.line_of_char(c);
-                let a = index.line_start_char(line);
-                let b = (a + index.line_chars(line) + 1).min(index.total_chars());
-                range = CCursorRange::two(CCursor::new(a), CCursor::new(b));
-                mem.drag_unit = Some((range, DragUnit::Line));
-            } else if resp.double_clicked() {
-                let c = char_at(ui, pos);
-                let (a, b) = word_at(text, index, c);
-                range = CCursorRange::two(CCursor::new(a), CCursor::new(b));
-                mem.drag_unit = Some((range, DragUnit::Word));
-            } else if (pressed && resp.is_pointer_button_down_on()) || resp.clicked() {
-                // 押して放すのが同じ描画に届いたとき (`is_pointer_button_down_on` は偽) も、
-                // クリックとしてキャレットを動かす
+            if pressed && (resp.is_pointer_button_down_on() || resp.clicked()) {
+                // 押して放すのが同じ描画に届いたとき (`is_pointer_button_down_on` は偽) も、押したとして扱う
                 ui.memory_mut(|m| m.request_focus(id));
-                let c = char_at(ui, pos);
-                range = if shift {
-                    CCursorRange::two(range.secondary, CCursor::new(c))
-                } else {
-                    CCursorRange::one(CCursor::new(c))
-                };
-                mem.drag_unit = None;
-                mem.pref_x = None;
+                if !mem.pressed_in_stream {
+                    let c = char_at(ui, pos);
+                    press_at(text, index, &mut range, &mut mem, c, pos, shift, now);
+                }
             } else if resp.dragged() && ui.input(|i| i.pointer.primary_down()) {
                 let c = char_at(ui, pos);
                 range = match mem.drag_unit {
@@ -725,6 +715,38 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
     state.store(&ctx, id);
     ctx.data_mut(|d| d.insert_temp(id.with("srcedit"), mem));
     Output { changed, cursor: Some(range), visible }
+}
+
+/// ダブルクリックとみなす、押す間の長さ (秒。egui と同じ)
+const MULTI_CLICK_SECS: f64 = 0.3;
+
+/// 本文の文字位置 `c` を左ボタンで押した: 続けて押した回数で、キャレット・単語・行を選ぶ
+#[allow(clippy::too_many_arguments)]
+fn press_at(text: &str, index: &LineIndex, range: &mut CCursorRange, mem: &mut Mem, c: usize, pos: egui::Pos2, shift: bool, now: f64) {
+    let count = match mem.last_press {
+        Some((t, p, n)) if !shift && n < 3 && now - t <= MULTI_CLICK_SECS && p.distance(pos) < 6.0 => n + 1,
+        _ => 1,
+    };
+    mem.last_press = Some((now, pos, count));
+    mem.pref_x = None;
+    match count {
+        1 => {
+            *range = if shift { CCursorRange::two(range.secondary, CCursor::new(c)) } else { CCursorRange::one(CCursor::new(c)) };
+            mem.drag_unit = None;
+        }
+        2 => {
+            let (a, b) = word_at(text, index, c);
+            *range = CCursorRange::two(CCursor::new(a), CCursor::new(b));
+            mem.drag_unit = Some((*range, DragUnit::Word));
+        }
+        _ => {
+            let line = index.line_of_char(c);
+            let a = index.line_start_char(line);
+            let b = (a + index.line_chars(line) + 1).min(index.total_chars());
+            *range = CCursorRange::two(CCursor::new(a), CCursor::new(b));
+            mem.drag_unit = Some((*range, DragUnit::Line));
+        }
+    }
 }
 
 /// 閉じた文書の編集欄の状態を、egui の記憶から取り除く
@@ -919,7 +941,9 @@ impl Editor<'_> {
             // (位置は前の描画の配置で求める。クリックの細かい処理 (ダブルクリックなど) は、後で欄が行う)
             Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers } => {
                 // 上に重なったメニューなど、ほかの層を押したときは動かさない。スクロールバーの所も除く
-                let bar = ui.spacing().scroll.allocated_width();
+                // (浮かぶスクロールバーは場所を取らないので、太さと余白の分を除く)
+                let sc = ui.spacing().scroll;
+                let bar = sc.bar_width.max(sc.floating_width) + sc.bar_inner_margin + sc.bar_outer_margin;
                 let on_text = |v: &Rect| {
                     Rect::from_min_max(v.min, v.max - egui::vec2(bar, bar)).contains(*pos)
                         && ui.ctx().layer_id_at(*pos) == Some(ui.layer_id())
@@ -930,11 +954,8 @@ impl Editor<'_> {
                     let g = layout(ui, self.index.line_text(self.text, line));
                     let c = g.cursor_from_pos(egui::vec2(pos.x - origin.x, row_h / 2.0)).ccursor.index;
                     let c = self.index.line_start_char(line) + c.min(self.index.line_chars(line));
-                    *self.range = if modifiers.shift {
-                        CCursorRange::two(self.range.secondary, CCursor::new(c))
-                    } else {
-                        CCursorRange::one(CCursor::new(c))
-                    };
+                    press_at(self.text, self.index, self.range, self.mem, c, *pos, modifiers.shift, self.now);
+                    self.mem.pressed_in_stream = true;
                     self.hist.break_group();
                 }
             }

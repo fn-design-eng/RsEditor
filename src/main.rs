@@ -29609,6 +29609,49 @@ x");
         assert_eq!(app[0].text, "A旧B");
     }
 
+    /// クリックと貼り付けが同じ描画に届いた後の入力は、貼った文字の後ろに入る
+    #[test]
+    fn lines_editor_click_paste_then_type_keeps_order() {
+        let t = Tmp::new();
+        let body: String = (0..100).map(|i| format!("line{i}\n")).collect();
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        let pos = egui::pos2(120.0, 300.0);
+        let b = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(pos), b(true), b(false), egui::Event::Paste("X".into())]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text("Y".into())]);
+        assert!(app[0].text.contains("XY"), "{}", &app[0].text[..80]);
+    }
+
+    /// ダブルクリックの 2 回目と同じ描画に届いた貼り付けは、選んだ単語を置き換える
+    #[test]
+    fn lines_editor_double_click_paste_same_frame() {
+        let t = Tmp::new();
+        let body: String = (0..100).map(|i| format!("word{i} other{i}\n")).collect();
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        let pos = egui::pos2(120.0, 300.0);
+        let b = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(pos), b(true), b(false)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(true), b(false), egui::Event::Paste("X".into())]);
+        let replaced = app[0].text.lines().any(|l| l.starts_with("X other") || (l.starts_with("word") && l.ends_with(" X")));
+        assert!(replaced, "単語を置き換える");
+    }
+
+    /// 縦のスクロールバーを押しても、本文の選択は変わらない
+    #[test]
+    fn lines_editor_scrollbar_press_keeps_selection() {
+        let t = Tmp::new();
+        let body = "abc\n".repeat(500);
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        set_editor_sel(&ctx, editor_id(app[0].id), 0, 2);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let pos = egui::pos2(795.0, 120.0);
+        let b = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(pos)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(true)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(false)]);
+        assert_eq!(sel_of(&ctx, &app), Some((0, 2)));
+    }
+
     /// 変換中の文字を消して空になったら (確定も無効の通知も来なくても)、矢印や Backspace が効く
     #[test]
     fn lines_editor_ime_emptied_keys_work() {
