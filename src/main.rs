@@ -180,6 +180,9 @@ struct Doc {
     /// DataClasys で復号して開いた文書か。文字コードを指定して開き直すときに、
     /// 復号してから指定の文字コードを適用するために覚える
     decrypted: bool,
+    /// 別のファイルへ保存したが、保存先を確かめられず、その保存先が暗号化されているか (平文の退避を止めるか) が
+    /// まだ決まっていない。やり直しの保存で結果が決まったときに `decrypted` へ反映して、消す
+    protect_pending: bool,
     /// 保存した直後に、保存先が書いた内容と一致するか確かめられなかった
     /// (`fileio::Written::Unverified`)。指紋が当てにならないので、次の保存の前に確認する
     disk_unverified: bool,
@@ -283,6 +286,7 @@ impl Doc {
             fingerprint: None,
             plain_digest: None,
             decrypted: false,
+            protect_pending: false,
             disk_unverified: false,
             cursor_idx: 0,
             line_col: (1, 1),
@@ -9031,6 +9035,7 @@ impl Ctl<'_> {
                 // 次に暗号化し直されたときに、暗号文を本文として読み込まないため)。
                 // 別の場所へ保存したときだけ、保存側でリセットする
                 d.decrypted |= loaded.decrypted;
+                d.protect_pending = false;
                 d.disk_unverified = false;
                 d.mark_saved();
                 d.edited();
@@ -9465,11 +9470,16 @@ impl Ctl<'_> {
         // そこは復号して開いたファイルではない。ただし、サーバーが保存先を暗号化し直したと判定したときは、
         // 復号して開いたファイルと同じ (平文の自動退避を作らない)。保存先を確かめられなかったときは、
         // 抑止を解かない。同じファイルへの上書きでは、この印を変えない
-        if !same_file {
+        // 前の別名保存で確かめられなかった保存先 (`protect_pending`) は、やり直しで結果が決まったときに反映する
+        if !same_file || d.protect_pending {
             if reencrypted_by_server {
                 d.decrypted = true;
+                d.protect_pending = false;
             } else if matched_plain {
                 d.decrypted = false;
+                d.protect_pending = false;
+            } else if !same_file {
+                d.protect_pending = true;
             }
         }
         if d.path.as_deref() != Some(path.as_path()) {
@@ -16877,6 +16887,50 @@ body
             assert!(app[0].disk_unverified, "保存先を確かめられなかった");
             assert!(app[0].decrypted, "確かめられなかったので抑止を保つ");
             assert!(!recoverable(&app[0]));
+        }
+
+        /// 確かめられなかった別名保存をやり直したとき、確定した結果を退避の抑止に反映する
+        #[test]
+        fn save_as_retry_applies_the_confirmed_protection() {
+            // (最初に復号して開くか, やり直しで暗号化し直されるか)
+            for (decrypted_first, reenc_on_retry) in [(false, true), (true, false)] {
+                let _g = install(sync_runner());
+                let t = Tmp::new();
+                let p = if decrypted_first { t.file("s.txt", &encrypt(b"a\r\n")) } else { t.file("s.txt", b"a\r\n") };
+                let mut app = app();
+                open(&mut app, &p);
+                assert_eq!(app[0].decrypted, decrypted_first);
+                let ctx = app.core.sh.ctx.clone();
+                edit(&mut app, 0, |s| s.push_str("b\n"));
+                // 1 回目: 保存の直後に別の平文へ差し替わり、保存先を確かめられない
+                crate::fileio::test_hooks::after_replace(|t| std::fs::write(t, b"other\r\n").unwrap());
+                let q = t.0.join("copy.md");
+                app.write_doc(&ctx, 0, q.clone(), Then::None, Confirmed::default());
+                assert!(app[0].disk_unverified && app[0].protect_pending);
+                assert_eq!(app[0].decrypted, decrypted_first, "確かめられない間は変えない");
+                // やり直し (同じ保存先。確認の画面を経る)
+                edit(&mut app, 0, |s| s.push_str("c\n"));
+                assert!(!app.write_doc(&ctx, 0, q.clone(), Then::None, Confirmed::default()));
+                let seen = app
+                    .window()
+                    .ui
+                    .modals
+                    .iter()
+                    .find_map(|m| if let Modal::Conflict { seen, .. } = m { Some(seen.clone()) } else { None })
+                    .expect("確認の画面が出る");
+                if reenc_on_retry {
+                    crate::fileio::test_hooks::after_replace(|t| {
+                        let plain = std::fs::read(t).unwrap();
+                        std::fs::write(t, reencrypt(&plain)).unwrap()
+                    });
+                }
+                let ok = Confirmed { conflict: Some(seen), ..Confirmed::default() };
+                assert!(app.write_doc(&ctx, 0, q, Then::None, ok));
+                assert!(!app[0].protect_pending, "結果が決まったので印は消える");
+                assert_eq!(app[0].decrypted, reenc_on_retry, "decrypted_first={decrypted_first}");
+                edit(&mut app, 0, |s| s.push_str("d\n"));
+                assert_eq!(recoverable(&app[0]), !reenc_on_retry);
+            }
         }
 
         /// 大文字小文字だけ違うパスへの保存は同じファイルへの保存。復号して開いた印を保つ (Windows)
