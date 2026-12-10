@@ -192,10 +192,6 @@ pub fn fingerprint(path: &Path) -> Option<Fingerprint> {
 pub fn fingerprint_digested(path: &Path) -> Option<Fingerprint> {
     #[cfg(test)]
     test_hooks::DIGESTED_READS.with(|c| c.set(c.get() + 1));
-    #[cfg(test)]
-    if test_hooks::take_failed_read() {
-        return None;
-    }
     let mut f = std::fs::File::open(path).ok()?;
     let mut fp = Fingerprint::from_file(&f)?;
     fp.digest = digest_of_reader(&mut f).ok();
@@ -972,18 +968,6 @@ pub mod test_hooks {
         static BEFORE: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static AFTER: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static UNREADABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        static FAIL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-    /// この後の `fingerprint_digested` を `n` 回、「開けない」ことにする
-    pub fn fail_digested_reads(n: usize) {
-        FAIL_READS.with(|c| c.set(n));
-    }
-    pub(super) fn take_failed_read() -> bool {
-        FAIL_READS.with(|c| {
-            let n = c.get();
-            c.set(n.saturating_sub(1));
-            n > 0
-        })
     }
     /// 次の保存で、置き換えの後の確認 (保存先の読み直し) を、すべて「開けない」ことにする
     pub fn unreadable_after_replace() {
