@@ -361,9 +361,10 @@ pub struct Decrypted {
 }
 
 /// 複写の内容が「復号の終わった文字のファイル」に見えるか。空・元の暗号文のまま・文字に見えない
-/// 内容は、まだ途中 (またはクライアントが途中で止まった) として認めない
-fn is_complete(bytes: &[u8], cipher: &[u8]) -> bool {
-    (!bytes.is_empty() || cipher.is_empty()) && bytes != cipher && looks_like_text(bytes)
+/// 内容は、まだ途中 (またはクライアントが途中で止まった) として認めない。
+/// `allow_empty` は、平文が空だと分かっているとき (空の文書を保存した直後の確認) だけ、空を認める
+fn is_complete(bytes: &[u8], cipher: &[u8], allow_empty: bool) -> bool {
+    (!bytes.is_empty() || cipher.is_empty() || allow_empty) && bytes != cipher && looks_like_text(bytes)
 }
 
 /// 暗号文 `cipher` (ファイル名は `name`) を作業フォルダへ書き出して復号し、復号された内容を返す。
@@ -380,6 +381,16 @@ pub fn decrypt_bytes(cipher: &[u8], name: &OsStr, env: &Env) -> Result<Decrypted
 /// `decrypt_bytes` と同じだが、削除できなかった知らせを、復号の成否とは独立に返す
 /// (復号に失敗したときも、平文の複写が残っていれば知らせる)
 pub fn decrypt_bytes_notice(cipher: &[u8], name: &OsStr, env: &Env) -> (Result<Vec<u8>, String>, Option<String>) {
+    decrypt_bytes_notice_with(cipher, name, env, false)
+}
+
+/// `decrypt_bytes_notice` と同じ。`allow_empty` は `is_complete` を参照
+fn decrypt_bytes_notice_with(
+    cipher: &[u8],
+    name: &OsStr,
+    env: &Env,
+    allow_empty: bool,
+) -> (Result<Vec<u8>, String>, Option<String>) {
     let Some(client) = env.client.as_deref() else {
         return (Err("DataClasys のクライアントが見つかりません".to_string()), None);
     };
@@ -395,7 +406,7 @@ pub fn decrypt_bytes_notice(cipher: &[u8], name: &OsStr, env: &Env) -> (Result<V
         .unwrap_or_else(|| "file".into());
     let copy = work.path.join(file_name);
     let result = match std::fs::write(&copy, cipher) {
-        Ok(()) => wait_decrypted(client, &copy, cipher, env, started),
+        Ok(()) => wait_decrypted(client, &copy, cipher, env, started, allow_empty),
         Err(e) => Err(format!("作業用の複写を作れませんでした: {e}")),
     };
     let removed = work.remove();
@@ -409,7 +420,14 @@ pub fn decrypt_bytes_notice(cipher: &[u8], name: &OsStr, env: &Env) -> (Result<V
 }
 
 /// クライアントを実行して、複写が復号されて安定するまで待つ
-fn wait_decrypted(client: &Path, copy: &Path, cipher: &[u8], env: &Env, started: Instant) -> Result<Vec<u8>, String> {
+fn wait_decrypted(
+    client: &Path,
+    copy: &Path,
+    cipher: &[u8],
+    env: &Env,
+    started: Instant,
+    allow_empty: bool,
+) -> Result<Vec<u8>, String> {
     (env.runner)(client, copy, env.timeout)?;
     let mut last: Option<(usize, u64)> = None;
     let mut stable = 0u32;
@@ -424,7 +442,7 @@ fn wait_decrypted(client: &Path, copy: &Path, cipher: &[u8], env: &Env, started:
                     last = Some(sig);
                     stable = 0;
                 }
-                if stable >= STABLE_POLLS && is_complete(&bytes, cipher) {
+                if stable >= STABLE_POLLS && is_complete(&bytes, cipher, allow_empty) {
                     return Ok(bytes);
                 }
             }
@@ -454,7 +472,9 @@ pub fn is_reencryption_of(disk: &[u8], name: &OsStr, known_plain: u64, env: &Env
             notice: None,
         };
     }
-    let (result, notice) = decrypt_bytes_notice(disk, name, env);
+    // 最後に知っていた平文が空なら、空の復号結果も完了と認める (空の文書を保存した後)
+    let allow_empty = known_plain == content_digest(b"");
+    let (result, notice) = decrypt_bytes_notice_with(disk, name, env, allow_empty);
     Reencryption {
         matched: matches!(result, Ok(b) if content_digest(&b) == known_plain),
         notice,
@@ -891,10 +911,11 @@ Second line.
         let (env2, root2) = env_with(Arc::new(|_c, _f, _t| Ok(())), Duration::from_millis(300));
         assert!(decrypt_path(&src_file("same", &encrypt(b"x\n")), &env2).is_err());
         // 完了の判定そのもの
-        assert!(!is_complete(b"", b"\0cipher"));
-        assert!(!is_complete(b"\0cipher", b"\0cipher"));
-        assert!(!is_complete(b"\x01\x02\x03\0\x04\x05\x06\x07\x08", b"\0cipher"));
-        assert!(is_complete(b"text\n", b"\0cipher"));
+        assert!(!is_complete(b"", b"\0cipher", false));
+        assert!(is_complete(b"", b"\0cipher", true), "平文が空と分かっているときだけ");
+        assert!(!is_complete(b"\0cipher", b"\0cipher", false));
+        assert!(!is_complete(b"\x01\x02\x03\0\x04\x05\x06\x07\x08", b"\0cipher", false));
+        assert!(is_complete(b"text\n", b"\0cipher", false));
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&root2);

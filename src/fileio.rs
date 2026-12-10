@@ -778,13 +778,24 @@ fn remove_backup_if_matches(backup: &Path, expect: &Expect) -> bool {
     };
     const GENERIC_READ: u32 = 0x8000_0000;
     const DELETE: u32 = 0x0001_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    // リンクをたどらずに、控えの名前そのものを開く (リンクなら、リンク先を消さないよう残す)
     let Ok(mut f) = std::fs::OpenOptions::new()
         .access_mode(GENERIC_READ | DELETE)
         .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(backup)
     else {
         return false;
     };
+    {
+        use std::os::windows::fs::MetadataExt;
+        match f.metadata() {
+            Ok(m) if m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 => {}
+            _ => return false,
+        }
+    }
     if let Some(want) = want {
         if !digest_of_reader(&mut f).is_ok_and(|d| d == want) {
             return false;
@@ -1796,6 +1807,27 @@ mod tests {
         let bare = fingerprint(&p);
         shift_mtime(&p);
         assert_eq!(atomic_write(&p, b"x", &Expect::Is(bare)), Err(WriteError::Conflict));
+    }
+
+    /// 控えの名前がリンクなら、リンク先の内容が同じでも消さない (リンク先を消さない)
+    #[cfg(windows)]
+    #[test]
+    fn backup_that_is_a_link_is_not_removed() {
+        let d = TempDir::new();
+        let real = d.file("real.txt");
+        std::fs::write(&real, b"same").unwrap();
+        let link = d.file("link.txt");
+        if std::os::windows::fs::symlink_file(&real, &link).is_err() {
+            return; // リンクを作る権限が無い環境
+        }
+        let fp = fingerprint_digested(&real);
+        assert!(!remove_backup_if_matches(&link, &Expect::Is(fp)));
+        assert_eq!(std::fs::read(&real).unwrap(), b"same");
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+        // ふつうのファイルで内容が同じなら消す
+        let fp = fingerprint_digested(&real);
+        assert!(remove_backup_if_matches(&real, &Expect::Is(fp)));
+        assert!(!real.exists());
     }
 
     /// 置き換えで退避した控えを、ほかのプログラムが書き込み用に開いたままなら、内容が同じでも
