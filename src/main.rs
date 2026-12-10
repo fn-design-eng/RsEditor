@@ -29585,6 +29585,68 @@ x");
         assert_eq!(app[0].text, "", "途中の「か」に戻らない");
     }
 
+    /// 選んだ文字を IME で置き換えて確定したら (確定の直前に空の変換中の文字が来ても)、
+    /// 取り消し 1 回で元の文字に戻る
+    #[test]
+    fn lines_editor_ime_replaces_selection_one_undo() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "A旧B", 0);
+        set_editor_sel(&ctx, editor_id(app[0].id), 1, 2);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let ime = |e| egui::Event::Ime(e);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Enabled)]);
+        // 変換が始まる前の、IME の通知の無い描画
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Preedit("しん".into()))]);
+        assert_eq!(app[0].text, "AしんB", "選んだ文字を置き換える");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Preedit("新".into()))]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Preedit(String::new())), ime(egui::ImeEvent::Commit("新".into()))]);
+        for _ in 0..3 {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        }
+        assert_eq!(app[0].text, "A新B");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+        assert_eq!(app[0].text, "A旧B");
+    }
+
+    /// 速いクリックと貼り付けが同じ描画に届いたら、クリックで動かしたキャレットの所へ貼る
+    #[test]
+    fn lines_editor_fast_click_then_paste_same_frame() {
+        let t = Tmp::new();
+        let body: String = (0..100).map(|i| format!("line{i}\n")).collect();
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        set_editor_sel(&ctx, editor_id(app[0].id), 0, 3);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let pos = egui::pos2(120.0, 300.0);
+        let b = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(pos), b(true), b(false), egui::Event::Paste("X".into())]);
+        for _ in 0..2 {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        }
+        assert!(app[0].text.starts_with("line0\n"), "前の選択を上書きしない");
+        assert!(app[0].text.contains('X'), "クリックした所へ貼る");
+        assert!(app[0].line_col.0 > 5);
+    }
+
+    /// 変換中の行をスクロールで隠しても、候補窓の位置は欄の見えている所に収める
+    #[test]
+    fn lines_editor_ime_area_stays_in_view() {
+        let t = Tmp::new();
+        let body = "x\n".repeat(2000);
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        let ime = |e| egui::Event::Ime(e);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Enabled), ime(egui::ImeEvent::Preedit("か".into()))]);
+        let pos = egui::pos2(300.0, 300.0);
+        let mut last = None;
+        for _ in 0..10 {
+            let out = frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(pos), egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Page, delta: egui::vec2(0.0, -3.0), modifiers: Modifiers::NONE }]);
+            last = out.platform_output.ime;
+        }
+        let o = last.expect("IME の位置を出す");
+        assert!(o.rect.min.y >= 0.0 && o.rect.max.y <= 600.0 + 10.0, "画面の中: {:?}", o.rect);
+        assert!(o.rect.min.y > 40.0, "上に隠れた行の位置ではなく、欄の上の端: {:?}", o.rect);
+    }
+
     /// 変換中のまま変換が終わった扱いになったら (ほかの文書へ移ったときなど)、
     /// 変換中の印を消し、矢印や Backspace が効き、次の入力で選んである文字を上書きしない
     #[test]
@@ -29612,13 +29674,18 @@ x");
         let (ctx, mut app, mut clock) = lines_app(&t, &body, 100 + 2);
         let ime = |e| egui::Event::Ime(e);
         frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Enabled)]);
-        let out = frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Preedit("かな".into()))]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Preedit("かな".into()))]);
+        // キャレットが見える所までスクロールした後 (スクロールは少しずつ動く)
+        let mut out = frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        for _ in 0..30 {
+            out = frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        }
         assert!(app.ime_guard.composing);
         let o = out.platform_output.ime.expect("IME の位置を出す");
         assert!(o.rect.height() < 40.0, "細い矩形: {:?}", o.rect);
         assert!(o.rect.width() <= 2.0, "{:?}", o.rect);
         // 未確定の文字の先頭 (キャレットの所) にあり、候補窓のための余白だけ上下に広い
-        assert!((o.rect.center().y - o.cursor_rect.center().y).abs() < 1.0);
+        assert!((o.rect.center().y - o.cursor_rect.center().y).abs() < 1.0, "{:?} {:?}", o.rect, o.cursor_rect);
         assert!(o.rect.min.x <= o.cursor_rect.min.x, "先頭はキャレットより左か同じ");
         assert!(o.rect.height() > o.cursor_rect.height());
     }
