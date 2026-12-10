@@ -7803,6 +7803,11 @@ impl Ctl<'_> {
     /// (要約 `written`) と同じなら、その (暗号文の) 指紋。DataClasys が使えない・違う・
     /// 読めないときは `None`
     fn saved_then_reencrypted(&mut self, path: &Path, written: u64) -> Option<Fingerprint> {
+        // 空の文書は確かめない: 空の復号結果は、復号の途中と見分けられないので認めない
+        // (復号を待つだけ無駄に UI を止める)
+        if written == fileio::content_digest(b"") {
+            return None;
+        }
         let env = dataclasys::Env::system(dataclasys::SAVE_TIMEOUT);
         if !env.available() {
             return None;
@@ -13014,9 +13019,10 @@ mod app_tests {
             assert_eq!(std::fs::read(&p).unwrap(), b"a\r\nb\r\nc\r\n");
         }
 
-        /// 空の文書を保存した直後に暗号化し直されても (平文は空)、保存済みにする
+        /// 空の文書を保存した直後に暗号化し直されたときは、確かめられなかったものとして扱う
+        /// (復号の途中の空と、空の平文を見分けられないので、空の復号結果は認めない)
         #[test]
-        fn reencryption_of_empty_document_right_after_save_is_verified() {
+        fn reencryption_of_empty_document_right_after_save_stays_unverified() {
             let _g = install(sync_runner());
             let t = Tmp::new();
             let p = t.file("e.txt", &encrypt(b"a\r\n"));
@@ -13026,8 +13032,7 @@ mod app_tests {
             edit(&mut app, 0, |s| s.clear());
             crate::fileio::test_hooks::after_replace(|t| std::fs::write(t, reencrypt(b"")).unwrap());
             app.run(&ctx, Action::Save);
-            assert!(app.modal().is_none());
-            assert!(!app[0].dirty && !app[0].disk_unverified);
+            assert!(app[0].disk_unverified);
         }
 
         /// 保存の直後の復号の間に、保存先がまた別の内容へ変わったら、保存済みにしない

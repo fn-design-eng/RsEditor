@@ -1817,8 +1817,11 @@ mod tests {
         let real = d.file("real.txt");
         std::fs::write(&real, b"same").unwrap();
         let link = d.file("link.txt");
-        if std::os::windows::fs::symlink_file(&real, &link).is_err() {
-            return; // リンクを作る権限が無い環境
+        match std::os::windows::fs::symlink_file(&real, &link) {
+            Ok(()) => {}
+            // リンクを作る権限が無い環境 (開発者モードでない) だけ飛ばす
+            Err(e) if e.raw_os_error() == Some(1314) => return,
+            Err(e) => panic!("リンクを作れない: {e}"),
         }
         let fp = fingerprint_digested(&real);
         assert!(!remove_backup_if_matches(&link, &Expect::Is(fp)));
