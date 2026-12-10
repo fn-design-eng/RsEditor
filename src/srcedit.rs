@@ -41,7 +41,15 @@ pub struct LineIndex {
     row_blocks: Vec<u64>,
     /// `rows` を見積もったときの (折り返す幅, 数字 1 文字の幅) のビット
     row_key: Option<(u32, u32)>,
+    /// 折り返すとき、前に描いてから書き換えた行の範囲 (描く前に測り直す)
+    dirty: Option<(usize, usize)>,
 }
+
+/// 書き換えの後、描く前に測り直す行の数の上限
+const DIRTY_MEASURE_MAX: usize = 256;
+
+/// 続けての Backspace を前に付け足してまとめる、書き換えの大きさの上限 (バイト)
+const MERGE_FRONT_MAX: usize = 4096;
 
 /// 行の表示の行数の合計を持つ行の数
 const ROW_BLOCK: usize = 1024;
@@ -288,6 +296,12 @@ impl LineIndex {
         if let Some((w, cw)) = self.row_key {
             let (w, cw) = (f32::from_bits(w), f32::from_bits(cw));
             let new: Vec<u32> = (la..=la + added).map(|l| self.estimate_rows(l, w, cw)).collect();
+            // 書き換えた行の範囲を覚える (前の範囲は、行の増減の分ずらして合わせる)
+            let shift = |x: usize| if x > la + k { (x + added).saturating_sub(k) } else { x.min(la + added) };
+            self.dirty = Some(match self.dirty {
+                Some((d0, d1)) => (d0.min(la), shift(d1).max(la + added)),
+                None => (la, la + added),
+            });
             self.rows.splice(la..la + 1 + k, new);
             if added == k {
                 let (b0, b1) = (la / ROW_BLOCK, (la + added) / ROW_BLOCK);
@@ -417,8 +431,12 @@ impl History {
             let last = g.edits.last_mut().unwrap();
             if edit.removed.is_empty() && last.at + last.inserted.len() == edit.at {
                 last.inserted.push_str(&edit.inserted);
-            } else if edit.inserted.is_empty() && last.inserted.is_empty() && edit.at + edit.removed.len() == last.at {
-                // Backspace を続けた
+            } else if edit.inserted.is_empty()
+                && last.inserted.is_empty()
+                && edit.at + edit.removed.len() == last.at
+                && last.removed.len() < MERGE_FRONT_MAX
+            {
+                // Backspace を続けた (前に付け足すので、大きな削除の後は別の書き換えにして、写す量を抑える)
                 last.at = edit.at;
                 last.removed.insert_str(0, &edit.removed);
             } else if edit.inserted.is_empty() && last.inserted.is_empty() && edit.at == last.at {
@@ -703,11 +721,18 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
 
     // 編集で測った数が見積もりに戻ったキャレットの行は、描く前に測り直す (長く折り返す行の見積もりが
     // 少なすぎると、描き始めの行の位置がずれて、その行自体が描かれなくなるため)
+    // 改行で分けた長い行の前半なども同じなので、書き換えた行の範囲も測る (多すぎるときはキャレットの近くだけ)
     if index.wraps() {
         let cl = index.line_of_char(range.primary.index);
-        if !index.is_exact(cl) {
-            let g = layout(ui, index.line_text(text, cl));
-            index.set_rows(cl, g.rows.len().max(1) as u32);
+        let (d0, d1) = index.dirty.take().unwrap_or((cl, cl));
+        let last = index.lines() - 1;
+        let (d0, d1) = (d0.min(last), d1.min(last));
+        let (d0, d1) = if d1 - d0 > DIRTY_MEASURE_MAX { (cl.saturating_sub(DIRTY_MEASURE_MAX / 2).max(d0), (cl + DIRTY_MEASURE_MAX / 2).min(d1)) } else { (d0, d1) };
+        for l in std::iter::once(cl).chain(d0..=d1) {
+            if !index.is_exact(l) {
+                let g = layout(ui, index.line_text(text, l));
+                index.set_rows(l, g.rows.len().max(1) as u32);
+            }
         }
     }
     let n_lines = index.lines();
@@ -1725,6 +1750,26 @@ mod tests {
         idx.set_wrap(None);
         assert_eq!(idx.total_rows(), idx.lines() as u64);
         assert_eq!(idx.line_at_row(1), (1, 0));
+    }
+
+    /// 書き換えた行の範囲 (改行で分けた前後の両方) を覚え、続けた書き換えでは範囲を広げる
+    #[test]
+    fn row_table_dirty_range() {
+        let mut t = String::from("aaaa\nbbbb\ncccc\ndddd");
+        let mut idx = LineIndex::build(&t);
+        idx.set_wrap(Some((50.0, 10.0)));
+        let mut edit = |idx: &mut LineIndex, t: &mut String, at: usize, rem: usize, ins: &str| {
+            let removed = t[at..at + rem].to_owned();
+            t.replace_range(at..at + rem, ins);
+            idx.apply_edit(t, at, &removed, ins);
+        };
+        edit(&mut idx, &mut t, 7, 0, "\n"); // 行 1 を分ける
+        assert_eq!(idx.dirty, Some((1, 2)));
+        edit(&mut idx, &mut t, 0, 5, ""); // 行 0 を消す (行が 1 つ減る)
+        assert_eq!(idx.dirty, Some((0, 1)));
+        let end = t.len();
+        edit(&mut idx, &mut t, end, 0, "\nx"); // 最後に足す
+        assert_eq!(idx.dirty, Some((0, 4)));
     }
 
     #[test]
