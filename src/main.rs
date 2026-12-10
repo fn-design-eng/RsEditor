@@ -29677,6 +29677,40 @@ x");
         assert_eq!(a, z, "移動と放すのが同じ描画でも、キャレットだけ");
     }
 
+    /// 最後の移動と放すのが同じ描画に届いても、放した位置まで選ぶ。行ってから戻って放した
+    /// 短いドラッグの直後のクリックも、ダブルクリックにならない
+    #[test]
+    fn lines_editor_drag_release_same_frame() {
+        let t = Tmp::new();
+        let body: String = (0..100).map(|i| format!("word{i} other{i}\n")).collect();
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        let (p0, p1, p2) = (egui::pos2(100.0, 300.0), egui::pos2(150.0, 300.0), egui::pos2(200.0, 300.0));
+        let b = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        // 別々の描画で放したときの選択
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(p0, true)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p1)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p2)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(p2, false)]);
+        let want = sel_of(&ctx, &app).unwrap();
+        assert_ne!(want.0, want.1);
+        // 最後の移動と放すのが同じ描画
+        clock += 1.0;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(p0, true)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p1)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p2), b(p2, false)]);
+        assert_eq!(sel_of(&ctx, &app), Some(want), "放した位置まで");
+        // 行って戻って放す (同じ描画)、すぐ押す
+        clock += 1.0;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(p0, true)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p1), egui::Event::PointerMoved(p0), b(p0, false)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(p0, true), b(p0, false)]);
+        let (a, z) = sel_of(&ctx, &app).unwrap();
+        assert_eq!(a, z, "ダブルクリックにならない");
+    }
+
     /// ダブルクリックで選んで、ボタンを押したまま切り取り、そのままドラッグしても、選択は本文の中
     #[test]
     fn lines_editor_cut_during_word_drag_stays_in_text() {
