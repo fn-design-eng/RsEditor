@@ -349,16 +349,6 @@ struct Mem {
 
 // ---- 取り消しの履歴 (差分で持つ) ----
 
-/// 新しい編集欄を使っているか (設定「新しい編集欄を使う」)。取り消しの履歴をどちらで持つかを、
-/// 編集欄の外の処理 (置換・読み直し・プレビューの編集) が決めるために、egui の記憶に置く
-pub fn set_enabled(ctx: &egui::Context, on: bool) {
-    ctx.data_mut(|d| d.insert_temp(Id::new("srcedit_enabled"), on));
-}
-
-pub fn enabled(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<bool>(Id::new("srcedit_enabled"))).unwrap_or(false)
-}
-
 /// 履歴が持つ差分の合計の上限 (バイト)。超えたら古い方から捨てる
 const HISTORY_BUDGET: usize = 256 * 1024 * 1024;
 /// 履歴の段の数の上限
