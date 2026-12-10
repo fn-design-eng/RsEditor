@@ -11597,7 +11597,8 @@ impl Ctl<'_> {
         // 主の側に合わせて、もう一方のスクロール位置を決める (次のフレームで反映する)
         {
             let d = &self.docs[self.w.active];
-            if self.w.md_sync.step(&d.text, d.rev, src && prev) {
+            let index = self.sh.new_editor.then_some(&d.src_index);
+            if self.w.md_sync.step_with(&d.text, d.rev, src && prev, index) {
                 ui.ctx().request_repaint();
             }
         }
@@ -12381,6 +12382,7 @@ impl Ctl<'_> {
                     view_h: shown.inner_rect.height(),
                     content_h: shown.content_size.y,
                     caret: caret_state.0,
+                    lines: None,
                 },
                 src_set.is_some(),
                 caret_state.1,
@@ -12499,8 +12501,10 @@ impl Ctl<'_> {
                     set_offset_y: src_set,
                 };
                 let out = srcedit::show(ui, text, src_index, rev, &params);
+                let mut caret = (*cursor_idx, false);
                 if let Some(r) = out.cursor {
                     let idx = r.primary.index;
+                    caret = (idx, (idx != *cursor_idx || out.changed) && ui.ctx().memory(|m| m.has_focus(id)));
                     if idx != *cursor_idx || out.changed {
                         *cursor_idx = idx;
                         let line = src_index.line_of_char(idx);
@@ -12522,9 +12526,22 @@ impl Ctl<'_> {
                         );
                     }
                 }
-                out.changed
+                let empty = ui.fonts(|f| f.layout_no_wrap(String::new(), font.clone(), egui::Color32::PLACEHOLDER));
+                let snap = markdown::sync::SrcSnap {
+                    galley: empty,
+                    gy0: 0.0,
+                    off: out.off,
+                    view_h: out.view_h,
+                    content_h: out.content_h,
+                    caret: caret.0,
+                    lines: Some((out.row_h, out.top)),
+                };
+                (out.changed, snap, caret.1)
             })
             .inner;
+        let (changed, snap, caret_moved) = changed;
+        // 分割のスクロール連動のため、描いた様子を記す
+        self.w.md_sync.note_src(doc_id, snap, src_set.is_some(), caret_moved);
         if changed {
             // 版を上げる (行の表は、上げた後の版に合っていると記してある)
             d.edited();
@@ -15900,6 +15917,38 @@ body
     #[test]
     fn md_preview_edit_goes_through_source_history_lines() {
         md_preview_history_case(true);
+    }
+
+    /// 分割表示で、新しい編集欄のソースを動かすとプレビューがついてくる。プレビューを動かすとソースも
+    #[test]
+    fn lines_editor_split_scroll_follows() {
+        let t = Tmp::new();
+        let mut src = String::new();
+        for i in 0..200 {
+            src += &format!("## 見出し {i}\n\n段落 {i} の本文。\n\n");
+        }
+        let md = t.file("a.md", src.as_bytes());
+        let mut app = app();
+        app.core.sh.new_editor = true;
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        app.run(&ctx, Action::SetView(ViewMode::Split));
+        let mut time = 0.0;
+        for _ in 0..5 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        assert_eq!(app.md_sync.offsets(), (Some(0.0), Some(0.0)));
+        // ソースで文末へ
+        ctx.memory_mut(|m| m.request_focus(editor_id(app[0].id)));
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::End, CTRL_MOD)], false);
+        for _ in 0..40 {
+            time += 0.05;
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let (s, p) = app.md_sync.offsets();
+        assert!(s.unwrap() > 1000.0, "ソースが下へ: {s:?}");
+        assert!(p.unwrap() > 1000.0, "プレビューもついてくる: {p:?}");
     }
 
     fn md_preview_history_case(new_editor: bool) {

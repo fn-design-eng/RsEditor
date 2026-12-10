@@ -665,6 +665,13 @@ pub struct Output {
     pub cursor: Option<CCursorRange>,
     /// 見えている行 (行番号, 画面上の y)
     pub visible: Vec<(usize, f32)>,
+    /// 縦のスクロール量・見える高さ・内容の高さ (分割のスクロール連動のため)
+    pub off: f32,
+    pub view_h: f32,
+    pub content_h: f32,
+    /// 表示の行の高さと、内容の上端から最初の行までの距離
+    pub row_h: f32,
+    pub top: f32,
 }
 
 /// 編集欄を描き、入力を処理する。`rev` は本文の版。本文を変えたら (`changed`)、呼び出し側は
@@ -1049,7 +1056,16 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
     state.cursor.set_char_range(Some(range));
     state.store(&ctx, id);
     ctx.data_mut(|d| d.insert_temp(id.with("srcedit"), mem));
-    Output { changed, cursor: Some(range), visible }
+    Output {
+        changed,
+        cursor: Some(range),
+        visible,
+        off: out.state.offset.y,
+        view_h: out.inner_rect.height(),
+        content_h: out.content_size.y,
+        row_h,
+        top: PAD.y,
+    }
 }
 
 /// ドラッグで文字位置 `c` まで選択を広げる (ダブル・トリプルクリックから始めたら、単語・行の単位で)
