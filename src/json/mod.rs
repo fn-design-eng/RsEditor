@@ -9,6 +9,7 @@ use std::path::Path;
 
 pub mod format;
 pub mod parse;
+pub mod source_hl;
 pub mod view;
 
 pub use view::JsonView;

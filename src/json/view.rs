@@ -33,6 +33,8 @@ const DEFAULT_OPEN_DEPTH: u32 = 2;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ErrInfo {
     pub byte: usize,
+    /// `byte` の文字位置 (ソースの赤い波線に使う。毎フレーム数え直さないよう、解析のときに求める)
+    pub ch: usize,
     pub line: usize,
     pub col: usize,
     pub msg: String,
@@ -222,6 +224,11 @@ impl JsonView {
         self.blocks = None;
     }
 
+    /// 今の本文の書き方の誤りの文字位置 (解析が版 `rev` の本文に追いついているときだけ)
+    pub fn error_at(&self, rev: u64, lenient: bool) -> Option<usize> {
+        self.error.as_ref().filter(|_| self.tried == Some((rev, lenient))).map(|e| e.ch)
+    }
+
     /// 今の誤り
     #[cfg(test)]
     pub fn error(&self) -> Option<&ErrInfo> {
@@ -265,7 +272,8 @@ impl JsonView {
             }
             Err(e) => {
                 let (line, col) = parse::line_col(text, e.byte);
-                self.error = Some(ErrInfo { byte: e.byte, line, col, msg: e.msg });
+                let ch = crate::search::byte_to_char(text, e.byte);
+                self.error = Some(ErrInfo { byte: e.byte, ch, line, col, msg: e.msg });
             }
         }
         None
@@ -510,33 +518,10 @@ fn build_rows(doc: &JsonDoc, ids: &[u64], st: &TreeState) -> Vec<Row> {
 }
 
 /// 色 (キー・文字列・数値・true/false/null・件数や記号)
-struct Pal {
-    key: Color32,
-    string: Color32,
-    number: Color32,
-    lit: Color32,
-    weak: Color32,
-}
+type Pal = super::source_hl::Palette;
 
 fn pal(ui: &egui::Ui) -> Pal {
-    let weak = ui.visuals().weak_text_color();
-    if ui.visuals().dark_mode {
-        Pal {
-            key: Color32::from_rgb(0x9C, 0xDC, 0xFE),
-            string: Color32::from_rgb(0xCE, 0x91, 0x78),
-            number: Color32::from_rgb(0xB5, 0xCE, 0xA8),
-            lit: Color32::from_rgb(0x56, 0x9C, 0xD6),
-            weak,
-        }
-    } else {
-        Pal {
-            key: Color32::from_rgb(0x04, 0x51, 0xA5),
-            string: Color32::from_rgb(0xA3, 0x15, 0x15),
-            number: Color32::from_rgb(0x09, 0x86, 0x58),
-            lit: Color32::from_rgb(0x00, 0x00, 0xFF),
-            weak,
-        }
-    }
+    Pal::from_visuals(ui.visuals())
 }
 
 /// 1 行に出せる形にする (改行・タブを記号にし、長ければ切る)
@@ -1010,6 +995,19 @@ mod tests {
         assert!(v.blocks.is_some());
         v.forget();
         assert!(v.blocks.is_none());
+    }
+
+    /// 誤りの位置は、ソースの波線用に文字位置でも持つ (全角の文字の後ろでもずれない)
+    #[test]
+    fn error_char_position() {
+        let s = "[\"あい\" 1]";
+        let mut v = JsonView::default();
+        v.refresh(s, 3, 1.0, false, false);
+        let e = v.error().unwrap();
+        assert_eq!(&s[e.byte..e.byte + 1], "1");
+        assert_eq!(v.error_at(3, false), Some(6));
+        assert_eq!(v.error_at(3, true), None, "コメントを許すかが違う解析のものは使わない");
+        assert_eq!(v.error_at(4, false), None);
     }
 
     #[test]
