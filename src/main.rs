@@ -7799,60 +7799,32 @@ impl Ctl<'_> {
     /// ディスクへ書く前にすべて済ませる。書いた後は失敗しない処理だけにして、
     /// 「ファイルは書けたのに画面が食い違ったまま、保存成功として閉じる・終了する」ことが
     /// ないようにする
-    /// 保存の直後に、DataClasys のサーバーが保存先を暗号化し直していて、復号すると書いた内容
-    /// (要約 `written`) と同じなら、その (暗号文の) 指紋。DataClasys が使えない・違う・
-    /// 読めないときは `None`
-    fn saved_then_reencrypted(&mut self, path: &Path, written: u64) -> Option<Fingerprint> {
-        // 読み直したら、書いた平文そのものだった (先の確認のときは一時的に読めなかった): 復号は要らない。
-        // (ファイル全体をメモリに読まずに、少しずつ読んで要約を取る)
-        if let Some(now) = fileio::fingerprint_digested(path).filter(|n| n.digest() == Some(written)) {
+    /// 保存の後の確認で、保存先を書いた内容と確かめられなかったときに、もう一度だけ読み直す。
+    /// 書いた内容そのもの (先の確認のときは一時的に読めなかった) なら、その指紋。
+    /// DataClasys が使える PC で、保存先が暗号文に見える (文字に見えない) なら、サーバーが保存の
+    /// 直後に暗号化し直したとみなして、その暗号文の指紋 (復号はしない。待たない)。
+    /// 次の保存の前は、この暗号文の指紋と比べる (暗号文同士。同じなら復号しない)。
+    /// 文字に見えて違う (他のプログラムが書き換えた)・読めないときは `None`
+    fn saved_then_reencrypted(&self, path: &Path, written: u64) -> Option<Fingerprint> {
+        // ファイル全体をメモリに読まずに、少しずつ読んで要約を取る
+        let (head, now) = fileio::digest_with_head(path, dataclasys::SAMPLE)?;
+        now.digest()?;
+        if now.digest() == Some(written) {
             fileio::trace(&format!("保存の後: 読み直したら書いた内容だった ({})", path.display()));
             return Some(now);
         }
-        // 空の文書は復号を試さない: 空の復号結果は、復号の途中と見分けられないので認めない
-        // (復号を待つだけ無駄に UI を止める)
-        if written == fileio::content_digest(b"") {
+        // DataClasys が無い PC では、保存の直後に暗号化し直されることは無い
+        if !dataclasys::Env::system(dataclasys::SAVE_TIMEOUT).available() {
             return None;
         }
-        let env = dataclasys::Env::system(dataclasys::SAVE_TIMEOUT);
-        if !env.available() {
+        if dataclasys::looks_like_text(&head) {
+            fileio::trace(&format!("保存の後: 内容が書いたものと違う文字のファイル ({})", path.display()));
             return None;
         }
-        // もう一度読む。文字に見えれば (暗号文ではない) 要約だけを取り、全体はメモリに読まない
-        let (disk, seen) = match fileio::read_unless_text(path, dataclasys::SAMPLE, dataclasys::looks_like_text)? {
-            fileio::Peeked::Text(fp) => {
-                // 今度は読めて、書いた平文そのものだった
-                let same = fp.digest() == Some(written);
-                if same {
-                    fileio::trace(&format!("保存の後: 読み直したら書いた内容だった ({})", path.display()));
-                }
-                return same.then_some(fp);
-            }
-            fileio::Peeked::Bytes(disk, seen) => {
-                if seen.digest() == Some(written) {
-                    return Some(seen);
-                }
-                (disk, seen)
-            }
-        };
-        let name = path.file_name().unwrap_or_else(|| std::ffi::OsStr::new("file"));
-        let r = dataclasys::is_reencryption_of(&disk, name, written, &env);
-        if let Some(n) = r.notice {
-            self.w.save_notice = Some(n.clone());
-            self.w.modals.push_back(Modal::Info(n));
-        }
-        if !r.matched {
-            return None;
-        }
-        // 復号している間に保存先が変わっていないか (復号したのは、読んだときの複写)。
-        // 変わっていれば、確かめられなかったものとして扱う
-        let now = fileio::fingerprint_digested(path)?;
-        // (属性はネットワークドライブで変わって返ることがあるので、内容の要約で比べる)
-        if now.digest().is_none() || now.digest() != seen.digest() {
-            fileio::trace(&format!("保存の後: 復号している間に保存先が変わった ({})", path.display()));
-            return None;
-        }
-        fileio::trace(&format!("保存の後: サーバーが暗号化し直していた ({})", path.display()));
+        fileio::trace(&format!(
+            "保存の後: 暗号文に見えるので、サーバーが暗号化し直したとみなす (復号しない) ({})",
+            path.display()
+        ));
         Some(now)
     }
 
@@ -8066,9 +8038,9 @@ impl Ctl<'_> {
             }
         };
 
-        // DataClasys: 保存先を確かめられなかったのは、サーバーが保存の直後に暗号化し直したため
-        // かもしれない。ディスクの内容を 1 回だけ読み、復号して書いた内容 (平文) と同じなら、
-        // 保存できている。その暗号文の指紋を、保存先の状態として覚える (次の保存の前の確認用)
+        // 保存先を確かめられなかったのは、一時的に読めなかったか、DataClasys のサーバーが保存の
+        // 直後に暗号化し直したためかもしれない。もう一度だけ読み直して判断する (復号はしない)。
+        // 暗号化し直したとみなしたら、その暗号文の指紋を保存先の状態として覚える (次の保存の前の確認用)
         let reencrypted = match &written {
             fileio::Written::Unverified | fileio::Written::Preserved { fp: None, .. } => {
                 self.saved_then_reencrypted(&path, written_digest)
@@ -13062,29 +13034,43 @@ mod app_tests {
             assert_eq!(std::fs::read(&p).unwrap(), b"a\r\nb\r\nc\r\n");
         }
 
-        /// 空の文書を保存した直後に暗号化し直されたときは、確かめられなかったものとして扱う
-        /// (復号の途中の空と、空の平文を見分けられないので、空の復号結果は認めない)
+        /// 保存の直後に暗号化し直されたときは、復号せずに保存済みにする (待たない)。
+        /// 空の文書でも同じ
         #[test]
-        fn reencryption_of_empty_document_right_after_save_stays_unverified() {
-            let calls = Arc::new(AtomicUsize::new(0));
-            let calls2 = calls.clone();
-            let inner = sync_runner();
-            let runner: Arc<Runner> = Arc::new(move |c, f, to| {
-                calls2.fetch_add(1, Ordering::SeqCst);
-                inner(c, f, to)
-            });
-            let _g = install(runner);
-            let t = Tmp::new();
-            let p = t.file("e.txt", &encrypt(b"a\r\n"));
-            let mut app = app();
-            open(&mut app, &p);
-            let opened = calls.load(Ordering::SeqCst);
-            let ctx = app.core.sh.ctx.clone();
-            edit(&mut app, 0, |s| s.clear());
-            crate::fileio::test_hooks::after_replace(|t| std::fs::write(t, reencrypt(b"")).unwrap());
-            app.run(&ctx, Action::Save);
-            assert!(app[0].disk_unverified);
-            assert_eq!(calls.load(Ordering::SeqCst), opened, "空の文書では復号を試さない (待たない)");
+        fn reencryption_right_after_save_is_trusted_without_decrypting() {
+            for (initial, added) in [(&b"a\r\n"[..], Some("b\n")), (&b"a\r\n"[..], None)] {
+                let calls = Arc::new(AtomicUsize::new(0));
+                let calls2 = calls.clone();
+                let inner = sync_runner();
+                let runner: Arc<Runner> = Arc::new(move |c, f, to| {
+                    calls2.fetch_add(1, Ordering::SeqCst);
+                    inner(c, f, to)
+                });
+                let _g = install(runner);
+                let t = Tmp::new();
+                let p = t.file("e.txt", &encrypt(initial));
+                let mut app = app();
+                open(&mut app, &p);
+                let opened = calls.load(Ordering::SeqCst);
+                let ctx = app.core.sh.ctx.clone();
+                match added {
+                    Some(a) => edit(&mut app, 0, |s| s.push_str(a)),
+                    None => edit(&mut app, 0, |s| s.clear()),
+                }
+                crate::fileio::test_hooks::after_replace(|t| {
+                    let plain = std::fs::read(t).unwrap();
+                    std::fs::write(t, reencrypt(&plain)).unwrap()
+                });
+                app.run(&ctx, Action::Save);
+                assert!(app.modal().is_none());
+                assert!(!app[0].dirty && !app[0].disk_unverified);
+                assert_eq!(calls.load(Ordering::SeqCst), opened, "保存で復号しない");
+                // 次の保存も、暗号文同士で比べて同じなので、復号せずに進む
+                edit(&mut app, 0, |s| s.push_str("c\n"));
+                app.run(&ctx, Action::Save);
+                assert!(app.modal().is_none());
+                assert_eq!(calls.load(Ordering::SeqCst), opened, "次の保存でも復号しない");
+            }
         }
 
         /// DataClasys があっても、保存の直後に何度か開けず、最後の読み直しで書いた平文そのものを
@@ -13105,34 +13091,25 @@ mod app_tests {
             assert!(!app[0].dirty && !app[0].disk_unverified);
         }
 
-        /// 保存の直後の復号の間に、保存先がまた別の内容へ変わったら、保存済みにしない
+        /// 保存の直後に暗号文に見えるものへ変わっていれば、中身が何であれ、暗号化し直したと
+        /// みなす (復号して確かめない。保存の直後のごく短い間の差し替えは見逃すと決めた)
         #[test]
-        fn target_changed_during_post_save_decrypt_is_unverified() {
+        fn any_ciphertext_right_after_save_is_taken_as_reencryption() {
+            let _g = install(sync_runner());
             let t = Tmp::new();
             let p = t.file("c.txt", &encrypt(b"a\r\n"));
-            let calls = Arc::new(AtomicUsize::new(0));
-            let (p2, calls2) = (p.clone(), calls.clone());
-            let inner = sync_runner();
-            let runner: Arc<Runner> = Arc::new(move |c, f, to| {
-                // 開くとき (1 回目) はふつうに復号する。保存の後の確認 (2 回目) では、復号の間に
-                // 保存先を別の内容へ差し替える
-                if calls2.fetch_add(1, Ordering::SeqCst) == 1 {
-                    std::fs::write(&p2, reencrypt(b"someone else\r\n")).unwrap();
-                }
-                inner(c, f, to)
-            });
-            let _g = install(runner);
             let mut app = app();
             open(&mut app, &p);
             let ctx = app.core.sh.ctx.clone();
             edit(&mut app, 0, |s| s.push_str("b\n"));
-            crate::fileio::test_hooks::after_replace(|t| std::fs::write(t, reencrypt(b"a\r\nb\r\n")).unwrap());
+            crate::fileio::test_hooks::after_replace(|t| std::fs::write(t, reencrypt(b"someone else\r\n")).unwrap());
             app.run(&ctx, Action::Save);
-            assert!(app[0].disk_unverified, "復号した版と、今の保存先が違う");
-            assert!(matches!(app.modal(), Some(Modal::Unverified { .. })));
+            assert!(!app[0].disk_unverified);
+            assert!(app.modal().is_none());
         }
 
-        /// 保存の直後に、書いた内容と違う平文の暗号文へ差し替わったら、これまでどおり保存済みにしない
+        /// 保存の直後に、書いた内容と違う文字のファイル (平文) へ差し替わったら、これまでどおり
+        /// 保存済みにしない
         #[test]
         fn different_plaintext_right_after_save_is_unverified() {
             let _g = install(sync_runner());
@@ -13142,7 +13119,7 @@ mod app_tests {
             open(&mut app, &p);
             let ctx = app.core.sh.ctx.clone();
             edit(&mut app, 0, |s| s.push_str("b\n"));
-            crate::fileio::test_hooks::after_replace(|t| std::fs::write(t, reencrypt(b"other\r\n")).unwrap());
+            crate::fileio::test_hooks::after_replace(|t| std::fs::write(t, b"other\r\n").unwrap());
             app.run(&ctx, Action::Save);
             assert!(app[0].disk_unverified);
             assert!(matches!(app.modal(), Some(Modal::Unverified { .. })));
@@ -14738,6 +14715,20 @@ mod app_tests {
     /// ネットワークドライブのように、保存先の属性 (更新日時) だけが読み込み・保存のときと違って
     /// 返っても、内容が同じなら「他で変更された」とは確認せずに保存する
     /// 保存の後の確認で一時的に開けなくても、読み直して書いた内容そのものなら保存済みにする
+    /// DataClasys が無い PC では、保存の直後に文字に見えない内容へ変わっても、暗号化し直したとはみなさない
+    #[test]
+    fn binary_right_after_save_without_dataclasys_is_unverified() {
+        let t = Tmp::new();
+        let p = t.file("a.txt", b"one\r\n");
+        let mut app = app();
+        open(&mut app, &p);
+        let ctx = app.core.sh.ctx.clone();
+        edit(&mut app, 0, |s| s.push_str("two\n"));
+        crate::fileio::test_hooks::after_replace(|t| std::fs::write(t, [0u8, 1, 2, 0xff, 0, 0xfe, 3, 0]).unwrap());
+        app.run(&ctx, Action::Save);
+        assert!(app[0].disk_unverified);
+    }
+
     /// (DataClasys が無くても)
     #[test]
     fn unreadable_right_after_save_then_same_content_is_saved() {
