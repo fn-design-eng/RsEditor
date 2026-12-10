@@ -7818,8 +7818,23 @@ impl Ctl<'_> {
         if !env.available() {
             return None;
         }
-        // 復号に使うので、ここで初めて全体を読む
-        let (disk, seen) = fileio::read_with_digest(path)?;
+        // もう一度読む。文字に見えれば (暗号文ではない) 要約だけを取り、全体はメモリに読まない
+        let (disk, seen) = match fileio::read_unless_text(path, dataclasys::SAMPLE, dataclasys::looks_like_text)? {
+            fileio::Peeked::Text(fp) => {
+                // 今度は読めて、書いた平文そのものだった
+                let same = fp.digest() == Some(written);
+                if same {
+                    fileio::trace(&format!("保存の後: 読み直したら書いた内容だった ({})", path.display()));
+                }
+                return same.then_some(fp);
+            }
+            fileio::Peeked::Bytes(disk, seen) => {
+                if seen.digest() == Some(written) {
+                    return Some(seen);
+                }
+                (disk, seen)
+            }
+        };
         let name = path.file_name().unwrap_or_else(|| std::ffi::OsStr::new("file"));
         let r = dataclasys::is_reencryption_of(&disk, name, written, &env);
         if let Some(n) = r.notice {
@@ -13070,6 +13085,24 @@ mod app_tests {
             app.run(&ctx, Action::Save);
             assert!(app[0].disk_unverified);
             assert_eq!(calls.load(Ordering::SeqCst), opened, "空の文書では復号を試さない (待たない)");
+        }
+
+        /// DataClasys があっても、保存の直後に何度か開けず、最後の読み直しで書いた平文そのものを
+        /// 読めたら、保存済みにする
+        #[test]
+        fn plain_text_readable_only_on_last_reread_is_saved() {
+            let _g = install(sync_runner());
+            let t = Tmp::new();
+            let p = t.file("plain.txt", b"a\r\n");
+            let mut app = app();
+            open(&mut app, &p);
+            let ctx = app.core.sh.ctx.clone();
+            edit(&mut app, 0, |s| s.push_str("b\n"));
+            crate::fileio::test_hooks::unreadable_after_replace();
+            crate::fileio::test_hooks::fail_digested_reads(1);
+            app.run(&ctx, Action::Save);
+            assert!(app.modal().is_none());
+            assert!(!app[0].dirty && !app[0].disk_unverified);
         }
 
         /// 保存の直後の復号の間に、保存先がまた別の内容へ変わったら、保存済みにしない

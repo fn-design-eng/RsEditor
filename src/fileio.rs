@@ -61,7 +61,11 @@ pub fn content_digest(bytes: &[u8]) -> u64 {
 
 /// 開いているファイルの残りを読んで、要約を求める
 fn digest_of_reader(f: &mut impl Read) -> io::Result<u64> {
-    let mut d = Digest::default();
+    digest_rest(Digest::default(), f)
+}
+
+/// 途中まで求めた要約 `d` に、開いているファイルの残りを足して仕上げる
+fn digest_rest(mut d: Digest, f: &mut impl Read) -> io::Result<u64> {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = f.read(&mut buf)?;
@@ -188,6 +192,10 @@ pub fn fingerprint(path: &Path) -> Option<Fingerprint> {
 pub fn fingerprint_digested(path: &Path) -> Option<Fingerprint> {
     #[cfg(test)]
     test_hooks::DIGESTED_READS.with(|c| c.set(c.get() + 1));
+    #[cfg(test)]
+    if test_hooks::take_failed_read() {
+        return None;
+    }
     let mut f = std::fs::File::open(path).ok()?;
     let mut fp = Fingerprint::from_file(&f)?;
     fp.digest = digest_of_reader(&mut f).ok();
@@ -203,6 +211,32 @@ pub fn read_with_digest(path: &Path) -> Option<(Vec<u8>, Fingerprint)> {
     f.read_to_end(&mut bytes).ok()?;
     fp.digest = Some(content_digest(&bytes));
     Some((bytes, fp))
+}
+
+/// `read_unless_text` の結果
+pub enum Peeked {
+    /// 先頭が文字に見えた: 内容は持たず、指紋 (内容の要約つき) だけ
+    Text(Fingerprint),
+    /// 文字に見えなかった: 内容と、その内容に基づく指紋
+    Bytes(Vec<u8>, Fingerprint),
+}
+
+/// ファイルを 1 回開いて、先頭 `head_len` バイトが `is_text` を満たせば、残りを少しずつ読んで
+/// 要約だけを求める (大きな文字のファイルをメモリに読まない)。満たさなければ全体を読んで返す
+pub fn read_unless_text(path: &Path, head_len: usize, is_text: impl Fn(&[u8]) -> bool) -> Option<Peeked> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut fp = Fingerprint::from_file(&f)?;
+    let mut bytes = Vec::new();
+    (&mut f).take(head_len as u64).read_to_end(&mut bytes).ok()?;
+    if is_text(&bytes) {
+        let mut d = Digest::default();
+        d.update(&bytes);
+        fp.digest = Some(digest_rest(d, &mut f).ok()?);
+        return Some(Peeked::Text(fp));
+    }
+    f.read_to_end(&mut bytes).ok()?;
+    fp.digest = Some(content_digest(&bytes));
+    Some(Peeked::Bytes(bytes, fp))
 }
 
 /// 控えておいた指紋と今のファイルが違うか (削除された・作り直された場合も含む)
@@ -951,6 +985,18 @@ pub mod test_hooks {
         static BEFORE: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static AFTER: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static UNREADABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static FAIL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    /// この後の `fingerprint_digested` を `n` 回、「開けない」ことにする
+    pub fn fail_digested_reads(n: usize) {
+        FAIL_READS.with(|c| c.set(n));
+    }
+    pub(super) fn take_failed_read() -> bool {
+        FAIL_READS.with(|c| {
+            let n = c.get();
+            c.set(n.saturating_sub(1));
+            n > 0
+        })
     }
     /// 次の保存で、置き換えの後の確認 (保存先の読み直し) を、すべて「開けない」ことにする
     pub fn unreadable_after_replace() {
@@ -1888,6 +1934,24 @@ mod tests {
         assert_eq!(remove_backup_if_matches(&link, &Expect::Is(fp)), BackupCheck::Kept);
         assert_eq!(std::fs::read(&real).unwrap(), b"same");
         assert!(std::fs::symlink_metadata(&link).is_ok());
+    }
+
+    /// 先頭が文字なら要約だけ、そうでなければ内容も返す。要約は全体を読んだときと同じ
+    #[test]
+    fn read_unless_text_digests_text_without_keeping_it() {
+        let d = TempDir::new();
+        let p = d.file("t.txt");
+        let text = "あいう\r\n".repeat(50_000).into_bytes();
+        std::fs::write(&p, &text).unwrap();
+        let Some(Peeked::Text(fp)) = read_unless_text(&p, 16, |_| true) else {
+            panic!("文字のはず");
+        };
+        assert_eq!(fp.digest, Some(content_digest(&text)));
+        let Some(Peeked::Bytes(b, fp)) = read_unless_text(&p, 16, |_| false) else {
+            panic!("内容を返すはず");
+        };
+        assert_eq!(b, text);
+        assert_eq!(fp.digest, Some(content_digest(&text)));
     }
 
     /// 控えがふつうのファイルなら、内容が同じときは消し、違うときは残す
