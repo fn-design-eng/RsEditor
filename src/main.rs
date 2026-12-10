@@ -29636,6 +29636,59 @@ x");
         assert!(replaced, "単語を置き換える");
     }
 
+    /// スクロールバーの出ない短い文書では、右端の余白のクリックと同時の貼り付けも、クリックした所へ入る
+    #[test]
+    fn lines_editor_right_edge_click_paste_without_scrollbar() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "abc", 0);
+        set_editor_sel(&ctx, editor_id(app[0].id), 0, 1);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        // 右端 (スクロールバーの来る所)。1 行だけなので、下の方を押しても 1 行目の終わり
+        let pos = egui::pos2(795.0, 300.0);
+        let b = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(pos)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(true), b(false), egui::Event::Paste("X".into())]);
+        assert_eq!(app[0].text, "abcX");
+    }
+
+    /// ドラッグの後すぐに押しても、ダブルクリックにならない
+    #[test]
+    fn lines_editor_click_after_drag_is_single() {
+        let t = Tmp::new();
+        let body: String = (0..100).map(|i| format!("word{i} other{i}\n")).collect();
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        let p0 = egui::pos2(110.0, 300.0);
+        let p1 = egui::pos2(200.0, 300.0);
+        let b = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(p0, true)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p1)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(p1, false)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0), b(p0, true), b(p0, false)]);
+        let (a, z) = sel_of(&ctx, &app).unwrap();
+        assert_eq!(a, z, "単語を選ばず、キャレットだけ");
+    }
+
+    /// ダブルクリックで選んで、ボタンを押したまま切り取り、そのままドラッグしても、選択は本文の中
+    #[test]
+    fn lines_editor_cut_during_word_drag_stays_in_text() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "abcdef", 0);
+        let p = egui::pos2(100.0, 300.0);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p)]);
+        let b = |pressed| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(true), b(false)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(true)]);
+        assert_eq!(sel_of(&ctx, &app), Some((0, 6)));
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Cut]);
+        assert_eq!(app[0].text, "");
+        for dx in [20.0, 40.0, 60.0] {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p + egui::vec2(dx, 0.0))]);
+        }
+        let (a, z) = sel_of(&ctx, &app).unwrap();
+        assert!(a == 0 && z == 0, "本文の長さを超えない: {a} {z}");
+    }
+
     /// 縦のスクロールバーを押しても、本文の選択は変わらない
     #[test]
     fn lines_editor_scrollbar_press_keeps_selection() {

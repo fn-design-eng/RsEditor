@@ -185,7 +185,8 @@ struct Mem {
     ime_emptied: bool,
     /// 前の描画の、本文の左上 (画面上) と見えている範囲。同じ描画にクリックと入力が届いたとき、
     /// 届いた順に、クリックした所へキャレットを動かしてから入力を処理するため
-    last_area: Option<(egui::Pos2, Rect)>,
+    /// (本文の左上, 見えている範囲, 縦・横のスクロールバーが出ているか)
+    last_area: Option<(egui::Pos2, Rect, [bool; 2])>,
     /// 前に本文を左ボタンで押した (時刻, 位置, 続けて押した回数)。ダブル・トリプルクリックを数える
     last_press: Option<(f64, egui::Pos2, u8)>,
     /// この描画の入力の列の中で、押したのを処理した (欄の方では処理しない)
@@ -509,7 +510,8 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
             ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
         }
         let origin = rect.min + PAD;
-        mem.last_area = Some((origin, ui.clip_rect()));
+        let vr = ui.clip_rect();
+        mem.last_area = Some((origin, vr, [content_h > vr.height() + 0.5, content_w > vr.width() + 0.5]));
         // 位置 → 文字位置
         let char_at = |ui: &Ui, pos: egui::Pos2| -> usize {
             let line = (((pos.y - origin.y) / row_h).floor().max(0.0) as usize).min(n_lines - 1);
@@ -531,10 +533,15 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
                     press_at(text, index, &mut range, &mut mem, c, pos, shift, now);
                 }
             } else if resp.dragged() && ui.input(|i| i.pointer.primary_down()) {
+                // ドラッグになったら、続けて押した回数の数えを切る (次の押下をダブルクリックにしない)
+                mem.last_press = None;
                 let c = char_at(ui, pos);
                 range = match mem.drag_unit {
                     Some((base, unit)) => {
+                        // 外から本文を変えられていても、本文の長さを超えないように
+                        let n = index.total_chars();
                         let [ba, bb] = base.sorted();
+                        let (ba, bb) = (CCursor::new(ba.index.min(n)), CCursor::new(bb.index.min(n)));
                         let (a, b) = match unit {
                             DragUnit::Word => word_at(text, index, c),
                             DragUnit::Line => {
@@ -876,6 +883,8 @@ impl Editor<'_> {
         self.text.replace_range(ba..bb, ins);
         self.index.apply_edit(self.text, ba, &removed, ins);
         let caret = a + ins.chars().count();
+        // 本文が変わったら、ダブル・トリプルクリックのドラッグの基準 (変える前の範囲) を捨てる
+        self.mem.drag_unit = None;
         let before = *self.range;
         *self.range = CCursorRange::one(CCursor::new(caret));
         self.hist.record(Edit { at: ba, removed, inserted: ins.to_owned() }, before, *self.range, kind, self.now);
@@ -944,11 +953,11 @@ impl Editor<'_> {
                 // (浮かぶスクロールバーは場所を取らないので、太さと余白の分を除く)
                 let sc = ui.spacing().scroll;
                 let bar = sc.bar_width.max(sc.floating_width) + sc.bar_inner_margin + sc.bar_outer_margin;
-                let on_text = |v: &Rect| {
-                    Rect::from_min_max(v.min, v.max - egui::vec2(bar, bar)).contains(*pos)
-                        && ui.ctx().layer_id_at(*pos) == Some(ui.layer_id())
+                let on_text = |v: &Rect, bars: [bool; 2]| {
+                    let cut = egui::vec2(if bars[0] { bar } else { 0.0 }, if bars[1] { bar } else { 0.0 });
+                    Rect::from_min_max(v.min, v.max - cut).contains(*pos) && ui.ctx().layer_id_at(*pos) == Some(ui.layer_id())
                 };
-                if let Some((origin, _)) = self.mem.last_area.filter(|(_, v)| on_text(v)) {
+                if let Some((origin, _, _)) = self.mem.last_area.filter(|(_, v, bars)| on_text(v, *bars)) {
                     let n_lines = self.index.lines();
                     let line = (((pos.y - origin.y) / row_h).floor().max(0.0) as usize).min(n_lines - 1);
                     let g = layout(ui, self.index.line_text(self.text, line));
@@ -1094,6 +1103,7 @@ impl Editor<'_> {
         if let Some(r) = res {
             // 行の表は作り直す (取り消しは稀なので、差分ごとに直さない)
             *self.index = LineIndex::build(self.text);
+            self.mem.drag_unit = None;
             let n = self.index.total_chars();
             *self.range = CCursorRange::two(CCursor::new(r.secondary.index.min(n)), CCursor::new(r.primary.index.min(n)));
             self.changed = true;
