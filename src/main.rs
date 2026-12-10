@@ -11850,13 +11850,15 @@ impl Ctl<'_> {
                     Some((doc, rev, t)) if doc == d.id && rev == d.rev && now - t < 1.0);
                 let mut state = TextEditState::load(ctx, id).unwrap_or_default();
                 let old_range = state.cursor.char_range().unwrap_or_else(|| CCursorRange::one(CCursor::new(0)));
-                let old = std::mem::replace(&mut d.text, commit.text);
+                // 差分を先に用意する (メモリが足りなければ、本文も変えない。履歴と本文が食い違わないように)
+                let Some(pending) = srcedit::PendingEdit::diff(&d.text, &commit.text) else { return };
+                d.text = commit.text;
                 let hist = srcedit::history(ctx, id);
                 let mut h = hist.lock();
                 if !continuing {
                     h.break_group();
                 }
-                h.record_replace(&old, &d.text, old_range, new_range, true, now);
+                h.push(pending, old_range, new_range, true, now);
                 state.cursor.set_char_range(Some(new_range));
                 state.store(ctx, id);
             }
@@ -29514,6 +29516,91 @@ x");
         clock += 2.0;
         frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
         assert_eq!(app[0].text, "ab");
+    }
+
+    /// 検索の一致を描いている間に、一致より前へ多バイトの文字を入れても panic しない
+    /// (変えたその描画では、変える前の一致の位置を使わない)
+    #[test]
+    fn lines_editor_find_highlight_after_edit_no_panic() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "ab", 0);
+        app.find.open = true;
+        app.find.query = "b".into();
+        for _ in 0..3 {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        }
+        app.focus_editor = true;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        set_editor_sel(&ctx, editor_id(app[0].id), 0, 0);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Paste("あ".into())]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        assert_eq!(app[0].text, "あab");
+    }
+
+    /// 確認の画面が出ている間は、後ろの編集欄に入力が届かない
+    #[test]
+    fn lines_editor_ignores_input_under_modal() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "abc", 0);
+        app.modals.push_back(Modal::Info("x".into()));
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::Delete, Modifiers::NONE), egui::Event::Text("z".into())]);
+        assert_eq!(app[0].text, "abc");
+    }
+
+    /// 押して放すのが同じ描画に届いた速いクリックでも、キャレットが動く
+    #[test]
+    fn lines_editor_fast_click_moves_caret() {
+        let t = Tmp::new();
+        let body: String = (0..100).map(|i| format!("line{i}\n")).collect();
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        set_editor_sel(&ctx, editor_id(app[0].id), 0, 3);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let pos = egui::pos2(120.0, 300.0);
+        let b = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(pos), b(true), b(false)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let (s0, s1) = sel_of(&ctx, &app).unwrap();
+        assert_eq!(s0, s1, "選択を畳む");
+        assert!(app[0].line_col.0 > 5, "押した行へ動く: {:?}", app[0].line_col);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text("Z".into())]);
+        assert!(app[0].text.starts_with("line0\n"), "前の選択を上書きしない");
+    }
+
+    /// IME の 1 回の変換は、候補を選ぶのに時間がかかっても、取り消し 1 回で変換の前に戻る
+    #[test]
+    fn lines_editor_ime_slow_conversion_undoes_whole() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "", 0);
+        let ime = |e| egui::Event::Ime(e);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Enabled), ime(egui::ImeEvent::Preedit("か".into()))]);
+        clock += 3.0;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Preedit("蚊".into()))]);
+        clock += 3.0;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Preedit(String::new())), ime(egui::ImeEvent::Commit("蚊".into()))]);
+        for _ in 0..3 {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        }
+        assert_eq!(app[0].text, "蚊");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+        assert_eq!(app[0].text, "", "途中の「か」に戻らない");
+    }
+
+    /// 変換中のまま変換が終わった扱いになったら (ほかの文書へ移ったときなど)、
+    /// 変換中の印を消し、矢印や Backspace が効き、次の入力で選んである文字を上書きしない
+    #[test]
+    fn lines_editor_ime_ended_outside_clears_state() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "ab", 1);
+        let ime = |e| egui::Event::Ime(e);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Enabled), ime(egui::ImeEvent::Preedit("か".into()))]);
+        assert_eq!(app[0].text, "aかb");
+        app.ime_guard.composing = false;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        assert_eq!(sel_of(&ctx, &app), Some((2, 2)), "選択を畳む");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::ArrowLeft, Modifiers::NONE)]);
+        assert_eq!(sel_of(&ctx, &app), Some((1, 1)), "矢印が効く");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text("x".into())]);
+        assert_eq!(app[0].text, "axかb");
     }
 
     /// 変換中の候補窓の位置は、欄全体ではなく、未確定の文字の所の細い矩形にする

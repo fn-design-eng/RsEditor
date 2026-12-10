@@ -257,8 +257,9 @@ impl History {
 
     /// 書き換えを記録する。`kind` が前と同じで続けて (`TYPING_MERGE_SECS` 以内に) 来たら、前の段に足す
     fn record(&mut self, edit: Edit, before: CCursorRange, after: CCursorRange, kind: EditKind, now: f64) {
+        // IME の 1 回の変換 (変換中の書き換えから確定まで) は、時間がかかっても 1 段にまとめる
         let merge = kind != EditKind::Other
-            && matches!(self.open, Some((t, k)) if k == kind && now - t < TYPING_MERGE_SECS)
+            && matches!(self.open, Some((t, k)) if k == kind && (kind == EditKind::Ime || now - t < TYPING_MERGE_SECS))
             && !self.undo.is_empty();
         self.redo.clear();
         self.bytes += edit.removed.len() + edit.inserted.len();
@@ -279,6 +280,7 @@ impl History {
     /// 本文を `old` から `new` へ丸ごと書き換えたことを、変わった所だけの 1 段として記録する
     /// (置換・プレビューの編集など、編集欄の外の書き換え)。`typing` なら文字の入力として、
     /// 続けて (前の入力から 1 秒以内に) 来たら前の段に足す (区切るときは先に [`History::break_group`])
+    #[cfg(test)]
     pub fn record_replace(&mut self, old: &str, new: &str, before: CCursorRange, after: CCursorRange, typing: bool, now: f64) {
         if let Some(p) = PendingEdit::diff(old, new) {
             self.push(p, before, after, typing, now);
@@ -361,6 +363,8 @@ enum EditKind {
     Typing,
     /// 削除 (Backspace / Delete を続けて押す間はまとめる)
     Delete,
+    /// IME の変換 (変換中の文字の書き換えと確定。確定までを 1 段にまとめる)
+    Ime,
     /// 貼り付け・切り取り・改行・Tab など (毎回区切る)
     Other,
 }
@@ -433,7 +437,18 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
         ui.fonts(|f| f.layout_job(LayoutJob::simple_singleline(s.to_owned(), p.font.clone(), p.text_color)))
     };
 
-    if focused {
+    // 変換中のまま、ほかの文書へ移るなどして変換が終わった (ウィンドウの IME の見張りが、もう
+    // 変換中でないと言う) ときは、この欄の変換中の印を消し、選んである変換中の文字を確定扱いにする
+    if mem.ime.is_some() && !p.composing && !ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Ime(_)))) {
+        mem.ime = None;
+        if range.primary != range.secondary {
+            range = CCursorRange::one(CCursor::new(range.sorted()[1].index));
+        }
+        history(&ctx, id).lock().break_group();
+    }
+
+    // 確認の画面などで欄が使えないときは、入力を受け付けない
+    if focused && ui.is_enabled() {
         let filter = EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: false };
         ctx.memory_mut(|m| m.set_focus_lock_filter(id, filter));
         let mut events = ui.input(|i| i.filtered_events(&filter));
@@ -504,7 +519,9 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
                 let (a, b) = word_at(text, index, c);
                 range = CCursorRange::two(CCursor::new(a), CCursor::new(b));
                 mem.drag_unit = Some((range, DragUnit::Word));
-            } else if pressed && resp.is_pointer_button_down_on() {
+            } else if (pressed && resp.is_pointer_button_down_on()) || resp.clicked() {
+                // 押して放すのが同じ描画に届いたとき (`is_pointer_button_down_on` は偽) も、
+                // クリックとしてキャレットを動かす
                 ui.memory_mut(|m| m.request_focus(id));
                 let c = char_at(ui, pos);
                 range = if shift {
@@ -571,7 +588,8 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
             let lchars = index.line_chars(line);
             let x_of = |col: usize| g.pos_from_ccursor(CCursor::new(col)).min.x;
             // 検索の一致
-            if !p.highlights.is_empty() {
+            // この描画で本文を変えたときは、検索の一致 (変える前の本文の位置) を描かない
+            if !changed && !p.highlights.is_empty() {
                 let mut k = p.highlights.partition_point(|&(_, e)| e <= lb);
                 while let Some(&(a, b)) = p.highlights.get(k) {
                     if a > le {
@@ -1036,11 +1054,15 @@ impl Editor<'_> {
                 let [a, b] = self.range.sorted();
                 let start = a.index;
                 if a != b || !s.is_empty() {
-                    self.replace(a.index, b.index, s, EditKind::Typing);
+                    self.replace(a.index, b.index, s, EditKind::Ime);
                 }
                 let end = start + s.chars().count();
                 *self.range = CCursorRange::two(CCursor::new(start), CCursor::new(end));
                 self.mem.ime = Some(start);
+                if s.is_empty() {
+                    // 変換中の文字が無くなった (取り消し、または確定の直前)。ここで段を閉じる
+                    self.hist.break_group();
+                }
             }
             ImeEvent::Commit(s) => {
                 if s == "\n" || s == "\r" {
@@ -1050,7 +1072,8 @@ impl Editor<'_> {
                 let started = self.mem.ime.take();
                 let start = self.range.sorted()[0].index;
                 if !s.is_empty() && started.is_none_or(|a| a == start) {
-                    self.insert(s, EditKind::Typing);
+                    self.insert(s, EditKind::Ime);
+                    self.hist.break_group();
                 } else {
                     let c = self.range.primary.index;
                     *self.range = CCursorRange::one(CCursor::new(c));
