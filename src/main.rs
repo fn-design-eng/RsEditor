@@ -30076,6 +30076,27 @@ x");
         assert!(app[0].text.starts_with("# 見"), "{:?}", app[0].text);
     }
 
+    /// 折り返す位置が今までの編集欄と同じ (同じ幅の欄で、長い行の最初の表示の行の終わりが同じ文字)
+    #[test]
+    fn lines_editor_wraps_at_same_width_as_text_edit() {
+        let t = Tmp::new();
+        let body = "abcdefghij".repeat(100);
+        let end_of_first_row = |new_editor: bool| {
+            let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+            app.core.sh.new_editor = new_editor;
+            for _ in 0..3 {
+                frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+            }
+            set_editor_sel(&ctx, editor_id(app[0].id), 0, 0);
+            frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+            frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::End, Modifiers::NONE)]);
+            sel_of(&ctx, &app).unwrap().0
+        };
+        let (old, new) = (end_of_first_row(false), end_of_first_row(true));
+        assert!(old > 10 && old < body.len());
+        assert_eq!(new, old, "最初の表示の行の終わり");
+    }
+
     /// 折り返さないとき: PageDown で文書の端をまたいでも列を保つ。最終行より下のクリックは横の位置で選ぶ
     #[test]
     fn lines_editor_nowrap_page_and_below_click() {

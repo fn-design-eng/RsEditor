@@ -693,10 +693,8 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
     let row_h = ui.fonts(|f| f.layout_no_wrap("0".into(), p.font.clone(), p.text_color)).rows.first().map_or(1.0, |r| r.rect.height()).max(1.0);
     let char_w = ui.fonts(|f| f.glyph_width(&p.font, '0'));
     // 折り返す幅 (縦のスクロールバーの分を除く)
-    let wrap_w = p.wrap.then(|| {
-        let sc = ui.spacing().scroll;
-        (ui.available_width() - 2.0 * PAD.x - sc.bar_width - sc.bar_inner_margin - sc.bar_outer_margin).max(char_w * 8.0)
-    });
+    // (今までの編集欄と同じ幅。浮かぶスクロールバーは本文に重ねて描くので、場所を取る分 (既定は 0) だけ引く)
+    let wrap_w = p.wrap.then(|| (ui.available_width() - 2.0 * PAD.x - ui.spacing().scroll.allocated_width()).max(char_w * 8.0));
     index.set_wrap(wrap_w.map(|w| (w, char_w)));
     let focused = ctx.memory(|m| m.has_focus(id));
     let mut changed = false;
