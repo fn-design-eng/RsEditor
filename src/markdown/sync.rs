@@ -113,6 +113,45 @@ pub struct SrcSnap {
     pub content_h: f32,
     /// カーソルの文字位置
     pub caret: usize,
+    /// 新しい編集欄 (行ごとに描く): 表示の行の高さと、内容の上端から最初の行までの距離。
+    /// このときは `galley` を使わず、文書の行の表 ([`crate::srcedit::LineIndex`]) で位置を求める
+    pub lines: Option<(f32, f32)>,
+}
+
+/// ソースの欄の、文字位置と内容の中の縦位置の対応
+enum SrcMap<'a> {
+    /// 1 つの galley の表示行 (今の編集欄)
+    Rows(Vec<BlockPos>, f32),
+    /// 行の表 (新しい編集欄): 行の高さ, 上端
+    Lines(&'a crate::srcedit::LineIndex, f32, f32),
+}
+
+impl SrcMap<'_> {
+    /// 文字位置 `c` の縦位置 (内容の上端から)
+    fn y_of(&self, c: usize) -> f32 {
+        match self {
+            SrcMap::Rows(rows, gy0) => src_to_preview_y(rows, c) + gy0,
+            SrcMap::Lines(ix, row_h, top) => {
+                let l = ix.line_of_char(c);
+                let n = ix.line_chars(l).max(1);
+                // 折り返した長い行の中は、文字の割合で見積もる
+                let frac = (c - ix.line_start_char(l)).min(n) as f64 / n as f64;
+                top + ((ix.row_of_line(l) as f64 + ix.rows_of(l) as f64 * frac) as f32) * row_h
+            }
+        }
+    }
+
+    /// 縦位置 `y` (内容の上端から) にある文字位置
+    fn char_at(&self, y: f32) -> usize {
+        match self {
+            SrcMap::Rows(rows, gy0) => preview_y_to_src(rows, y - gy0),
+            SrcMap::Lines(ix, row_h, top) => {
+                let (l, r) = ix.line_at_row(((y - top) / row_h).max(0.0) as u64);
+                let n = ix.line_chars(l);
+                ix.line_start_char(l) + (n as u64 * r as u64 / ix.rows_of(l).max(1) as u64) as usize
+            }
+        }
+    }
 }
 
 /// プレビューの、最後に描いたときの様子
@@ -173,6 +212,12 @@ impl MdSync {
         }
     }
 
+    /// 最後に記した (ソース, プレビュー) のスクロール量 (テスト用)
+    #[cfg(test)]
+    pub fn offsets(&self) -> (Option<f32>, Option<f32>) {
+        (self.last_src_off, self.last_prev_off)
+    }
+
     /// ソースの欄が受け取るスクロール量の要求
     pub fn take_src_set(&mut self, doc_id: u64) -> Option<f32> {
         self.ensure_doc(doc_id);
@@ -230,6 +275,11 @@ impl MdSync {
     /// 主に合わせて、もう一方のスクロール量の要求を作る。要求を作ったら `true` (再描画が要る)。
     /// `split`: 分割で表示中。そうでなければ、モードの切り替えの直後の 1 回だけ合わせる
     pub fn step(&mut self, text: &str, rev: u64, split: bool) -> bool {
+        self.step_with(text, rev, split, None)
+    }
+
+    /// [`MdSync::step`] と同じ。新しい編集欄のときは、文書の行の表 `index` を渡す
+    pub fn step_with(&mut self, text: &str, rev: u64, split: bool, index: Option<&crate::srcedit::LineIndex>) -> bool {
         let once = std::mem::take(&mut self.align_once);
         if !split && !once {
             return false;
@@ -246,24 +296,30 @@ impl MdSync {
             vals: [src.off, prev.off, src.content_h, prev.content_h, src.view_h, prev.view_h],
             rev,
             caret: src.caret,
-            galley: Arc::as_ptr(&src.galley) as usize,
+            galley: match (src.lines, index) {
+                (Some(_), Some(ix)) => ix.total_rows() as usize ^ (ix.lines() << 32),
+                _ => Arc::as_ptr(&src.galley) as usize,
+            },
         };
         if self.sig == Some(sig) {
             return false;
         }
         self.sig = Some(sig);
-        let rows = src_rows(&src.galley);
+        let map = match (src.lines, index) {
+            (Some((row_h, top)), Some(ix)) => SrcMap::Lines(ix, row_h, top),
+            _ => SrcMap::Rows(src_rows(&src.galley), src.gy0),
+        };
         let src_max = (src.content_h - src.view_h).max(0.0);
         let prev_max = (prev.content_h - prev.view_h).max(0.0);
         match leader {
             Side::Source => {
-                let top = preview_y_to_src(&rows, src.off - src.gy0);
+                let top = map.char_at(src.off);
                 let byte = char_to_byte(text, top);
                 let t = src_to_preview_y(&prev.blocks, byte);
                 let mut tt = follower_target(src.off, src_max, t, prev_max);
                 // ソースで見えているカーソルは、プレビューでも見えるようにする
                 // (ソースが先頭・末尾にある (スクロールできない場合も) ときも、先頭・末尾に合わせるより優先する)
-                let cy = src_to_preview_y(&rows, src.caret) + src.gy0;
+                let cy = map.y_of(src.caret);
                 if cy >= src.off && cy <= src.off + src.view_h {
                     let cp = src_to_preview_y(&prev.blocks, char_to_byte(text, src.caret));
                     if cp < tt || cp > tt + prev.view_h * 0.9 {
@@ -278,7 +334,7 @@ impl MdSync {
             Side::Preview => {
                 let byte = preview_y_to_src(&prev.blocks, prev.off);
                 let ch = byte_to_char(text, byte);
-                let y = src_to_preview_y(&rows, ch) + src.gy0;
+                let y = map.y_of(ch);
                 let tt = follower_target(prev.off, prev_max, y, src_max);
                 if should_apply(src.off, tt) {
                     self.src_set = Some(tt);
@@ -309,6 +365,22 @@ mod tests {
     fn blocks() -> Vec<BlockPos> {
         // 0..10 → 12..40, 12..30 → 50..90 (間: 10..12 ↔ 40..50), 30..31 → 100..110
         vec![(0..10, 12.0, 40.0), (12..30, 50.0, 90.0), (30..31, 100.0, 110.0)]
+    }
+
+    /// 行の表で位置を求める: 文字位置 → 縦位置 → 文字位置が行の頭で戻る。折り返した行の中は割合で
+    #[test]
+    fn line_map_round_trips() {
+        let text = format!("{}\nab\n{}\nend", "x".repeat(100), "y".repeat(30));
+        let mut ix = crate::srcedit::LineIndex::build(&text);
+        ix.set_wrap(Some((100.0, 10.0))); // 1 行に 10 文字
+        let map = SrcMap::Lines(&ix, 20.0, 2.0);
+        assert_eq!(map.y_of(0), 2.0);
+        assert_eq!(map.y_of(50), 2.0 + 5.0 * 20.0, "長い行の真ん中");
+        let ab = 101;
+        assert_eq!(map.y_of(ab), 2.0 + 10.0 * 20.0);
+        assert_eq!(map.char_at(map.y_of(ab) + 1.0), ab);
+        assert_eq!(map.char_at(2.0 + 5.0 * 20.0 + 1.0), 50);
+        assert_eq!(map.char_at(1e9), text.chars().count() - 3, "終わりより下は最後の行");
     }
 
     #[test]
@@ -414,7 +486,7 @@ mod tests {
         // プレビュー: 1 行が 1 ブロックで、高さは 2 倍
         let blocks: Vec<BlockPos> = (0..60).map(|i| (i * 8..i * 8 + 7, 24.0 * i as f32 + 2.0, 24.0 * i as f32 + 2.0 + 20.0)).collect();
         let (prev_h, prev_view) = (60.0 * 24.0, 200.0);
-        let src = |off: f32| SrcSnap { galley: galley.clone(), gy0: 0.0, off, view_h: 100.0, content_h: gh, caret: 0 };
+        let src = |off: f32| SrcSnap { galley: galley.clone(), gy0: 0.0, off, view_h: 100.0, content_h: gh, caret: 0, lines: None };
         let prev = |off: f32| PrevSnap { blocks: blocks.clone(), off, view_h: prev_view, content_h: prev_h, rev: 7 };
         let mut s = MdSync::default();
         s.note_src(1, src(0.0), false, false);
@@ -467,7 +539,7 @@ mod tests {
         };
         let (prev_h, prev_view) = (60.0 * 24.0, 200.0);
         let caret = text.find("line 50").unwrap(); // ASCII なので文字位置 = バイト位置
-        let src = SrcSnap { galley: galley.clone(), gy0: 0.0, off: 0.0, view_h: gh + 10.0, content_h: gh, caret };
+        let src = SrcSnap { galley: galley.clone(), gy0: 0.0, off: 0.0, view_h: gh + 10.0, content_h: gh, caret, lines: None };
         let prev = PrevSnap { blocks, off: 0.0, view_h: prev_view, content_h: prev_h, rev: 7 };
         let mut s = MdSync::default();
         s.note_src(1, src, false, true);
@@ -478,7 +550,7 @@ mod tests {
         assert!(y <= cp && cp <= y + prev_view * 0.9, "y = {y}");
         // 先頭の近くのカーソルなら先頭のまま
         let mut s = MdSync::default();
-        let src = SrcSnap { galley, gy0: 0.0, off: 0.0, view_h: gh + 10.0, content_h: gh, caret: 3 };
+        let src = SrcSnap { galley, gy0: 0.0, off: 0.0, view_h: gh + 10.0, content_h: gh, caret: 3, lines: None };
         s.note_src(1, src, false, true);
         s.note_prev(1, PrevSnap { blocks: vec![(0..6, 2.0, 22.0)], off: 0.0, view_h: prev_view, content_h: prev_h, rev: 7 }, false);
         assert!(!s.step(&text, 7, true));
@@ -489,7 +561,7 @@ mod tests {
         let galley = galley_of("a
 ");
         let mut s = MdSync::default();
-        let src = || SrcSnap { galley: galley.clone(), gy0: 0.0, off: 5.0, view_h: 50.0, content_h: 100.0, caret: 0 };
+        let src = || SrcSnap { galley: galley.clone(), gy0: 0.0, off: 5.0, view_h: 50.0, content_h: 100.0, caret: 0, lines: None };
         s.note_src(1, src(), false, false);
         s.prev_set = Some(3.0);
         assert_eq!(s.take_prev_set(2), None);
@@ -505,7 +577,7 @@ mod tests {
         let blocks: Vec<BlockPos> = (0..60).map(|i| (i * 8..i * 8 + 7, 24.0 * i as f32 + 2.0, 24.0 * i as f32 + 2.0 + 20.0)).collect();
         let prev = |off: f32, content_h: f32| PrevSnap { blocks: blocks.clone(), off, view_h: 200.0, content_h, rev: 7 };
         let mut s = MdSync::default();
-        s.note_src(1, SrcSnap { galley: galley.clone(), gy0: 0.0, off: gh - 100.0, view_h: 100.0, content_h: gh, caret: 0 }, false, true);
+        s.note_src(1, SrcSnap { galley: galley.clone(), gy0: 0.0, off: gh - 100.0, view_h: 100.0, content_h: gh, caret: 0, lines: None }, false, true);
         s.note_prev(1, prev(1270.0, 1470.0), true);
         assert_eq!(s.leader, Some(Side::Source));
         // 古い表示で内容が 22 縮み、egui がスクロール量を切り詰めた
