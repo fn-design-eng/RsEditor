@@ -7814,10 +7814,19 @@ impl Ctl<'_> {
             self.w.save_notice = Some(n.clone());
             self.w.modals.push_back(Modal::Info(n));
         }
-        if r.matched {
-            fileio::trace(&format!("保存の後: サーバーが暗号化し直していた ({})", path.display()));
+        if !r.matched {
+            return None;
         }
-        r.matched.then_some(seen)
+        // 復号している間に保存先が変わっていないか (復号したのは、読んだときの複写)。
+        // 変わっていれば、確かめられなかったものとして扱う
+        let now = fileio::fingerprint_digested(path)?;
+        // (属性はネットワークドライブで変わって返ることがあるので、内容の要約で比べる)
+        if now.digest().is_none() || now.digest() != seen.digest() {
+            fileio::trace(&format!("保存の後: 復号している間に保存先が変わった ({})", path.display()));
+            return None;
+        }
+        fileio::trace(&format!("保存の後: サーバーが暗号化し直していた ({})", path.display()));
+        Some(now)
     }
 
     fn write_doc(
@@ -13003,6 +13012,49 @@ mod app_tests {
             app.run(&ctx, Action::Save);
             assert!(app.modal().is_none());
             assert_eq!(std::fs::read(&p).unwrap(), b"a\r\nb\r\nc\r\n");
+        }
+
+        /// 空の文書を保存した直後に暗号化し直されても (平文は空)、保存済みにする
+        #[test]
+        fn reencryption_of_empty_document_right_after_save_is_verified() {
+            let _g = install(sync_runner());
+            let t = Tmp::new();
+            let p = t.file("e.txt", &encrypt(b"a\r\n"));
+            let mut app = app();
+            open(&mut app, &p);
+            let ctx = app.core.sh.ctx.clone();
+            edit(&mut app, 0, |s| s.clear());
+            crate::fileio::test_hooks::after_replace(|t| std::fs::write(t, reencrypt(b"")).unwrap());
+            app.run(&ctx, Action::Save);
+            assert!(app.modal().is_none());
+            assert!(!app[0].dirty && !app[0].disk_unverified);
+        }
+
+        /// 保存の直後の復号の間に、保存先がまた別の内容へ変わったら、保存済みにしない
+        #[test]
+        fn target_changed_during_post_save_decrypt_is_unverified() {
+            let t = Tmp::new();
+            let p = t.file("c.txt", &encrypt(b"a\r\n"));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (p2, calls2) = (p.clone(), calls.clone());
+            let inner = sync_runner();
+            let runner: Arc<Runner> = Arc::new(move |c, f, to| {
+                // 開くとき (1 回目) はふつうに復号する。保存の後の確認 (2 回目) では、復号の間に
+                // 保存先を別の内容へ差し替える
+                if calls2.fetch_add(1, Ordering::SeqCst) == 1 {
+                    std::fs::write(&p2, reencrypt(b"someone else\r\n")).unwrap();
+                }
+                inner(c, f, to)
+            });
+            let _g = install(runner);
+            let mut app = app();
+            open(&mut app, &p);
+            let ctx = app.core.sh.ctx.clone();
+            edit(&mut app, 0, |s| s.push_str("b\n"));
+            crate::fileio::test_hooks::after_replace(|t| std::fs::write(t, reencrypt(b"a\r\nb\r\n")).unwrap());
+            app.run(&ctx, Action::Save);
+            assert!(app[0].disk_unverified, "復号した版と、今の保存先が違う");
+            assert!(matches!(app.modal(), Some(Modal::Unverified { .. })));
         }
 
         /// 保存の直後に、書いた内容と違う平文の暗号文へ差し替わったら、これまでどおり保存済みにしない
