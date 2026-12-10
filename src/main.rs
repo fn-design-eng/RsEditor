@@ -9200,14 +9200,16 @@ impl Ctl<'_> {
     /// DataClasys が使える PC で、保存先が暗号文に見える (文字に見えない) なら、サーバーが保存の
     /// 直後に暗号化し直したとみなして、その暗号文の指紋 (復号はしない。待たない)。
     /// 次の保存の前は、この暗号文の指紋と比べる (暗号文同士。同じなら復号しない)。
-    /// 文字に見えて違う (他のプログラムが書き換えた)・読めないときは `None`
-    fn saved_then_reencrypted(&self, path: &Path, written: u64) -> Option<Fingerprint> {
+    /// 文字に見えて違う (他のプログラムが書き換えた)・読めないときは `None`。
+    /// 返す真偽は「暗号化し直したと判定した」(書いた内容と一致したのではない)。
+    /// 呼び出し側は、これが真なら保存先を復号して開いたファイルと同じに扱う (平文の自動退避を作らない)
+    fn saved_then_reencrypted(&self, path: &Path, written: u64) -> Option<(Fingerprint, bool)> {
         // ファイル全体をメモリに読まずに、少しずつ読んで要約を取る
         let (head, now) = fileio::digest_with_head(path, dataclasys::SAMPLE)?;
         now.digest()?;
         if now.digest() == Some(written) {
             fileio::trace(&format!("保存の後: 読み直したら書いた内容だった ({})", path.display()));
-            return Some(now);
+            return Some((now, false));
         }
         // DataClasys が無い PC では、保存の直後に暗号化し直されることは無い
         if !dataclasys::Env::system(dataclasys::SAVE_TIMEOUT).available() {
@@ -9221,7 +9223,7 @@ impl Ctl<'_> {
             "保存の後: 暗号文に見えるので、サーバーが暗号化し直したとみなす (復号しない) ({})",
             path.display()
         ));
-        Some(now)
+        Some((now, true))
     }
 
     fn write_doc(
@@ -9443,7 +9445,9 @@ impl Ctl<'_> {
             }
             _ => None,
         };
-        let written = match (written, reencrypted) {
+        // 書いた内容と一致したのではなく、暗号化し直したと判定したか
+        let reencrypted_by_server = matches!(reencrypted, Some((_, true)));
+        let written = match (written, reencrypted.map(|(fp, _)| fp)) {
             (fileio::Written::Unverified, Some(fp)) => fileio::Written::Verified(fp),
             (fileio::Written::Preserved { backup, changed, fp: None }, Some(fp)) => {
                 fileio::Written::Preserved { backup, changed, fp: Some(fp) }
@@ -9455,8 +9459,10 @@ impl Ctl<'_> {
         let md_view = self.sh.markdown_view;
         let d = &mut self.docs[idx];
         if d.path.as_deref() != Some(path.as_path()) {
-            // 別の場所へ保存した: そこは復号して開いたファイルではない
-            d.decrypted = false;
+            // 別の場所へ保存した: そこは復号して開いたファイルではない。ただし、サーバーが保存先を
+            // 暗号化し直したと判定したときは、復号して開いたファイルと同じ (平文の自動退避を作らない)。
+            // 同じファイルへの上書きでは、この印を変えない
+            d.decrypted = reencrypted_by_server;
             // 表示モード: Markdown でなくなればソースへ。Markdown になったときは、最後に選んだモードへ
             // (すでに Markdown だったタブは、そのタブのモードを保つ)
             d.view_mode = if markdown::is_markdown(Some(&path)) {
@@ -16785,6 +16791,34 @@ body
             app.run(&ctx, Action::Save);
             assert!(app.modal().is_none());
             assert_eq!(std::fs::read(&p).unwrap(), b"a\r\nb\r\nc\r\n");
+        }
+
+        /// 復号して開いた文書を別名で保存し、その保存先も直後に暗号化し直されたら、平文の退避を止める印
+        /// (`decrypted`) を保つ。普通の別名保存 (書いた内容と一致) では、今までどおり外れる
+        #[test]
+        fn save_as_keeps_decrypted_only_when_reencrypted() {
+            for reenc in [true, false] {
+                let _g = install(sync_runner());
+                let t = Tmp::new();
+                let p = t.file("s.txt", &encrypt(b"a\r\n"));
+                let mut app = app();
+                open(&mut app, &p);
+                assert!(app[0].decrypted);
+                let ctx = app.core.sh.ctx.clone();
+                edit(&mut app, 0, |s| s.push_str("b\n"));
+                if reenc {
+                    crate::fileio::test_hooks::after_replace(|t| {
+                        let plain = std::fs::read(t).unwrap();
+                        std::fs::write(t, reencrypt(&plain)).unwrap()
+                    });
+                }
+                let q = t.0.join("copy.md");
+                assert!(app.write_doc(&ctx, 0, q, Then::None, Confirmed::default()));
+                assert_eq!(app[0].decrypted, reenc, "reenc={reenc}");
+                // 保存先が変わった後に編集しても、暗号化し直された文書は平文の退避の対象にならない
+                edit(&mut app, 0, |s| s.push_str("c\n"));
+                assert_eq!(recoverable(&app[0]), !reenc, "reenc={reenc}");
+            }
         }
 
         /// 保存の直後に暗号化し直されたときは、復号せずに保存済みにする (待たない)。
