@@ -1782,7 +1782,8 @@ mod tests {
         drop(f);
         assert_eq!(disk_state(&digested), DiskState::Same);
         assert_eq!(disk_state(&bare), DiskState::Changed);
-        fs::write(&p, b"two").unwrap();
+        // (大きさも変える: 同じ大きさだと、更新日時の細かさによっては属性が同じに見える)
+        fs::write(&p, b"three").unwrap();
         assert_eq!(disk_state(&digested), DiskState::Changed);
     }
 

@@ -992,9 +992,21 @@ pub mod test_hooks {
 /// 原理的には残る (Windows のファイル置き換えに「指紋が同じときだけ」という条件を付ける
 /// 方法が無いため)。その間隔は一瞬に絞ってある。
 pub fn atomic_write(path: &Path, bytes: &[u8], expect: &Expect) -> Result<Written, WriteError> {
+    atomic_write_digested(path, bytes, content_digest(bytes), expect)
+}
+
+/// `atomic_write` と同じ。`digest` は `bytes` の内容の要約 (`content_digest`)。
+/// 呼び出し側でも要約を使うときに、同じ内容を 2 回なめないためのもの
+pub fn atomic_write_digested(
+    path: &Path,
+    bytes: &[u8],
+    digest: u64,
+    expect: &Expect,
+) -> Result<Written, WriteError> {
+    debug_assert_eq!(digest, content_digest(bytes));
     let temp = unused_sibling(path, "tmp");
     let backup = unused_sibling(path, "bak");
-    atomic_write_at(path, bytes, expect, &temp, &backup)
+    atomic_write_at(path, bytes, digest, expect, &temp, &backup)
 }
 
 /// 書き込みが成功した後の、保存先の状態
@@ -1027,6 +1039,7 @@ pub enum Written {
 fn atomic_write_at(
     path: &Path,
     bytes: &[u8],
+    want: u64,
     expect: &Expect,
     temp: &Path,
     backup: &Path,
@@ -1043,7 +1056,6 @@ fn atomic_write_at(
     // 新しい内容を他のユーザーが読めないよう、自分だけが開ける設定で作る
     let mut f = create_temp(temp, existing.is_some()).map_err(failed)?;
     let written = f.write_all(bytes).and_then(|_| f.sync_all());
-    let want = content_digest(bytes);
     let wrote = written
         .is_ok()
         .then(|| Fingerprint::from_file(&f))
@@ -1379,13 +1391,13 @@ mod tests {
         let temp = d.file(".a.txt.1.1.rstmp");
         let backup = d.file(".a.txt.1.1.rsbak");
         std::fs::write(&temp, b"someone else's file").unwrap();
-        let r = atomic_write_at(&p, b"new", &Expect::Any, &temp, &backup);
+        let r = atomic_write_at(&p, b"new", content_digest(b"new"), &Expect::Any, &temp, &backup);
         assert!(matches!(r, Err(WriteError::Failed(_))), "{r:?}");
         assert_eq!(std::fs::read(&temp).unwrap(), b"someone else's file");
         assert_eq!(std::fs::read(&p).unwrap(), b"original");
         // 新規ファイルへの保存でも同じ
         let q = d.file("new.txt");
-        let r = atomic_write_at(&q, b"new", &Expect::Any, &temp, &backup);
+        let r = atomic_write_at(&q, b"new", content_digest(b"new"), &Expect::Any, &temp, &backup);
         assert!(r.is_err());
         assert!(!q.exists());
         assert_eq!(std::fs::read(&temp).unwrap(), b"someone else's file");
