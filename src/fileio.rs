@@ -1008,6 +1008,7 @@ pub mod test_hooks {
 /// なお、この最後の確認から置き換えの瞬間までの間に他のプログラムが書き込む競合は、
 /// 原理的には残る (Windows のファイル置き換えに「指紋が同じときだけ」という条件を付ける
 /// 方法が無いため)。その間隔は一瞬に絞ってある。
+#[cfg(test)]
 pub fn atomic_write(path: &Path, bytes: &[u8], expect: &Expect) -> Result<Written, WriteError> {
     atomic_write_digested(path, bytes, content_digest(bytes), expect)
 }
