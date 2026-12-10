@@ -36,7 +36,8 @@ pub struct ViewOpts {
 
 /// 描いた文字の塊 (galley) を見分けるもの。ビューの種類に依らない (置換・JSON のツリーの編集にも使う)
 /// - `start`: 塊を描いたブロック (葉・表のセルのブロック) の原文の開始バイト位置
-/// - `idx`: そのブロックの中での塊の番号 (描いた順。画像で段落が分かれたときなど、1 つのブロックに複数ある)
+/// - `idx`: ふだんは 0。表のセルのブロックが無いときだけ、セルの番号 (ブロックの中の複数の塊は、
+///   通算した本文の位置 `PreviewHit::pos` で見分ける)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HitKey {
     pub start: usize,
@@ -163,7 +164,7 @@ struct Cx<'a> {
     /// 検索の一致を記録するときの、いま描いているブロックの原文の開始位置 (`HitKey::start`)。
     /// 原文のないもの (まだ原文にない空の段落など) は `None`
     find_start: Option<usize>,
-    /// 同じブロックの中で、何番目の塊か (`HitKey::idx`)
+    /// `HitKey::idx`: ふだんは 0。表のセルのブロックが無いときだけ、セルの番号
     find_seq: usize,
     /// 同じブロックの中で、これまでに記録した塊の本文の長さの合計 (`PreviewHit::pos` の通算のずらし)
     find_body: usize,
@@ -297,7 +298,7 @@ impl Cx<'_> {
         self.opts.find.is_some()
     }
 
-    /// 検索の一致を記録するブロックを切り替える (塊の番号は 0 から)
+    /// 検索の一致を記録するブロックを切り替える (`idx` は 0、本文の通算位置も 0 から)
     fn find_scope(&mut self, start: Option<usize>) {
         self.find_start = start;
         self.find_seq = 0;

@@ -492,7 +492,7 @@ struct PvFind {
     scroll_y: f32,
     /// 検索バーが閉じている間に F3 が押された: 次のフレームで 1 回だけ検索して一覧を作り直し、
     /// その結果で次 (true)・前 (false) へ移る
-    pending: Vec<bool>,
+    pending: Vec<(bool, String, bool)>,
     /// 次のフレームで、バーが閉じていても 1 回だけ検索する (一覧の作り直し・選んだ一致へのスクロール)
     refresh: bool,
 }
@@ -9652,8 +9652,9 @@ impl Ctl<'_> {
             // その結果で移る (文書・レイアウトが変わっていても、新しい一覧から選べる)
             let st = self.w.pv_find.entry(doc_id).or_default();
             // 解析を待つ間に押した順に持つ (上限を超えた分は捨てる)
+            // 要求を受けたときの検索語・大文字小文字の設定を結び付ける (変わっていたら適用時に捨てる)
             if st.pending.len() < 64 {
-                st.pending.push(forward);
+                st.pending.push((forward, self.w.find.query.clone(), self.w.find.case_sensitive));
             }
             st.refresh = true;
             ctx.request_repaint();
@@ -10220,12 +10221,16 @@ impl Ctl<'_> {
                 acts.push(Action::CycleView);
             }
             // F3 も Shift 付きを先に判定する
-            if i.consume_shortcut(&sc(Modifiers::SHIFT, Key::F3)) {
-                acts.push(Action::FindPrev);
-            }
-            if i.consume_shortcut(&sc(Modifiers::NONE, Key::F3)) {
-                acts.push(Action::FindNext);
-            }
+            // 同じフレームに届いた F3 は、1 回ごとに 1 つの操作にして、届いた順に足す
+            i.events.retain(|e| match e {
+                egui::Event::Key { key: Key::F3, pressed: true, modifiers, .. }
+                    if !modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd =>
+                {
+                    acts.push(if modifiers.shift { Action::FindPrev } else { Action::FindNext });
+                    false
+                }
+                _ => true,
+            });
             if find_open && i.consume_key(Modifiers::NONE, Key::Escape) {
                 acts.push(Action::CloseFind);
             }
@@ -11574,16 +11579,23 @@ impl Ctl<'_> {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
             } else if !st.pending.is_empty() {
                 // 待っていた向きを、押した順に新しい一覧へ適用する (スクロールは最後に選んだ一致へ 1 回だけ)
+                // 検索の条件が変わった後の要求は捨てる (押していない「次」を新しい検索語に実行しない)
                 let mut last = None;
-                for forward in std::mem::take(&mut st.pending) {
-                    last = st.step(forward);
-                }
-                match last {
-                    Some((n, next)) => {
-                        self.w.status = format!("{} 件中 {} 件目を選択しました", n, next + 1);
-                        st.refresh = true;
+                let mut applied = false;
+                for (forward, q, cs) in std::mem::take(&mut st.pending) {
+                    if q == self.w.find.query && cs == self.w.find.case_sensitive {
+                        applied = true;
+                        last = st.step(forward);
                     }
-                    None => self.w.status = "見つかりません".into(),
+                }
+                if applied {
+                    match last {
+                        Some((n, next)) => {
+                            self.w.status = format!("{} 件中 {} 件目を選択しました", n, next + 1);
+                            st.refresh = true;
+                        }
+                        None => self.w.status = "見つかりません".into(),
+                    }
                 }
                 ui.ctx().request_repaint();
             }
@@ -15949,6 +15961,65 @@ body
         core.window_mut(w1).unwrap().ui.find.query = "bar".into();
         assert!(core.move_doc(b, w2, 0));
         assert!(!win(&core, w2).ui.pv_find.contains_key(&b));
+    }
+
+    /// 同じフレームに届いた F3 / Shift+F3 は、回数も順序もそのまま適用する (実際のキーイベント)
+    #[test]
+    fn md_find_f3_events_in_one_frame_keep_count_and_order() {
+        let t = Tmp::new();
+        let md = t.file("a.md", "abc\n\nabc\n\nabc\n".as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        app.find.open = true;
+        app.find.query = "abc".into();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let f3 = |shift: bool| egui::Event::Key {
+            key: egui::Key::F3,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: if shift { Modifiers::SHIFT } else { Modifiers::NONE },
+        };
+        // 2 回: 1 件目 → 2 件目
+        frame(&ctx, &mut app, &mut time, vec![f3(false), f3(false)], false);
+        assert_eq!(app.status, "3 件中 2 件目を選択しました", "{}", app.status);
+        // 混ぜる (F3, Shift+F3, F3): 3 つとも 1 回ずつ適用される (2 件目から正味 +1 で 3 件目)
+        frame(&ctx, &mut app, &mut time, vec![f3(false), f3(true), f3(false)], false);
+        assert_eq!(app.status, "3 件中 3 件目を選択しました", "{}", app.status);
+    }
+
+    /// 待っている間に検索語を変えたら、前の F3 は捨てる
+    #[test]
+    fn md_find_pending_dropped_when_query_changes() {
+        let t = Tmp::new();
+        let md = t.file("a.md", "abc\n\nabc\n".as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        app.run(&ctx, Action::SetView(ViewMode::Split));
+        app.find.query = "abc".into();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let id = app[0].id;
+        app.last_pane.insert(id, FindPane::Preview);
+        app[0].text.push_str("\n");
+        app[0].edited();
+        app[0].last_edit_at = Some(time);
+        app.run(&ctx, Action::FindNext);
+        app.find.query = "b".into();
+        app.status = "x".into();
+        for _ in 0..15 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        assert_eq!(app.status, "x", "古い要求は新しい検索語に適用しない: {}", app.status);
+        assert!(app.pv_find.get(&id).is_none_or(|s| s.pending.is_empty()));
     }
 
     /// 閉じた文書の検索・ペインの記録は消える
