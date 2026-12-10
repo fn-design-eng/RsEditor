@@ -61,7 +61,11 @@ pub fn content_digest(bytes: &[u8]) -> u64 {
 
 /// 開いているファイルの残りを読んで、要約を求める
 fn digest_of_reader(f: &mut impl Read) -> io::Result<u64> {
-    let mut d = Digest::default();
+    digest_rest(Digest::default(), f)
+}
+
+/// 途中まで求めた要約 `d` に、開いているファイルの残りを足して仕上げる
+fn digest_rest(mut d: Digest, f: &mut impl Read) -> io::Result<u64> {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = f.read(&mut buf)?;
@@ -95,6 +99,11 @@ fn file_id(_f: &std::fs::File) -> Option<FileId> {
 }
 
 impl Fingerprint {
+    /// 内容の要約 (知っていれば)
+    pub fn digest(&self) -> Option<u64> {
+        self.digest
+    }
+
     /// 自動退避のファイルに書く形 (空白区切りの 1 行)。分からない値は `-`
     pub fn to_record(&self) -> String {
         let opt = |v: Option<String>| v.unwrap_or_else(|| "-".into());
@@ -198,6 +207,19 @@ pub fn read_with_digest(path: &Path) -> Option<(Vec<u8>, Fingerprint)> {
     f.read_to_end(&mut bytes).ok()?;
     fp.digest = Some(content_digest(&bytes));
     Some((bytes, fp))
+}
+
+/// ファイルを 1 回開いて、先頭 `head_len` バイトと、全体の要約つきの指紋を返す。
+/// 全体は少しずつ読んで要約だけを求める (大きなファイルをメモリに読まない)
+pub fn digest_with_head(path: &Path, head_len: usize) -> Option<(Vec<u8>, Fingerprint)> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut fp = Fingerprint::from_file(&f)?;
+    let mut head = Vec::new();
+    (&mut f).take(head_len as u64).read_to_end(&mut head).ok()?;
+    let mut d = Digest::default();
+    d.update(&head);
+    fp.digest = Some(digest_rest(d, &mut f).ok()?);
+    Some((head, fp))
 }
 
 /// 控えておいた指紋と今のファイルが違うか (削除された・作り直された場合も含む)
@@ -548,19 +570,79 @@ fn create_temp(temp: &Path, private: bool) -> io::Result<std::fs::File> {
 /// 保存先が、承知した状態のままか (置き換えの直前と、再試行の前の確認)
 fn expectation_holds(path: &Path, expect: &Expect) -> bool {
     match expect {
-        Expect::Is(fp) => fingerprint(path) == *fp,
+        Expect::Is(Some(fp)) => {
+            if fingerprint(path).as_ref() == Some(fp) {
+                return true;
+            }
+            // 属性 (更新日時・識別子) が違っても、内容が承知した内容と同じなら変わっていない。
+            // ネットワークドライブでは、保存の直後に属性が書いたときと違う値 (サーバーの値・
+            // 覚えておいた古い値) で返ることがあり、属性だけで比べると誤って衝突になる
+            let same = same_content(path, fp);
+            if same {
+                trace(&format!("保存の前: 属性は違うが内容は同じ ({})", path.display()));
+            }
+            same
+        }
+        Expect::Is(None) => fingerprint(path).is_none(),
         #[cfg(test)]
         Expect::Any => true,
     }
 }
 
+/// ファイルの内容が、指紋の内容の要約 (知っていれば) と同じか。読めなければ `false`
+pub fn same_content(path: &Path, fp: &Fingerprint) -> bool {
+    let Some(want) = fp.digest else {
+        return false;
+    };
+    std::fs::File::open(path)
+        .and_then(|mut f| digest_of_reader(&mut f))
+        .is_ok_and(|d| d == want)
+}
+
+/// 調べるための記録 (環境変数 `RSE_TRACE` に書いたファイルへ追記。無ければ何もしない)
+pub fn trace(what: &str) {
+    let Some(path) = std::env::var_os("RSE_TRACE") else {
+        return;
+    };
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "[save] {what}");
+    }
+}
+
+/// 保存の後の確認を、確かめられなかったときにやり直すまでの待ち時間 (ミリ秒)。合計で約 0.75 秒。
+/// 書いたばかりのファイルを、ウイルス対策ソフトなどが一瞬だけ (読み込みを許さずに) 開くことがある
+#[cfg(not(test))]
+const VERIFY_RETRY_MS: [u64; 4] = [50, 100, 200, 400];
+#[cfg(test)]
+const VERIFY_RETRY_MS: [u64; 4] = [0, 0, 0, 0];
+
 /// 置き換えの再試行までの待ち時間 (ミリ秒)。合計で約 1 秒
 #[cfg(windows)]
 const REPLACE_RETRY_MS: [u64; 5] = [30, 60, 120, 250, 500];
 
-/// 置き換えの結果。`Some(path)` は、置き換えで退避した「元の保存先」を、承知した状態とは
-/// 違う内容のまま残した場所 (消さずに、利用者が見つけられる名前で残してある)
-type Preserved = Option<PathBuf>;
+/// 置き換えの結果。`Some` は、置き換えで退避した「元の保存先」を消さずに、利用者が
+/// 見つけられる名前で残したこと
+type Preserved = Option<Kept>;
+
+/// 置き換えで退避した控えを残した場所と、残した理由
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Kept {
+    pub backup: PathBuf,
+    /// 控えの内容が承知した状態と違った (他のプログラムが置き換えの直前に書き換えていた)。
+    /// `false` は、内容は確かめられなかった・同じだったが、安全に消せなかったので残したこと
+    pub changed: bool,
+}
+
+/// 置き換えで退避した控えを調べた結果
+#[derive(Debug, PartialEq, Eq)]
+enum BackupCheck {
+    /// 承知した内容と同じだったので消した
+    Removed,
+    /// 承知した内容と違った (残す)
+    Differs,
+    /// 確かめられない・安全に消せない (残す)
+    Kept,
+}
 
 #[cfg(windows)]
 fn replace_file(
@@ -628,12 +710,13 @@ fn replace_file(
             test_hooks::run_after_replace(target);
             // 控え (b) は、置き換えられた (元の) ファイルそのもの。最後の確認から置き換えまでの
             // 間に他のプログラムが新しい版を書いていたら、それがここへ移っている。
-            // 承知した状態と指紋が一致するときだけ捨てる。違う・確かめられないときは消さずに残す
-            if backup_matches(backup, expect) {
-                let _ = std::fs::remove_file(backup); // 元の内容の控えはもう要らない
-                Ok(None)
-            } else {
-                Ok(Some(preserve_backup(target, backup)))
+            // 承知した内容と同じときだけ捨てる。違う・確かめられないときは消さずに残す
+            match remove_backup_if_matches(backup, expect) {
+                BackupCheck::Removed => Ok(None),
+                c => Ok(Some(Kept {
+                    backup: preserve_backup(target, backup),
+                    changed: c == BackupCheck::Differs,
+                })),
             }
         } else {
             unreachable!("失敗は上のループで返している")
@@ -708,24 +791,95 @@ fn replace_file(
 }
 
 
-/// 置き換えで退避した元のファイル (控え) が、承知した状態と同じか。
-/// 指紋を取れない (確かめられない) ときは、同じとは扱わない
 #[cfg_attr(not(windows), allow(dead_code))]
+/// 控えが承知した内容と同じなら消して `Removed`。違うときは `Differs`、確かめられない・
+/// 消せないときは `Kept` (どちらも残す)。
+///
+/// 控えは、ほかのプログラムが書き込みを許さずに開いて調べ、開いたまま消す。調べてから消すまでの
+/// 間に、ほかのプログラムが (前から開いていたハンドルで) 書き足すことはできない。書き込み用に
+/// 開いているプログラムがあれば開けないので、消さずに残す
+#[cfg(windows)]
+fn remove_backup_if_matches(backup: &Path, expect: &Expect) -> BackupCheck {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO, FILE_SHARE_READ,
+    };
+    let want = match expect {
+        #[cfg(test)]
+        Expect::Any => None,
+        Expect::Is(Some(fp)) => match fp.digest {
+            Some(d) => Some(d),
+            None => return BackupCheck::Kept,
+        },
+        Expect::Is(None) => return BackupCheck::Kept,
+    };
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    // リンクをたどらずに、控えの名前そのものを開く (リンクなら、リンク先を消さないよう残す)
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .access_mode(GENERIC_READ | DELETE)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(backup)
+    else {
+        return BackupCheck::Kept;
+    };
+    {
+        use std::os::windows::fs::MetadataExt;
+        match f.metadata() {
+            Ok(m) if m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 => {}
+            _ => return BackupCheck::Kept,
+        }
+    }
+    if let Some(want) = want {
+        match digest_of_reader(&mut f) {
+            Ok(d) if d == want => {}
+            Ok(_) => return BackupCheck::Differs,
+            Err(_) => return BackupCheck::Kept,
+        }
+    }
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    // SAFETY: ハンドルは開いている間だけ使う。情報は正しい大きさの構造体を渡す
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            f.as_raw_handle() as isize,
+            FileDispositionInfo,
+            &info as *const FILE_DISPOSITION_INFO as *const core::ffi::c_void,
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        ) != 0
+    };
+    drop(f); // 閉じたときに消える
+    if ok {
+        BackupCheck::Removed
+    } else {
+        BackupCheck::Kept
+    }
+}
+
+#[cfg(not(windows))]
+fn remove_backup_if_matches(backup: &Path, expect: &Expect) -> BackupCheck {
+    if !backup_matches(backup, expect) {
+        return BackupCheck::Differs;
+    }
+    match std::fs::remove_file(backup) {
+        Ok(()) => BackupCheck::Removed,
+        Err(_) => BackupCheck::Kept,
+    }
+}
+
+#[cfg_attr(windows, allow(dead_code))]
 fn backup_matches(backup: &Path, expect: &Expect) -> bool {
     match expect {
         #[cfg(test)]
         Expect::Any => true,
-        // 属性が一致し、さらに内容の要約が (知っていて) 一致するときだけ。同じ長さで
-        // 上書きして更新日時を戻した他のプログラムの版を、見逃して消さないため
-        Expect::Is(Some(fp)) => {
-            let Some(want) = fp.digest else {
-                return false;
-            };
-            fingerprint(backup).as_ref() == Some(fp)
-                && std::fs::File::open(backup)
-                    .and_then(|mut f| digest_of_reader(&mut f))
-                    .is_ok_and(|d| d == want)
-        }
+        // 内容の要約が (知っていて) 一致するときだけ。同じ長さで上書きして更新日時を戻した
+        // 他のプログラムの版も、内容で見分ける。属性 (更新日時・識別子) は比べない
+        // (ネットワークドライブでは、置き換えで退避した控えの属性が、承知したときと違う値で
+        // 返ることがある。内容が同じなら、消しても失うものは無い)
+        Expect::Is(Some(fp)) => same_content(backup, fp),
         Expect::Is(None) => false,
     }
 }
@@ -813,6 +967,15 @@ pub mod test_hooks {
         pub static DIGESTED_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         static BEFORE: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static AFTER: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static UNREADABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    /// 次の保存で、置き換えの後の確認 (保存先の読み直し) を、すべて「開けない」ことにする
+    pub fn unreadable_after_replace() {
+        UNREADABLE.with(|u| u.set(true));
+    }
+    /// 置き換えの後の確認を「開けない」ことにするか (確認が終わったら `end` で戻す)
+    pub(super) fn post_save_unreadable(end: bool) -> bool {
+        UNREADABLE.with(|u| if end { u.replace(false) } else { u.get() })
     }
     /// 最後の確認の後、置き換えの直前に 1 回だけ呼ぶ
     pub fn before_replace(f: impl FnOnce(&Path) + 'static) {
@@ -846,9 +1009,21 @@ pub mod test_hooks {
 /// 原理的には残る (Windows のファイル置き換えに「指紋が同じときだけ」という条件を付ける
 /// 方法が無いため)。その間隔は一瞬に絞ってある。
 pub fn atomic_write(path: &Path, bytes: &[u8], expect: &Expect) -> Result<Written, WriteError> {
+    atomic_write_digested(path, bytes, content_digest(bytes), expect)
+}
+
+/// `atomic_write` と同じ。`digest` は `bytes` の内容の要約 (`content_digest`)。
+/// 呼び出し側でも要約を使うときに、同じ内容を 2 回なめないためのもの
+pub fn atomic_write_digested(
+    path: &Path,
+    bytes: &[u8],
+    digest: u64,
+    expect: &Expect,
+) -> Result<Written, WriteError> {
+    debug_assert_eq!(digest, content_digest(bytes));
     let temp = unused_sibling(path, "tmp");
     let backup = unused_sibling(path, "bak");
-    atomic_write_at(path, bytes, expect, &temp, &backup)
+    atomic_write_at(path, bytes, digest, expect, &temp, &backup)
 }
 
 /// 書き込みが成功した後の、保存先の状態
@@ -860,25 +1035,28 @@ pub enum Written {
     /// 置き換えの直後に別の版へ差し替えた可能性がある) か、確かめられなかった。
     /// 保存先の指紋は「不明」として扱い、次の保存の前に確認する
     Unverified,
-    /// 置き換えの直前に他のプログラムが新しい版を書いていた (退避した元のファイルが、承知した
-    /// 状態と一致しなかった)。その版は消さずに `backup` へ残してある。保存先は、書いた内容。
+    /// 置き換えで退避した元のファイルを、消さずに `backup` へ残した。`changed` なら、置き換えの
+    /// 直前に他のプログラムが新しい版を書いていた (承知した状態と内容が違った)。そうでなければ、
+    /// 確かめられなかった・安全に消せなかったので念のため残した。保存先は、書いた内容。
     /// `fp` は、書いた内容と保存先が一致したことを確かめられたときの保存先の指紋
     Preserved {
         backup: PathBuf,
+        changed: bool,
         fp: Option<Fingerprint>,
     },
 }
 
 /// `atomic_write` の本体。一時ファイル・控えの名前を指定する。
 ///
-/// 書いた後の確認: 置き換えの前に、一時ファイル自身のハンドルから (内容を同期した後の)
-/// 指紋 (大きさ・更新日時・ファイルの識別子) を取っておき、置き換えの後で保存先の指紋と
-/// 全項目を比べる。置き換えは一時ファイルそのものを保存先の名前にするので、一致するはず
-/// である。保存後にもう一度ファイルを開いて指紋を取り直す方法だと、その間に同期ツールが
-/// ファイルを差し替えた場合に、他者の版の指紋を「自分が書いたもの」として覚えてしまう
+/// 書いた後の確認: 置き換えの後で保存先の内容を読み直し、書いた内容の要約と比べる。
+/// 同じときだけ、そのとき取った指紋を「自分が書いたもの」として返す。属性 (更新日時・
+/// ファイルの識別子) は比べない (ネットワークドライブでは、書いたときと違う値で返ることがある)。
+/// 同期ツールなどが別の内容へ差し替えていれば要約が違うので、他者の版を覚えることは無い。
+/// 置き換えの前に一時ファイルのハンドルから取った指紋は、食い違いを記録する (`RSE_TRACE`) ためだけに使う
 fn atomic_write_at(
     path: &Path,
     bytes: &[u8],
+    want: u64,
     expect: &Expect,
     temp: &Path,
     backup: &Path,
@@ -900,7 +1078,7 @@ fn atomic_write_at(
         .then(|| Fingerprint::from_file(&f))
         .flatten()
         .map(|mut w| {
-            w.digest = Some(content_digest(bytes));
+            w.digest = Some(want);
             w
         });
     drop(f);
@@ -916,17 +1094,50 @@ fn atomic_write_at(
     #[cfg(test)]
     test_hooks::run_before_replace(path);
     let preserved = replace_file(path, temp, backup, existing.is_some(), expect)?;
-    // 属性が一致するだけでは、他のプログラムが同じ長さの内容で上書きして更新日時を戻した
-    // 場合と区別できない。保存先の内容を実際に読んで、書いた内容の要約と比べる
-    // (読めない・食い違うときは、確かめられなかったものとして扱う)
-    let state = match (wrote, fingerprint_digested(path)) {
-        (Some(w), Some(now)) if w == now && w.digest.is_some() && w.digest == now.digest => {
-            Some(now)
+    // 保存先の内容を実際に読んで、書いた内容の要約と比べる。内容が同じなら、保存できている。
+    // 属性 (更新日時・識別子) は比べない: ネットワークドライブでは、置き換えの直後に、
+    // 書いたときと違う値 (サーバーの値・覚えておいた古い値) で返ることがある。
+    // 同期ツールなどが同じ内容で差し替えても、失うものは無い。
+    // 読めない・食い違うときは、少し待って確かめ直す (ウイルス対策ソフトなどが一瞬だけ
+    // 開いていることがある)。最後まで確かめられなければ、確かめられなかったものとして扱う
+    let mut state = None;
+    let mut waits = VERIFY_RETRY_MS.iter();
+    loop {
+        #[cfg(test)]
+        let now = if test_hooks::post_save_unreadable(false) { None } else { fingerprint_digested(path) };
+        #[cfg(not(test))]
+        let now = fingerprint_digested(path);
+        match &now {
+            Some(n) if n.digest == Some(want) => {
+                if wrote.as_ref() != Some(n) {
+                    trace(&format!(
+                        "保存の後: 属性は書いたときと違うが内容は同じ ({}) 書いたとき={:?} いま={:?}",
+                        path.display(),
+                        wrote.as_ref().map(|w| w.to_record()),
+                        n.to_record()
+                    ));
+                }
+                state = now;
+                break;
+            }
+            // 読み切って内容が違う: 確かめ直しても変わらない (ファイル全体を何度も読まない)
+            Some(n) if n.digest.is_some() => {
+                trace(&format!("保存の後: 内容が書いたものと違う ({}) いま={}", path.display(), n.to_record()));
+                break;
+            }
+            // 開けた・途中で読めなかった、または開けなかった: 少し待って確かめ直す
+            Some(_) => trace(&format!("保存の後: 保存先を途中までしか読めない ({})", path.display())),
+            None => trace(&format!("保存の後: 保存先を開けない ({})", path.display())),
         }
-        _ => None,
-    };
+        match waits.next() {
+            Some(&ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+            None => break,
+        }
+    }
+    #[cfg(test)]
+    test_hooks::post_save_unreadable(true);
     Ok(match (preserved, state) {
-        (Some(backup), fp) => Written::Preserved { backup, fp },
+        (Some(Kept { backup, changed }), fp) => Written::Preserved { backup, changed, fp },
         (None, Some(now)) => Written::Verified(now),
         (None, None) => Written::Unverified,
     })
@@ -1197,13 +1408,13 @@ mod tests {
         let temp = d.file(".a.txt.1.1.rstmp");
         let backup = d.file(".a.txt.1.1.rsbak");
         std::fs::write(&temp, b"someone else's file").unwrap();
-        let r = atomic_write_at(&p, b"new", &Expect::Any, &temp, &backup);
+        let r = atomic_write_at(&p, b"new", content_digest(b"new"), &Expect::Any, &temp, &backup);
         assert!(matches!(r, Err(WriteError::Failed(_))), "{r:?}");
         assert_eq!(std::fs::read(&temp).unwrap(), b"someone else's file");
         assert_eq!(std::fs::read(&p).unwrap(), b"original");
         // 新規ファイルへの保存でも同じ
         let q = d.file("new.txt");
-        let r = atomic_write_at(&q, b"new", &Expect::Any, &temp, &backup);
+        let r = atomic_write_at(&q, b"new", content_digest(b"new"), &Expect::Any, &temp, &backup);
         assert!(r.is_err());
         assert!(!q.exists());
         assert_eq!(std::fs::read(&temp).unwrap(), b"someone else's file");
@@ -1632,6 +1843,124 @@ mod tests {
         assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
     }
 
+    /// 保存先の更新日時だけをずらす (内容はそのまま)
+    fn shift_mtime(p: &Path) {
+        let m = std::fs::metadata(p).unwrap().modified().unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+        f.set_modified(m - std::time::Duration::from_secs(7)).unwrap();
+    }
+
+    /// ネットワークドライブのように、置き換えの直後に保存先の属性 (更新日時) が書いたときと
+    /// 違って返っても、内容が書いたものと同じなら保存済み
+    #[test]
+    fn attributes_differ_after_replace_but_content_same_is_verified() {
+        let d = TempDir::new();
+        let p = d.file("a.txt");
+        std::fs::write(&p, b"original").unwrap();
+        let seen = fingerprint_digested(&p);
+        test_hooks::after_replace(shift_mtime);
+        let w = atomic_write(&p, b"mine", &Expect::Is(seen)).unwrap();
+        assert_eq!(w, Written::Verified(fingerprint(&p).unwrap()));
+        assert_eq!(std::fs::read(&p).unwrap(), b"mine");
+    }
+
+    /// 承知した後に属性 (更新日時) だけが変わり、内容は同じ: 衝突にしない。
+    /// 置き換えで退避した控えも、内容が同じなので残さない
+    #[test]
+    fn attributes_differ_before_replace_but_content_same_is_not_a_conflict() {
+        let d = TempDir::new();
+        let p = d.file("a.txt");
+        std::fs::write(&p, b"original").unwrap();
+        let seen = fingerprint_digested(&p);
+        shift_mtime(&p);
+        let w = atomic_write(&p, b"mine", &Expect::Is(seen.clone())).unwrap();
+        assert!(matches!(w, Written::Verified(_)), "{w:?}");
+        // 置き換えの直前に属性だけ変わっても、控えは残さない
+        let seen = fingerprint_digested(&p);
+        test_hooks::before_replace(shift_mtime);
+        let w = atomic_write(&p, b"mine 2", &Expect::Is(seen)).unwrap();
+        assert!(matches!(w, Written::Verified(_)), "{w:?}");
+        assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
+        // 要約を知らない指紋では、これまでどおり衝突
+        let bare = fingerprint(&p);
+        shift_mtime(&p);
+        assert_eq!(atomic_write(&p, b"x", &Expect::Is(bare)), Err(WriteError::Conflict));
+    }
+
+    /// 控えの名前がリンクなら、リンク先の内容が同じでも消さない (リンク先を消さない)
+    #[cfg(windows)]
+    #[test]
+    fn backup_that_is_a_link_is_not_removed() {
+        let d = TempDir::new();
+        let real = d.file("real.txt");
+        std::fs::write(&real, b"same").unwrap();
+        let link = d.file("link.txt");
+        match std::os::windows::fs::symlink_file(&real, &link) {
+            Ok(()) => {}
+            // リンクを作る権限が無い環境 (開発者モードでない) だけ飛ばす
+            Err(e) if e.raw_os_error() == Some(1314) => return,
+            Err(e) => panic!("リンクを作れない: {e}"),
+        }
+        let fp = fingerprint_digested(&real);
+        assert_eq!(remove_backup_if_matches(&link, &Expect::Is(fp)), BackupCheck::Kept);
+        assert_eq!(std::fs::read(&real).unwrap(), b"same");
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+    }
+
+    /// 先頭と、全体の要約を返す。要約は全体を一度に読んだときと同じ
+    #[test]
+    fn digest_with_head_matches_whole_digest() {
+        let d = TempDir::new();
+        let p = d.file("t.txt");
+        let text = "あいう\r\n".repeat(50_000).into_bytes();
+        std::fs::write(&p, &text).unwrap();
+        let (head, fp) = digest_with_head(&p, 16).unwrap();
+        assert_eq!(head, &text[..16]);
+        assert_eq!(fp.digest, Some(content_digest(&text)));
+        let (head, fp) = digest_with_head(&p, usize::MAX).unwrap();
+        assert_eq!(head, text);
+        assert_eq!(fp.digest, Some(content_digest(&text)));
+    }
+
+    /// 控えがふつうのファイルなら、内容が同じときは消し、違うときは残す
+    #[test]
+    fn plain_backup_is_removed_only_when_content_matches() {
+        let d = TempDir::new();
+        let b = d.file("b.txt");
+        std::fs::write(&b, b"same").unwrap();
+        let fp = fingerprint_digested(&b);
+        std::fs::write(&b, b"diff").unwrap();
+        assert_eq!(remove_backup_if_matches(&b, &Expect::Is(fp)), BackupCheck::Differs);
+        assert!(b.exists());
+        let fp = fingerprint_digested(&b);
+        assert_eq!(remove_backup_if_matches(&b, &Expect::Is(fp)), BackupCheck::Removed);
+        assert!(!b.exists());
+    }
+
+    /// 置き換えで退避した控えを、ほかのプログラムが書き込み用に開いたままなら、内容が同じでも
+    /// 消さずに残す (調べた後に書き足されるかもしれない)
+    #[cfg(windows)]
+    #[test]
+    fn backup_held_open_for_writing_is_preserved() {
+        let d = TempDir::new();
+        let p = d.file("a.txt");
+        std::fs::write(&p, b"original").unwrap();
+        let seen = fingerprint_digested(&p);
+        let held = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let h2 = held.clone();
+        test_hooks::before_replace(move |t| {
+            *h2.borrow_mut() = Some(std::fs::OpenOptions::new().write(true).open(t).unwrap());
+        });
+        let w = atomic_write(&p, b"mine", &Expect::Is(seen)).unwrap();
+        let Written::Preserved { backup, changed, .. } = w else {
+            panic!("残すはず: {w:?}");
+        };
+        assert!(!changed, "内容は同じ。安全に消せなかっただけ");
+        drop(held.borrow_mut().take());
+        assert_eq!(std::fs::read(&backup).unwrap(), b"original");
+        assert_eq!(std::fs::read(&p).unwrap(), b"mine");
+    }
+
     /// 最後の確認と置き換えの間に他のプログラムが書いた版は、控えと一緒に消さず、
     /// 見つけやすい名前で残す
     #[test]
@@ -1642,9 +1971,10 @@ mod tests {
         let seen = fingerprint_digested(&p);
         test_hooks::before_replace(|t| std::fs::write(t, b"external version").unwrap());
         let w = atomic_write(&p, b"mine", &Expect::Is(seen)).unwrap();
-        let Written::Preserved { backup, fp } = w else {
+        let Written::Preserved { backup, fp, changed } = w else {
             panic!("退避されるはず: {w:?}");
         };
+        assert!(changed, "内容が違ったので残した");
         assert_eq!(std::fs::read(&p).unwrap(), b"mine");
         assert_eq!(std::fs::read(&backup).unwrap(), b"external version");
         assert_eq!(backup.parent(), p.parent());
