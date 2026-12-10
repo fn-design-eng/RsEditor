@@ -84,6 +84,9 @@ pub struct Record {
     pub disk_unverified: bool,
     /// 保存先の無い Markdown の文書 (`Doc::md_untitled`)。復元しても Markdown として扱う
     pub markdown: bool,
+    /// 別名保存の保存先の保護の状態がまだ決まっていない (`Doc::protect_pending`)。
+    /// 復元しても、やり直しの保存で結果が決まったときに退避の抑止へ反映する
+    pub protect_pending: bool,
     /// 復元して移した文書なら、元の退避のファイル (`file_key`)
     pub restored_from: Option<String>,
     /// カーソルの位置 (文字の番号)
@@ -210,6 +213,7 @@ pub fn encode(r: &Record) -> Vec<u8> {
     kv("digest", &r.plain_digest.map(|d| d.to_string()).unwrap_or_default());
     kv("unverified", b(r.disk_unverified));
     kv("markdown", b(r.markdown));
+    kv("pending", b(r.protect_pending));
     kv("from", &r.restored_from.as_deref().map(one_line).unwrap_or_default());
     kv("cursor", &r.cursor.to_string());
     kv("saved", &r.saved_at.to_string());
@@ -286,6 +290,8 @@ pub fn decode(bytes: &[u8]) -> Result<Record, String> {
         },
         // 後から足した項目: 無ければ Markdown でない
         markdown: opt("markdown") == "1",
+        // 後から足した項目: 無ければ false
+        protect_pending: opt("pending") == "1",
         restored_from: Some(opt("from")).filter(|v| !v.is_empty()).map(str::to_owned),
         cursor: num("cursor")? as usize,
         saved_at: num("saved")?,
@@ -1334,6 +1340,7 @@ mod tests {
             plain_digest: None,
             disk_unverified: false,
             markdown: false,
+            protect_pending: false,
             restored_from: None,
             cursor: 0,
             saved_at: 1000 + id,
@@ -1350,6 +1357,17 @@ mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    /// `protect_pending` の印: 書いて読める。印の無い前の版の退避は false
+    #[test]
+    fn protect_pending_round_trip_and_old_format() {
+        let r = Record { protect_pending: true, ..rec(1, "x") };
+        assert!(decode(&encode(&r)).unwrap().protect_pending);
+        let s = String::from_utf8(encode(&rec(1, "x"))).unwrap();
+        assert!(s.contains("\npending=0\n"));
+        let old = s.replace("pending=0\n", "");
+        assert!(!decode(old.as_bytes()).unwrap().protect_pending);
     }
 
     /// `markdown` の印: 書いて読める。印の無い前の版の退避は Markdown でない
@@ -1397,6 +1415,7 @@ mod tests {
                     plain_digest: Some(u64::MAX - 1),
                     disk_unverified: i % 2 == 1,
                     markdown: false,
+                    protect_pending: false,
                     restored_from: Some("123-4-0/doc-5.txt".into()),
                     cursor: 3,
                     saved_at: 42,
