@@ -179,6 +179,12 @@ struct Mem {
     last_activity: f64,
     /// IME の変換中の文字の先頭 (文字位置。変換中でなければ `None`)
     ime: Option<usize>,
+    /// 変換中の文字を本文に入れてある (空の変換中の文字が来たら外す)
+    ime_preedit: bool,
+    /// 変換中の文字が空になった (取り消しか確定の直前)。次の変換の始まりで履歴の段を閉じる
+    ime_emptied: bool,
+    /// クリックと同じ描画に届いた入力 (クリックでキャレットを動かした後、次の描画で処理する)
+    deferred: Vec<Event>,
     /// 前の描画の見えている高さ (PageUp / PageDown の量)
     view_h: f32,
     /// ダブルクリック・トリプルクリックで選んだ範囲 (ドラッグでは、その単位で広げる)
@@ -439,19 +445,33 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
 
     // 変換中のまま、ほかの文書へ移るなどして変換が終わった (ウィンドウの IME の見張りが、もう
     // 変換中でないと言う) ときは、この欄の変換中の印を消し、選んである変換中の文字を確定扱いにする
-    if mem.ime.is_some() && !p.composing && !ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Ime(_)))) {
+    if mem.ime_preedit && !p.composing && !ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Ime(_)))) {
         mem.ime = None;
+        mem.ime_preedit = false;
         if range.primary != range.secondary {
             range = CCursorRange::one(CCursor::new(range.sorted()[1].index));
         }
         history(&ctx, id).lock().break_group();
     }
 
+    if !(focused && ui.is_enabled()) {
+        mem.deferred.clear();
+    }
     // 確認の画面などで欄が使えないときは、入力を受け付けない
     if focused && ui.is_enabled() {
         let filter = EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: false };
         ctx.memory_mut(|m| m.set_focus_lock_filter(id, filter));
-        let mut events = ui.input(|i| i.filtered_events(&filter));
+        let mut events = std::mem::take(&mut mem.deferred);
+        events.extend(ui.input(|i| i.filtered_events(&filter)));
+        // クリックの後に届いた入力は、クリックでキャレットを動かした後 (次の描画) で処理する
+        // (届いた順に、動かした後のキャレットの所へ入れるため)
+        if let Some(k) = events.iter().position(|e| matches!(e, Event::PointerButton { pressed: true, .. })) {
+            let rest: Vec<Event> = events.drain(k..).filter(|e| !matches!(e, Event::PointerButton { .. } | Event::PointerMoved(_) | Event::PointerGone)).collect();
+            if !rest.is_empty() {
+                mem.deferred = rest;
+                ctx.request_repaint();
+            }
+        }
         if mem.ime.is_some() {
             // 変換中は、IME が使うキー (矢印・Backspace・押しっぱなし) を編集に使わない
             events.retain(|e| {
@@ -690,8 +710,16 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
             let transform = ctx.memory(|m| m.layer_transforms.get(&ui.layer_id()).copied()).unwrap_or_default();
             let caret = Rect::from_min_size(cr.min, egui::vec2(1.0, cr.height()));
             let at = ime_at.unwrap_or(caret);
-            let x = if view_rect.is_positive() { at.min.x.clamp(view_rect.min.x, view_rect.max.x) } else { at.min.x };
-            let at = Rect::from_min_size(egui::pos2(x, at.min.y), at.size());
+            // 縦・横にスクロールして隠れているときは、欄の見えている端に寄せる
+            let (x, y) = if view_rect.is_positive() {
+                (
+                    at.min.x.clamp(view_rect.min.x, view_rect.max.x),
+                    at.min.y.clamp(view_rect.min.y, (view_rect.max.y - at.height()).max(view_rect.min.y)),
+                )
+            } else {
+                (at.min.x, at.min.y)
+            };
+            let at = Rect::from_min_size(egui::pos2(x, y), at.size());
             ctx.output_mut(|o| {
                 o.ime = Some(egui::output::IMEOutput {
                     rect: transform * at.expand2(egui::vec2(0.0, crate::IME_AREA_GAP)),
@@ -1053,16 +1081,19 @@ impl Editor<'_> {
                 }
                 let [a, b] = self.range.sorted();
                 let start = a.index;
+                if !s.is_empty() && self.mem.ime_emptied {
+                    // 前の変換が (確定せずに) 空になって終わった後の、新しい変換
+                    self.hist.break_group();
+                }
                 if a != b || !s.is_empty() {
                     self.replace(a.index, b.index, s, EditKind::Ime);
                 }
                 let end = start + s.chars().count();
                 *self.range = CCursorRange::two(CCursor::new(start), CCursor::new(end));
                 self.mem.ime = Some(start);
-                if s.is_empty() {
-                    // 変換中の文字が無くなった (取り消し、または確定の直前)。ここで段を閉じる
-                    self.hist.break_group();
-                }
+                // 空の変換中の文字は、取り消しか確定の直前。確定なら同じ段に入れるので、ここでは閉じない
+                self.mem.ime_preedit = !s.is_empty();
+                self.mem.ime_emptied = s.is_empty();
             }
             ImeEvent::Commit(s) => {
                 if s == "\n" || s == "\r" {
@@ -1070,6 +1101,8 @@ impl Editor<'_> {
                 }
                 // 変換の途中で選択が動いていなければ、変換中の文字 (選んである) を確定の文字に置き換える
                 let started = self.mem.ime.take();
+                self.mem.ime_preedit = false;
+                self.mem.ime_emptied = false;
                 let start = self.range.sorted()[0].index;
                 if !s.is_empty() && started.is_none_or(|a| a == start) {
                     self.insert(s, EditKind::Ime);
@@ -1081,6 +1114,7 @@ impl Editor<'_> {
             }
             ImeEvent::Disabled => {
                 self.mem.ime = None;
+                self.mem.ime_preedit = false;
             }
         }
     }
