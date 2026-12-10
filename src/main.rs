@@ -16988,7 +16988,10 @@ body
             let ctx = app.core.sh.ctx.clone();
             edit(&mut app, 0, |s| s.push_str("b\n"));
             let q = t.0.join("report.md");
-            app.write_doc(&ctx, 0, q, Then::None, Confirmed::default());
+            let before = std::fs::read(&p).unwrap();
+            assert!(app.write_doc(&ctx, 0, q, Then::None, Confirmed::default()), "保存に成功する");
+            let after = std::fs::read(&p).unwrap();
+            assert_ne!(before, after, "保存先に編集後の内容が書かれた");
             assert!(app[0].decrypted, "同じファイルなので印を保つ");
             assert!(!recoverable(&app[0]));
         }
