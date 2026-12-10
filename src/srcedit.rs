@@ -183,8 +183,9 @@ struct Mem {
     ime_preedit: bool,
     /// 変換中の文字が空になった (取り消しか確定の直前)。次の変換の始まりで履歴の段を閉じる
     ime_emptied: bool,
-    /// クリックと同じ描画に届いた入力 (クリックでキャレットを動かした後、次の描画で処理する)
-    deferred: Vec<Event>,
+    /// 前の描画の、本文の左上 (画面上) と見えている範囲。同じ描画にクリックと入力が届いたとき、
+    /// 届いた順に、クリックした所へキャレットを動かしてから入力を処理するため
+    last_area: Option<(egui::Pos2, Rect)>,
     /// 前の描画の見えている高さ (PageUp / PageDown の量)
     view_h: f32,
     /// ダブルクリック・トリプルクリックで選んだ範囲 (ドラッグでは、その単位で広げる)
@@ -454,24 +455,11 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
         history(&ctx, id).lock().break_group();
     }
 
-    if !(focused && ui.is_enabled()) {
-        mem.deferred.clear();
-    }
     // 確認の画面などで欄が使えないときは、入力を受け付けない
     if focused && ui.is_enabled() {
         let filter = EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: false };
         ctx.memory_mut(|m| m.set_focus_lock_filter(id, filter));
-        let mut events = std::mem::take(&mut mem.deferred);
-        events.extend(ui.input(|i| i.filtered_events(&filter)));
-        // クリックの後に届いた入力は、クリックでキャレットを動かした後 (次の描画) で処理する
-        // (届いた順に、動かした後のキャレットの所へ入れるため)
-        if let Some(k) = events.iter().position(|e| matches!(e, Event::PointerButton { pressed: true, .. })) {
-            let rest: Vec<Event> = events.drain(k..).filter(|e| !matches!(e, Event::PointerButton { .. } | Event::PointerMoved(_) | Event::PointerGone)).collect();
-            if !rest.is_empty() {
-                mem.deferred = rest;
-                ctx.request_repaint();
-            }
-        }
+        let mut events = ui.input(|i| i.filtered_events(&filter));
         if mem.ime.is_some() {
             // 変換中は、IME が使うキー (矢印・Backspace・押しっぱなし) を編集に使わない
             events.retain(|e| {
@@ -516,6 +504,7 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
             ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
         }
         let origin = rect.min + PAD;
+        mem.last_area = Some((origin, ui.clip_rect()));
         // 位置 → 文字位置
         let char_at = |ui: &Ui, pos: egui::Pos2| -> usize {
             let line = (((pos.y - origin.y) / row_h).floor().max(0.0) as usize).min(n_lines - 1);
@@ -926,6 +915,29 @@ impl Editor<'_> {
         let [sa, sb] = self.range.sorted();
         let (sa, sb) = (sa.index, sb.index);
         match e {
+            // 本文を左ボタンで押した: 同じ描画の後ろの入力が押した所へ入るよう、ここでキャレットを動かす
+            // (位置は前の描画の配置で求める。クリックの細かい処理 (ダブルクリックなど) は、後で欄が行う)
+            Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers } => {
+                // 上に重なったメニューなど、ほかの層を押したときは動かさない。スクロールバーの所も除く
+                let bar = ui.spacing().scroll.allocated_width();
+                let on_text = |v: &Rect| {
+                    Rect::from_min_max(v.min, v.max - egui::vec2(bar, bar)).contains(*pos)
+                        && ui.ctx().layer_id_at(*pos) == Some(ui.layer_id())
+                };
+                if let Some((origin, _)) = self.mem.last_area.filter(|(_, v)| on_text(v)) {
+                    let n_lines = self.index.lines();
+                    let line = (((pos.y - origin.y) / row_h).floor().max(0.0) as usize).min(n_lines - 1);
+                    let g = layout(ui, self.index.line_text(self.text, line));
+                    let c = g.cursor_from_pos(egui::vec2(pos.x - origin.x, row_h / 2.0)).ccursor.index;
+                    let c = self.index.line_start_char(line) + c.min(self.index.line_chars(line));
+                    *self.range = if modifiers.shift {
+                        CCursorRange::two(self.range.secondary, CCursor::new(c))
+                    } else {
+                        CCursorRange::one(CCursor::new(c))
+                    };
+                    self.hist.break_group();
+                }
+            }
             Event::Copy => {
                 if sa != sb {
                     let (a, b) = (self.index.char_to_byte(self.text, sa), self.index.char_to_byte(self.text, sb));
@@ -1090,7 +1102,9 @@ impl Editor<'_> {
                 }
                 let end = start + s.chars().count();
                 *self.range = CCursorRange::two(CCursor::new(start), CCursor::new(end));
-                self.mem.ime = Some(start);
+                // 変換中の文字が空になったら、変換中の印を外す (矢印などを編集に使えるように)。
+                // 遅れて届く確定は、同じ段に入れる (`ime_emptied`)
+                self.mem.ime = (!s.is_empty()).then_some(start);
                 // 空の変換中の文字は、取り消しか確定の直前。確定なら同じ段に入れるので、ここでは閉じない
                 self.mem.ime_preedit = !s.is_empty();
                 self.mem.ime_emptied = s.is_empty();
