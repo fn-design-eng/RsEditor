@@ -4,9 +4,9 @@
 //! 入力のたびに数秒止まる。ここでは本文 (`String`) とは別に「各行の先頭の位置」の表
 //! ([`LineIndex`]) を持ち、画面に見えている行だけを 1 行ずつレイアウトして描く。
 //!
-//! 選択範囲と取り消しの履歴は、egui の `TextEditState` (編集欄の id の記憶) をそのまま使う。
-//! 本文を外から書き換える処理 (置換・自動インデント・プレビューの編集・取り消し) は、
-//! 今までどおり `TextEditState` を読み書きすればよい。
+//! 選択範囲は、egui の `TextEditState` (編集欄の id の記憶) をそのまま使う。
+//! 取り消しの履歴は、本文の写しではなく書き換えた所だけを持つ [`History`] (編集欄の id の記憶)。
+//! 本文を外から書き換える処理 (置換・プレビューの編集など) は、[`enabled`] のとき [`History`] に記録する。
 //!
 //! 位置の単位: 外とやり取りする位置 (選択範囲) は文字の位置 (egui の `CCursor` と同じ)。
 //! 中では行の表を使ってバイト位置へ直す。
@@ -175,8 +175,6 @@ impl LineIndex {
 struct Mem {
     /// 上下の移動で保つ横の位置
     pref_x: Option<f32>,
-    /// 最後の編集 (時刻, 種類)。続けて打った文字を 1 回の取り消しにまとめるため
-    last_edit: Option<(f64, EditKind)>,
     /// 最後に操作した時刻 (キャレットの点滅を戻す)
     last_activity: f64,
     /// IME の変換中の文字の先頭 (文字位置。変換中でなければ `None`)
@@ -185,6 +183,176 @@ struct Mem {
     view_h: f32,
     /// ダブルクリック・トリプルクリックで選んだ範囲 (ドラッグでは、その単位で広げる)
     drag_unit: Option<(CCursorRange, DragUnit)>,
+}
+
+// ---- 取り消しの履歴 (差分で持つ) ----
+
+/// 新しい編集欄を使っているか (設定「新しい編集欄を使う」)。取り消しの履歴をどちらで持つかを、
+/// 編集欄の外の処理 (置換・読み直し・プレビューの編集) が決めるために、egui の記憶に置く
+pub fn set_enabled(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(Id::new("srcedit_enabled"), on));
+}
+
+pub fn enabled(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(Id::new("srcedit_enabled"))).unwrap_or(false)
+}
+
+/// 履歴が持つ差分の合計の上限 (バイト)。超えたら古い方から捨てる
+const HISTORY_BUDGET: usize = 256 * 1024 * 1024;
+/// 履歴の段の数の上限
+const HISTORY_MAX_GROUPS: usize = 10_000;
+
+/// 1 つの書き換え: バイト位置 `at` の `removed` を `inserted` に置き換えた
+#[derive(Debug, Clone)]
+struct Edit {
+    at: usize,
+    removed: String,
+    inserted: String,
+}
+
+/// 取り消し 1 回分 (続けて打った文字などをまとめたもの)
+#[derive(Debug, Clone)]
+struct Group {
+    edits: Vec<Edit>,
+    /// 書き換える前・後の選択範囲
+    before: CCursorRange,
+    after: CCursorRange,
+}
+
+impl Group {
+    fn bytes(&self) -> usize {
+        self.edits.iter().map(|e| e.removed.len() + e.inserted.len()).sum()
+    }
+}
+
+/// 文書ごとの取り消しの履歴。本文の写しではなく、書き換えた所だけを持つ
+#[derive(Debug, Default)]
+pub struct History {
+    undo: std::collections::VecDeque<Group>,
+    redo: Vec<Group>,
+    bytes: usize,
+    /// 続けてまとめられる最後の段 (時刻, 種類)
+    open: Option<(f64, EditKind)>,
+}
+
+/// 編集欄の id の履歴 (egui の記憶に置く。中身は写さずに共有する)
+pub fn history(ctx: &egui::Context, id: Id) -> Arc<egui::mutex::Mutex<History>> {
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<egui::mutex::Mutex<History>>>(id.with("srcedit_hist")).clone())
+}
+
+impl History {
+    /// 次の書き換えを、前の段にまとめない
+    pub fn break_group(&mut self) {
+        self.open = None;
+    }
+
+    pub fn clear(&mut self) {
+        *self = History::default();
+    }
+
+    #[cfg(test)]
+    pub fn bytes_for_test(&self) -> usize {
+        self.bytes
+    }
+
+    /// 書き換えを記録する。`kind` が前と同じで続けて (`TYPING_MERGE_SECS` 以内に) 来たら、前の段に足す
+    fn record(&mut self, edit: Edit, before: CCursorRange, after: CCursorRange, kind: EditKind, now: f64) {
+        let merge = kind != EditKind::Other
+            && matches!(self.open, Some((t, k)) if k == kind && now - t < TYPING_MERGE_SECS)
+            && !self.undo.is_empty();
+        self.redo.clear();
+        self.bytes += edit.removed.len() + edit.inserted.len();
+        if merge {
+            let g = self.undo.back_mut().unwrap();
+            g.edits.push(edit);
+            g.after = after;
+        } else {
+            self.undo.push_back(Group { edits: vec![edit], before, after });
+        }
+        self.open = (kind != EditKind::Other).then_some((now, kind));
+        while (self.bytes > HISTORY_BUDGET && self.undo.len() > 1) || self.undo.len() > HISTORY_MAX_GROUPS {
+            let g = self.undo.pop_front().unwrap();
+            self.bytes -= g.bytes();
+        }
+    }
+
+    /// 本文を `old` から `new` へ丸ごと書き換えたことを、変わった所だけの 1 段として記録する
+    /// (置換・プレビューの編集など、編集欄の外の書き換え)。`typing` なら文字の入力として、
+    /// 続けて (前の入力から 1 秒以内に) 来たら前の段に足す (区切るときは先に [`History::break_group`])
+    pub fn record_replace(&mut self, old: &str, new: &str, before: CCursorRange, after: CCursorRange, typing: bool, now: f64) {
+        if let Some(p) = PendingEdit::diff(old, new) {
+            self.push(p, before, after, typing, now);
+        }
+    }
+
+    /// 用意した書き換え ([`PendingEdit::diff`]) を記録する。確保をしないので失敗しない
+    pub fn push(&mut self, p: PendingEdit, before: CCursorRange, after: CCursorRange, typing: bool, now: f64) {
+        let Some(edit) = p.0 else { return };
+        self.record(edit, before, after, if typing { EditKind::Typing } else { EditKind::Other }, now);
+    }
+
+    /// 1 段戻す。戻した後の選択範囲を返す (戻せなければ `None`)
+    pub fn undo(&mut self, text: &mut String) -> Option<CCursorRange> {
+        let g = self.undo.pop_back()?;
+        self.bytes -= g.bytes();
+        for e in g.edits.iter().rev() {
+            text.replace_range(e.at..e.at + e.inserted.len(), &e.removed);
+        }
+        let sel = g.before;
+        self.redo.push(g);
+        self.open = None;
+        Some(sel)
+    }
+
+    /// 1 段やり直す
+    pub fn redo(&mut self, text: &mut String) -> Option<CCursorRange> {
+        let g = self.redo.pop()?;
+        for e in &g.edits {
+            text.replace_range(e.at..e.at + e.removed.len(), &e.inserted);
+        }
+        let sel = g.after;
+        self.bytes += g.bytes();
+        self.undo.push_back(g);
+        self.open = None;
+        Some(sel)
+    }
+}
+
+/// 記録する前の書き換え。本文を書き換える前に (確保に失敗しうる所を) 用意しておき、
+/// 書き換えた後で確保なしに記録する (`None` の中身は「変わった所が無い」)
+pub struct PendingEdit(Option<Edit>);
+
+impl PendingEdit {
+    /// `old` → `new` の変わった所。確保に失敗したら `None` (メモリが足りない)
+    pub fn diff(old: &str, new: &str) -> Option<PendingEdit> {
+        if old == new {
+            return Some(PendingEdit(None));
+        }
+        let (a, b_old, b_new) = diff_span(old, new);
+        let copy = |s: &str| {
+            let mut v = String::new();
+            v.try_reserve_exact(s.len()).ok()?;
+            v.push_str(s);
+            Some(v)
+        };
+        Some(PendingEdit(Some(Edit { at: a, removed: copy(&old[a..b_old])?, inserted: copy(&new[a..b_new])? })))
+    }
+}
+
+/// `old` と `new` の違う所: (共通の前の長さ, `old` の違う所の終わり, `new` の違う所の終わり)。
+/// どれも文字の境目のバイト位置
+fn diff_span(old: &str, new: &str) -> (usize, usize, usize) {
+    let (ob, nb) = (old.as_bytes(), new.as_bytes());
+    let mut a = ob.iter().zip(nb).take_while(|(x, y)| x == y).count();
+    while !old.is_char_boundary(a) || !new.is_char_boundary(a) {
+        a -= 1;
+    }
+    let max_suffix = (ob.len() - a).min(nb.len() - a);
+    let mut s = ob.iter().rev().zip(nb.iter().rev()).take(max_suffix).take_while(|(x, y)| x == y).count();
+    while !old.is_char_boundary(ob.len() - s) || !new.is_char_boundary(nb.len() - s) {
+        s -= 1;
+    }
+    (a, ob.len() - s, nb.len() - s)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -278,7 +446,9 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
             });
             events.sort_by_key(|e| !matches!(e, Event::Ime(_)));
         }
-        let mut ed = Editor { text, index, state: &mut state, mem: &mut mem, range: &mut range, now, changed: false, follow: false };
+        let hist = history(&ctx, id);
+        let mut hist = hist.lock();
+        let mut ed = Editor { text, index, hist: &mut hist, mem: &mut mem, range: &mut range, now, changed: false, follow: false };
         for e in &events {
             ed.event(ui, e, &layout, row_h);
         }
@@ -371,7 +541,7 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
                 }
             }
             if range != range_before {
-                mem.last_edit = None;
+                history(&ctx, id).lock().break_group();
                 mem.last_activity = now;
             }
         }
@@ -483,7 +653,10 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
 
 /// 閉じた文書の編集欄の状態を、egui の記憶から取り除く
 pub fn forget(ctx: &egui::Context, id: Id) {
-    ctx.data_mut(|d| d.remove::<Mem>(id.with("srcedit")));
+    ctx.data_mut(|d| {
+        d.remove::<Mem>(id.with("srcedit"));
+        d.remove::<Arc<egui::mutex::Mutex<History>>>(id.with("srcedit_hist"));
+    });
 }
 
 /// 文字の種類 (単語の区切りを決める)
@@ -533,7 +706,7 @@ fn word_at(text: &str, index: &LineIndex, c: usize) -> (usize, usize) {
 struct Editor<'a> {
     text: &'a mut String,
     index: &'a mut LineIndex,
-    state: &'a mut TextEditState,
+    hist: &'a mut History,
     mem: &'a mut Mem,
     range: &'a mut CCursorRange,
     now: f64,
@@ -600,32 +773,18 @@ impl Editor<'_> {
         if a == b && ins.is_empty() {
             return;
         }
-        self.begin_edit(kind);
         let (ba, bb) = (self.index.char_to_byte(self.text, a), self.index.char_to_byte(self.text, b));
         let removed = self.text[ba..bb].to_owned();
         self.text.replace_range(ba..bb, ins);
         self.index.apply_edit(self.text, ba, &removed, ins);
         let caret = a + ins.chars().count();
+        let before = *self.range;
         *self.range = CCursorRange::one(CCursor::new(caret));
+        self.hist.record(Edit { at: ba, removed, inserted: ins.to_owned() }, before, *self.range, kind, self.now);
         self.changed = true;
         self.follow = true;
         self.mem.pref_x = None;
         self.mem.last_activity = self.now;
-    }
-
-    /// 編集の前に、取り消しの区切りを (必要なら) 履歴へ積む
-    fn begin_edit(&mut self, kind: EditKind) {
-        let continuing = kind != EditKind::Other
-            && matches!(self.mem.last_edit, Some((t, k)) if k == kind && self.now - t < TYPING_MERGE_SECS);
-        if !continuing {
-            let mut undoer = self.state.undoer();
-            undoer.add_undo(&(*self.range, self.text.clone()));
-            // 新しい編集なので、取り消しの後に残っているやり直しを捨てる (最新の履歴と違う状態で
-            // redo を呼ぶと捨てられる)
-            let _ = undoer.redo(&(*self.range, String::new()));
-            self.state.set_undoer(undoer);
-        }
-        self.mem.last_edit = Some((self.now, kind));
     }
 
     fn delete_selection_or(&mut self, f: impl FnOnce(&Self, usize) -> (usize, usize), kind: EditKind) {
@@ -648,7 +807,7 @@ impl Editor<'_> {
             CCursorRange::one(CCursor::new(c))
         };
         self.follow = true;
-        self.mem.last_edit = None;
+        self.hist.break_group();
         self.mem.last_activity = self.now;
     }
 
@@ -724,7 +883,7 @@ impl Editor<'_> {
                     Key::Z if m.command && m.shift => self.undo(true),
                     Key::A if m.command => {
                         *self.range = CCursorRange::two(CCursor::new(0), CCursor::new(self.total()));
-                        self.mem.last_edit = None;
+                        self.hist.break_group();
                     }
                     Key::Backspace => {
                         if word {
@@ -809,20 +968,17 @@ impl Editor<'_> {
         }
     }
 
-    /// 取り消し (`redo` ならやり直し)。履歴は egui の `TextEditState` のもの
+    /// 取り消し (`redo` ならやり直し)
     fn undo(&mut self, redo: bool) {
-        let mut undoer = self.state.undoer();
-        let cur = (*self.range, self.text.clone());
-        let res = if redo { undoer.redo(&cur).cloned() } else { undoer.undo(&cur).cloned() };
-        self.state.set_undoer(undoer);
-        if let Some((r, t)) = res {
-            *self.text = t;
+        let res = if redo { self.hist.redo(self.text) } else { self.hist.undo(self.text) };
+        if let Some(r) = res {
+            // 行の表は作り直す (取り消しは稀なので、差分ごとに直さない)
             *self.index = LineIndex::build(self.text);
-            *self.range = r;
+            let n = self.index.total_chars();
+            *self.range = CCursorRange::two(CCursor::new(r.secondary.index.min(n)), CCursor::new(r.primary.index.min(n)));
             self.changed = true;
             self.follow = true;
         }
-        self.mem.last_edit = None;
         self.mem.last_activity = self.now;
     }
 
@@ -916,6 +1072,64 @@ mod tests {
             idx.apply_edit(&text, a, &removed, ins);
             check(&text, &idx);
         }
+    }
+
+    fn r(a: usize) -> CCursorRange {
+        CCursorRange::one(CCursor::new(a))
+    }
+
+    #[test]
+    fn diff_span_respects_char_boundaries() {
+        assert_eq!(diff_span("abc", "abc"), (3, 3, 3));
+        assert_eq!(diff_span("abc", "aXc"), (1, 2, 2));
+        assert_eq!(diff_span("aaa", "aaaa"), (3, 3, 4));
+        assert_eq!(diff_span("あい", "あう"), (3, 6, 6), "共通の先頭のバイトがあっても文字の途中で切らない");
+        assert_eq!(diff_span("いあ", "うあ"), (0, 3, 3));
+        assert_eq!(diff_span("", "x"), (0, 0, 1));
+    }
+
+    #[test]
+    fn history_merges_typing_and_undoes() {
+        let mut h = History::default();
+        let mut t = String::from("ab");
+        // 打つ 2 文字 (続けて) → 1 段
+        t.insert(1, 'X');
+        h.record(Edit { at: 1, removed: String::new(), inserted: "X".into() }, r(1), r(2), EditKind::Typing, 0.0);
+        t.insert(2, 'Y');
+        h.record(Edit { at: 2, removed: String::new(), inserted: "Y".into() }, r(2), r(3), EditKind::Typing, 0.5);
+        // 貼り付けは別の段
+        t.push_str("ZZ");
+        h.record(Edit { at: 4, removed: String::new(), inserted: "ZZ".into() }, r(4), r(6), EditKind::Other, 0.6);
+        assert_eq!(t, "aXYbZZ");
+        assert_eq!(h.undo(&mut t).map(|r| r.primary.index), Some(4));
+        assert_eq!(t, "aXYb");
+        assert_eq!(h.undo(&mut t).map(|r| r.primary.index), Some(1));
+        assert_eq!(t, "ab");
+        assert!(h.undo(&mut t).is_none());
+        assert_eq!(h.redo(&mut t).map(|r| r.primary.index), Some(3));
+        assert_eq!(t, "aXYb");
+        // 新しい編集でやり直しは消える
+        h.record_replace("aXYb", "aXYbQ", r(4), r(5), false, 5.0);
+        t.push('Q');
+        assert!(h.redo(&mut t).is_none());
+        assert_eq!(h.undo(&mut t).map(|r| r.primary.index), Some(4));
+        assert_eq!(t, "aXYb");
+    }
+
+    #[test]
+    fn history_drops_oldest_over_budget() {
+        let mut h = History::default();
+        let big = "x".repeat(HISTORY_BUDGET / 2 + 1);
+        let mut t = String::new();
+        for i in 0..3 {
+            let at = t.len();
+            t.push_str(&big);
+            h.record(Edit { at, removed: String::new(), inserted: big.clone() }, r(0), r(0), EditKind::Other, i as f64);
+        }
+        assert_eq!(h.undo.len(), 1, "上限を超えた古い段は捨てる");
+        assert!(h.undo(&mut t).is_some());
+        assert_eq!(t.len(), big.len() * 2);
+        assert!(h.undo(&mut t).is_none());
     }
 
     #[test]
