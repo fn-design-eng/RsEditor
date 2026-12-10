@@ -7847,7 +7847,7 @@ impl Ctl<'_> {
         // 取り直すと、確認を待っている間に他のプログラムが作った・変えたファイルを、
         // 気づかずに承知したことにして上書きしてしまう。
         // 違っていれば確認し直す。実際に置き換える直前にも `atomic_write` が確かめる
-        let current = fileio::fingerprint(&path);
+        let mut current = fileio::fingerprint(&path);
         // 内容を最後まで読む指紋は、この保存の間に 1 回だけ取る (大きなファイルで UI を止めない)
         let mut fresh: Option<Option<Fingerprint>> = None;
         let mut digested = || {
@@ -7872,6 +7872,19 @@ impl Ctl<'_> {
                 },
             }
         };
+        // 属性 (更新日時・識別子) が違っても、内容が承知した内容と同じなら変わっていない。
+        // ネットワークドライブでは、保存の直後に属性が書いたときと違う値 (サーバーの値・覚えて
+        // おいた古い値) で返ることがあり、属性だけで比べると誤って「他で変更された」になる。
+        // 今の内容から取った指紋を承知した状態として使う (置き換えの直前の確認もそれで行う)
+        if !unverified && current != expected && same_file && current.is_some() {
+            if let Some(want) = expected.as_ref().and_then(|fp| fp.digest()) {
+                if let Some(now) = digested().filter(|n| n.digest() == Some(want)) {
+                    fileio::trace(&format!("保存の前: 属性は違うが内容は同じ ({})", path.display()));
+                    current = Some(now.clone());
+                    expected = Some(now);
+                }
+            }
+        }
         // DataClasys: 保存先が変わっていても、最後に知っていた内容 (平文) を暗号化し直しただけ
         // (サーバーの自動暗号化) なら、他のプログラムによる変更とはみなさず、確認せずに上書きする。
         // ディスクの内容は 1 回だけ読み、その内容から指紋も作る (調べた版と、上書きしてよいと認める
@@ -12623,7 +12636,7 @@ mod app_tests {
 
     mod dc {
         use super::*;
-        use crate::dataclasys::test_support::{encrypt, install, sync_runner};
+        use crate::dataclasys::test_support::{encrypt, install, reencrypt, sync_runner};
         use crate::dataclasys::Runner;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
@@ -12777,7 +12790,7 @@ mod app_tests {
             let mut app = app();
             open(&mut app, &p);
             mtime_gap();
-            std::fs::write(&p, encrypt(b"same\r\n")).unwrap(); // 暗号化し直し
+            std::fs::write(&p, reencrypt(b"same\r\n")).unwrap(); // 暗号化し直し
             hold.store(true, Ordering::SeqCst);
             edit(&mut app, 0, |s| s.push_str("mine\n"));
             let ctx = app.core.sh.ctx.clone();
@@ -12885,7 +12898,7 @@ mod app_tests {
             let mut app = app();
             open(&mut app, &p);
             mtime_gap();
-            std::fs::write(&p, encrypt(b"same\r\n")).unwrap(); // 暗号化し直し (更新日時だけ変わる)
+            std::fs::write(&p, reencrypt(b"same\r\n")).unwrap(); // 暗号化し直し (平文は同じ)
             edit(&mut app, 0, |s| s.push_str("mine\n"));
             let ctx = app.core.sh.ctx.clone();
             app.run(&ctx, Action::Save);
@@ -12998,7 +13011,7 @@ mod app_tests {
             let mut app = app();
             open(&mut app, &p);
             mtime_gap();
-            std::fs::write(&p, encrypt(b"x\r\n")).unwrap();
+            std::fs::write(&p, reencrypt(b"x\r\n")).unwrap();
             edit(&mut app, 0, |s| s.push_str("mine\n"));
             let ctx = app.core.sh.ctx.clone();
             app.run(&ctx, Action::Save);
@@ -14496,6 +14509,40 @@ mod app_tests {
         confirm(&mut app);
         assert!(matches!(app.modal(), Some(Modal::Conflict { .. })));
         assert_eq!(std::fs::read(&target).unwrap(), b"updated by another program");
+    }
+
+    /// ネットワークドライブのように、保存先の属性 (更新日時) だけが読み込み・保存のときと違って
+    /// 返っても、内容が同じなら「他で変更された」とは確認せずに保存する
+    #[test]
+    fn attribute_only_change_does_not_ask_before_save() {
+        let shift = |p: &Path| {
+            let m = std::fs::metadata(p).unwrap().modified().unwrap();
+            let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+            f.set_modified(m - std::time::Duration::from_secs(7)).unwrap();
+        };
+        let t = Tmp::new();
+        let p = t.file("f.txt", b"one");
+        let mut app = app();
+        open(&mut app, &p);
+        let ctx = app.core.sh.ctx.clone();
+        shift(&p);
+        edit(&mut app, 0, |s| s.push('!'));
+        app.run(&ctx, Action::Save);
+        assert!(app.modal().is_none(), "{:?}", app.modal().map(|_| ()));
+        assert_eq!(std::fs::read(&p).unwrap(), b"one!");
+        assert!(!app[0].dirty && !app[0].disk_unverified);
+        // 保存の後にも属性だけ変わる
+        shift(&p);
+        edit(&mut app, 0, |s| s.push('?'));
+        app.run(&ctx, Action::Save);
+        assert!(app.modal().is_none());
+        assert_eq!(std::fs::read(&p).unwrap(), b"one!?");
+        // 内容が変わっていれば、これまでどおり確認する
+        std::fs::write(&p, b"other").unwrap();
+        edit(&mut app, 0, |s| s.push('#'));
+        app.run(&ctx, Action::Save);
+        assert!(matches!(app.modal(), Some(Modal::Conflict { .. })));
+        assert_eq!(std::fs::read(&p).unwrap(), b"other");
     }
 
     /// 保存の直後に保存先を確かめられなかったとき (`disk_unverified`) は、次の保存の前に確認する

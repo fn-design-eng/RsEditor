@@ -95,6 +95,11 @@ fn file_id(_f: &std::fs::File) -> Option<FileId> {
 }
 
 impl Fingerprint {
+    /// 内容の要約 (知っていれば)
+    pub fn digest(&self) -> Option<u64> {
+        self.digest
+    }
+
     /// 自動退避のファイルに書く形 (空白区切りの 1 行)。分からない値は `-`
     pub fn to_record(&self) -> String {
         let opt = |v: Option<String>| v.unwrap_or_else(|| "-".into());
@@ -548,11 +553,51 @@ fn create_temp(temp: &Path, private: bool) -> io::Result<std::fs::File> {
 /// 保存先が、承知した状態のままか (置き換えの直前と、再試行の前の確認)
 fn expectation_holds(path: &Path, expect: &Expect) -> bool {
     match expect {
-        Expect::Is(fp) => fingerprint(path) == *fp,
+        Expect::Is(Some(fp)) => {
+            if fingerprint(path).as_ref() == Some(fp) {
+                return true;
+            }
+            // 属性 (更新日時・識別子) が違っても、内容が承知した内容と同じなら変わっていない。
+            // ネットワークドライブでは、保存の直後に属性が書いたときと違う値 (サーバーの値・
+            // 覚えておいた古い値) で返ることがあり、属性だけで比べると誤って衝突になる
+            let same = same_content(path, fp);
+            if same {
+                trace(&format!("保存の前: 属性は違うが内容は同じ ({})", path.display()));
+            }
+            same
+        }
+        Expect::Is(None) => fingerprint(path).is_none(),
         #[cfg(test)]
         Expect::Any => true,
     }
 }
+
+/// ファイルの内容が、指紋の内容の要約 (知っていれば) と同じか。読めなければ `false`
+pub fn same_content(path: &Path, fp: &Fingerprint) -> bool {
+    let Some(want) = fp.digest else {
+        return false;
+    };
+    std::fs::File::open(path)
+        .and_then(|mut f| digest_of_reader(&mut f))
+        .is_ok_and(|d| d == want)
+}
+
+/// 調べるための記録 (環境変数 `RSE_TRACE` に書いたファイルへ追記。無ければ何もしない)
+pub fn trace(what: &str) {
+    let Some(path) = std::env::var_os("RSE_TRACE") else {
+        return;
+    };
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "[save] {what}");
+    }
+}
+
+/// 保存の後の確認を、確かめられなかったときにやり直すまでの待ち時間 (ミリ秒)。合計で約 0.75 秒。
+/// 書いたばかりのファイルを、ウイルス対策ソフトなどが一瞬だけ (読み込みを許さずに) 開くことがある
+#[cfg(not(test))]
+const VERIFY_RETRY_MS: [u64; 4] = [50, 100, 200, 400];
+#[cfg(test)]
+const VERIFY_RETRY_MS: [u64; 4] = [0, 0, 0, 0];
 
 /// 置き換えの再試行までの待ち時間 (ミリ秒)。合計で約 1 秒
 #[cfg(windows)]
@@ -715,17 +760,11 @@ fn backup_matches(backup: &Path, expect: &Expect) -> bool {
     match expect {
         #[cfg(test)]
         Expect::Any => true,
-        // 属性が一致し、さらに内容の要約が (知っていて) 一致するときだけ。同じ長さで
-        // 上書きして更新日時を戻した他のプログラムの版を、見逃して消さないため
-        Expect::Is(Some(fp)) => {
-            let Some(want) = fp.digest else {
-                return false;
-            };
-            fingerprint(backup).as_ref() == Some(fp)
-                && std::fs::File::open(backup)
-                    .and_then(|mut f| digest_of_reader(&mut f))
-                    .is_ok_and(|d| d == want)
-        }
+        // 内容の要約が (知っていて) 一致するときだけ。同じ長さで上書きして更新日時を戻した
+        // 他のプログラムの版も、内容で見分ける。属性 (更新日時・識別子) は比べない
+        // (ネットワークドライブでは、置き換えで退避した控えの属性が、承知したときと違う値で
+        // 返ることがある。内容が同じなら、消しても失うものは無い)
+        Expect::Is(Some(fp)) => same_content(backup, fp),
         Expect::Is(None) => false,
     }
 }
@@ -903,6 +942,7 @@ fn atomic_write_at(
             w.digest = Some(content_digest(bytes));
             w
         });
+    let want = content_digest(bytes);
     drop(f);
     if let Err(e) = written {
         remove_own_temp(temp);
@@ -916,15 +956,45 @@ fn atomic_write_at(
     #[cfg(test)]
     test_hooks::run_before_replace(path);
     let preserved = replace_file(path, temp, backup, existing.is_some(), expect)?;
-    // 属性が一致するだけでは、他のプログラムが同じ長さの内容で上書きして更新日時を戻した
-    // 場合と区別できない。保存先の内容を実際に読んで、書いた内容の要約と比べる
-    // (読めない・食い違うときは、確かめられなかったものとして扱う)
-    let state = match (wrote, fingerprint_digested(path)) {
-        (Some(w), Some(now)) if w == now && w.digest.is_some() && w.digest == now.digest => {
-            Some(now)
+    // 保存先の内容を実際に読んで、書いた内容の要約と比べる。内容が同じなら、保存できている。
+    // 属性 (更新日時・識別子) は比べない: ネットワークドライブでは、置き換えの直後に、
+    // 書いたときと違う値 (サーバーの値・覚えておいた古い値) で返ることがある。
+    // 同期ツールなどが同じ内容で差し替えても、失うものは無い。
+    // 読めない・食い違うときは、少し待って確かめ直す (ウイルス対策ソフトなどが一瞬だけ
+    // 開いていることがある)。最後まで確かめられなければ、確かめられなかったものとして扱う
+    let mut state = None;
+    let mut waits = VERIFY_RETRY_MS.iter();
+    loop {
+        let now = fingerprint_digested(path);
+        match &now {
+            Some(n) if n.digest == Some(want) => {
+                if wrote.as_ref() != Some(n) {
+                    trace(&format!(
+                        "保存の後: 属性は書いたときと違うが内容は同じ ({}) 書いたとき={:?} いま={:?}",
+                        path.display(),
+                        wrote.as_ref().map(|w| w.to_record()),
+                        n.to_record()
+                    ));
+                }
+                state = now;
+                break;
+            }
+            Some(n) => trace(&format!(
+                "保存の後: 内容が書いたものと違う ({}) いま={}",
+                path.display(),
+                n.to_record()
+            )),
+            None => trace(&format!(
+                "保存の後: 保存先を読めない ({}) {:?}",
+                path.display(),
+                std::fs::File::open(path).err().map(|e| e.to_string())
+            )),
         }
-        _ => None,
-    };
+        match waits.next() {
+            Some(&ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+            None => break,
+        }
+    }
     Ok(match (preserved, state) {
         (Some(backup), fp) => Written::Preserved { backup, fp },
         (None, Some(now)) => Written::Verified(now),
@@ -1630,6 +1700,50 @@ mod tests {
         let w = atomic_write(&p, b"mine", &Expect::Is(seen)).unwrap();
         assert_eq!(w, Written::Unverified);
         assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
+    }
+
+    /// 保存先の更新日時だけをずらす (内容はそのまま)
+    fn shift_mtime(p: &Path) {
+        let m = std::fs::metadata(p).unwrap().modified().unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+        f.set_modified(m - std::time::Duration::from_secs(7)).unwrap();
+    }
+
+    /// ネットワークドライブのように、置き換えの直後に保存先の属性 (更新日時) が書いたときと
+    /// 違って返っても、内容が書いたものと同じなら保存済み
+    #[test]
+    fn attributes_differ_after_replace_but_content_same_is_verified() {
+        let d = TempDir::new();
+        let p = d.file("a.txt");
+        std::fs::write(&p, b"original").unwrap();
+        let seen = fingerprint_digested(&p);
+        test_hooks::after_replace(shift_mtime);
+        let w = atomic_write(&p, b"mine", &Expect::Is(seen)).unwrap();
+        assert_eq!(w, Written::Verified(fingerprint(&p).unwrap()));
+        assert_eq!(std::fs::read(&p).unwrap(), b"mine");
+    }
+
+    /// 承知した後に属性 (更新日時) だけが変わり、内容は同じ: 衝突にしない。
+    /// 置き換えで退避した控えも、内容が同じなので残さない
+    #[test]
+    fn attributes_differ_before_replace_but_content_same_is_not_a_conflict() {
+        let d = TempDir::new();
+        let p = d.file("a.txt");
+        std::fs::write(&p, b"original").unwrap();
+        let seen = fingerprint_digested(&p);
+        shift_mtime(&p);
+        let w = atomic_write(&p, b"mine", &Expect::Is(seen.clone())).unwrap();
+        assert!(matches!(w, Written::Verified(_)), "{w:?}");
+        // 置き換えの直前に属性だけ変わっても、控えは残さない
+        let seen = fingerprint_digested(&p);
+        test_hooks::before_replace(shift_mtime);
+        let w = atomic_write(&p, b"mine 2", &Expect::Is(seen)).unwrap();
+        assert!(matches!(w, Written::Verified(_)), "{w:?}");
+        assert!(d.leftovers().is_empty(), "{:?}", d.leftovers());
+        // 要約を知らない指紋では、これまでどおり衝突
+        let bare = fingerprint(&p);
+        shift_mtime(&p);
+        assert_eq!(atomic_write(&p, b"x", &Expect::Is(bare)), Err(WriteError::Conflict));
     }
 
     /// 最後の確認と置き換えの間に他のプログラムが書いた版は、控えと一緒に消さず、
