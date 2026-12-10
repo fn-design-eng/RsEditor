@@ -1579,9 +1579,11 @@ fn input_split(
     }
 }
 
-/// Markdown のソースの色分けの結果 (文書・版・配色・本文の長さごとに使い回す)
+/// Markdown・JSON のソースの色分けの結果 (文書・版・配色・本文の長さごとに使い回す)
 struct MdSrcColor {
     doc_id: u64,
+    /// JSON の色分けか
+    json: bool,
     rev: u64,
     dark: bool,
     /// 色分け (syntect) の読み込みが終わっていたか (終わったら作り直す)
@@ -1599,25 +1601,65 @@ fn md_source_colors(
     rev: Option<u64>,
     text: &str,
     visuals: &egui::Visuals,
+    json: bool,
 ) -> Option<Arc<Vec<(std::ops::Range<usize>, egui::Color32)>>> {
-    if text.is_empty() || text.len() > markdown::source_hl::MAX_BYTES {
+    let max = if json { json::source_hl::MAX_BYTES } else { markdown::source_hl::MAX_BYTES };
+    if text.is_empty() || text.len() > max {
         return None;
     }
     let dark = visuals.dark_mode;
-    let hl = markdown::highlight::Highlighter::global(ctx);
+    // JSON はコードブロックの色分け (syntect) を使わない
+    let hl = if json { None } else { markdown::highlight::Highlighter::global(ctx) };
     let hl_loaded = hl.is_some();
     if let (Some(c), Some(rev)) = (cached.as_ref(), rev) {
-        if c.doc_id == doc_id && c.rev == rev && c.dark == dark && c.hl_loaded == hl_loaded && c.len == text.len() {
+        if c.doc_id == doc_id
+            && c.json == json
+            && c.rev == rev
+            && c.dark == dark
+            && c.hl_loaded == hl_loaded
+            && c.len == text.len()
+        {
             return Some(c.colors.clone());
         }
     }
-    let pal = markdown::source_hl::Palette::from_visuals(visuals);
-    let analysis = markdown::source_hl::analyze(text);
-    let colors = Arc::new(markdown::source_hl::colorize(text, &analysis, &pal, hl));
+    let colors = if json {
+        // 範囲が多すぎるときは色なし (空の表を覚えて、毎フレーム数え直さない)
+        Arc::new(json::source_hl::colorize(text, &json::source_hl::Palette::from_visuals(visuals)).unwrap_or_default())
+    } else {
+        let pal = markdown::source_hl::Palette::from_visuals(visuals);
+        let analysis = markdown::source_hl::analyze(text);
+        Arc::new(markdown::source_hl::colorize(text, &analysis, &pal, hl))
+    };
     if let Some(rev) = rev {
-        *cached = Some(MdSrcColor { doc_id, rev, dark, hl_loaded, len: text.len(), colors: colors.clone() });
+        *cached = Some(MdSrcColor { doc_id, json, rev, dark, hl_loaded, len: text.len(), colors: colors.clone() });
     }
     Some(colors)
+}
+
+/// 本文の文字位置 `c` の文字の下に、赤い波線を引く (JSON の書き方の誤りの場所)。
+/// 改行・本文の終わりのように幅の無い所では、数字 1 文字ぶんの幅に引く
+fn paint_error_wave(ui: &egui::Ui, galley: &egui::Galley, pos: egui::Pos2, c: usize, font: &egui::FontId) {
+    let r0 = galley.pos_from_ccursor(CCursor::new(c));
+    let r1 = galley.pos_from_ccursor(CCursor::new(c + 1));
+    let min_w = ui.fonts(|f| f.glyph_width(font, '0')).max(4.0);
+    let same_row = (r1.min.y - r0.min.y).abs() < 0.5 && r1.min.x > r0.min.x;
+    let w = if same_row { (r1.min.x - r0.min.x).max(min_w) } else { min_w };
+    let x0 = pos.x + r0.min.x;
+    let y = pos.y + r0.max.y - 1.5;
+    // 見えていなければ描かない
+    if !ui.clip_rect().intersects(egui::Rect::from_min_max(egui::pos2(x0, y - 3.0), egui::pos2(x0 + w, y + 3.0))) {
+        return;
+    }
+    let red = if ui.visuals().dark_mode { egui::Color32::from_rgb(255, 90, 80) } else { egui::Color32::from_rgb(220, 30, 20) };
+    let (amp, step) = (1.5f32, 2.0f32);
+    let n = ((w / step).ceil() as usize).max(2);
+    let pts: Vec<egui::Pos2> = (0..=n)
+        .map(|i| {
+            let x = x0 + (i as f32 * step).min(w);
+            egui::pos2(x, if i % 2 == 0 { y + amp } else { y - amp })
+        })
+        .collect();
+    ui.painter().add(egui::Shape::line(pts, egui::Stroke::new(1.0, red)));
 }
 
 /// 折り返しの 2 行目以降を行頭のインデントの幅だけ右へずらす (ぶら下げインデント) 処理の対象にする
@@ -10222,7 +10264,7 @@ impl Ctl<'_> {
                     }
                 });
                 // ソースの色分けは全タブ共通の設定 (すぐ反映される)
-                ui.checkbox(&mut self.sh.markdown_source_color, "Markdown のソースを色分け");
+                ui.checkbox(&mut self.sh.markdown_source_color, "Markdown・JSON のソースを色分け");
                 ui.checkbox(&mut self.sh.markdown_autoformat, "プレビューで記法をすぐ変換")
                     .on_hover_text("プレビューで行頭に「# 」「- 」「1. 」「> 」などを打つと、見出し・リスト・引用にする\n(変わった直後の Ctrl+Z で、打った文字に戻る)");
                 ui.checkbox(&mut self.sh.new_tab_markdown, "新しいタブを Markdown で開く")
@@ -11286,6 +11328,7 @@ impl Ctl<'_> {
     /// 中央の欄。Markdown のタブは表示モードに従い、ソース・プレビュー・左右に並べた分割を描く
     /// (Markdown でないタブは常にソースだけ)
     fn editor(&mut self, ui: &mut egui::Ui) {
+        let now = ui.input(|i| i.time);
         let (src, prev, is_json) = {
             let d = &mut self.docs[self.w.active];
             let (src, prev, is_json) = (d.shows_source(), d.shows_preview(), d.is_json());
@@ -11293,8 +11336,15 @@ impl Ctl<'_> {
                 // プレビューを出さないタブは、解析結果を持たない (メモリを空ける)
                 d.md = None;
             }
-            if !prev || !is_json {
+            if !is_json {
                 d.json.forget();
+            } else if !prev {
+                // ソースだけの表示でも、誤りの場所 (赤い波線) のために解析する
+                let idle = d.last_edit_at.map_or(f64::INFINITY, |t| now - t);
+                let lenient = json::is_lenient(d.path.as_deref());
+                if let Some(wait) = d.json.refresh(&d.text, d.rev, idle, lenient, false) {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait + 0.01));
+                }
             }
             (src, prev, is_json)
         };
@@ -11929,6 +11979,9 @@ impl Ctl<'_> {
         let (_, line_count) = d.stats();
         // 以降は欄ごとに独立して借りる (本文を TextEdit に渡しながら、キャッシュも更新するため)
         let is_md = d.is_md();
+        let is_json = d.is_json();
+        // JSON の書き方の誤りの位置 (今の本文の解析のときだけ。赤い波線を引く)
+        let json_err = if is_json { d.json.error_at(d.rev, json::is_lenient(d.path.as_deref())) } else { None };
         let Doc {
             text,
             find_cache,
@@ -11942,7 +11995,7 @@ impl Ctl<'_> {
         let doc_id = *doc_id;
         let doc_rev = *doc_rev;
         // Markdown のソースの色分け (設定が有効な Markdown のタブだけ)
-        let md_color_on = self.sh.markdown_source_color && is_md;
+        let md_color_on = self.sh.markdown_source_color && (is_md || is_json);
         let md_cache = &mut self.w.md_src_color;
         let find_cache = if find_on { find_cache.as_ref() } else { None };
         let byte_ranges: &[(usize, usize)] = find_cache.map_or(&[], |c| c.byte_ranges.as_slice());
@@ -12015,6 +12068,7 @@ impl Ctl<'_> {
                                 first.then_some(doc_rev),
                                 s,
                                 ui.visuals(),
+                                is_json,
                             )
                         } else {
                             None
@@ -12060,6 +12114,10 @@ impl Ctl<'_> {
                     ui.visuals_mut().selection.bg_fill = old_fill;
                     paint_preedit_for(ui, &out, composing, &segs, old_fill, fill_slot);
                     let changed = out.response.changed();
+                    // JSON の誤りの場所に赤い波線 (この描画で本文が変わったなら、位置が古いので引かない)
+                    if let Some(ch) = json_err.filter(|_| !changed) {
+                        paint_error_wave(ui, &out.galley, out.galley_pos, ch, &font);
+                    }
                     let gy0 = out.galley_pos.y - ui.max_rect().min.y;
                     if let Some(cr) = out.cursor_range {
                         let idx = cr.primary.ccursor.index;
@@ -14947,25 +15005,39 @@ mod app_tests {
 
 **b**
 ";
-        let c1 = md_source_colors(&mut cache, &ctx, 1, Some(5), t, &vis).unwrap();
+        let c1 = md_source_colors(&mut cache, &ctx, 1, Some(5), t, &vis, false).unwrap();
         assert!(!c1.is_empty());
-        let c2 = md_source_colors(&mut cache, &ctx, 1, Some(5), t, &vis).unwrap();
+        let c2 = md_source_colors(&mut cache, &ctx, 1, Some(5), t, &vis, false).unwrap();
         assert!(Arc::ptr_eq(&c1, &c2), "同じ版は使い回す");
         // 2 回目のレイアウト (版を渡さない) は、覚えずにその場で求める
         let t2 = "# a
 
 **bb**
 ";
-        let c3 = md_source_colors(&mut cache, &ctx, 1, None, t2, &vis).unwrap();
+        let c3 = md_source_colors(&mut cache, &ctx, 1, None, t2, &vis, false).unwrap();
         assert!(!Arc::ptr_eq(&c1, &c3));
-        let c4 = md_source_colors(&mut cache, &ctx, 1, Some(5), t, &vis).unwrap();
+        let c4 = md_source_colors(&mut cache, &ctx, 1, Some(5), t, &vis, false).unwrap();
         assert!(Arc::ptr_eq(&c1, &c4), "覚えているものは壊さない");
         // 版・配色が変われば作り直す
-        let c5 = md_source_colors(&mut cache, &ctx, 1, Some(6), t, &vis).unwrap();
+        let c5 = md_source_colors(&mut cache, &ctx, 1, Some(6), t, &vis, false).unwrap();
         assert!(!Arc::ptr_eq(&c1, &c5));
-        let c6 = md_source_colors(&mut cache, &ctx, 1, Some(6), t, &egui::Visuals::light()).unwrap();
+        let c6 = md_source_colors(&mut cache, &ctx, 1, Some(6), t, &egui::Visuals::light(), false).unwrap();
         assert!(!Arc::ptr_eq(&c5, &c6));
-        assert!(md_source_colors(&mut cache, &ctx, 1, Some(7), "", &vis).is_none());
+        assert!(md_source_colors(&mut cache, &ctx, 1, Some(7), "", &vis, false).is_none());
+        // JSON の色分けは別に覚える (同じ文書・版でも、Markdown の結果を使い回さない)
+        let j = "{\"a\": 1}";
+        let c7 = md_source_colors(&mut cache, &ctx, 1, Some(8), j, &vis, true).unwrap();
+        assert_eq!(c7.len(), 2, "キーと数値");
+        let c8 = md_source_colors(&mut cache, &ctx, 1, Some(8), j, &vis, false).unwrap();
+        assert!(!Arc::ptr_eq(&c7, &c8));
+        // 範囲が多すぎれば色なし (空の表を覚える)
+        let many = format!("[{}0]", "0,".repeat(json::source_hl::MAX_SPANS));
+        let c9 = md_source_colors(&mut cache, &ctx, 1, Some(9), &many, &vis, true).unwrap();
+        assert!(c9.is_empty());
+        let c10 = md_source_colors(&mut cache, &ctx, 1, Some(9), &many, &vis, true).unwrap();
+        assert!(Arc::ptr_eq(&c9, &c10), "色なしも覚えて使い回す");
+        let big = " ".repeat(json::source_hl::MAX_BYTES + 1);
+        assert!(md_source_colors(&mut cache, &ctx, 1, Some(9), &big, &vis, true).is_none(), "大きすぎれば色分けしない");
     }
 
     /// テストごとの作業フォルダ (終わると削除)
@@ -15283,11 +15355,16 @@ body
         assert!(app[ji].json.error().is_none());
         app.run(&ctx, Action::SetView(ViewMode::Source));
         frame(&ctx, &mut app, &mut time, vec![], false);
-        assert_eq!(app[ji].json.tree_rev(), None, "ソースだけなら持たない");
+        assert_eq!(app[ji].json.tree_rev(), Some(app[ji].rev), "ソースだけでも、誤りを見るために解析する");
         app.active = bi;
         frame(&ctx, &mut app, &mut time, vec![], false);
         let e = app[bi].json.error().expect("誤りを出す");
         assert_eq!((e.line, e.col), (1, 7));
+        // ソースだけの表示でも、赤い波線を引く位置が分かる
+        app.run(&ctx, Action::SetView(ViewMode::Source));
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert_eq!(app[bi].json.error_at(app[bi].rev, false), Some(6), "文字位置");
+        assert_eq!(app[bi].json.error_at(app[bi].rev + 1, false), None, "古い本文の誤りは引かない");
         // ツリーで選んだ所へ、ソースのカーソルを移す (表示モードは変えない)
         app.run(&ctx, Action::SetView(ViewMode::Split));
         app.ctl(|c| c.move_source_cursor(&ctx, 6));
