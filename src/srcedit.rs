@@ -597,6 +597,42 @@ pub struct Params<'a> {
     pub wrap: bool,
     /// Markdown の文書 (折り返しの続きを、箇条書きの印の後ろにそろえる)
     pub markdown: bool,
+    /// 文字の色 (本文全体のバイト位置の範囲と色。始まりの昇順で、重ならない)。このフレームの始めの
+    /// 本文に合うものだけを渡す (このフレームで書き換えたときは使わない)。空なら `text_color` だけ
+    pub fg: &'a [(std::ops::Range<usize>, Color32)],
+}
+
+/// 行 (本文の `lb..lb + s.len()`) の文字の色の区切り。色の無い所は `text_color`
+fn color_sections(s: &str, lb: usize, fg: &[(std::ops::Range<usize>, Color32)], font: &FontId, text_color: Color32) -> Vec<egui::text::LayoutSection> {
+    let le = lb + s.len();
+    let sec = |a: usize, b: usize, color: Color32| egui::text::LayoutSection {
+        leading_space: 0.0,
+        byte_range: a - lb..b - lb,
+        format: egui::TextFormat::simple(font.clone(), color),
+    };
+    let mut out = Vec::new();
+    let mut at = lb;
+    let mut k = fg.partition_point(|(r, _)| r.end <= lb);
+    while let Some((r, c)) = fg.get(k) {
+        if r.start >= le {
+            break;
+        }
+        // 文字の途中で切らない (念のため)
+        let a = r.start.max(at);
+        let b = r.end.min(le);
+        if a < b && s.is_char_boundary(a - lb) && s.is_char_boundary(b - lb) {
+            if at < a {
+                out.push(sec(at, a, text_color));
+            }
+            out.push(sec(a, b, *c));
+            at = b;
+        }
+        k += 1;
+    }
+    if at < le || out.is_empty() {
+        out.push(sec(at, le, text_color));
+    }
+    out
 }
 
 /// 画面上の位置 `pos` の文字位置。`origin` は本文の左上
@@ -825,7 +861,20 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
         for line in first..last {
             let (lb, le) = index.line_bytes(text, line);
             let s = &text[lb..le];
-            let g = layout(ui, s);
+            // 色分けは描く行だけ (位置の計算は色の無い配置で行う。色で文字の幅は変わらない)
+            let g = if !changed && !p.fg.is_empty() && p.fg.partition_point(|(r, _)| r.end <= lb) < p.fg.len() {
+                let mut job = match wrap_w {
+                    Some(w) => LayoutJob::simple(s.to_owned(), p.font.clone(), p.text_color, w),
+                    None => LayoutJob::simple_singleline(s.to_owned(), p.font.clone(), p.text_color),
+                };
+                job.sections = color_sections(s, lb, p.fg, &p.font, p.text_color);
+                match wrap_w {
+                    Some(_) => ui.fonts(|f| crate::hang_wrapped_lines(f, job, p.markdown)),
+                    None => ui.fonts(|f| f.layout_job(job)),
+                }
+            } else {
+                layout(ui, s)
+            };
             if index.wraps() {
                 index.set_rows(line, g.rows.len().max(1) as u32);
             }
@@ -1770,6 +1819,27 @@ mod tests {
         let end = t.len();
         edit(&mut idx, &mut t, end, 0, "\nx"); // 最後に足す
         assert_eq!(idx.dirty, Some((0, 4)));
+    }
+
+    /// 行の色の区切り: 行の外の範囲は切り詰め、色の無い所は文字の色で埋め、行全体を覆う
+    #[test]
+    fn color_sections_cover_line() {
+        let font = FontId::monospace(12.0);
+        let (red, base) = (Color32::RED, Color32::WHITE);
+        let text = "# 見出し\nabc `x` def\n";
+        let fg = vec![(0..2, red), (2..text.find('\n').unwrap(), Color32::BLUE), (17..20, red)];
+        let lb = text.find('\n').unwrap() + 1;
+        let line = &text[lb..text.len() - 1];
+        let secs = color_sections(line, lb, &fg, &font, base);
+        let covered: Vec<(std::ops::Range<usize>, Color32)> = secs.iter().map(|s| (s.byte_range.clone(), s.format.color)).collect();
+        assert_eq!(covered.first().unwrap().0.start, 0);
+        assert_eq!(covered.last().unwrap().0.end, line.len());
+        assert!(covered.windows(2).all(|w| w[0].0.end == w[1].0.start));
+        assert!(covered.iter().any(|(r, c)| *c == red && r.start == 17 - lb));
+        // 色の無い行は 1 つの区切り
+        let secs = color_sections("zz", 100, &fg, &font, base);
+        assert_eq!(secs.len(), 1);
+        assert_eq!(secs[0].format.color, base);
     }
 
     #[test]
