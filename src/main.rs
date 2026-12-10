@@ -4095,6 +4095,7 @@ impl Doc {
             plain_digest: self.plain_digest,
             disk_unverified: self.disk_unverified,
             markdown: self.path.is_none() && self.md_untitled,
+            protect_pending: self.protect_pending,
             restored_from: None,
             cursor: self.cursor_idx,
             saved_at: recovery::now_secs(),
@@ -4122,6 +4123,7 @@ impl Doc {
         d.plain_digest = r.plain_digest;
         // 保存の直後に保存先を確かめられなかった文書は、復元しても次の保存の前に確認する
         d.disk_unverified = r.disk_unverified;
+        d.protect_pending = r.protect_pending;
         d.cursor_idx = r.cursor.min(d.text.chars().count());
         d.line_col = line_col(&d.text, d.cursor_idx);
         // 保存済みの内容は分からない: どの内容とも一致しない要約にして、変更ありのままにする
@@ -16933,6 +16935,46 @@ body
             }
         }
 
+        /// 確かめられなかった別名保存の後に自動退避から復元しても、やり直しで暗号化し直しを確かめたら抑止する
+        #[test]
+        fn recovered_pending_save_as_applies_protection_on_retry() {
+            let _g = install(sync_runner());
+            let t = Tmp::new();
+            let p = t.file("s.txt", b"a\r\n");
+            let mut app = app();
+            open(&mut app, &p);
+            let ctx = app.core.sh.ctx.clone();
+            edit(&mut app, 0, |s| s.push_str("b\n"));
+            crate::fileio::test_hooks::after_replace(|t| std::fs::write(t, b"other\r\n").unwrap());
+            let q = t.0.join("copy.md");
+            app.write_doc(&ctx, 0, q.clone(), Then::None, Confirmed::default());
+            assert!(app[0].protect_pending && !app[0].decrypted);
+            // 退避の記録を経て復元する
+            let rec = recovery::decode(&recovery::encode(&app[0].recovery_record())).unwrap();
+            assert!(rec.protect_pending);
+            let id = app[0].id;
+            app[0] = Doc::from_recovered(id, 1, rec, ViewMode::Preview);
+            assert!(app[0].protect_pending);
+            // 同じ保存先へ保存し直し、暗号化し直されたと確かめられる
+            app.write_doc(&ctx, 0, q.clone(), Then::None, Confirmed::default());
+            let seen = app
+                .window()
+                .ui
+                .modals
+                .iter()
+                .find_map(|m| if let Modal::Conflict { seen, .. } = m { Some(seen.clone()) } else { None })
+                .expect("確認の画面が出る");
+            crate::fileio::test_hooks::after_replace(|t| {
+                let plain = std::fs::read(t).unwrap();
+                std::fs::write(t, reencrypt(&plain)).unwrap()
+            });
+            let ok = Confirmed { conflict: Some(seen), ..Confirmed::default() };
+            assert!(app.write_doc(&ctx, 0, q, Then::None, ok));
+            assert!(app[0].decrypted && !app[0].protect_pending);
+            edit(&mut app, 0, |s| s.push_str("c\n"));
+            assert!(!recoverable(&app[0]));
+        }
+
         /// 大文字小文字だけ違うパスへの保存は同じファイルへの保存。復号して開いた印を保つ (Windows)
         #[cfg(windows)]
         #[test]
@@ -28833,6 +28875,7 @@ x");
                     plain_digest: None,
                     disk_unverified: false,
                     markdown: false,
+                    protect_pending: false,
                     restored_from: None,
                     cursor: 0,
                     saved_at: recovery::now_secs(),
@@ -29101,6 +29144,7 @@ x");
                 plain_digest: None,
                 disk_unverified: true,
                 markdown: false,
+                protect_pending: false,
                 restored_from: None,
                 cursor: 4,
                 saved_at: recovery::now_secs(),
