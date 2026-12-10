@@ -7799,6 +7799,27 @@ impl Ctl<'_> {
     /// ディスクへ書く前にすべて済ませる。書いた後は失敗しない処理だけにして、
     /// 「ファイルは書けたのに画面が食い違ったまま、保存成功として閉じる・終了する」ことが
     /// ないようにする
+    /// 保存の直後に、DataClasys のサーバーが保存先を暗号化し直していて、復号すると書いた内容
+    /// (要約 `written`) と同じなら、その (暗号文の) 指紋。DataClasys が使えない・違う・
+    /// 読めないときは `None`
+    fn saved_then_reencrypted(&mut self, path: &Path, written: u64) -> Option<Fingerprint> {
+        let env = dataclasys::Env::system(dataclasys::SAVE_TIMEOUT);
+        if !env.available() {
+            return None;
+        }
+        let (disk, seen) = fileio::read_with_digest(path)?;
+        let name = path.file_name().unwrap_or_else(|| std::ffi::OsStr::new("file"));
+        let r = dataclasys::is_reencryption_of(&disk, name, written, &env);
+        if let Some(n) = r.notice {
+            self.w.save_notice = Some(n.clone());
+            self.w.modals.push_back(Modal::Info(n));
+        }
+        if r.matched {
+            fileio::trace(&format!("保存の後: サーバーが暗号化し直していた ({})", path.display()));
+        }
+        r.matched.then_some(seen)
+    }
+
     fn write_doc(
         &mut self,
         ctx: &egui::Context,
@@ -7876,7 +7897,7 @@ impl Ctl<'_> {
         // ネットワークドライブでは、保存の直後に属性が書いたときと違う値 (サーバーの値・覚えて
         // おいた古い値) で返ることがあり、属性だけで比べると誤って「他で変更された」になる。
         // 今の内容から取った指紋を承知した状態として使う (置き換えの直前の確認もそれで行う)
-        if !unverified && current != expected && same_file && current.is_some() {
+        if !unverified && current != expected && current.is_some() {
             if let Some(want) = expected.as_ref().and_then(|fp| fp.digest()) {
                 if let Some(now) = digested().filter(|n| n.digest() == Some(want)) {
                     fileio::trace(&format!("保存の前: 属性は違うが内容は同じ ({})", path.display()));
@@ -7904,6 +7925,7 @@ impl Ctl<'_> {
                             self.w.modals.push_back(Modal::Info(n));
                         }
                         if r.matched {
+                            current = Some(seen.clone());
                             expected = Some(seen);
                             unverified = false;
                         }
@@ -8005,6 +8027,23 @@ impl Ctl<'_> {
                 )));
                 return false;
             }
+        };
+
+        // DataClasys: 保存先を確かめられなかったのは、サーバーが保存の直後に暗号化し直したため
+        // かもしれない。ディスクの内容を 1 回だけ読み、復号して書いた内容 (平文) と同じなら、
+        // 保存できている。その暗号文の指紋を、保存先の状態として覚える (次の保存の前の確認用)
+        let reencrypted = match &written {
+            fileio::Written::Unverified | fileio::Written::Preserved { fp: None, .. } => {
+                self.saved_then_reencrypted(&path, fileio::content_digest(&bytes))
+            }
+            _ => None,
+        };
+        let written = match (written, reencrypted) {
+            (fileio::Written::Unverified, Some(fp)) => fileio::Written::Verified(fp),
+            (fileio::Written::Preserved { backup, fp: None }, Some(fp)) => {
+                fileio::Written::Preserved { backup, fp: Some(fp) }
+            }
+            (w, _) => w,
         };
 
         // ここから先は失敗しない処理だけ
@@ -12945,6 +12984,43 @@ mod app_tests {
             assert_eq!(std::fs::read(&p).unwrap(), b"a\r\nb\r\nc\r\n");
         }
 
+        /// サーバーが保存の直後に暗号化し直しても (平文は書いた内容)、保存済みにして続きへ進む
+        #[test]
+        fn reencryption_right_after_save_is_verified() {
+            let _g = install(sync_runner());
+            let t = Tmp::new();
+            let p = t.file("r.txt", &encrypt(b"a\r\n"));
+            let mut app = app();
+            open(&mut app, &p);
+            let ctx = app.core.sh.ctx.clone();
+            edit(&mut app, 0, |s| s.push_str("b\n"));
+            crate::fileio::test_hooks::after_replace(|t| std::fs::write(t, reencrypt(b"a\r\nb\r\n")).unwrap());
+            app.run(&ctx, Action::Save);
+            assert!(app.modal().is_none());
+            assert!(!app[0].dirty && !app[0].disk_unverified);
+            // 次の保存も確認せずに進む (暗号文の指紋を覚えている)
+            edit(&mut app, 0, |s| s.push_str("c\n"));
+            app.run(&ctx, Action::Save);
+            assert!(app.modal().is_none());
+            assert_eq!(std::fs::read(&p).unwrap(), b"a\r\nb\r\nc\r\n");
+        }
+
+        /// 保存の直後に、書いた内容と違う平文の暗号文へ差し替わったら、これまでどおり保存済みにしない
+        #[test]
+        fn different_plaintext_right_after_save_is_unverified() {
+            let _g = install(sync_runner());
+            let t = Tmp::new();
+            let p = t.file("u.txt", &encrypt(b"a\r\n"));
+            let mut app = app();
+            open(&mut app, &p);
+            let ctx = app.core.sh.ctx.clone();
+            edit(&mut app, 0, |s| s.push_str("b\n"));
+            crate::fileio::test_hooks::after_replace(|t| std::fs::write(t, reencrypt(b"other\r\n")).unwrap());
+            app.run(&ctx, Action::Save);
+            assert!(app[0].disk_unverified);
+            assert!(matches!(app.modal(), Some(Modal::Unverified { .. })));
+        }
+
         /// 平文が違う暗号化ファイルへ置き換わっていたら、これまでどおり確認する
         #[test]
         fn different_plaintext_still_conflicts() {
@@ -14489,6 +14565,27 @@ mod app_tests {
         assert!(app[0].dirty);
         // 新しい状態を承知して上書きすれば保存できる (文字コードの警告には答え済み)
         confirm(&mut app);
+        assert!(app.modal().is_none(), "{:?}", app.status);
+        assert_eq!(std::fs::read(&target).unwrap(), [0x5C]);
+        assert!(!app[0].dirty);
+    }
+
+    /// すでにある別のファイルを保存先に選び、確認の画面の間に属性 (更新日時) だけが変わっても、
+    /// 内容が同じなら確認し直さずに保存する
+    #[test]
+    fn save_as_existing_target_with_attribute_only_change_saves() {
+        let t = Tmp::new();
+        let target = t.file("B.txt", b"old");
+        let mut app = app();
+        let ctx = app.core.sh.ctx.clone();
+        app[0].enc = Enc::Legacy(encoding_rs::SHIFT_JIS);
+        edit(&mut app, 0, |s| s.push('\u{a5}'));
+        assert!(!app.write_doc(&ctx, 0, target.clone(), Then::None, Confirmed::default()));
+        let m = std::fs::metadata(&target).unwrap().modified().unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&target).unwrap();
+        f.set_modified(m - std::time::Duration::from_secs(7)).unwrap();
+        drop(f);
+        confirm(&mut app); // 「それでも保存」
         assert!(app.modal().is_none(), "{:?}", app.status);
         assert_eq!(std::fs::read(&target).unwrap(), [0x5C]);
         assert!(!app[0].dirty);

@@ -673,9 +673,8 @@ fn replace_file(
             test_hooks::run_after_replace(target);
             // 控え (b) は、置き換えられた (元の) ファイルそのもの。最後の確認から置き換えまでの
             // 間に他のプログラムが新しい版を書いていたら、それがここへ移っている。
-            // 承知した状態と指紋が一致するときだけ捨てる。違う・確かめられないときは消さずに残す
-            if backup_matches(backup, expect) {
-                let _ = std::fs::remove_file(backup); // 元の内容の控えはもう要らない
+            // 承知した内容と同じときだけ捨てる。違う・確かめられないときは消さずに残す
+            if remove_backup_if_matches(backup, expect) {
                 Ok(None)
             } else {
                 Ok(Some(preserve_backup(target, backup)))
@@ -756,6 +755,61 @@ fn replace_file(
 /// 置き換えで退避した元のファイル (控え) が、承知した状態と同じか。
 /// 指紋を取れない (確かめられない) ときは、同じとは扱わない
 #[cfg_attr(not(windows), allow(dead_code))]
+/// 控えが承知した内容と同じなら消して `true`。違う・確かめられない・消せないときは残して `false`。
+///
+/// 控えは、ほかのプログラムが書き込みを許さずに開いて調べ、開いたまま消す。調べてから消すまでの
+/// 間に、ほかのプログラムが (前から開いていたハンドルで) 書き足すことはできない。書き込み用に
+/// 開いているプログラムがあれば開けないので、消さずに残す
+#[cfg(windows)]
+fn remove_backup_if_matches(backup: &Path, expect: &Expect) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO, FILE_SHARE_READ,
+    };
+    let want = match expect {
+        #[cfg(test)]
+        Expect::Any => None,
+        Expect::Is(Some(fp)) => match fp.digest {
+            Some(d) => Some(d),
+            None => return false,
+        },
+        Expect::Is(None) => return false,
+    };
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const DELETE: u32 = 0x0001_0000;
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .access_mode(GENERIC_READ | DELETE)
+        .share_mode(FILE_SHARE_READ)
+        .open(backup)
+    else {
+        return false;
+    };
+    if let Some(want) = want {
+        if !digest_of_reader(&mut f).is_ok_and(|d| d == want) {
+            return false;
+        }
+    }
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    // SAFETY: ハンドルは開いている間だけ使う。情報は正しい大きさの構造体を渡す
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            f.as_raw_handle() as isize,
+            FileDispositionInfo,
+            &info as *const FILE_DISPOSITION_INFO as *const core::ffi::c_void,
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        ) != 0
+    };
+    drop(f); // 閉じたときに消える
+    ok
+}
+
+#[cfg(not(windows))]
+fn remove_backup_if_matches(backup: &Path, expect: &Expect) -> bool {
+    backup_matches(backup, expect) && std::fs::remove_file(backup).is_ok()
+}
+
+#[cfg_attr(windows, allow(dead_code))]
 fn backup_matches(backup: &Path, expect: &Expect) -> bool {
     match expect {
         #[cfg(test)]
@@ -979,16 +1033,14 @@ fn atomic_write_at(
                 state = now;
                 break;
             }
-            Some(n) => trace(&format!(
-                "保存の後: 内容が書いたものと違う ({}) いま={}",
-                path.display(),
-                n.to_record()
-            )),
-            None => trace(&format!(
-                "保存の後: 保存先を読めない ({}) {:?}",
-                path.display(),
-                std::fs::File::open(path).err().map(|e| e.to_string())
-            )),
+            // 読み切って内容が違う: 確かめ直しても変わらない (ファイル全体を何度も読まない)
+            Some(n) if n.digest.is_some() => {
+                trace(&format!("保存の後: 内容が書いたものと違う ({}) いま={}", path.display(), n.to_record()));
+                break;
+            }
+            // 開けた・途中で読めなかった、または開けなかった: 少し待って確かめ直す
+            Some(_) => trace(&format!("保存の後: 保存先を途中までしか読めない ({})", path.display())),
+            None => trace(&format!("保存の後: 保存先を開けない ({})", path.display())),
         }
         match waits.next() {
             Some(&ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
@@ -1744,6 +1796,29 @@ mod tests {
         let bare = fingerprint(&p);
         shift_mtime(&p);
         assert_eq!(atomic_write(&p, b"x", &Expect::Is(bare)), Err(WriteError::Conflict));
+    }
+
+    /// 置き換えで退避した控えを、ほかのプログラムが書き込み用に開いたままなら、内容が同じでも
+    /// 消さずに残す (調べた後に書き足されるかもしれない)
+    #[cfg(windows)]
+    #[test]
+    fn backup_held_open_for_writing_is_preserved() {
+        let d = TempDir::new();
+        let p = d.file("a.txt");
+        std::fs::write(&p, b"original").unwrap();
+        let seen = fingerprint_digested(&p);
+        let held = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let h2 = held.clone();
+        test_hooks::before_replace(move |t| {
+            *h2.borrow_mut() = Some(std::fs::OpenOptions::new().write(true).open(t).unwrap());
+        });
+        let w = atomic_write(&p, b"mine", &Expect::Is(seen)).unwrap();
+        let Written::Preserved { backup, .. } = w else {
+            panic!("残すはず: {w:?}");
+        };
+        drop(held.borrow_mut().take());
+        assert_eq!(std::fs::read(&backup).unwrap(), b"original");
+        assert_eq!(std::fs::read(&p).unwrap(), b"mine");
     }
 
     /// 最後の確認と置き換えの間に他のプログラムが書いた版は、控えと一緒に消さず、
