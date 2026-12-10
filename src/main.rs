@@ -29667,6 +29667,14 @@ x");
         frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0), b(p0, true), b(p0, false)]);
         let (a, z) = sel_of(&ctx, &app).unwrap();
         assert_eq!(a, z, "単語を選ばず、キャレットだけ");
+        // 移動と放すのが同じ描画に届いたドラッグの後でも同じ
+        clock += 1.0;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(p0, true)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p1), b(p1, false)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0), b(p0, true), b(p0, false)]);
+        let (a, z) = sel_of(&ctx, &app).unwrap();
+        assert_eq!(a, z, "移動と放すのが同じ描画でも、キャレットだけ");
     }
 
     /// ダブルクリックで選んで、ボタンを押したまま切り取り、そのままドラッグしても、選択は本文の中
