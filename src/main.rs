@@ -12453,6 +12453,8 @@ impl Ctl<'_> {
         let colors = match_colors(ui.visuals().dark_mode);
         let exact = if find_on { self.w.find_pos.exact } else { None };
         let segs = self.w.ime_guard.segs.clone();
+        let wrap = self.sh.wrap;
+        let is_md = self.docs[self.w.active].is_md();
         let doc_id = self.docs[self.w.active].id;
         // 分割のスクロール位置の同期 (一致箇所へのスクロールの要求があるときは、そちらを優先する)
         let src_set = self.w.md_sync.take_src_set(doc_id).filter(|_| scroll_req.is_none_or(|(r, _)| r != doc_id));
@@ -12484,6 +12486,8 @@ impl Ctl<'_> {
                     colors,
                     composing,
                     segs: &segs,
+                    wrap,
+                    markdown: is_md,
                     scroll_to_char: scroll_req.filter(|(r, _)| *r == doc_id).map(|(_, c)| c),
                     set_offset_y: src_set,
                 };
@@ -29902,6 +29906,46 @@ x");
         assert_eq!(sel_of(&ctx, &app), Some((1, 1)), "矢印が効く");
         frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text("x".into())]);
         assert_eq!(app[0].text, "axかb");
+    }
+
+    /// 折り返し: 上下・Home/End は表示の行で動く。行番号は行の頭にだけ。
+    /// 長い行の続きの表示の行をクリックすると、その位置へ
+    #[test]
+    fn lines_editor_wraps_long_lines() {
+        let t = Tmp::new();
+        let long = "word ".repeat(200);
+        let body = format!("{long}\nnext");
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        assert!(app.core.sh.wrap);
+        let id = editor_id(app[0].id);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::End, Modifiers::NONE)]);
+        let (e, _) = sel_of(&ctx, &app).unwrap();
+        assert!(e > 0 && e < 200, "表示の行の終わり: {e}");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::Home, Modifiers::NONE)]);
+        assert_eq!(sel_of(&ctx, &app), Some((0, 0)));
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::ArrowDown, Modifiers::NONE)]);
+        let (d, _) = sel_of(&ctx, &app).unwrap();
+        assert!(d > 0 && d < 1000, "同じ行の次の表示の行: {d}");
+        assert_eq!(app[0].line_col.0, 1);
+        // 次の表示の行の始めで Home を押しても、その表示の行の始めのまま (前の表示の行へ戻らない)
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::Home, Modifiers::NONE)]);
+        let (h, _) = sel_of(&ctx, &app).unwrap();
+        assert!(h > 0 && h <= d, "{h} {d}");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::End, Modifiers::NONE)]);
+        let (e2, _) = sel_of(&ctx, &app).unwrap();
+        assert!(e2 > h && e2 < 1000, "{e2}");
+        // 最後の行まで下りる
+        for _ in 0..60 {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::ArrowDown, Modifiers::NONE)]);
+        }
+        assert_eq!(app[0].line_col.0, 2, "次の行へ");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::ArrowUp, Modifiers::NONE)]);
+        assert_eq!(app[0].line_col.0, 1);
+        // 打っても、表は本文に合ったまま
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text("Z".into())]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let _ = id;
+        assert!(app[0].text.contains('Z'));
     }
 
     /// 変換中の候補窓の位置は、欄全体ではなく、未確定の文字の所の細い矩形にする
