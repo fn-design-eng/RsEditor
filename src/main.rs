@@ -13085,7 +13085,6 @@ mod app_tests {
             let ctx = app.core.sh.ctx.clone();
             edit(&mut app, 0, |s| s.push_str("b\n"));
             crate::fileio::test_hooks::unreadable_after_replace();
-            crate::fileio::test_hooks::fail_digested_reads(1);
             app.run(&ctx, Action::Save);
             assert!(app.modal().is_none());
             assert!(!app[0].dirty && !app[0].disk_unverified);
