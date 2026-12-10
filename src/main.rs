@@ -12462,6 +12462,12 @@ impl Ctl<'_> {
         let id = editor_id(d.id);
         let rev = d.rev;
         let Doc { text, find_cache, src_index, cursor_idx, line_col: line_col_pos, .. } = &mut *d;
+        // Markdown のソースの色 (今の編集欄と同じもの。この版の本文に合わせて求め、版ごとに使い回す)
+        let fg = if self.sh.markdown_source_color && is_md {
+            md_source_colors(&mut self.w.md_src_color, ui.ctx(), doc_id, Some(rev), text, ui.visuals())
+        } else {
+            None
+        };
         let highlights: &[(usize, usize)] = match find_cache {
             Some(c) if find_on => c.byte_ranges.as_slice(),
             _ => &[],
@@ -12488,6 +12494,7 @@ impl Ctl<'_> {
                     segs: &segs,
                     wrap,
                     markdown: is_md,
+                    fg: fg.as_deref().map_or(&[], |v| v.as_slice()),
                     scroll_to_char: scroll_req.filter(|(r, _)| *r == doc_id).map(|(_, c)| c),
                     set_offset_y: src_set,
                 };
@@ -29380,7 +29387,11 @@ x");
 
     /// 新しい編集欄で開いた、フォーカスのあるアプリ。キャレットは `sel` に置く
     fn lines_app(t: &Tmp, body: &str, sel: usize) -> (egui::Context, TestApp, f64) {
-        let p = t.file("a.txt", body.as_bytes());
+        lines_app_named(t, "a.txt", body, sel)
+    }
+
+    fn lines_app_named(t: &Tmp, name: &str, body: &str, sel: usize) -> (egui::Context, TestApp, f64) {
+        let p = t.file(name, body.as_bytes());
         let ctx = egui::Context::default();
         let mut app = TestApp::blank(ctx.clone());
         app.core.sh.new_editor = true;
@@ -29999,6 +30010,21 @@ x");
         frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::ArrowLeft, Modifiers::NONE)]);
         let o2 = frame_hooked(&ctx, &mut app, &mut clock, vec![]).platform_output.ime.unwrap().cursor_rect;
         assert!((o1.min.y - o2.min.y).abs() < 1.0 && (o1.min.x - o2.min.x).abs() < 1.0, "{o1:?} {o2:?}");
+    }
+
+    /// Markdown の色分けをしたまま、打つ・改行・取り消しをしても落ちない (書き換えたフレームは古い色を使わない)
+    #[test]
+    fn lines_editor_md_colors_survive_edits() {
+        let t = Tmp::new();
+        let body = "# 見出し\n\n- 項目 `code` **太字**\n\n```rust\nfn main() {}\n```\n";
+        let (ctx, mut app, mut clock) = lines_app_named(&t, "a.md", body, 3);
+        assert!(app.core.sh.markdown_source_color && app[0].is_md());
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        for ev in [egui::Event::Text("あ".into()), key_ev(Key::Enter, Modifiers::NONE), egui::Event::Text("#".into()), ctrl_key(Key::Z), key_ev(Key::Delete, Modifiers::NONE)] {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![ev]);
+            frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        }
+        assert!(app[0].text.starts_with("# 見"), "{:?}", app[0].text);
     }
 
     /// 折り返さないとき: PageDown で文書の端をまたいでも列を保つ。最終行より下のクリックは横の位置で選ぶ
