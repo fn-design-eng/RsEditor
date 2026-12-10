@@ -121,6 +121,11 @@ impl LineIndex {
         self.rows.get(line).map_or(1, |&r| r & !EXACT)
     }
 
+    /// 行 `line` の表示の行数を描いて測ってある
+    pub fn is_exact(&self, line: usize) -> bool {
+        self.rows.get(line).is_none_or(|&r| r & EXACT != 0)
+    }
+
     /// 行 `line` を描いて測った表示の行数を記す
     pub fn set_rows(&mut self, line: usize, n: u32) {
         let Some(r) = self.rows.get_mut(line) else { return };
@@ -408,7 +413,20 @@ impl History {
         self.bytes += edit.removed.len() + edit.inserted.len();
         if merge {
             let g = self.undo.back_mut().unwrap();
-            g.edits.push(edit);
+            // 続けて打った文字・続けての削除は、1 つの書き換えにまとめる (取り消しで行の表を直す回数を減らす)
+            let last = g.edits.last_mut().unwrap();
+            if edit.removed.is_empty() && last.at + last.inserted.len() == edit.at {
+                last.inserted.push_str(&edit.inserted);
+            } else if edit.inserted.is_empty() && last.inserted.is_empty() && edit.at + edit.removed.len() == last.at {
+                // Backspace を続けた
+                last.at = edit.at;
+                last.removed.insert_str(0, &edit.removed);
+            } else if edit.inserted.is_empty() && last.inserted.is_empty() && edit.at == last.at {
+                // Delete を続けた
+                last.removed.push_str(&edit.removed);
+            } else {
+                g.edits.push(edit);
+            }
             g.after = after;
         } else {
             self.undo.push_back(Group { edits: vec![edit], before, after });
@@ -683,6 +701,15 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
         }
     }
 
+    // 編集で測った数が見積もりに戻ったキャレットの行は、描く前に測り直す (長く折り返す行の見積もりが
+    // 少なすぎると、描き始めの行の位置がずれて、その行自体が描かれなくなるため)
+    if index.wraps() {
+        let cl = index.line_of_char(range.primary.index);
+        if !index.is_exact(cl) {
+            let g = layout(ui, index.line_text(text, cl));
+            index.set_rows(cl, g.rows.len().max(1) as u32);
+        }
+    }
     let n_lines = index.lines();
     let mut scroll = if wrap_w.is_some() { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() };
     scroll = scroll.id_salt(p.scroll_id).auto_shrink([false, false]);
@@ -1339,26 +1366,23 @@ impl Editor<'_> {
                     }
                     Key::ArrowLeft => {
                         self.mem.pref_x = None;
-                        let c = if !extend && sa != sb {
-                            sa
-                        } else if word {
-                            self.prev_word(self.range.primary.index)
+                        if !extend && sa != sb {
+                            // 選択を畳む: 端の位置 (表示の行も) をそのまま使う
+                            self.move_to_cursor(self.range.sorted()[0], false);
                         } else {
-                            self.prev_char(self.range.primary.index)
-                        };
-                        // 折り返しの境目に着いたら、次の表示の行の始めに置く
-                        self.move_to_cursor(CCursor { index: c, prefer_next_row: true }, extend);
+                            let c = if word { self.prev_word(self.range.primary.index) } else { self.prev_char(self.range.primary.index) };
+                            // 折り返しの境目に着いたら、次の表示の行の始めに置く
+                            self.move_to_cursor(CCursor { index: c, prefer_next_row: true }, extend);
+                        }
                     }
                     Key::ArrowRight => {
                         self.mem.pref_x = None;
-                        let c = if !extend && sa != sb {
-                            sb
-                        } else if word {
-                            self.next_word(self.range.primary.index)
+                        if !extend && sa != sb {
+                            self.move_to_cursor(self.range.sorted()[1], false);
                         } else {
-                            self.next_char(self.range.primary.index)
-                        };
-                        self.move_to_cursor(CCursor { index: c, prefer_next_row: true }, extend);
+                            let c = if word { self.next_word(self.range.primary.index) } else { self.next_char(self.range.primary.index) };
+                            self.move_to_cursor(CCursor { index: c, prefer_next_row: true }, extend);
+                        }
                     }
                     Key::ArrowUp => self.vertical(ui, layout, -1, extend),
                     Key::ArrowDown => self.vertical(ui, layout, 1, extend),
@@ -1613,6 +1637,38 @@ mod tests {
             check(&t, &idx);
         }
         assert_eq!(idx.total_rows() as usize, (0..idx.lines()).map(|l| idx.rows_of(l) as usize).sum::<usize>());
+    }
+
+    /// 続けて打った文字・Backspace・Delete は 1 つの書き換えにまとまり、取り消しで元に戻る
+    #[test]
+    fn history_merges_runs_into_one_edit() {
+        let mut h = History::default();
+        let mut t = String::from("0123456789");
+        let mut step = |h: &mut History, t: &mut String, at: usize, rem: usize, ins: &str, kind: EditKind, now: f64| {
+            let removed = t[at..at + rem].to_owned();
+            t.replace_range(at..at + rem, ins);
+            h.record(Edit { at, removed, inserted: ins.into() }, r(0), r(0), kind, now);
+        };
+        for (i, c) in ["a", "b", "c"].iter().enumerate() {
+            step(&mut h, &mut t, 2 + i, 0, c, EditKind::Typing, i as f64 * 0.1);
+        }
+        assert_eq!(h.undo.back().unwrap().edits.len(), 1);
+        h.break_group();
+        for i in 0..3 {
+            step(&mut h, &mut t, 9 - i, 1, "", EditKind::Delete, 1.0 + i as f64 * 0.1); // Backspace
+        }
+        assert_eq!(h.undo.back().unwrap().edits.len(), 1);
+        h.break_group();
+        for i in 0..2 {
+            step(&mut h, &mut t, 0, 1, "", EditKind::Delete, 2.0 + i as f64 * 0.1); // Delete
+        }
+        assert_eq!(h.undo.back().unwrap().edits.len(), 1);
+        assert_eq!(t, "abc23789");
+        let last = t.clone();
+        while h.undo(&mut t).is_some() {}
+        assert_eq!(t, "0123456789");
+        while h.redo(&mut t).is_some() {}
+        assert_eq!(t, last);
     }
 
     #[test]
