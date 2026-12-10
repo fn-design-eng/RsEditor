@@ -291,7 +291,12 @@ pub fn decode(bytes: &[u8]) -> Result<Record, String> {
         // 後から足した項目: 無ければ Markdown でない
         markdown: opt("markdown") == "1",
         // 後から足した項目: 無ければ false
-        protect_pending: opt("pending") == "1",
+        protect_pending: match map.get("pending").copied() {
+            None => false,
+            Some("0") => false,
+            Some("1") => true,
+            Some(_) => return Err("pending の値が違う".into()),
+        },
         restored_from: Some(opt("from")).filter(|v| !v.is_empty()).map(str::to_owned),
         cursor: num("cursor")? as usize,
         saved_at: num("saved")?,
@@ -1368,6 +1373,11 @@ mod tests {
         assert!(s.contains("\npending=0\n"));
         let old = s.replace("pending=0\n", "");
         assert!(!decode(old.as_bytes()).unwrap().protect_pending);
+        // 不正な値 (2・空) は受け付けない
+        for bad in ["pending=2\n", "pending=\n"] {
+            let s2 = s.replace("pending=0\n", bad);
+            assert!(decode(s2.as_bytes()).is_err(), "{bad}");
+        }
     }
 
     /// `markdown` の印: 書いて読める。印の無い前の版の退避は Markdown でない
