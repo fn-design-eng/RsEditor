@@ -946,6 +946,13 @@ impl Editor<'_> {
         let [sa, sb] = self.range.sorted();
         let (sa, sb) = (sa.index, sb.index);
         match e {
+            // 押した所から離れて放した (ドラッグ): 続けて押した回数の数えを切る
+            // (移動と放すのが同じ描画に届いて、欄の方でドラッグと分からないときのため)
+            Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => {
+                if self.mem.last_press.is_some_and(|(_, p, _)| p.distance(*pos) >= 6.0) {
+                    self.mem.last_press = None;
+                }
+            }
             // 本文を左ボタンで押した: 同じ描画の後ろの入力が押した所へ入るよう、ここでキャレットを動かす
             // (位置は前の描画の配置で求める。クリックの細かい処理 (ダブルクリックなど) は、後で欄が行う)
             Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers } => {
