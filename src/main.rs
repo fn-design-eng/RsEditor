@@ -9447,6 +9447,9 @@ impl Ctl<'_> {
         };
         // 書いた内容と一致したのではなく、暗号化し直したと判定したか
         let reencrypted_by_server = matches!(reencrypted, Some((_, true)));
+        // 保存先が、書いた平文そのものだと確かめられたか (確かめられなかった間は、平文の退避の抑止を解かない)
+        let matched_plain = matches!(written, fileio::Written::Verified(_) | fileio::Written::Preserved { fp: Some(_), .. })
+            || matches!(reencrypted, Some((_, false)));
         let written = match (written, reencrypted.map(|(fp, _)| fp)) {
             (fileio::Written::Unverified, Some(fp)) => fileio::Written::Verified(fp),
             (fileio::Written::Preserved { backup, changed, fp: None }, Some(fp)) => {
@@ -9458,11 +9461,18 @@ impl Ctl<'_> {
         // ここから先は失敗しない処理だけ
         let md_view = self.sh.markdown_view;
         let d = &mut self.docs[idx];
+        // 別のファイルへ保存したとき (大文字小文字だけ違うパスは同じファイル。保存の前に計算した `same_file`):
+        // そこは復号して開いたファイルではない。ただし、サーバーが保存先を暗号化し直したと判定したときは、
+        // 復号して開いたファイルと同じ (平文の自動退避を作らない)。保存先を確かめられなかったときは、
+        // 抑止を解かない。同じファイルへの上書きでは、この印を変えない
+        if !same_file {
+            if reencrypted_by_server {
+                d.decrypted = true;
+            } else if matched_plain {
+                d.decrypted = false;
+            }
+        }
         if d.path.as_deref() != Some(path.as_path()) {
-            // 別の場所へ保存した: そこは復号して開いたファイルではない。ただし、サーバーが保存先を
-            // 暗号化し直したと判定したときは、復号して開いたファイルと同じ (平文の自動退避を作らない)。
-            // 同じファイルへの上書きでは、この印を変えない
-            d.decrypted = reencrypted_by_server;
             // 表示モード: Markdown でなくなればソースへ。Markdown になったときは、最後に選んだモードへ
             // (すでに Markdown だったタブは、そのタブのモードを保つ)
             d.view_mode = if markdown::is_markdown(Some(&path)) {
@@ -16080,6 +16090,35 @@ body
         assert_eq!(app.status, "3 件中 3 件目を選択しました", "{}", app.status);
     }
 
+    /// 今の一致が無く先頭にいる状態で、1 フレームに F3 → Shift+F3 の順で届くと末尾に着く
+    /// (逆順 Shift+F3 → F3 なら先頭に着く。順序の逆転を見分けるケース)
+    #[test]
+    fn md_find_f3_events_in_one_frame_keep_order() {
+        for (order, want) in [([false, true], 3), ([true, false], 1)] {
+            let t = Tmp::new();
+            let md = t.file("a.md", "abc\n\nabc\n\nabc\n".as_bytes());
+            let mut app = app();
+            open(&mut app, &md);
+            let ctx = app.core.sh.ctx.clone();
+            let mut time = 0.0;
+            app.run(&ctx, Action::SetView(ViewMode::Preview));
+            app.find.open = true;
+            app.find.query = "abc".into();
+            for _ in 0..3 {
+                frame(&ctx, &mut app, &mut time, vec![], false);
+            }
+            let f3 = |shift: bool| egui::Event::Key {
+                key: egui::Key::F3,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: if shift { Modifiers::SHIFT } else { Modifiers::NONE },
+            };
+            frame(&ctx, &mut app, &mut time, order.iter().map(|&s| f3(s)).collect(), false);
+            assert_eq!(app.status, format!("3 件中 {want} 件目を選択しました"), "{order:?}: {}", app.status);
+        }
+    }
+
     /// 待っている間に検索語を変えたら、前の F3 は捨てる
     #[test]
     fn md_find_pending_dropped_when_query_changes() {
@@ -16819,6 +16858,43 @@ body
                 edit(&mut app, 0, |s| s.push_str("c\n"));
                 assert_eq!(recoverable(&app[0]), !reenc, "reenc={reenc}");
             }
+        }
+
+        /// 別名保存の結果を確かめられなかった間は、平文の退避の抑止を解かない
+        #[test]
+        fn save_as_unverified_keeps_decrypted() {
+            let _g = install(sync_runner());
+            let t = Tmp::new();
+            let p = t.file("s.txt", &encrypt(b"a\r\n"));
+            let mut app = app();
+            open(&mut app, &p);
+            let ctx = app.core.sh.ctx.clone();
+            edit(&mut app, 0, |s| s.push_str("b\n"));
+            // 保存の直後に、書いた内容と違う平文に差し替わった (保存先を確かめられない)
+            crate::fileio::test_hooks::after_replace(|t| std::fs::write(t, b"other\r\n").unwrap());
+            let q = t.0.join("copy.md");
+            app.write_doc(&ctx, 0, q, Then::None, Confirmed::default());
+            assert!(app[0].disk_unverified, "保存先を確かめられなかった");
+            assert!(app[0].decrypted, "確かめられなかったので抑止を保つ");
+            assert!(!recoverable(&app[0]));
+        }
+
+        /// 大文字小文字だけ違うパスへの保存は同じファイルへの保存。復号して開いた印を保つ (Windows)
+        #[cfg(windows)]
+        #[test]
+        fn save_with_case_only_different_path_keeps_decrypted() {
+            let _g = install(sync_runner());
+            let t = Tmp::new();
+            let p = t.file("Report.md", &encrypt(b"a\r\n"));
+            let mut app = app();
+            open(&mut app, &p);
+            assert!(app[0].decrypted);
+            let ctx = app.core.sh.ctx.clone();
+            edit(&mut app, 0, |s| s.push_str("b\n"));
+            let q = t.0.join("report.md");
+            app.write_doc(&ctx, 0, q, Then::None, Confirmed::default());
+            assert!(app[0].decrypted, "同じファイルなので印を保つ");
+            assert!(!recoverable(&app[0]));
         }
 
         /// 保存の直後に暗号化し直されたときは、復号せずに保存済みにする (待たない)。
