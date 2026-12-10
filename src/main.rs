@@ -29609,6 +29609,21 @@ x");
         assert_eq!(app[0].text, "A旧B");
     }
 
+    /// 変換中の文字を消して空になったら (確定も無効の通知も来なくても)、矢印や Backspace が効く
+    #[test]
+    fn lines_editor_ime_emptied_keys_work() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "ab", 1);
+        let ime = |e| egui::Event::Ime(e);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Enabled), ime(egui::ImeEvent::Preedit("か".into()))]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Preedit(String::new()))]);
+        assert_eq!(app[0].text, "ab");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::ArrowLeft, Modifiers::NONE)]);
+        assert_eq!(sel_of(&ctx, &app), Some((0, 0)));
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::Delete, Modifiers::NONE)]);
+        assert_eq!(app[0].text, "b");
+    }
+
     /// 速いクリックと貼り付けが同じ描画に届いたら、クリックで動かしたキャレットの所へ貼る
     #[test]
     fn lines_editor_fast_click_then_paste_same_frame() {
@@ -29620,10 +29635,9 @@ x");
         let pos = egui::pos2(120.0, 300.0);
         let b = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
         frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(pos), b(true), b(false), egui::Event::Paste("X".into())]);
-        for _ in 0..2 {
-            frame_hooked(&ctx, &mut app, &mut clock, vec![]);
-        }
+        // その描画のうちに本文に入っている (保存などが追い越さない)
         assert!(app[0].text.starts_with("line0\n"), "前の選択を上書きしない");
+        assert!(app[0].dirty);
         assert!(app[0].text.contains('X'), "クリックした所へ貼る");
         assert!(app[0].line_col.0 > 5);
     }
