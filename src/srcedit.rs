@@ -191,6 +191,8 @@ struct Mem {
     last_press: Option<(f64, egui::Pos2, u8)>,
     /// 本文を左ボタンで押している (押している間に離れたら、続けて押した回数の数えを切る)
     pressing: bool,
+    /// 押している間に、押した所から離れた (ドラッグ中)
+    dragging: bool,
     /// この描画の入力の列の中で、押したのを処理した (欄の方では処理しない)
     pressed_in_stream: bool,
     /// 前の描画の見えている高さ (PageUp / PageDown の量)
@@ -533,35 +535,17 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
                 if !mem.pressed_in_stream {
                     let c = char_at(ui, pos);
                     press_at(text, index, &mut range, &mut mem, c, pos, shift, now);
+                    // 次の描画からは (フォーカスがあるので) 押している間の動きを入力の列で扱う
+                    mem.pressing = ui.input(|i| i.pointer.primary_down());
+                    mem.dragging = false;
                 }
-            } else if (resp.dragged() && ui.input(|i| i.pointer.primary_down())) || resp.drag_stopped() {
-                // 放した描画 (`drag_stopped`) でも、放した位置まで選ぶ (最後の移動と放すのが
-                // 同じ描画に届いたとき、選択の終わりが手前に残らないように)
-                // ドラッグになったら、続けて押した回数の数えを切る (次の押下をダブルクリックにしない)
+            } else if resp.dragged() && ui.input(|i| i.pointer.primary_down()) {
+                // ドラッグになったら、続けて押した回数の数えを切る (次の押下をダブルクリックにしない)。
+                // 押している間の動きと放すのは、フォーカスがあれば入力の列の中で届いた順に処理してある。
+                // ここでは、止まったまま欄の外にいるときの広げとスクロールを扱う
                 mem.last_press = None;
                 let c = char_at(ui, pos);
-                range = match mem.drag_unit {
-                    Some((base, unit)) => {
-                        // 外から本文を変えられていても、本文の長さを超えないように
-                        let n = index.total_chars();
-                        let [ba, bb] = base.sorted();
-                        let (ba, bb) = (CCursor::new(ba.index.min(n)), CCursor::new(bb.index.min(n)));
-                        let (a, b) = match unit {
-                            DragUnit::Word => word_at(text, index, c),
-                            DragUnit::Line => {
-                                let line = index.line_of_char(c);
-                                let a = index.line_start_char(line);
-                                (a, (a + index.line_chars(line) + 1).min(index.total_chars()))
-                            }
-                        };
-                        if a < ba.index {
-                            CCursorRange::two(bb, CCursor::new(a))
-                        } else {
-                            CCursorRange::two(ba, CCursor::new(b.max(bb.index)))
-                        }
-                    }
-                    None => CCursorRange::two(range.secondary, CCursor::new(c)),
-                };
+                drag_to(text, index, &mut range, &mem, c);
                 // 欄の外までドラッグしたら、その方向へスクロールする
                 let clip = ui.clip_rect();
                 if !clip.contains(pos) {
@@ -726,6 +710,32 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
     state.store(&ctx, id);
     ctx.data_mut(|d| d.insert_temp(id.with("srcedit"), mem));
     Output { changed, cursor: Some(range), visible }
+}
+
+/// ドラッグで文字位置 `c` まで選択を広げる (ダブル・トリプルクリックから始めたら、単語・行の単位で)
+fn drag_to(text: &str, index: &LineIndex, range: &mut CCursorRange, mem: &Mem, c: usize) {
+    *range = match mem.drag_unit {
+        Some((base, unit)) => {
+            // 外から本文を変えられていても、本文の長さを超えないように
+            let n = index.total_chars();
+            let [ba, bb] = base.sorted();
+            let (ba, bb) = (CCursor::new(ba.index.min(n)), CCursor::new(bb.index.min(n)));
+            let (a, b) = match unit {
+                DragUnit::Word => word_at(text, index, c),
+                DragUnit::Line => {
+                    let line = index.line_of_char(c);
+                    let a = index.line_start_char(line);
+                    (a, (a + index.line_chars(line) + 1).min(index.total_chars()))
+                }
+            };
+            if a < ba.index {
+                CCursorRange::two(bb, CCursor::new(a))
+            } else {
+                CCursorRange::two(ba, CCursor::new(b.max(bb.index)))
+            }
+        }
+        None => CCursorRange::two(range.secondary, CCursor::new(c)),
+    };
 }
 
 /// ダブルクリックとみなす、押す間の長さ (秒。egui と同じ)
@@ -952,17 +962,15 @@ impl Editor<'_> {
         match e {
             // 押した所から離れて放した (ドラッグ): 続けて押した回数の数えを切る
             // (移動と放すのが同じ描画に届いて、欄の方でドラッグと分からないときのため)
-            Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => {
-                if self.mem.last_press.is_some_and(|(_, p, _)| p.distance(*pos) >= 6.0) {
-                    self.mem.last_press = None;
-                }
+            // 押している間の動きと放す: 押した所から離れたらドラッグとして、届いた順に選択を広げる
+            // (放した後の動きや、放した後に届いた入力より先に、放した位置まで選んでおく)
+            Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } if self.mem.pressing => {
+                self.drag_event(ui, *pos, layout, row_h);
                 self.mem.pressing = false;
+                self.mem.dragging = false;
             }
-            // 押している間に、押した所から離れた (行って戻ってから放しても、ドラッグとみなす)
             Event::PointerMoved(pos) if self.mem.pressing => {
-                if self.mem.last_press.is_some_and(|(_, p, _)| p.distance(*pos) >= 6.0) {
-                    self.mem.last_press = None;
-                }
+                self.drag_event(ui, *pos, layout, row_h);
             }
             // 本文を左ボタンで押した: 同じ描画の後ろの入力が押した所へ入るよう、ここでキャレットを動かす
             // (位置は前の描画の配置で求める。クリックの細かい処理 (ダブルクリックなど) は、後で欄が行う)
@@ -975,15 +983,11 @@ impl Editor<'_> {
                     let cut = egui::vec2(if bars[0] { bar } else { 0.0 }, if bars[1] { bar } else { 0.0 });
                     Rect::from_min_max(v.min, v.max - cut).contains(*pos) && ui.ctx().layer_id_at(*pos) == Some(ui.layer_id())
                 };
-                if let Some((origin, _, _)) = self.mem.last_area.filter(|(_, v, bars)| on_text(v, *bars)) {
-                    let n_lines = self.index.lines();
-                    let line = (((pos.y - origin.y) / row_h).floor().max(0.0) as usize).min(n_lines - 1);
-                    let g = layout(ui, self.index.line_text(self.text, line));
-                    let c = g.cursor_from_pos(egui::vec2(pos.x - origin.x, row_h / 2.0)).ccursor.index;
-                    let c = self.index.line_start_char(line) + c.min(self.index.line_chars(line));
+                if let Some(c) = self.mem.last_area.filter(|(_, v, bars)| on_text(v, *bars)).and_then(|_| self.char_at_prev(ui, *pos, layout, row_h)) {
                     press_at(self.text, self.index, self.range, self.mem, c, *pos, modifiers.shift, self.now);
                     self.mem.pressed_in_stream = true;
                     self.mem.pressing = true;
+                    self.mem.dragging = false;
                     self.hist.break_group();
                 }
             }
@@ -1113,6 +1117,33 @@ impl Editor<'_> {
             self.replace(lc, lc + n, "", EditKind::Other);
             let back = |x: usize| if x >= lc + n { x - n } else { x.min(lc) };
             *self.range = CCursorRange::two(CCursor::new(back(keep.secondary.index)), CCursor::new(back(keep.primary.index)));
+        }
+    }
+
+    /// 前の描画の配置で、画面上の位置の文字位置を求める (配置が無ければ `None`)
+    fn char_at_prev(&self, ui: &Ui, pos: egui::Pos2, layout: &dyn Fn(&Ui, &str) -> Arc<egui::Galley>, row_h: f32) -> Option<usize> {
+        let (origin, _, _) = self.mem.last_area?;
+        let n_lines = self.index.lines();
+        let line = (((pos.y - origin.y) / row_h).floor().max(0.0) as usize).min(n_lines - 1);
+        let g = layout(ui, self.index.line_text(self.text, line));
+        let c = g.cursor_from_pos(egui::vec2(pos.x - origin.x, row_h / 2.0)).ccursor.index;
+        Some(self.index.line_start_char(line) + c.min(self.index.line_chars(line)))
+    }
+
+    /// 左ボタンを押している間の動き・放した位置。押した所から離れたらドラッグとして選択を広げる
+    fn drag_event(&mut self, ui: &Ui, pos: egui::Pos2, layout: &dyn Fn(&Ui, &str) -> Arc<egui::Galley>, row_h: f32) {
+        if !self.mem.dragging {
+            if !self.mem.last_press.is_some_and(|(_, p, _)| p.distance(pos) < 6.0) {
+                self.mem.dragging = true;
+                // 続けて押した回数の数えを切る (行って戻ってから放しても、次の押下をダブルクリックにしない)
+                self.mem.last_press = None;
+            } else {
+                return;
+            }
+        }
+        if let Some(c) = self.char_at_prev(ui, pos, layout, row_h) {
+            drag_to(self.text, self.index, self.range, self.mem, c);
+            self.follow = true;
         }
     }
 

@@ -29711,6 +29711,53 @@ x");
         assert_eq!(a, z, "ダブルクリックにならない");
     }
 
+    /// ドラッグの終わりと同じ描画に届いた入力・動き: 放した位置まで選んでから処理する。
+    /// 最初の動きと放すのが同じ描画でも選ぶ。右ボタンのドラッグでは選ばない
+    #[test]
+    fn lines_editor_drag_end_orders() {
+        let t = Tmp::new();
+        let body: String = (0..100).map(|i| format!("abcdefghij{i}\n")).collect();
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        let (p0, p1, p2) = (egui::pos2(100.0, 300.0), egui::pos2(130.0, 300.0), egui::pos2(160.0, 300.0));
+        let b = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        // 基準: 別々の描画
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(p0, true)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p1)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p2)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(p2, false)]);
+        let want = sel_of(&ctx, &app).unwrap();
+        assert_ne!(want.0, want.1);
+        // 放した後の動きが同じ描画: 放した位置まで
+        clock += 1.0;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0), b(p0, true)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p1)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p2), b(p2, false), egui::Event::PointerMoved(p1)]);
+        assert_eq!(sel_of(&ctx, &app), Some(want), "放した後の動きでは変えない");
+        // 最初の動きと放すのが同じ描画
+        clock += 1.0;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0), b(p0, true)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p2), b(p2, false)]);
+        assert_eq!(sel_of(&ctx, &app), Some(want), "短いドラッグでも選ぶ");
+        // 放すのと入力が同じ描画: 選んだ範囲を置き換える
+        clock += 1.0;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0), b(p0, true)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p1)]);
+        let before = app[0].text.clone();
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p2), b(p2, false), egui::Event::Text("X".into())]);
+        let removed = before.chars().count() + 1 - app[0].text.chars().count();
+        assert_eq!(removed, want.1 - want.0, "放した位置までを置き換える");
+        // 右ボタンのドラッグでは選ばない
+        clock += 1.0;
+        let r = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+        let caret = sel_of(&ctx, &app).unwrap();
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0), r(p0, true)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p1)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p2), r(p2, false)]);
+        let after = sel_of(&ctx, &app).unwrap();
+        assert_eq!(after.0, after.1, "右ボタンでは範囲を選ばない: {caret:?} -> {after:?}");
+    }
+
     /// ダブルクリックで選んで、ボタンを押したまま切り取り、そのままドラッグしても、選択は本文の中
     #[test]
     fn lines_editor_cut_during_word_drag_stays_in_text() {
