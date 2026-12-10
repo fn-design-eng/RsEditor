@@ -29986,6 +29986,21 @@ x");
         assert!(o.cursor_rect.min.y > 0.0 && o.cursor_rect.max.y < 600.0, "見える所: {:?}", o.cursor_rect);
     }
 
+    /// 折り返した 2 つ目の表示の行の始めで → ← と押すと、同じ表示の行の始めに戻る (前の表示の行の終わりではなく)
+    #[test]
+    fn lines_editor_wrap_left_right_at_boundary() {
+        let t = Tmp::new();
+        let body = "word ".repeat(300);
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::ArrowDown, Modifiers::NONE)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::Home, Modifiers::NONE)]);
+        let o1 = frame_hooked(&ctx, &mut app, &mut clock, vec![]).platform_output.ime.unwrap().cursor_rect;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::ArrowRight, Modifiers::NONE)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::ArrowLeft, Modifiers::NONE)]);
+        let o2 = frame_hooked(&ctx, &mut app, &mut clock, vec![]).platform_output.ime.unwrap().cursor_rect;
+        assert!((o1.min.y - o2.min.y).abs() < 1.0 && (o1.min.x - o2.min.x).abs() < 1.0, "{o1:?} {o2:?}");
+    }
+
     /// 折り返さないとき: PageDown で文書の端をまたいでも列を保つ。最終行より下のクリックは横の位置で選ぶ
     #[test]
     fn lines_editor_nowrap_page_and_below_click() {

@@ -438,10 +438,17 @@ impl History {
 
     /// 1 段戻す。戻した後の選択範囲を返す (戻せなければ `None`)
     pub fn undo(&mut self, text: &mut String) -> Option<CCursorRange> {
+        self.undo_with(text, |_, _, _, _| {})
+    }
+
+    /// 1 段戻す。書き換えるたびに `f(書き換えた後の本文, 位置, 取り除いた文字列, 入れた文字列)` を呼ぶ
+    /// (行の表を書き換えた所だけ直すため)
+    pub fn undo_with(&mut self, text: &mut String, mut f: impl FnMut(&str, usize, &str, &str)) -> Option<CCursorRange> {
         let g = self.undo.pop_back()?;
         self.bytes -= g.bytes();
         for e in g.edits.iter().rev() {
             text.replace_range(e.at..e.at + e.inserted.len(), &e.removed);
+            f(text, e.at, &e.inserted, &e.removed);
         }
         let sel = g.before;
         self.redo.push(g);
@@ -451,9 +458,15 @@ impl History {
 
     /// 1 段やり直す
     pub fn redo(&mut self, text: &mut String) -> Option<CCursorRange> {
+        self.redo_with(text, |_, _, _, _| {})
+    }
+
+    /// 1 段やり直す (`f` は [`History::undo_with`] と同じ)
+    pub fn redo_with(&mut self, text: &mut String, mut f: impl FnMut(&str, usize, &str, &str)) -> Option<CCursorRange> {
         let g = self.redo.pop()?;
         for e in &g.edits {
             text.replace_range(e.at..e.at + e.removed.len(), &e.inserted);
+            f(text, e.at, &e.removed, &e.inserted);
         }
         let sel = g.after;
         self.bytes += g.bytes();
@@ -1333,7 +1346,8 @@ impl Editor<'_> {
                         } else {
                             self.prev_char(self.range.primary.index)
                         };
-                        self.move_to(c, extend);
+                        // 折り返しの境目に着いたら、次の表示の行の始めに置く
+                        self.move_to_cursor(CCursor { index: c, prefer_next_row: true }, extend);
                     }
                     Key::ArrowRight => {
                         self.mem.pref_x = None;
@@ -1344,7 +1358,7 @@ impl Editor<'_> {
                         } else {
                             self.next_char(self.range.primary.index)
                         };
-                        self.move_to(c, extend);
+                        self.move_to_cursor(CCursor { index: c, prefer_next_row: true }, extend);
                     }
                     Key::ArrowUp => self.vertical(ui, layout, -1, extend),
                     Key::ArrowDown => self.vertical(ui, layout, 1, extend),
@@ -1413,13 +1427,11 @@ impl Editor<'_> {
 
     /// 取り消し (`redo` ならやり直し)
     fn undo(&mut self, redo: bool) {
-        let res = if redo { self.hist.redo(self.text) } else { self.hist.undo(self.text) };
+        // 行の表は、書き換えた所だけ直す (ほかの行の、描いて測った表示の行数を保つ)
+        let index = &mut *self.index;
+        let apply = |t: &str, at: usize, removed: &str, ins: &str| index.apply_edit(t, at, removed, ins);
+        let res = if redo { self.hist.redo_with(self.text, apply) } else { self.hist.undo_with(self.text, apply) };
         if let Some(r) = res {
-            // 行の表は作り直す (取り消しは稀なので、差分ごとに直さない)
-            // (折り返しの設定は保つ。測った数は見積もりに戻る)
-            let wrap = self.index.row_key.map(|(w, c)| (f32::from_bits(w), f32::from_bits(c)));
-            *self.index = LineIndex::build(self.text);
-            self.index.set_wrap(wrap);
             self.mem.drag_unit = None;
             self.mem.pressing = false;
             self.mem.dragging = false;
@@ -1577,6 +1589,30 @@ mod tests {
         assert!(h.redo(&mut t).is_none());
         assert_eq!(h.undo(&mut t).map(|r| r.primary.index), Some(4));
         assert_eq!(t, "aXYb");
+    }
+
+    /// 取り消し・やり直しで行の表を差分で直しても、作り直した表と同じ。描いて測った数はほかの行で残る
+    #[test]
+    fn undo_keeps_index_in_sync() {
+        let mut h = History::default();
+        let mut t = String::from("aa\nbb\ncc");
+        let mut idx = LineIndex::build(&t);
+        idx.set_wrap(Some((50.0, 10.0)));
+        idx.set_rows(0, 7);
+        for (i, (at, rem, ins)) in [(4usize, "", "X\nY"), (0, "aa\n", ""), (2, "", "あい\n")].into_iter().enumerate() {
+            t.replace_range(at..at + rem.len(), ins);
+            idx.apply_edit(&t, at, rem, ins);
+            h.record(Edit { at, removed: rem.into(), inserted: ins.into() }, r(0), r(0), EditKind::Other, i as f64);
+        }
+        let apply = |idx: &mut LineIndex, t: &str, at: usize, rem: &str, ins: &str| idx.apply_edit(t, at, rem, ins);
+        while h.undo_with(&mut t, |tt, at, rem, ins| apply(&mut idx, tt, at, rem, ins)).is_some() {
+            check(&t, &idx);
+        }
+        assert_eq!(t, "aa\nbb\ncc");
+        while h.redo_with(&mut t, |tt, at, rem, ins| apply(&mut idx, tt, at, rem, ins)).is_some() {
+            check(&t, &idx);
+        }
+        assert_eq!(idx.total_rows() as usize, (0..idx.lines()).map(|l| idx.rows_of(l) as usize).sum::<usize>());
     }
 
     #[test]
