@@ -940,6 +940,9 @@ fn disk_state(r: &Record) -> DiskState {
         (_, None) if r.fingerprint.is_some() => DiskState::Missing,
         (None, None) => DiskState::Same,
         (Some(a), Some(b)) if *a == b => DiskState::Same,
+        // 属性だけ違う (ネットワークドライブでは、同じファイルでも違う値で返ることがある):
+        // 内容の要約を知っていれば、内容で比べる
+        (Some(a), Some(_)) if fileio::same_content(p, a) => DiskState::Same,
         _ => DiskState::Changed,
     }
 }
@@ -1754,6 +1757,33 @@ mod tests {
         fs::write(&p, b"new").unwrap();
         assert_eq!(disk_state(&r2), DiskState::Changed);
         assert_eq!(disk_state(&rec(3, "x")), DiskState::Same);
+    }
+
+    /// 属性 (更新日時) だけ変わって内容が同じなら、変わっていないものとして扱う。
+    /// 内容の要約を知らないときは、これまでどおり属性で判断する
+    #[test]
+    fn disk_state_ignores_attribute_only_change() {
+        let t = Tmp::new();
+        let p = t.0.join("f.txt");
+        fs::write(&p, b"one").unwrap();
+        let digested = Record {
+            path: Some(p.clone()),
+            fingerprint: fileio::fingerprint_digested(&p),
+            ..rec(1, "x")
+        };
+        let bare = Record {
+            path: Some(p.clone()),
+            fingerprint: fileio::fingerprint(&p),
+            ..rec(2, "x")
+        };
+        let f = fs::OpenOptions::new().write(true).open(&p).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7);
+        f.set_modified(old).unwrap();
+        drop(f);
+        assert_eq!(disk_state(&digested), DiskState::Same);
+        assert_eq!(disk_state(&bare), DiskState::Changed);
+        fs::write(&p, b"two").unwrap();
+        assert_eq!(disk_state(&digested), DiskState::Changed);
     }
 
     #[test]
