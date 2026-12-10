@@ -213,30 +213,17 @@ pub fn read_with_digest(path: &Path) -> Option<(Vec<u8>, Fingerprint)> {
     Some((bytes, fp))
 }
 
-/// `read_unless_text` の結果
-pub enum Peeked {
-    /// 先頭が文字に見えた: 内容は持たず、指紋 (内容の要約つき) だけ
-    Text(Fingerprint),
-    /// 文字に見えなかった: 内容と、その内容に基づく指紋
-    Bytes(Vec<u8>, Fingerprint),
-}
-
-/// ファイルを 1 回開いて、先頭 `head_len` バイトが `is_text` を満たせば、残りを少しずつ読んで
-/// 要約だけを求める (大きな文字のファイルをメモリに読まない)。満たさなければ全体を読んで返す
-pub fn read_unless_text(path: &Path, head_len: usize, is_text: impl Fn(&[u8]) -> bool) -> Option<Peeked> {
+/// ファイルを 1 回開いて、先頭 `head_len` バイトと、全体の要約つきの指紋を返す。
+/// 全体は少しずつ読んで要約だけを求める (大きなファイルをメモリに読まない)
+pub fn digest_with_head(path: &Path, head_len: usize) -> Option<(Vec<u8>, Fingerprint)> {
     let mut f = std::fs::File::open(path).ok()?;
     let mut fp = Fingerprint::from_file(&f)?;
-    let mut bytes = Vec::new();
-    (&mut f).take(head_len as u64).read_to_end(&mut bytes).ok()?;
-    if is_text(&bytes) {
-        let mut d = Digest::default();
-        d.update(&bytes);
-        fp.digest = Some(digest_rest(d, &mut f).ok()?);
-        return Some(Peeked::Text(fp));
-    }
-    f.read_to_end(&mut bytes).ok()?;
-    fp.digest = Some(content_digest(&bytes));
-    Some(Peeked::Bytes(bytes, fp))
+    let mut head = Vec::new();
+    (&mut f).take(head_len as u64).read_to_end(&mut head).ok()?;
+    let mut d = Digest::default();
+    d.update(&head);
+    fp.digest = Some(digest_rest(d, &mut f).ok()?);
+    Some((head, fp))
 }
 
 /// 控えておいた指紋と今のファイルが違うか (削除された・作り直された場合も含む)
@@ -1936,21 +1923,18 @@ mod tests {
         assert!(std::fs::symlink_metadata(&link).is_ok());
     }
 
-    /// 先頭が文字なら要約だけ、そうでなければ内容も返す。要約は全体を読んだときと同じ
+    /// 先頭と、全体の要約を返す。要約は全体を一度に読んだときと同じ
     #[test]
-    fn read_unless_text_digests_text_without_keeping_it() {
+    fn digest_with_head_matches_whole_digest() {
         let d = TempDir::new();
         let p = d.file("t.txt");
         let text = "あいう\r\n".repeat(50_000).into_bytes();
         std::fs::write(&p, &text).unwrap();
-        let Some(Peeked::Text(fp)) = read_unless_text(&p, 16, |_| true) else {
-            panic!("文字のはず");
-        };
+        let (head, fp) = digest_with_head(&p, 16).unwrap();
+        assert_eq!(head, &text[..16]);
         assert_eq!(fp.digest, Some(content_digest(&text)));
-        let Some(Peeked::Bytes(b, fp)) = read_unless_text(&p, 16, |_| false) else {
-            panic!("内容を返すはず");
-        };
-        assert_eq!(b, text);
+        let (head, fp) = digest_with_head(&p, usize::MAX).unwrap();
+        assert_eq!(head, text);
         assert_eq!(fp.digest, Some(content_digest(&text)));
     }
 
