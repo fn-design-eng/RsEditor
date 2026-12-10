@@ -389,8 +389,10 @@ pub struct Params<'a> {
     pub current: Option<usize>,
     /// (一致, 今の一致) の背景色
     pub colors: (Color32, Color32),
-    /// IME の変換中 (選択範囲の背景を描かない)
+    /// IME の変換中 (選択範囲の背景を描かず、未確定の文字に下線などを描く)
     pub composing: bool,
+    /// IME から得た文節 (未確定の文字の先頭からの文字位置。空なら全体を 1 つとして描く)
+    pub segs: &'a [crate::ime::Segment],
     /// この文字位置を画面の真ん中に見せる
     pub scroll_to_char: Option<usize>,
     /// 縦のスクロール位置をこの値にする
@@ -467,6 +469,7 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
     }
     let mut visible = Vec::new();
     let mut caret_rect: Option<Rect> = None;
+    let mut ime_at: Option<Rect> = None;
     let mut view_rect = Rect::NOTHING;
     let out = scroll.show_viewport(ui, |ui, vp| {
         let content_w = (index.max_line_bytes as f32 * char_w + 2.0 * PAD.x + char_w).max(ui.available_width());
@@ -550,6 +553,9 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
         let first = (((vp.min.y - PAD.y) / row_h).floor().max(0.0) as usize).min(n_lines - 1);
         let last = ((((vp.max.y - PAD.y) / row_h).ceil().max(0.0) as usize) + 1).min(n_lines);
         let painter = ui.painter_at(ui.clip_rect());
+        // 変換中の文字の背景 (本文より下に描くため、先に場所を取っておく)
+        let preedit_slot = painter.add(egui::Shape::Noop);
+        let mut geo: Vec<(usize, usize, Arc<egui::Galley>, egui::Pos2)> = Vec::new();
         let [s0, s1] = range.sorted();
         let (s0, s1) = (s0.index, s1.index);
         let sel_color = ui.visuals().selection.bg_fill;
@@ -588,6 +594,9 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
                 painter.rect_filled(r, 0.0, sel_color);
             }
             painter.galley(egui::pos2(origin.x, y), g.clone(), p.text_color);
+            if p.composing {
+                geo.push((lc, lchars, g.clone(), egui::pos2(origin.x, y)));
+            }
             if line == caret_line {
                 let x = x_of(caret_char - lc);
                 caret_rect = Some(Rect::from_min_size(egui::pos2(origin.x + x, y), egui::vec2(0.0, row_h)));
@@ -603,6 +612,32 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
         }
         let cr = caret_rect.unwrap();
         let has_focus = ui.memory(|m| m.has_focus(id));
+        // 変換中の文字 (egui の TextEdit と同じく、本文に入れて選んだ状態になっている)
+        if has_focus && p.composing && s0 < s1 {
+            let rects = |(a, b): (usize, usize)| -> Vec<Rect> {
+                geo.iter()
+                    .filter_map(|(lc, lchars, g, pos)| {
+                        let (ca, cb) = (a.max(*lc), b.min(lc + lchars));
+                        (ca < cb).then(|| {
+                            let x0 = g.pos_from_ccursor(CCursor::new(ca - lc)).min.x;
+                            let x1 = g.pos_from_ccursor(CCursor::new(cb - lc)).min.x;
+                            Rect::from_min_max(egui::pos2(pos.x + x0, pos.y), egui::pos2(pos.x + x1, pos.y + row_h))
+                        })
+                    })
+                    .collect()
+            };
+            crate::paint_preedit(ui, &rects, (s0, s1), p.segs, sel_color, preedit_slot, &painter);
+            // 候補窓は、変換の対象の文節の先頭に出す
+            let start = p
+                .segs
+                .iter()
+                .find(|s| s.kind == crate::ime::Kind::Target)
+                .map_or(s0, |s| (s0 + s.range.start).min(s1));
+            let line = index.line_of_char(start);
+            let g = layout(ui, index.line_text(text, line));
+            let x = g.pos_from_ccursor(CCursor::new(start - index.line_start_char(line))).min.x;
+            ime_at = Some(Rect::from_min_size(egui::pos2(origin.x + x, origin.y + line as f32 * row_h), egui::vec2(1.0, row_h)));
+        }
         if has_focus {
             let style = ui.visuals().text_cursor.clone();
             let period = (style.on_duration + style.off_duration) as f64;
@@ -631,12 +666,18 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
     let has_focus = ctx.memory(|m| m.has_focus(id));
     if has_focus {
         if let Some(cr) = caret_rect {
-            // IME の候補窓の位置 (IME を使えるようにするためにも出す)
+            // IME の候補窓の位置 (IME を使えるようにするためにも出す)。egui-winit は `rect` の左上を
+            // 候補窓の位置、`rect` 全体を避ける範囲にするので、欄全体ではなく文字の所の細い矩形にする
+            // (欄全体を渡すと、候補窓が欄の外に出る)。横に隠れているときは、見えている端に寄せる
             let transform = ctx.memory(|m| m.layer_transforms.get(&ui.layer_id()).copied()).unwrap_or_default();
+            let caret = Rect::from_min_size(cr.min, egui::vec2(1.0, cr.height()));
+            let at = ime_at.unwrap_or(caret);
+            let x = if view_rect.is_positive() { at.min.x.clamp(view_rect.min.x, view_rect.max.x) } else { at.min.x };
+            let at = Rect::from_min_size(egui::pos2(x, at.min.y), at.size());
             ctx.output_mut(|o| {
                 o.ime = Some(egui::output::IMEOutput {
-                    rect: transform * view_rect,
-                    cursor_rect: transform * Rect::from_min_size(cr.min, egui::vec2(1.0, cr.height())),
+                    rect: transform * at.expand2(egui::vec2(0.0, crate::IME_AREA_GAP)),
+                    cursor_rect: transform * caret,
                 })
             });
         }

@@ -2110,10 +2110,10 @@ fn preedit_rects(galley: &egui::Galley, range: (usize, usize)) -> Vec<egui::Rect
 /// 変換対象の文節は太い下線と濃い背景、他の変換済み文節は細い下線、
 /// 未変換の入力は細い点線。文節の間には隙間を空ける。
 /// `segs` が空のときは未確定文字列全体を 1 つの範囲として描く。
+/// `rects` は文字範囲の、表示行ごとの画面上の矩形を返す
 fn paint_preedit(
     ui: &egui::Ui,
-    galley: &egui::Galley,
-    galley_pos: egui::Pos2,
+    rects: &dyn Fn((usize, usize)) -> Vec<egui::Rect>,
     range: (usize, usize),
     segs: &[ime::Segment],
     sel_fill: egui::Color32,
@@ -2123,7 +2123,6 @@ fn paint_preedit(
     use ime::Kind;
     let accent = ui.visuals().selection.stroke.color;
     let text_color = ui.visuals().text_color();
-    let off = galley_pos.to_vec2();
     let n = range.1 - range.0;
     // 背景は TextEdit の表示前に確保したスロットへ入れ、本文の下に描く
     let mut fills: Vec<egui::Shape> = Vec::new();
@@ -2131,13 +2130,11 @@ fn paint_preedit(
     if segs.is_empty() || segs.last().map(|s| s.range.end) != Some(n) {
         // 全体の薄い背景 (選択色の半透明)
         let tint = sel_fill.gamma_multiply(0.5);
-        for r in preedit_rects(galley, range) {
-            let r = r.translate(off);
+        for r in rects(range) {
             fills.push(egui::Shape::rect_filled(r, 0.0, tint));
         }
         set_fills(fills);
-        for r in preedit_rects(galley, range) {
-            let r = r.translate(off);
+        for r in rects(range) {
             painter.line_segment(
                 [
                     egui::pos2(r.min.x, r.max.y - 1.0),
@@ -2151,8 +2148,7 @@ fn paint_preedit(
     for (i, seg) in segs.iter().enumerate() {
         let last = i + 1 == segs.len();
         let (a, b) = (range.0 + seg.range.start, range.0 + seg.range.end);
-        for r in preedit_rects(galley, (a, b)) {
-            let r = r.translate(off);
+        for r in rects((a, b)) {
             // 文節の境目が分かるよう、末尾側を 1px 空ける
             let x1 = if last {
                 r.max.x
@@ -2230,7 +2226,9 @@ fn paint_preedit_for(
         let painter = ui
             .painter()
             .with_clip_rect(out.text_clip_rect.intersect(ui.clip_rect()));
-        paint_preedit(ui, &out.galley, out.galley_pos, r, segs, sel_fill, slot, &painter);
+        let off = out.galley_pos.to_vec2();
+        let rects = |r| preedit_rects(&out.galley, r).into_iter().map(|x| x.translate(off)).collect();
+        paint_preedit(ui, &rects, r, segs, sel_fill, slot, &painter);
     }
     set_ime_area(ui, out, range, segs);
 }
@@ -12452,6 +12450,7 @@ impl Ctl<'_> {
     ) {
         let colors = match_colors(ui.visuals().dark_mode);
         let exact = if find_on { self.w.find_pos.exact } else { None };
+        let segs = self.w.ime_guard.segs.clone();
         let doc_id = self.docs[self.w.active].id;
         // 分割のスクロール位置の同期 (一致箇所へのスクロールの要求があるときは、そちらを優先する)
         let src_set = self.w.md_sync.take_src_set(doc_id).filter(|_| scroll_req.is_none_or(|(r, _)| r != doc_id));
@@ -12482,6 +12481,7 @@ impl Ctl<'_> {
                     current: exact,
                     colors,
                     composing,
+                    segs: &segs,
                     scroll_to_char: scroll_req.filter(|(r, _)| *r == doc_id).map(|(_, c)| c),
                     set_offset_y: src_set,
                 };
@@ -29514,6 +29514,26 @@ x");
         clock += 2.0;
         frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
         assert_eq!(app[0].text, "ab");
+    }
+
+    /// 変換中の候補窓の位置は、欄全体ではなく、未確定の文字の所の細い矩形にする
+    /// (欄全体を渡すと、候補窓が欄の外に出る)
+    #[test]
+    fn lines_editor_ime_area_is_at_preedit() {
+        let t = Tmp::new();
+        let body = "x\n".repeat(50) + "abc";
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 100 + 2);
+        let ime = |e| egui::Event::Ime(e);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Enabled)]);
+        let out = frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Preedit("かな".into()))]);
+        assert!(app.ime_guard.composing);
+        let o = out.platform_output.ime.expect("IME の位置を出す");
+        assert!(o.rect.height() < 40.0, "細い矩形: {:?}", o.rect);
+        assert!(o.rect.width() <= 2.0, "{:?}", o.rect);
+        // 未確定の文字の先頭 (キャレットの所) にあり、候補窓のための余白だけ上下に広い
+        assert!((o.rect.center().y - o.cursor_rect.center().y).abs() < 1.0);
+        assert!(o.rect.min.x <= o.cursor_rect.min.x, "先頭はキャレットより左か同じ");
+        assert!(o.rect.height() > o.cursor_rect.height());
     }
 
     /// 外から本文を変えても (置換など)、行の表は作り直され、範囲の外の選択は詰められる
