@@ -593,9 +593,16 @@ fn recorded_undo_limit(ctx: &egui::Context, id: egui::Id) -> usize {
 /// 書いた後に失敗して画面とファイルが食い違うことのないよう、準備だけを先にできるようにしてある
 struct PreparedReplace {
     new_text: String,
-    undoer: Undoer,
-    limit: usize,
+    undo: ReplaceUndo,
     range: CCursorRange,
+}
+
+/// 置換の前後を積む先の履歴
+enum ReplaceUndo {
+    /// 今までの編集欄 (egui の `Undoer`。本文を丸ごと写して持つ)
+    Egui { undoer: Undoer, limit: usize },
+    /// 新しい編集欄 (`srcedit::History`。変わった所だけを持つ)
+    Lines { pending: srcedit::PendingEdit, before: CCursorRange },
 }
 
 /// 置換後の本文と Undo 履歴を用意する。メモリが足りずに複製できないときは `None`
@@ -607,13 +614,21 @@ fn prepare_replace(
     new_text: String,
     new_sel: (usize, usize),
 ) -> Option<PreparedReplace> {
-    let (old_copy, new_copy) = (try_clone(text)?, try_clone(&new_text)?);
     let state = TextEditState::load(ctx, id).unwrap_or_default();
     let old_range = state
         .cursor
         .char_range()
         .unwrap_or_else(|| CCursorRange::one(CCursor::new(0)));
     let new_range = CCursorRange::two(CCursor::new(new_sel.0), CCursor::new(new_sel.1));
+    if srcedit::enabled(ctx) {
+        let pending = srcedit::PendingEdit::diff(text, &new_text)?;
+        return Some(PreparedReplace {
+            new_text,
+            undo: ReplaceUndo::Lines { pending, before: old_range },
+            range: new_range,
+        });
+    }
+    let (old_copy, new_copy) = (try_clone(text)?, try_clone(&new_text)?);
     // 大きな文書では、履歴の件数を絞った新しい履歴にする (それ以前の履歴は捨てる)
     let want = undo_limit(text.len().max(new_text.len()));
     let recorded = recorded_undo_limit(ctx, id);
@@ -630,8 +645,7 @@ fn prepare_replace(
     undoer.add_undo(&new_state);
     Some(PreparedReplace {
         new_text,
-        undoer,
-        limit,
+        undo: ReplaceUndo::Egui { undoer, limit },
         range: new_range,
     })
 }
@@ -641,10 +655,18 @@ impl PreparedReplace {
     fn apply(self, ctx: &egui::Context, id: egui::Id, text: &mut String) {
         let mut state = TextEditState::load(ctx, id).unwrap_or_default();
         *text = self.new_text;
-        state.set_undoer(self.undoer);
+        match self.undo {
+            ReplaceUndo::Egui { undoer, limit } => {
+                state.set_undoer(undoer);
+                ctx.data_mut(|d| d.insert_temp(id, UndoLimit(limit)));
+            }
+            ReplaceUndo::Lines { pending, before } => {
+                let now = ctx.input(|i| i.time);
+                srcedit::history(ctx, id).lock().push(pending, before, self.range, false, now);
+            }
+        }
         state.cursor.set_char_range(Some(self.range));
         state.store(ctx, id);
-        ctx.data_mut(|d| d.insert_temp(id, UndoLimit(self.limit)));
     }
 }
 
@@ -683,6 +705,7 @@ fn try_clone(s: &str) -> Option<String> {
 /// 編集欄の Undo 履歴とキャレットを初期状態に戻す (文書を読み直したとき、読み直す前の履歴で
 /// 別の内容に戻ってしまわないように)。履歴の件数は、新しい本文の大きさ `text_len` に合わせる
 fn reset_editor_state(ctx: &egui::Context, id: egui::Id, text_len: usize) {
+    srcedit::history(ctx, id).lock().clear();
     let mut state = TextEditState::load(ctx, id).unwrap_or_default();
     let limit = undo_limit(text_len);
     state.set_undoer(bounded_undoer(limit));
@@ -704,6 +727,9 @@ fn reset_editor_state(ctx: &egui::Context, id: egui::Id, text_len: usize) {
 /// 現在の状態 (貼り付けの直後など) も取り消し点として積むので、貼り付けは Ctrl+Z で戻せる。
 /// 複製できないほどメモリが足りないときは何もしない (次の編集でもう一度試す)
 fn shrink_undo_history(ctx: &egui::Context, id: egui::Id, text: &str, want: usize) {
+    if srcedit::enabled(ctx) {
+        return; // 新しい編集欄の履歴は差分だけを持ち、上限は履歴が自分で守る
+    }
     let mut state = TextEditState::load(ctx, id).unwrap_or_default();
     let range = state
         .cursor
@@ -735,12 +761,32 @@ fn shrink_undo_history(ctx: &egui::Context, id: egui::Id, text: &str, want: usiz
     ctx.data_mut(|d| d.insert_temp(id, UndoLimit(want)));
 }
 
+/// 取り消しの履歴の持ち方 (今までの編集欄の egui の `Undoer` か、新しい編集欄の差分の履歴か) を、
+/// 文書ごとに設定に合わせる。設定を切り替えた後で初めて触る文書では、両方の履歴を空にする
+/// (使っていなかった側の履歴は、切り替えている間の編集を知らないので、戻すと別の内容になる)
+fn sync_undo_mode(ctx: &egui::Context, id: egui::Id, text_len: usize, lines: bool) {
+    let key = id.with("undo_mode");
+    let prev = ctx.data(|d| d.get_temp::<bool>(key));
+    if prev.is_some_and(|p| p != lines) {
+        srcedit::history(ctx, id).lock().clear();
+        let mut state = TextEditState::load(ctx, id).unwrap_or_default();
+        let limit = undo_limit(text_len);
+        state.set_undoer(bounded_undoer(limit));
+        state.store(ctx, id);
+        ctx.data_mut(|d| d.insert_temp(id, UndoLimit(limit)));
+    }
+    if prev != Some(lines) {
+        ctx.data_mut(|d| d.insert_temp(key, lines));
+    }
+}
+
 /// 閉じた文書の編集欄の状態 (Undo 履歴を含む) を、egui の記憶から取り除く。
 /// 取り除かないと、閉じたタブの履歴 (本文の複製を含む) がずっと残る
 fn forget_editor_state(ctx: &egui::Context, id: egui::Id) {
     ctx.data_mut(|d| {
         d.remove::<TextEditState>(id);
         d.remove::<UndoLimit>(id);
+        d.remove::<bool>(id.with("undo_mode"));
     });
     srcedit::forget(ctx, id);
 }
@@ -11754,7 +11800,27 @@ impl Ctl<'_> {
         }
         let caret = search::byte_to_char(&commit.text, at);
         let new_range = CCursorRange::one(CCursor::new(caret));
-        if matches!(commit.kind, view::CommitKind::Revert | view::CommitKind::Redo) {
+        let lines = srcedit::enabled(ctx);
+        if lines && matches!(commit.kind, view::CommitKind::Revert | view::CommitKind::Redo) {
+            // 履歴を 1 つ戻す (進める) と同じ全文になるなら、履歴で戻す (やり直しもできるように)。
+            // 違ったら、戻した分を進め直して元に戻す
+            let hist = srcedit::history(ctx, id);
+            let mut h = hist.lock();
+            let revert = commit.kind == view::CommitKind::Revert;
+            let res = if revert { h.undo(&mut d.text) } else { h.redo(&mut d.text) };
+            if let Some(r) = res {
+                if d.text == commit.text {
+                    drop(h);
+                    let mut state = TextEditState::load(ctx, id).unwrap_or_default();
+                    state.cursor.set_char_range(Some(r));
+                    state.store(ctx, id);
+                    self.w.md_typing = None;
+                    self.after_preview_change(ctx, now, caret);
+                    return;
+                }
+                let _ = if revert { h.redo(&mut d.text) } else { h.undo(&mut d.text) };
+            }
+        } else if matches!(commit.kind, view::CommitKind::Revert | view::CommitKind::Redo) {
             // 履歴を 1 つ戻す (進める) と同じ全文になるなら、履歴で戻す (やり直しもできるように)
             let mut state = TextEditState::load(ctx, id).unwrap_or_default();
             let range = state.cursor.char_range().unwrap_or_else(|| CCursorRange::one(CCursor::new(0)));
@@ -11780,6 +11846,21 @@ impl Ctl<'_> {
                     return;
                 }
                 self.w.md_typing = None;
+            }
+            view::CommitKind::Typing if lines => {
+                let continuing = matches!(self.w.md_typing,
+                    Some((doc, rev, t)) if doc == d.id && rev == d.rev && now - t < 1.0);
+                let mut state = TextEditState::load(ctx, id).unwrap_or_default();
+                let old_range = state.cursor.char_range().unwrap_or_else(|| CCursorRange::one(CCursor::new(0)));
+                let old = std::mem::replace(&mut d.text, commit.text);
+                let hist = srcedit::history(ctx, id);
+                let mut h = hist.lock();
+                if !continuing {
+                    h.break_group();
+                }
+                h.record_replace(&old, &d.text, old_range, new_range, true, now);
+                state.cursor.set_char_range(Some(new_range));
+                state.store(ctx, id);
             }
             view::CommitKind::Typing => {
                 let continuing = matches!(self.w.md_typing,
@@ -11818,6 +11899,22 @@ impl Ctl<'_> {
         let d = &mut self.docs[self.w.active];
         let id = editor_id(d.id);
         let mut state = TextEditState::load(ctx, id).unwrap_or_default();
+        if srcedit::enabled(ctx) {
+            let res = {
+                let hist = srcedit::history(ctx, id);
+                let mut h = hist.lock();
+                match req {
+                    view::UndoReq::Undo => h.undo(&mut d.text),
+                    view::UndoReq::Redo => h.redo(&mut d.text),
+                }
+            };
+            let Some(r) = res else { return };
+            state.cursor.set_char_range(Some(r));
+            state.store(ctx, id);
+            self.w.md_typing = None;
+            self.after_preview_change(ctx, now, r.primary.index);
+            return;
+        }
         let range = state.cursor.char_range().unwrap_or_else(|| CCursorRange::one(CCursor::new(0)));
         let Some(copy) = try_clone(&d.text) else { return };
         let mut undoer = state.undoer();
@@ -13028,6 +13125,12 @@ impl Ctl<'_> {
     /// `update_ui` の本体。`extra` は、画面の操作のほかに、このフレームで実行する操作
     /// (テストで、ボタンを押したのと同じ状況を作るために使う)
     fn update_ui_with(&mut self, ctx: &egui::Context, hwnd: isize, extra: Vec<Action>) {
+        // 取り消しの履歴をどちらで持つか (新しい編集欄を使うか)。編集欄の外の処理 (置換など) も見る
+        srcedit::set_enabled(ctx, self.sh.new_editor);
+        {
+            let d = &self.docs[self.w.active];
+            sync_undo_mode(ctx, editor_id(d.id), d.text.len(), self.sh.new_editor);
+        }
         // 変換中は IME から文節 (どれが変換対象か) を取得する。失敗時は空 (全体表示)
         if self.w.ime_guard.composing {
             self.w.ime_guard.segs = ime::query(hwnd, &self.w.ime_guard.preedit);
@@ -15777,10 +15880,21 @@ body
     /// プレビューでの編集が本文に入り、ソースの履歴で Undo / Redo できる (続けて打った文字は 1 つにまとまる)
     #[test]
     fn md_preview_edit_goes_through_source_history() {
+        md_preview_history_case(false);
+    }
+
+    /// 新しい編集欄 (差分の履歴) でも同じ
+    #[test]
+    fn md_preview_edit_goes_through_source_history_lines() {
+        md_preview_history_case(true);
+    }
+
+    fn md_preview_history_case(new_editor: bool) {
         let t = Tmp::new();
         let src = "# 見出し\n\nAlpha beta\n\nGamma\n";
         let md = t.file("a.md", src.as_bytes());
         let mut app = app();
+        app.core.sh.new_editor = new_editor;
         open(&mut app, &md);
         let ctx = app.core.sh.ctx.clone();
         app.run(&ctx, Action::SetView(ViewMode::Preview));
@@ -29418,6 +29532,66 @@ x");
         assert_eq!(app[0].text, "x");
         frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
         assert_eq!(app[0].text, "a\nb\nc\nd");
+    }
+
+    /// 新しい編集欄の履歴は本文を写さない (22 MB 相当の文書で打っても、履歴は打った分だけ)
+    #[test]
+    fn lines_editor_history_keeps_only_diffs() {
+        let t = Tmp::new();
+        let body = "0123456789\n".repeat(200_000);
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 5);
+        for c in ["a", "b", "c"] {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text(c.into())]);
+        }
+        clock += 2.0;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Paste("xyz\n".into())]);
+        let id = editor_id(app[0].id);
+        let h = srcedit::history(&ctx, id);
+        assert!(h.lock().bytes_for_test() < 100, "履歴は差分だけ: {}", h.lock().bytes_for_test());
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+        assert_eq!(app[0].text, body);
+        assert!(!app[0].dirty);
+    }
+
+    /// 1 件ずつの置換・すべて置換は、新しい編集欄でも Ctrl+Z 1 回で 1 回分戻る
+    #[test]
+    fn lines_editor_undo_replace() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "abc abc abc", 0);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text("X".into())]);
+        clock += 2.0;
+        app.find.query = "abc".into();
+        app.find.replacement = "Z".into();
+        app.run(&ctx, Action::ReplaceAll);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        assert_eq!(app[0].text, "XZ Z Z");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+        assert_eq!(app[0].text, "Xabc abc abc");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+        assert_eq!(app[0].text, "abc abc abc");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Y)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Y)]);
+        assert_eq!(app[0].text, "XZ Z Z");
+    }
+
+    /// 設定を切り替えたら、切り替える前の履歴では戻さない (知らない編集を巻き戻さない)
+    #[test]
+    fn lines_editor_switch_clears_history() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "abc", 3);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text("d".into())]);
+        assert_eq!(app[0].text, "abcd");
+        app.core.sh.new_editor = false;
+        for _ in 0..2 {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        }
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+        assert_eq!(app[0].text, "abcd", "切り替える前の入力は戻さない");
+        app.core.sh.new_editor = true;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+        assert_eq!(app[0].text, "abcd");
     }
 
     /// クリックでキャレットが動き、ダブルクリックで単語を選ぶ
