@@ -34,7 +34,19 @@ pub struct LineIndex {
     total_chars: usize,
     /// いちばん長い行のバイト数 (横の大きさの見積もり。編集では減らさない)
     max_line_bytes: usize,
+    /// 折り返すときの、各行の表示の行数 (`EXACT` の印が付いていれば描いて測った数、無ければ見積もり)。
+    /// 折り返さないときは空
+    rows: Vec<u32>,
+    /// `rows` の `ROW_BLOCK` 行ごとの合計 (位置から行を引くため)
+    row_blocks: Vec<u64>,
+    /// `rows` を見積もったときの (折り返す幅, 数字 1 文字の幅) のビット
+    row_key: Option<(u32, u32)>,
 }
+
+/// 行の表示の行数の合計を持つ行の数
+const ROW_BLOCK: usize = 1024;
+/// 行の表示の行数を、描いて測った印
+const EXACT: u32 = 1 << 31;
 
 impl LineIndex {
     pub fn build(text: &str) -> Self {
@@ -56,7 +68,107 @@ impl LineIndex {
             }
         }
         max = max.max(b.len() - line_start);
-        LineIndex { rev: None, len: b.len(), bytes, chars, total_chars: n, max_line_bytes: max }
+        LineIndex { rev: None, len: b.len(), bytes, chars, total_chars: n, max_line_bytes: max, ..Default::default() }
+    }
+
+    /// 行 `line` の表示の行数の見積もり (全角などの多バイトの文字は、およそ 2 文字分の幅とみる)
+    fn estimate_rows(&self, line: usize, wrap_w: f32, char_w: f32) -> u32 {
+        let chars = self.line_chars(line);
+        let bytes = match self.bytes.get(line + 1) {
+            Some(e) => e - 1 - self.bytes[line],
+            None => self.len - self.bytes[line],
+        };
+        let units = chars + bytes.saturating_sub(chars) / 2;
+        let w = units as f32 * char_w;
+        ((w / wrap_w.max(1.0)).ceil() as u32).max(1)
+    }
+
+    /// 折り返しの設定 (`None` なら折り返さない)。設定が変わったか、行の数が表と合わなければ、
+    /// 各行の表示の行数を見積もり直す
+    pub fn set_wrap(&mut self, wrap: Option<(f32, f32)>) {
+        let Some((wrap_w, char_w)) = wrap else {
+            if self.row_key.is_some() {
+                self.rows = Vec::new();
+                self.row_blocks = Vec::new();
+                self.row_key = None;
+            }
+            return;
+        };
+        let key = (wrap_w.to_bits(), char_w.to_bits());
+        if self.row_key == Some(key) && self.rows.len() == self.lines() {
+            return;
+        }
+        self.row_key = Some(key);
+        self.rows = (0..self.lines()).map(|l| self.estimate_rows(l, wrap_w, char_w)).collect();
+        self.rebuild_blocks(0);
+    }
+
+    /// `rows` の合計を、行 `from` を含む塊から作り直す
+    fn rebuild_blocks(&mut self, from: usize) {
+        let b0 = from / ROW_BLOCK;
+        self.row_blocks.truncate(b0);
+        for chunk in self.rows[b0 * ROW_BLOCK..].chunks(ROW_BLOCK) {
+            self.row_blocks.push(chunk.iter().map(|&r| (r & !EXACT) as u64).sum());
+        }
+    }
+
+    pub fn wraps(&self) -> bool {
+        self.row_key.is_some()
+    }
+
+    /// 行 `line` の表示の行数
+    pub fn rows_of(&self, line: usize) -> u32 {
+        self.rows.get(line).map_or(1, |&r| r & !EXACT)
+    }
+
+    /// 行 `line` を描いて測った表示の行数を記す
+    pub fn set_rows(&mut self, line: usize, n: u32) {
+        let Some(r) = self.rows.get_mut(line) else { return };
+        let old = *r & !EXACT;
+        *r = n | EXACT;
+        if old != n {
+            let b = &mut self.row_blocks[line / ROW_BLOCK];
+            *b = *b + n as u64 - old as u64;
+        }
+    }
+
+    /// 行 `line` より前の表示の行数の合計
+    pub fn row_of_line(&self, line: usize) -> u64 {
+        if !self.wraps() {
+            return line as u64;
+        }
+        let b = line / ROW_BLOCK;
+        let before: u64 = self.row_blocks[..b].iter().sum();
+        before + self.rows[b * ROW_BLOCK..line].iter().map(|&r| (r & !EXACT) as u64).sum::<u64>()
+    }
+
+    /// 表示の行 `row` (0 から) を含む行と、その行の中の何行目か
+    pub fn line_at_row(&self, row: u64) -> (usize, u32) {
+        if !self.wraps() {
+            let l = (row as usize).min(self.lines() - 1);
+            return (l, 0);
+        }
+        let mut acc = 0u64;
+        for (b, &sum) in self.row_blocks.iter().enumerate() {
+            if acc + sum > row {
+                let start = b * ROW_BLOCK;
+                for (i, &r) in self.rows[start..].iter().enumerate() {
+                    let r = (r & !EXACT) as u64;
+                    if acc + r > row {
+                        return (start + i, (row - acc) as u32);
+                    }
+                    acc += r;
+                }
+            }
+            acc += sum;
+        }
+        let last = self.lines() - 1;
+        (last, self.rows_of(last).saturating_sub(1))
+    }
+
+    /// 表示の行の合計
+    pub fn total_rows(&self) -> u64 {
+        if self.wraps() { self.row_blocks.iter().sum() } else { self.lines() as u64 }
     }
 
     /// 本文の版 `rev` に合っていなければ作り直す
@@ -166,6 +278,21 @@ impl LineIndex {
         for l in la..=la + added {
             let (s, e) = self.line_bytes(text, l);
             self.max_line_bytes = self.max_line_bytes.max(e - s);
+        }
+        // 折り返すときの表示の行数: 変わった行を見積もり直す
+        if let Some((w, cw)) = self.row_key {
+            let (w, cw) = (f32::from_bits(w), f32::from_bits(cw));
+            let new: Vec<u32> = (la..=la + added).map(|l| self.estimate_rows(l, w, cw)).collect();
+            self.rows.splice(la..la + 1 + k, new);
+            if added == k {
+                let (b0, b1) = (la / ROW_BLOCK, (la + added) / ROW_BLOCK);
+                for b in b0..=b1 {
+                    let end = ((b + 1) * ROW_BLOCK).min(self.rows.len());
+                    self.row_blocks[b] = self.rows[b * ROW_BLOCK..end].iter().map(|&r| (r & !EXACT) as u64).sum();
+                }
+            } else {
+                self.rebuild_blocks(la);
+            }
         }
     }
 }
@@ -417,6 +544,31 @@ pub struct Params<'a> {
     pub scroll_to_char: Option<usize>,
     /// 縦のスクロール位置をこの値にする
     pub set_offset_y: Option<f32>,
+    /// 右端で折り返す (続きの行は、行頭の空白や Markdown の箇条書きの印の分だけ下げる)
+    pub wrap: bool,
+    /// Markdown の文書 (折り返しの続きを、箇条書きの印の後ろにそろえる)
+    pub markdown: bool,
+}
+
+/// 画面上の位置 `pos` の文字位置。`origin` は本文の左上
+fn cursor_at(ui: &Ui, text: &str, index: &LineIndex, layout: &dyn Fn(&Ui, &str) -> Arc<egui::Galley>, origin: egui::Pos2, row_h: f32, pos: egui::Pos2) -> CCursor {
+    let row = ((pos.y - origin.y) / row_h).floor().max(0.0) as u64;
+    let (line, _) = index.line_at_row(row);
+    let g = layout(ui, index.line_text(text, line));
+    let y_in = (pos.y - origin.y - index.row_of_line(line) as f32 * row_h).max(0.0);
+    let cur = g.cursor_from_pos(egui::vec2(pos.x - origin.x, y_in)).ccursor;
+    CCursor { index: index.line_start_char(line) + cur.index.min(index.line_chars(line)), prefer_next_row: cur.prefer_next_row }
+}
+
+/// 行の中の文字の範囲 `a..b` の、表示の行ごとの矩形 (行の左上からの位置)。`eol` なら、最後の表示の行の
+/// 終わりに改行の分の幅を足す (選択が次の行へ続くとき)
+fn line_rects(g: &egui::Galley, a: usize, b: usize, eol: Option<f32>) -> Vec<Rect> {
+    let mut v = if a < b { crate::preedit_rects(g, (a, b)) } else { Vec::new() };
+    if let (Some(w), Some(row)) = (eol, g.rows.last()) {
+        let x = row.rect.max.x;
+        v.push(Rect::from_min_max(egui::pos2(x, row.rect.min.y), egui::pos2(x + w, row.rect.max.y)));
+    }
+    v
 }
 
 /// 描いた結果
@@ -439,18 +591,29 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
     let mut mem: Mem = ctx.data(|d| d.get_temp(id.with("srcedit"))).unwrap_or_default();
     let mut state = TextEditState::load(&ctx, id).unwrap_or_default();
     let clamp = |r: CCursorRange, n: usize| {
-        CCursorRange::two(CCursor::new(r.secondary.index.min(n)), CCursor::new(r.primary.index.min(n)))
+        let c = |c: CCursor| CCursor { index: c.index.min(n), prefer_next_row: c.prefer_next_row };
+        CCursorRange::two(c(r.secondary), c(r.primary))
     };
     let mut range = clamp(state.cursor.char_range().unwrap_or_else(|| CCursorRange::one(CCursor::new(0))), index.total_chars());
     let range_before = range;
     let row_h = ui.fonts(|f| f.row_height(&p.font));
+    let char_w = ui.fonts(|f| f.glyph_width(&p.font, '0'));
+    // 折り返す幅 (縦のスクロールバーの分を除く)
+    let wrap_w = p.wrap.then(|| {
+        let sc = ui.spacing().scroll;
+        (ui.available_width() - 2.0 * PAD.x - sc.bar_width - sc.bar_inner_margin - sc.bar_outer_margin).max(char_w * 8.0)
+    });
+    index.set_wrap(wrap_w.map(|w| (w, char_w)));
     let focused = ctx.memory(|m| m.has_focus(id));
     let mut changed = false;
     // キーでキャレットを動かした・編集した (キャレットが見えるようにスクロールする)
     let mut follow = false;
 
     let layout = |ui: &Ui, s: &str| -> Arc<egui::Galley> {
-        ui.fonts(|f| f.layout_job(LayoutJob::simple_singleline(s.to_owned(), p.font.clone(), p.text_color)))
+        match wrap_w {
+            Some(w) => ui.fonts(|f| crate::hang_wrapped_lines(f, LayoutJob::simple(s.to_owned(), p.font.clone(), p.text_color, w), p.markdown)),
+            None => ui.fonts(|f| f.layout_job(LayoutJob::simple_singleline(s.to_owned(), p.font.clone(), p.text_color))),
+        }
     };
 
     // 変換中のまま、ほかの文書へ移るなどして変換が終わった (ウィンドウの IME の見張りが、もう
@@ -459,7 +622,7 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
         mem.ime = None;
         mem.ime_preedit = false;
         if range.primary != range.secondary {
-            range = CCursorRange::one(CCursor::new(range.sorted()[1].index));
+            range = CCursorRange::one(range.sorted()[1]);
         }
         history(&ctx, id).lock().break_group();
     }
@@ -506,8 +669,8 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
     }
 
     let n_lines = index.lines();
-    let char_w = ui.fonts(|f| f.glyph_width(&p.font, '0'));
-    let mut scroll = egui::ScrollArea::both().id_salt(p.scroll_id).auto_shrink([false, false]);
+    let mut scroll = if wrap_w.is_some() { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() };
+    scroll = scroll.id_salt(p.scroll_id).auto_shrink([false, false]);
     if let Some(y) = p.set_offset_y {
         scroll = scroll.vertical_scroll_offset(y);
     }
@@ -516,8 +679,12 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
     let mut ime_at: Option<Rect> = None;
     let mut view_rect = Rect::NOTHING;
     let out = scroll.show_viewport(ui, |ui, vp| {
-        let content_w = (index.max_line_bytes as f32 * char_w + 2.0 * PAD.x + char_w).max(ui.available_width());
-        let content_h = (n_lines as f32 * row_h + 2.0 * PAD.y).max(ui.available_height());
+        let content_w = if wrap_w.is_some() {
+            ui.available_width()
+        } else {
+            (index.max_line_bytes as f32 * char_w + 2.0 * PAD.x + char_w).max(ui.available_width())
+        };
+        let content_h = (index.total_rows() as f32 * row_h + 2.0 * PAD.y).max(ui.available_height());
         let (rect, _) = ui.allocate_exact_size(egui::vec2(content_w, content_h), Sense::hover());
         let resp = ui.interact(rect, id, Sense::click_and_drag());
         view_rect = ui.clip_rect();
@@ -528,12 +695,7 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
         let vr = ui.clip_rect();
         mem.last_area = Some((origin, vr, [content_h > vr.height() + 0.5, content_w > vr.width() + 0.5]));
         // 位置 → 文字位置
-        let char_at = |ui: &Ui, pos: egui::Pos2| -> usize {
-            let line = (((pos.y - origin.y) / row_h).floor().max(0.0) as usize).min(n_lines - 1);
-            let g = layout(ui, index.line_text(text, line));
-            let c = g.cursor_from_pos(egui::vec2(pos.x - origin.x, row_h / 2.0)).ccursor.index;
-            index.line_start_char(line) + c.min(index.line_chars(line))
-        };
+        let char_at = |ui: &Ui, pos: egui::Pos2| -> CCursor { cursor_at(ui, text, index, &layout, origin, row_h, pos) };
 
         // マウス。押した所の処理 (キャレット・ダブルクリックの単語・トリプルクリックの行) は、
         // フォーカスがあれば入力の列の中で済ませてある (`pressed_in_stream`)。ここでは、
@@ -580,8 +742,8 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
         }
 
         // 見えている行
-        let first = (((vp.min.y - PAD.y) / row_h).floor().max(0.0) as usize).min(n_lines - 1);
-        let last = ((((vp.max.y - PAD.y) / row_h).ceil().max(0.0) as usize) + 1).min(n_lines);
+        let first = index.line_at_row(((vp.min.y - PAD.y) / row_h).floor().max(0.0) as u64).0;
+        let last = (index.line_at_row(((vp.max.y - PAD.y) / row_h).ceil().max(0.0) as u64).0 + 1).min(n_lines);
         let painter = ui.painter_at(ui.clip_rect());
         // 変換中の文字の背景 (本文より下に描くため、先に場所を取っておく)
         let preedit_slot = painter.add(egui::Shape::Noop);
@@ -592,14 +754,17 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
         let space_w = char_w * 0.5;
         let caret_char = range.primary.index;
         let caret_line = index.line_of_char(caret_char);
+        let mut y = origin.y + index.row_of_line(first) as f32 * row_h;
         for line in first..last {
-            let y = origin.y + line as f32 * row_h;
             let (lb, le) = index.line_bytes(text, line);
             let s = &text[lb..le];
             let g = layout(ui, s);
+            if index.wraps() {
+                index.set_rows(line, g.rows.len().max(1) as u32);
+            }
             let lc = index.line_start_char(line);
             let lchars = index.line_chars(line);
-            let x_of = |col: usize| g.pos_from_ccursor(CCursor::new(col)).min.x;
+            let at = egui::vec2(origin.x, y);
             // 検索の一致
             // この描画で本文を変えたときは、検索の一致 (変える前の本文の位置) を描かない
             if !changed && !p.highlights.is_empty() {
@@ -610,36 +775,44 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
                     }
                     let ca = s[..a.max(lb) - lb].chars().count();
                     let cb = s[..b.min(le) - lb].chars().count();
-                    let x1 = if b > le { g.size().x + space_w } else { x_of(cb) };
-                    let r = Rect::from_min_max(egui::pos2(origin.x + x_of(ca), y), egui::pos2(origin.x + x1, y + row_h));
-                    painter.rect_filled(r, 0.0, if Some(k) == p.current { p.colors.1 } else { p.colors.0 });
+                    let color = if Some(k) == p.current { p.colors.1 } else { p.colors.0 };
+                    for r in line_rects(&g, ca, cb, (b > le).then_some(space_w)) {
+                        painter.rect_filled(r.translate(at), 0.0, color);
+                    }
                     k += 1;
                 }
             }
             // 選択範囲
             if !p.composing && s0 < s1 && s0 <= lc + lchars && s1 > lc {
                 let ca = s0.saturating_sub(lc).min(lchars);
-                let x0 = x_of(ca);
-                let x1 = if s1 > lc + lchars { g.size().x + space_w } else { x_of(s1 - lc) };
-                let r = Rect::from_min_max(egui::pos2(origin.x + x0, y), egui::pos2(origin.x + x1, y + row_h));
-                painter.rect_filled(r, 0.0, sel_color);
+                let cb = (s1 - lc).min(lchars);
+                for r in line_rects(&g, ca, cb, (s1 > lc + lchars).then_some(space_w)) {
+                    painter.rect_filled(r.translate(at), 0.0, sel_color);
+                }
             }
             painter.galley(egui::pos2(origin.x, y), g.clone(), p.text_color);
             if p.composing {
                 geo.push((lc, lchars, g.clone(), egui::pos2(origin.x, y)));
             }
             if line == caret_line {
-                let x = x_of(caret_char - lc);
-                caret_rect = Some(Rect::from_min_size(egui::pos2(origin.x + x, y), egui::vec2(0.0, row_h)));
+                let c = CCursor { index: caret_char - lc, prefer_next_row: range.primary.prefer_next_row };
+                let r = g.pos_from_ccursor(c);
+                caret_rect = Some(Rect::from_min_size(egui::pos2(origin.x + r.min.x, y + r.min.y), egui::vec2(0.0, row_h)));
             }
             visible.push((line, y));
+            y += g.rows.len().max(1) as f32 * row_h;
         }
+        // 文字位置 `c` の、画面上の 1 文字分の高さの細い矩形 (見えていない行でも求める)
+        let char_rect = |ui: &Ui, c: CCursor| -> Rect {
+            let line = index.line_of_char(c.index);
+            let g = layout(ui, index.line_text(text, line));
+            let r = g.pos_from_ccursor(CCursor { index: c.index - index.line_start_char(line), prefer_next_row: c.prefer_next_row });
+            let y = origin.y + index.row_of_line(line) as f32 * row_h + r.min.y;
+            Rect::from_min_size(egui::pos2(origin.x + r.min.x, y), egui::vec2(0.0, row_h))
+        };
         // キャレット (見えていない行にあるときも、スクロールのために位置を求める)
         if caret_rect.is_none() {
-            let y = origin.y + caret_line as f32 * row_h;
-            let g = layout(ui, index.line_text(text, caret_line));
-            let x = g.pos_from_ccursor(CCursor::new(caret_char - index.line_start_char(caret_line))).min.x;
-            caret_rect = Some(Rect::from_min_size(egui::pos2(origin.x + x, y), egui::vec2(0.0, row_h)));
+            caret_rect = Some(char_rect(ui, range.primary));
         }
         let cr = caret_rect.unwrap();
         let has_focus = ui.memory(|m| m.has_focus(id));
@@ -649,12 +822,9 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
                 geo.iter()
                     .filter_map(|(lc, lchars, g, pos)| {
                         let (ca, cb) = (a.max(*lc), b.min(lc + lchars));
-                        (ca < cb).then(|| {
-                            let x0 = g.pos_from_ccursor(CCursor::new(ca - lc)).min.x;
-                            let x1 = g.pos_from_ccursor(CCursor::new(cb - lc)).min.x;
-                            Rect::from_min_max(egui::pos2(pos.x + x0, pos.y), egui::pos2(pos.x + x1, pos.y + row_h))
-                        })
+                        (ca < cb).then(|| line_rects(g, ca - lc, cb - lc, None).into_iter().map(|r| r.translate(pos.to_vec2())).collect::<Vec<_>>())
                     })
+                    .flatten()
                     .collect()
             };
             crate::paint_preedit(ui, &rects, (s0, s1), p.segs, sel_color, preedit_slot, &painter);
@@ -664,10 +834,8 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
                 .iter()
                 .find(|s| s.kind == crate::ime::Kind::Target)
                 .map_or(s0, |s| (s0 + s.range.start).min(s1));
-            let line = index.line_of_char(start);
-            let g = layout(ui, index.line_text(text, line));
-            let x = g.pos_from_ccursor(CCursor::new(start - index.line_start_char(line))).min.x;
-            ime_at = Some(Rect::from_min_size(egui::pos2(origin.x + x, origin.y + line as f32 * row_h), egui::vec2(1.0, row_h)));
+            // 折り返しの境目では、その文字を描く次の表示の行の位置
+            ime_at = Some(char_rect(ui, CCursor { index: start, prefer_next_row: true }).expand2(egui::vec2(0.5, 0.0)));
         }
         if has_focus {
             let style = ui.visuals().text_cursor.clone();
@@ -684,10 +852,7 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
             }
         }
         if let Some(c) = p.scroll_to_char {
-            let line = index.line_of_char(c.min(index.total_chars()));
-            let g = layout(ui, index.line_text(text, line));
-            let x = g.pos_from_ccursor(CCursor::new(c.min(index.total_chars()) - index.line_start_char(line))).min.x;
-            let r = Rect::from_min_size(egui::pos2(origin.x + x, origin.y + line as f32 * row_h), egui::vec2(1.0, row_h));
+            let r = char_rect(ui, CCursor { index: c.min(index.total_chars()), prefer_next_row: true }).expand2(egui::vec2(0.5, 0.0));
             ui.scroll_to_rect(r, Some(egui::Align::Center));
         } else if follow {
             ui.scroll_to_rect(cr.expand2(egui::vec2(char_w, 0.0)), None);
@@ -732,7 +897,8 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
 }
 
 /// ドラッグで文字位置 `c` まで選択を広げる (ダブル・トリプルクリックから始めたら、単語・行の単位で)
-fn drag_to(text: &str, index: &LineIndex, range: &mut CCursorRange, mem: &Mem, c: usize) {
+fn drag_to(text: &str, index: &LineIndex, range: &mut CCursorRange, mem: &Mem, cur: CCursor) {
+    let c = cur.index;
     *range = match mem.drag_unit {
         Some((base, unit)) => {
             // 外から本文を変えられていても、本文の長さを超えないように
@@ -753,7 +919,7 @@ fn drag_to(text: &str, index: &LineIndex, range: &mut CCursorRange, mem: &Mem, c
                 CCursorRange::two(ba, CCursor::new(b.max(bb.index)))
             }
         }
-        None => CCursorRange::two(range.secondary, CCursor::new(c)),
+        None => CCursorRange::two(range.secondary, cur),
     };
 }
 
@@ -762,7 +928,8 @@ const MULTI_CLICK_SECS: f64 = 0.3;
 
 /// 本文の文字位置 `c` を左ボタンで押した: 続けて押した回数で、キャレット・単語・行を選ぶ
 #[allow(clippy::too_many_arguments)]
-fn press_at(text: &str, index: &LineIndex, range: &mut CCursorRange, mem: &mut Mem, c: usize, pos: egui::Pos2, shift: bool, now: f64) {
+fn press_at(text: &str, index: &LineIndex, range: &mut CCursorRange, mem: &mut Mem, cur: CCursor, pos: egui::Pos2, shift: bool, now: f64) {
+    let c = cur.index;
     let count = match mem.last_press {
         Some((t, p, n)) if !shift && n < 3 && now - t <= MULTI_CLICK_SECS && p.distance(pos) < 6.0 => n + 1,
         _ => 1,
@@ -771,7 +938,7 @@ fn press_at(text: &str, index: &LineIndex, range: &mut CCursorRange, mem: &mut M
     mem.pref_x = None;
     match count {
         1 => {
-            *range = if shift { CCursorRange::two(range.secondary, CCursor::new(c)) } else { CCursorRange::one(CCursor::new(c)) };
+            *range = if shift { CCursorRange::two(range.secondary, cur) } else { CCursorRange::one(cur) };
             mem.drag_unit = None;
         }
         2 => {
@@ -942,38 +1109,55 @@ impl Editor<'_> {
 
     /// キャレットを動かす。`extend` なら選択を広げる
     fn move_to(&mut self, c: usize, extend: bool) {
-        let c = c.min(self.total());
-        *self.range = if extend {
-            CCursorRange::two(self.range.secondary, CCursor::new(c))
-        } else {
-            CCursorRange::one(CCursor::new(c))
-        };
+        self.move_to_cursor(CCursor::new(c), extend);
+    }
+
+    /// キャレットを動かす (折り返しの境目で、どちらの表示の行に置くかも指定する)
+    fn move_to_cursor(&mut self, c: CCursor, extend: bool) {
+        let c = CCursor { index: c.index.min(self.total()), prefer_next_row: c.prefer_next_row };
+        *self.range = if extend { CCursorRange::two(self.range.secondary, c) } else { CCursorRange::one(c) };
         self.follow = true;
         self.hist.break_group();
         self.mem.last_activity = self.now;
     }
 
-    /// 上下に `delta` 行動く (横の位置を保つ)
-    fn vertical(&mut self, ui: &Ui, layout: &dyn Fn(&Ui, &str) -> Arc<egui::Galley>, delta: isize, extend: bool) {
-        let c = self.range.primary.index;
-        let line = self.index.line_of_char(c);
-        let lc = self.index.line_start_char(line);
-        let x = match self.mem.pref_x {
-            Some(x) => x,
-            None => layout(ui, self.index.line_text(self.text, line)).pos_from_ccursor(CCursor::new(c - lc)).min.x,
-        };
-        let last = self.index.lines() as isize - 1;
-        let to = (line as isize + delta).clamp(0, last) as usize;
-        let target = if to == line && delta < 0 {
-            0
-        } else if to == line && delta > 0 {
-            self.total()
+    /// 行 `line` を配置する (折り返すときは、測った表示の行数を表に記す)
+    fn galley(&mut self, ui: &Ui, layout: &dyn Fn(&Ui, &str) -> Arc<egui::Galley>, line: usize) -> Arc<egui::Galley> {
+        let g = layout(ui, self.index.line_text(self.text, line));
+        if self.index.wraps() {
+            self.index.set_rows(line, g.rows.len().max(1) as u32);
+        }
+        g
+    }
+
+    /// キャレットのある行・その配置・行の中のキャレット
+    fn caret_in_line(&mut self, ui: &Ui, layout: &dyn Fn(&Ui, &str) -> Arc<egui::Galley>) -> (usize, Arc<egui::Galley>, CCursor) {
+        let cur = self.range.primary;
+        let line = self.index.line_of_char(cur.index);
+        let g = self.galley(ui, layout, line);
+        (line, g, CCursor { index: cur.index - self.index.line_start_char(line), prefer_next_row: cur.prefer_next_row })
+    }
+
+    /// 上下に `delta` 表示の行動く (横の位置を保つ)。折り返すときは、折り返した行も 1 行と数える
+    fn vertical(&mut self, ui: &Ui, layout: &dyn Fn(&Ui, &str) -> Arc<egui::Galley>, row_h: f32, delta: isize, extend: bool) {
+        let (line, g, c) = self.caret_in_line(ui, layout);
+        let pos = g.pos_from_ccursor(c);
+        let x = self.mem.pref_x.unwrap_or(pos.min.x);
+        let row_in = (pos.center().y / row_h).floor().max(0.0) as i64;
+        let target = self.index.row_of_line(line) as i64 + row_in + delta as i64;
+        if target < 0 {
+            self.move_to(0, extend);
+        } else if target as u64 >= self.index.total_rows() {
+            self.move_to(self.total(), extend);
         } else {
-            let g = layout(ui, self.index.line_text(self.text, to));
-            let col = g.cursor_from_pos(egui::vec2(x, 0.0)).ccursor.index.min(self.index.line_chars(to));
-            self.index.line_start_char(to) + col
-        };
-        self.move_to(target, extend);
+            let (to, r) = self.index.line_at_row(target as u64);
+            let g = self.galley(ui, layout, to);
+            let r = (r as usize).min(g.rows.len().saturating_sub(1));
+            let cur = g.cursor_from_pos(egui::vec2(x, (r as f32 + 0.5) * row_h)).ccursor;
+            let lc = self.index.line_start_char(to);
+            let index = lc + cur.index.min(self.index.line_chars(to));
+            self.move_to_cursor(CCursor { index, prefer_next_row: cur.prefer_next_row }, extend);
+        }
         self.mem.pref_x = Some(x);
     }
 
@@ -1094,30 +1278,25 @@ impl Editor<'_> {
                         };
                         self.move_to(c, extend);
                     }
-                    Key::ArrowUp => self.vertical(ui, layout, -1, extend),
-                    Key::ArrowDown => self.vertical(ui, layout, 1, extend),
+                    Key::ArrowUp => self.vertical(ui, layout, row_h, -1, extend),
+                    Key::ArrowDown => self.vertical(ui, layout, row_h, 1, extend),
                     Key::PageUp | Key::PageDown => {
                         let rows = ((self.mem.view_h / row_h).floor() as isize - 1).max(1);
-                        self.vertical(ui, layout, if *key == Key::PageUp { -rows } else { rows }, extend);
+                        self.vertical(ui, layout, row_h, if *key == Key::PageUp { -rows } else { rows }, extend);
                     }
-                    Key::Home => {
+                    Key::Home | Key::End if m.command => {
                         self.mem.pref_x = None;
-                        let c = if m.command {
-                            0
-                        } else {
-                            self.index.line_start_char(self.index.line_of_char(self.range.primary.index))
-                        };
-                        self.move_to(c, extend);
+                        self.move_to(if *key == Key::Home { 0 } else { self.total() }, extend);
                     }
-                    Key::End => {
+                    // 表示の行の始め・終わり (折り返さないときは行の始め・終わり)
+                    Key::Home | Key::End => {
                         self.mem.pref_x = None;
-                        let c = if m.command {
-                            self.total()
-                        } else {
-                            let line = self.index.line_of_char(self.range.primary.index);
-                            self.index.line_start_char(line) + self.index.line_chars(line)
-                        };
-                        self.move_to(c, extend);
+                        let (line, g, c) = self.caret_in_line(ui, layout);
+                        let cur = g.from_ccursor(c);
+                        let to = if *key == Key::Home { g.cursor_begin_of_row(&cur) } else { g.cursor_end_of_row(&cur) }.ccursor;
+                        let lc = self.index.line_start_char(line);
+                        let index = lc + to.index.min(self.index.line_chars(line));
+                        self.move_to_cursor(CCursor { index, prefer_next_row: to.prefer_next_row }, extend);
                     }
                     _ => {}
                 }
@@ -1142,13 +1321,9 @@ impl Editor<'_> {
     }
 
     /// 前の描画の配置で、画面上の位置の文字位置を求める (配置が無ければ `None`)
-    fn char_at_prev(&self, ui: &Ui, pos: egui::Pos2, layout: &dyn Fn(&Ui, &str) -> Arc<egui::Galley>, row_h: f32) -> Option<usize> {
+    fn char_at_prev(&self, ui: &Ui, pos: egui::Pos2, layout: &dyn Fn(&Ui, &str) -> Arc<egui::Galley>, row_h: f32) -> Option<CCursor> {
         let (origin, _, _) = self.mem.last_area?;
-        let n_lines = self.index.lines();
-        let line = (((pos.y - origin.y) / row_h).floor().max(0.0) as usize).min(n_lines - 1);
-        let g = layout(ui, self.index.line_text(self.text, line));
-        let c = g.cursor_from_pos(egui::vec2(pos.x - origin.x, row_h / 2.0)).ccursor.index;
-        Some(self.index.line_start_char(line) + c.min(self.index.line_chars(line)))
+        Some(cursor_at(ui, self.text, self.index, layout, origin, row_h, pos))
     }
 
     /// 左ボタンを押している間の動き・放した位置。押した所から離れたらドラッグとして選択を広げる
@@ -1346,6 +1521,58 @@ mod tests {
         assert!(h.undo(&mut t).is_some());
         assert_eq!(t.len(), big.len() * 2);
         assert!(h.undo(&mut t).is_none());
+    }
+
+    /// 折り返しの表示の行数の表: 編集に合わせて直した表が、作り直した表と同じ。位置と行の行き来が合う
+    #[test]
+    fn row_table_follows_edits() {
+        let wrap = Some((50.0, 10.0)); // 1 行に 5 文字分
+        let mut text = String::from("abc\nabcdefghijkl\n\nあいうえおかき\nx");
+        let mut idx = LineIndex::build(&text);
+        idx.set_wrap(wrap);
+        let edits: &[(usize, usize, &str)] = &[(0, 0, "0123456789"), (5, 20, "\n\nzz"), (3, 3, "あいうえお\nかきくけこさしすせそ"), (0, 4, ""), (2, 2, "\n")];
+        for &(a, b, ins) in edits {
+            let (a, b) = (a.min(text.len()), b.min(text.len()));
+            let (a, b) = (
+                (0..=a).rev().find(|&i| text.is_char_boundary(i)).unwrap(),
+                (b..=text.len()).find(|&i| text.is_char_boundary(i)).unwrap(),
+            );
+            let removed = text[a..b].to_owned();
+            text.replace_range(a..b, ins);
+            idx.apply_edit(&text, a, &removed, ins);
+            let mut fresh = LineIndex::build(&text);
+            fresh.set_wrap(wrap);
+            let rows: Vec<u32> = (0..idx.lines()).map(|l| idx.rows_of(l)).collect();
+            let want: Vec<u32> = (0..fresh.lines()).map(|l| fresh.rows_of(l)).collect();
+            assert_eq!(rows, want, "{text:?}");
+            assert_eq!(idx.total_rows(), fresh.total_rows());
+            for l in 0..idx.lines() {
+                let r0 = idx.row_of_line(l);
+                assert_eq!(idx.line_at_row(r0), (l, 0));
+                assert_eq!(idx.line_at_row(r0 + idx.rows_of(l) as u64 - 1).0, l);
+            }
+        }
+        // 測った数を記すと、合計と位置が変わる
+        let before = idx.total_rows();
+        idx.set_rows(0, idx.rows_of(0) + 2);
+        assert_eq!(idx.total_rows(), before + 2);
+        assert_eq!(idx.row_of_line(1), idx.rows_of(0) as u64);
+        // 折り返さないなら 1 行 1 行
+        idx.set_wrap(None);
+        assert_eq!(idx.total_rows(), idx.lines() as u64);
+        assert_eq!(idx.line_at_row(1), (1, 0));
+    }
+
+    #[test]
+    fn row_table_many_lines_blocks() {
+        let text = "ab\n".repeat(5000) + &"x".repeat(100);
+        let mut idx = LineIndex::build(&text);
+        idx.set_wrap(Some((50.0, 10.0)));
+        assert_eq!(idx.total_rows(), 5000 + 20);
+        assert_eq!(idx.line_at_row(4999), (4999, 0));
+        assert_eq!(idx.line_at_row(5005), (5000, 5));
+        assert_eq!(idx.line_at_row(10_000), (5000, 19), "終わりより後は最後の行の最後の表示の行");
+        assert_eq!(idx.row_of_line(3000), 3000);
     }
 
     #[test]
