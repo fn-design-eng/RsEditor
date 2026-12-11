@@ -29240,6 +29240,71 @@ x");
         assert!(app[0].text.starts_with("# 見"), "{:?}", app[0].text);
     }
 
+    /// 折り返さないとき、タブの多い行の終わりまで横にスクロールできる (End でキャレットが見える所へ)
+    #[test]
+    fn lines_editor_nowrap_scrolls_to_end_of_tab_line() {
+        let t = Tmp::new();
+        let body = "a\t".repeat(100) + "END";
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        app.core.sh.wrap = false;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::End, Modifiers::NONE)]);
+        let mut out = frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        for _ in 0..40 {
+            out = frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        }
+        let r = out.platform_output.ime.expect("キャレットの位置").cursor_rect;
+        let w = ctx.screen_rect().width();
+        assert!(r.min.x > 0.0 && r.min.x < w, "キャレットが見える: {r:?} 幅 {w}");
+    }
+
+    /// Ctrl+K は行の終わりまで、Ctrl+U は行の始めまで消す。行の終わりの Ctrl+K は改行を消す
+    #[test]
+    fn lines_editor_ctrl_k_and_u() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "abcDEF\nxyz", 3);
+        let ctrl = |k| key_ev(k, Modifiers::CTRL);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl(Key::K)]);
+        assert_eq!(app[0].text, "abc\nxyz");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl(Key::K)]);
+        assert_eq!(app[0].text, "abcxyz");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl(Key::U)]);
+        assert_eq!(app[0].text, "xyz");
+        assert_eq!(sel_of(&ctx, &app), Some((0, 0)));
+    }
+
+    /// Shift+Tab → 取り消し → やり直しで、キャレットは字下げを戻した後の位置 (行頭ではない)
+    #[test]
+    fn lines_editor_unindent_redo_keeps_caret() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "    abc", 7);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::Tab, Modifiers::SHIFT)]);
+        assert_eq!((app[0].text.as_str(), sel_of(&ctx, &app)), ("abc", Some((3, 3))));
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+        assert_eq!(app[0].text, "    abc");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Y)]);
+        assert_eq!((app[0].text.as_str(), sel_of(&ctx, &app)), ("abc", Some((3, 3))));
+    }
+
+    /// 支援技術には、複数行の入力欄として、見えている行の文字と選択範囲を伝える
+    #[test]
+    fn lines_editor_exposes_accesskit() {
+        use egui::accesskit::Role;
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "hello\nworld", 2);
+        ctx.enable_accesskit();
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let out = frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let upd = out.platform_output.accesskit_update.expect("更新");
+        let id = egui::accesskit::NodeId(editor_id(app[0].id).value());
+        let node = upd.nodes.iter().find(|(n, _)| *n == id).map(|(_, n)| n).expect("編集欄の節");
+        assert_eq!(node.role(), Role::MultilineTextInput);
+        let sel = node.text_selection().expect("選択範囲");
+        assert_eq!(sel.focus.character_index, 2);
+        let rows: Vec<&str> = upd.nodes.iter().filter(|(_, n)| n.role() == Role::InlineTextBox).filter_map(|(_, n)| n.value()).collect();
+        assert!(rows.contains(&"hello\n") && rows.contains(&"world\n"), "{rows:?}");
+    }
+
     /// 折り返さないとき: PageDown で文書の端をまたいでも列を保つ。最終行より下のクリックは横の位置で選ぶ
     #[test]
     fn lines_editor_nowrap_page_and_below_click() {
