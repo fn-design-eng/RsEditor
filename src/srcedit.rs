@@ -321,6 +321,9 @@ impl LineIndex {
 struct Mem {
     /// 上下の移動で保つ横の位置
     pref_x: Option<f32>,
+    /// 折り返さないとき、これまでに配置した行のいちばん広い幅 (横のスクロールの大きさ。タブなどで
+    /// バイト数からの見積もりより広い行があるため)
+    max_w: f32,
     /// 最後に操作した時刻 (キャレットの点滅を戻す)
     last_activity: f64,
     /// IME の変換中の文字の先頭 (文字位置。変換中でなければ `None`)
@@ -393,6 +396,13 @@ pub fn history(ctx: &egui::Context, id: Id) -> Arc<egui::mutex::Mutex<History>> 
 }
 
 impl History {
+    /// 最後の段の、やり直した後の選択範囲を直す (記録した後でキャレットを動かしたとき)
+    pub fn set_last_after(&mut self, after: CCursorRange) {
+        if let Some(g) = self.undo.back_mut() {
+            g.after = after;
+        }
+    }
+
     /// 次の書き換えを、前の段にまとめない
     pub fn break_group(&mut self) {
         self.open = None;
@@ -647,6 +657,71 @@ fn line_rects(g: &egui::Galley, a: usize, b: usize, eol: Option<f32>) -> Vec<Rec
     v
 }
 
+/// 支援技術 (スクリーンリーダーなど) に、複数行の入力欄として、見えている行の文字と選択範囲を伝える
+/// (egui の TextEdit と同じ形。本文全体は大きすぎることがあるので、見えている行だけ)。
+/// `rows` は見えている行 (先頭の文字位置, 文字数, 配置, 左上)
+fn accesskit_rows(ctx: &egui::Context, id: Id, rows: &[(usize, usize, Arc<egui::Galley>, egui::Pos2)], range: CCursorRange) {
+    use egui::accesskit;
+    let row_id = |lc: usize, row: usize| id.with(("srcedit_row", lc, row));
+    // 文字位置の、見えている表示の行の中の位置 (見えていなければ `None`)
+    let at = |c: CCursor| -> Option<accesskit::TextPosition> {
+        let (lc, _, g, _) = rows.iter().find(|(lc, n, _, _)| c.index >= *lc && c.index <= lc + n)?;
+        let r = g.from_ccursor(CCursor { index: c.index - lc, prefer_next_row: c.prefer_next_row }).rcursor;
+        Some(accesskit::TextPosition { node: accesskit::NodeId(row_id(*lc, r.row).value()), character_index: r.column })
+    };
+    let built = ctx.accesskit_node_builder(id, |b| {
+        b.set_role(accesskit::Role::MultilineTextInput);
+        b.set_default_action_verb(accesskit::DefaultActionVerb::Focus);
+        if let Some(focus) = at(range.primary) {
+            let anchor = at(range.secondary).unwrap_or(focus);
+            b.set_text_selection(accesskit::TextSelection { anchor, focus });
+        }
+    });
+    if built.is_none() {
+        return; // 支援技術が使われていない
+    }
+    ctx.with_accessibility_parent(id, || {
+        for (lc, _, g, pos) in rows {
+            for (ri, row) in g.rows.iter().enumerate() {
+                ctx.accesskit_node_builder(row_id(*lc, ri), |b| {
+                    b.set_role(accesskit::Role::InlineTextBox);
+                    let rect = row.rect.translate(pos.to_vec2());
+                    b.set_bounds(accesskit::Rect { x0: rect.min.x.into(), y0: rect.min.y.into(), x1: rect.max.x.into(), y1: rect.max.y.into() });
+                    b.set_text_direction(accesskit::TextDirection::LeftToRight);
+                    let mut value = String::with_capacity(row.glyphs.len());
+                    let (mut lens, mut xs, mut ws, mut words) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                    let (mut was_end, mut word_start) = (false, 0usize);
+                    for gl in &row.glyphs {
+                        let w = gl.chr.is_alphanumeric() || gl.chr == '_';
+                        if w && was_end {
+                            words.push((lens.len() - word_start) as u8);
+                            word_start = lens.len();
+                        }
+                        was_end = !w;
+                        let old = value.len();
+                        value.push(gl.chr);
+                        lens.push((value.len() - old) as u8);
+                        xs.push(gl.pos.x - row.rect.min.x);
+                        ws.push(gl.advance_width);
+                    }
+                    if row.ends_with_newline || ri + 1 == g.rows.len() {
+                        value.push('\n');
+                        lens.push(1);
+                        xs.push(row.rect.width());
+                        ws.push(0.0);
+                    }
+                    words.push((lens.len() - word_start) as u8);
+                    b.set_value(value);
+                    b.set_character_lengths(lens);
+                    b.set_character_positions(xs);
+                    b.set_character_widths(ws);
+                    b.set_word_lengths(words);
+                });
+            }
+        }
+    });
+}
+
 /// 描いた結果
 pub struct Output {
     /// 本文を変えた
@@ -766,6 +841,12 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
             }
         }
     }
+    // 折り返さないときは、キャレットの行の幅も横のスクロールの大きさに入れる (End で行の終わりへ動いたとき、
+    // その位置までスクロールできるように)
+    if wrap_w.is_none() {
+        let g = layout(ui, index.line_text(text, index.line_of_char(range.primary.index)));
+        mem.max_w = mem.max_w.max(g.rect.width());
+    }
     let n_lines = index.lines();
     let mut scroll = if wrap_w.is_some() { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() };
     scroll = scroll.id_salt(p.scroll_id).auto_shrink([false, false]);
@@ -780,7 +861,7 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
         let content_w = if wrap_w.is_some() {
             ui.available_width()
         } else {
-            (index.max_line_bytes as f32 * char_w + 2.0 * PAD.x + char_w).max(ui.available_width())
+            ((index.max_line_bytes as f32 * char_w).max(mem.max_w) + 2.0 * PAD.x + char_w).max(ui.available_width())
         };
         let content_h = (index.total_rows() as f32 * row_h + 2.0 * PAD.y).max(ui.available_height());
         let (rect, _) = ui.allocate_exact_size(egui::vec2(content_w, content_h), Sense::hover());
@@ -846,6 +927,8 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
         // 変換中の文字の背景 (本文より下に描くため、先に場所を取っておく)
         let preedit_slot = painter.add(egui::Shape::Noop);
         let mut geo: Vec<(usize, usize, Arc<egui::Galley>, egui::Pos2)> = Vec::new();
+        // 支援技術 (スクリーンリーダーなど) に伝える、見えている行 (先頭の文字位置, 配置, 左上)
+        let mut a11y: Vec<(usize, usize, Arc<egui::Galley>, egui::Pos2)> = Vec::new();
         let [s0, s1] = range.sorted();
         let (s0, s1) = (s0.index, s1.index);
         let sel_color = ui.visuals().selection.bg_fill;
@@ -942,6 +1025,10 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
                 }
             }
             painter.galley(egui::pos2(origin.x, y), g.clone(), p.text_color);
+            if wrap_w.is_none() {
+                mem.max_w = mem.max_w.max(g.rect.width());
+            }
+            a11y.push((lc, lchars, g.clone(), egui::pos2(origin.x, y)));
             if p.composing {
                 geo.push((lc, lchars, g.clone(), egui::pos2(origin.x, y)));
             }
@@ -953,6 +1040,7 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
             visible.push((line, y));
             y += g.rows.len().max(1) as f32 * row_h;
         }
+        accesskit_rows(ui.ctx(), id, &a11y, range);
         // 文字位置 `c` の、画面上の 1 文字分の高さの細い矩形 (見えていない行でも求める)
         let char_rect = |ui: &Ui, c: CCursor| -> Rect {
             let line = index.line_of_char(c.index);
@@ -1428,6 +1516,25 @@ impl Editor<'_> {
                         *self.range = CCursorRange::two(CCursor::new(0), CCursor::new(self.total()));
                         self.hist.break_group();
                     }
+                    // 行の終わりまで消す・行の始めまで消す (egui の TextEdit と同じ。選択があれば選択の端から。
+                    // 行の終わり・始めにいれば、改行を 1 つ消す)
+                    Key::K | Key::U if m.ctrl && !m.shift && !m.alt => {
+                        let [a, b] = self.range.sorted();
+                        let (a, b) = (a.index, b.index);
+                        let (from, to) = if *key == Key::K {
+                            let l = self.index.line_of_char(b);
+                            (a, self.index.line_start_char(l) + self.index.line_chars(l))
+                        } else {
+                            (self.index.line_start_char(self.index.line_of_char(a)), b)
+                        };
+                        if from < to {
+                            self.replace(from, to, "", EditKind::Other);
+                        } else if *key == Key::K {
+                            self.delete_selection_or(|s, c| (c, s.next_char(c)), EditKind::Other);
+                        } else {
+                            self.delete_selection_or(|s, c| (s.prev_char(c), c), EditKind::Other);
+                        }
+                    }
                     Key::Backspace => {
                         if word {
                             self.delete_selection_or(|s, c| (s.prev_word(c), c), EditKind::Other)
@@ -1501,6 +1608,8 @@ impl Editor<'_> {
             self.replace(lc, lc + n, "", EditKind::Other);
             let back = |x: usize| if x >= lc + n { x - n } else { x.min(lc) };
             *self.range = CCursorRange::two(CCursor::new(back(keep.secondary.index)), CCursor::new(back(keep.primary.index)));
+            // やり直したときも、同じ位置に戻す
+            self.hist.set_last_after(*self.range);
         }
     }
 

@@ -1,6 +1,6 @@
 [package]
 name = "rs_editor"
-version = "2.0.0-dev76"
+version = "2.0.0-dev77"
 edition = "2021"
 description = "Tabbed text editor with character encoding conversion"
 license = "MIT"
