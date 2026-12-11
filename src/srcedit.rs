@@ -679,7 +679,9 @@ fn accesskit_rows(
     for (k, (lc, _, g, pos)) in rows.iter().enumerate() {
         let mut off = *lc;
         for (ri, row) in g.rows.iter().enumerate() {
-            if row.rect.translate(pos.to_vec2()).intersects(clip) {
+            // 縦の位置だけで見る (横にスクロールしていても、間の短い行を抜かない)
+            let r = row.rect.translate(pos.to_vec2());
+            if r.max.y >= clip.min.y && r.min.y <= clip.max.y {
                 vis.push((k, ri, off));
             }
             off += row.char_count_including_newline();
@@ -1379,6 +1381,8 @@ impl Editor<'_> {
         self.text.replace_range(ba..bb, ins);
         self.index.apply_edit(self.text, ba, &removed, ins);
         let caret = a + ins.chars().count();
+        // 前の描画で支援技術に伝えた行の位置は、もう本文と合わない (同じ描画の後ろの選択の要求は捨てる)
+        self.mem.a11y_rows.clear();
         // 本文が変わったら、ドラッグを終わりにする (ダブル・トリプルクリックの基準も、変える前の範囲なので捨てる)
         self.mem.drag_unit = None;
         self.mem.pressing = false;
@@ -1493,9 +1497,10 @@ impl Editor<'_> {
                 target,
                 data: Some(egui::accesskit::ActionData::SetTextSelection(sel)),
             }) if target.0 == self.id.value() => {
+                // 表示の行の終わりを指したら、その表示の行の終わりに置く (次の表示の行の始めではなく)
                 let pos = |p: &egui::accesskit::TextPosition| {
                     let &(_, start) = self.mem.a11y_rows.iter().find(|(n, _)| *n == p.node.0)?;
-                    Some(CCursor { index: (start + p.character_index).min(self.total()), prefer_next_row: true })
+                    Some(CCursor { index: (start + p.character_index).min(self.total()), prefer_next_row: p.character_index == 0 })
                 };
                 if let (Some(f), Some(a)) = (pos(&sel.focus), pos(&sel.anchor)) {
                     *self.range = CCursorRange::two(a, f);
@@ -1709,6 +1714,7 @@ impl Editor<'_> {
         let apply = |t: &str, at: usize, removed: &str, ins: &str| index.apply_edit(t, at, removed, ins);
         let res = if redo { self.hist.redo_with(self.text, apply) } else { self.hist.undo_with(self.text, apply) };
         if let Some(r) = res {
+            self.mem.a11y_rows.clear();
             self.mem.drag_unit = None;
             self.mem.pressing = false;
             self.mem.dragging = false;
