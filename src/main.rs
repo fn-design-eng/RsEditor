@@ -29243,6 +29243,34 @@ x");
         assert!(app[0].text.starts_with("# 見"), "{:?}", app[0].text);
     }
 
+    /// Markdown の色分けは、打った描画でも消えない (打つたびに色がちらつかない)
+    #[test]
+    fn lines_editor_md_colors_kept_on_typing_frame() {
+        // 描いた文字のうち、`needle` を含む配置の、その文字の色
+        fn color_of(out: &egui::FullOutput, needle: &str) -> Option<egui::Color32> {
+            out.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Text(t) => {
+                    let at = t.galley.job.text.find(needle)?;
+                    t.galley.job.sections.iter().find(|s| s.byte_range.contains(&at)).map(|s| s.format.color)
+                }
+                _ => None,
+            })
+        }
+        let t = Tmp::new();
+        let body = "# 見出し\n\n本文 `code` です\n";
+        let (ctx, mut app, mut clock) = lines_app_named(&t, "a.md", body, 0);
+        let idle = frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let (h0, c0) = (color_of(&idle, "見出し").unwrap(), color_of(&idle, "code").unwrap());
+        assert_ne!(h0, c0, "見出しとコードは別の色");
+        // 文書の頭に打つ (後ろの色の位置がずれる) 描画でも、同じ色で描く
+        let typed = frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text("x".into())]);
+        assert_eq!(app[0].text, format!("x{body}"));
+        assert_eq!(color_of(&typed, "code"), Some(c0), "打った描画でもコードの色");
+        // 消す描画でも同じ
+        let del = frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::Delete, Modifiers::NONE)]);
+        assert_eq!(color_of(&del, "code"), Some(c0), "消した描画でもコードの色");
+    }
+
     /// 折り返さないとき、タブの多い行の終わりまで横にスクロールできる (End でキャレットが見える所へ)
     #[test]
     fn lines_editor_nowrap_scrolls_to_end_of_tab_line() {
