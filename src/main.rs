@@ -772,7 +772,8 @@ fn md_parse_line(line: &str) -> MdLine {
     let after = line[k..e].to_string();
     // タスクの四角
     let mut task = None;
-    if line[e..].len() >= 3 && matches!(&line[e..e + 3], "[ ]" | "[x]" | "[X]") {
+    // (バイトで比べる。印の後ろが `**今` のような全角のとき、文字の途中で切らない)
+    if matches!(b.get(e..e + 3), Some(b"[ ]" | b"[x]" | b"[X]")) {
         let mut f = e + 3;
         if f == b.len() || b[f] == b' ' {
             while f < b.len() && f - (e + 3) < 4 && b[f] == b' ' {
@@ -14338,6 +14339,21 @@ mod undo_tests {
     }
 
     /// Markdown のリスト・引用の行での Enter・BackSpace の書き換え
+    /// リストの印の後ろが全角の文字 (太字の `**今日**` など) でも、タスクの四角を見るときに落ちない
+    #[test]
+    fn md_list_line_with_wide_chars_after_marker() {
+        for line in ["- **今日**の一日", "- 今", "1. 今日", "- [今]", "- [ ]今日", "> - **今**"] {
+            let m = md_parse_line(line);
+            assert!(m.marker.is_some(), "{line}");
+            assert!(line.is_char_boundary(m.prefix_len), "{line}");
+            let _ = md_line_prefix(line);
+            let _ = hang_prefix_len(line, true);
+        }
+        assert_eq!(md_parse_line("- [ ] 今日").marker.unwrap().task.as_deref(), Some("[ ] "));
+        assert_eq!(md_parse_line("- **今日**").prefix_len, 2);
+        assert!(md_enter_edit("- **今日**の一日", "- **今日**の一日".chars().count()).is_some());
+    }
+
     #[test]
     fn md_enter_and_backspace_rules() {
         let nl = |t: &str| md_enter_edit(t, t.len());
@@ -15334,6 +15350,75 @@ body
         assert_eq!(app[0].text, "# 見出し\n\nAlpha beta!?\n\nGamma\n");
         frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Z, Modifiers { shift: true, ..CTRL_MOD })], false);
         assert_eq!(app[0].text, "# 見出し\n\n**Alpha beta!?**\n\nGamma\n");
+    }
+
+    /// 分割表示で、プレビューの段落の一部を選んで太字にしても落ちない (ソースの欄は色分けしたまま)
+    #[test]
+    fn md_split_preview_bold_selection() {
+        let t = Tmp::new();
+        let src = "# 見出し\n\n本文の段落です。`code` もある\n\n- 項目\n";
+        let md = t.file("a.md", src.as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        app.run(&ctx, Action::SetView(ViewMode::Split));
+        let mut time = 0.0;
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let x = ctx.screen_rect().width() * 0.75;
+        let ptr = |y: f32, p: Option<bool>| {
+            let pos = egui::pos2(x, y);
+            let mut v = vec![egui::Event::PointerMoved(pos)];
+            if let Some(pressed) = p {
+                v.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            }
+            v
+        };
+        let mut y = 60.0;
+        while app.md_edit_info.is_none_or(|(_, i)| i.level.is_some()) {
+            assert!(y < 400.0, "段落をクリックできなかった");
+            for ev in [ptr(y, None), ptr(y, Some(true)), ptr(y, Some(false)), vec![], vec![]] {
+                frame(&ctx, &mut app, &mut time, ev, false);
+            }
+            y += 8.0;
+        }
+        // 段落の頭から 3 文字を選んで太字
+        let sh = Modifiers { shift: true, ..Modifiers::NONE };
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Home, Modifiers::NONE)], false);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![key_ev(Key::ArrowRight, sh)], false);
+        }
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::B, CTRL_MOD)], false);
+        for _ in 0..5 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        assert!(app[0].text.contains("**本文の**段落"), "{:?}", app[0].text);
+        // いろいろな範囲を選んで太字にし、取り消す
+        let plen = 16;
+        for st in 0..plen {
+            for n in 1..=(plen - st).min(12) {
+                frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Home, Modifiers::NONE)], false);
+                for _ in 0..st {
+                    frame(&ctx, &mut app, &mut time, vec![key_ev(Key::ArrowRight, Modifiers::NONE)], false);
+                }
+                let mut evs = vec![];
+                for _ in 0..n {
+                    evs.push(key_ev(Key::ArrowRight, sh));
+                }
+                frame(&ctx, &mut app, &mut time, evs, false);
+                frame(&ctx, &mut app, &mut time, vec![key_ev(Key::B, CTRL_MOD)], false);
+                frame(&ctx, &mut app, &mut time, vec![], false);
+                frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Z, CTRL_MOD)], false);
+                frame(&ctx, &mut app, &mut time, vec![], false);
+            }
+        }
+        // 段落全体も
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::A, CTRL_MOD)], false);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::B, CTRL_MOD)], false);
+        for _ in 0..5 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
     }
 
     /// 書式メニュー・ツールバーの指示 (`Action::Format`) が編集中のブロックに届く。編集中でなければ何も起きない
