@@ -29349,6 +29349,41 @@ x");
         assert!(app[0].text.starts_with(&format!("{}++Q\nHIDDEN", "a".repeat(300))), "古い位置に入れない");
     }
 
+    /// 支援技術: 編集欄の外で本文が変わった後に届いた、前の位置の選択の要求は捨てる。
+    /// 打った後の描画で伝えた位置の要求は受ける
+    #[test]
+    fn lines_editor_accesskit_stale_after_outside_edit() {
+        use egui::accesskit as ak;
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "abc\nXYZ", 0);
+        ctx.enable_accesskit();
+        let id = ak::NodeId(editor_id(app[0].id).value());
+        let row_of = |out: &egui::FullOutput, v: &str| {
+            out.platform_output.accesskit_update.as_ref().unwrap().nodes.iter().find(|(_, n)| n.value() == Some(v)).map(|(i, _)| *i).unwrap()
+        };
+        let req = |node, at| {
+            let p = ak::TextPosition { node, character_index: at };
+            egui::Event::AccessKitActionRequest(ak::ActionRequest {
+                action: ak::Action::SetTextSelection,
+                target: id,
+                data: Some(ak::ActionData::SetTextSelection(ak::TextSelection { anchor: p, focus: p })),
+            })
+        };
+        let out = frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let row2 = row_of(&out, "XYZ");
+        // 外で置換してから、前の位置の要求
+        app.find.query = "abc".into();
+        app.find.replacement = "abcdef".into();
+        app.run(&ctx, Action::ReplaceAll);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![req(row2, 0), egui::Event::Text("Q".into())]);
+        assert!(!app[0].text.contains("\nQXYZ") && !app[0].text.contains("dQef"), "{:?}", app[0].text);
+        // 打った後の描画で伝えた位置なら受ける
+        let out = frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let row2 = row_of(&out, "XYZ");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![req(row2, 1), egui::Event::Text("R".into())]);
+        assert!(app[0].text.ends_with("\nXRYZ"), "{:?}", app[0].text);
+    }
+
     /// 支援技術へ伝える単語の長さは 255 文字ずつに分ける (長い単語でも行の終わりまで届く)
     #[test]
     fn lines_editor_accesskit_long_word() {

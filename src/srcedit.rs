@@ -324,9 +324,11 @@ struct Mem {
     /// 折り返さないとき、これまでに配置した行のいちばん広い幅 (横のスクロールの大きさ。タブなどで
     /// バイト数からの見積もりより広い行があるため)
     max_w: f32,
-    /// 前の描画で支援技術に伝えた表示の行 (節の番号, その表示の行の先頭の文字位置)。支援技術から
+    /// 前の描画で支援技術に伝えた表示の行 (節の番号, その表示の行の先頭の文字位置, 文字数)。支援技術から
     /// 選択の要求が来たとき、位置を本文の文字位置に戻すため
-    a11y_rows: Vec<(u64, usize)>,
+    a11y_rows: Vec<(u64, usize, usize)>,
+    /// `a11y_rows` を作ったときの本文の版 (版が違う要求は、位置が合わないので捨てる)
+    a11y_rev: u64,
     /// 最後に操作した時刻 (キャレットの点滅を戻す)
     last_activity: f64,
     /// IME の変換中の文字の先頭 (文字位置。変換中でなければ `None`)
@@ -663,7 +665,7 @@ fn line_rects(g: &egui::Galley, a: usize, b: usize, eol: Option<f32>) -> Vec<Rec
 /// 支援技術 (スクリーンリーダーなど) に、複数行の入力欄として、見えている表示の行の文字と選択範囲を
 /// 伝える (egui の TextEdit と同じ形。本文全体は大きすぎることがあるので、画面に見えている表示の行だけ)。
 /// `rows` は描いた行 (先頭の文字位置, 文字数, 配置, 左上)、`clip` は見えている範囲、`total` は本文の文字数。
-/// 伝えた表示の行 (節の番号, 先頭の文字位置) を返す
+/// 伝えた表示の行 (節の番号, 先頭の文字位置, 文字数) を返す
 fn accesskit_rows(
     ctx: &egui::Context,
     id: Id,
@@ -671,7 +673,7 @@ fn accesskit_rows(
     clip: Rect,
     total: usize,
     range: CCursorRange,
-) -> Vec<(u64, usize)> {
+) -> Vec<(u64, usize, usize)> {
     use egui::accesskit;
     let row_id = |lc: usize, row: usize| id.with(("srcedit_row", lc, row));
     // 見えている表示の行 (行の番号, 表示の行の番号, 表示の行の先頭の文字位置)
@@ -716,7 +718,7 @@ fn accesskit_rows(
             let (lc, n, g, pos) = &rows[k];
             let row = &g.rows[ri];
             let nid = row_id(*lc, ri);
-            out.push((nid.value(), start));
+            out.push((nid.value(), start, row.char_count_excluding_newline()));
             ctx.accesskit_node_builder(nid, |b| {
                 b.set_role(accesskit::Role::InlineTextBox);
                 let rect = row.rect.translate(pos.to_vec2());
@@ -857,7 +859,7 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
         }
         let hist = history(&ctx, id);
         let mut hist = hist.lock();
-        let mut ed = Editor { id, text, index, hist: &mut hist, mem: &mut mem, range: &mut range, now, changed: false, follow: false };
+        let mut ed = Editor { id, rev, text, index, hist: &mut hist, mem: &mut mem, range: &mut range, now, changed: false, follow: false };
         for e in &events {
             ed.event(ui, e, &layout, row_h);
         }
@@ -1083,6 +1085,8 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
             visible.push((line, y));
             y += g.rows.len().max(1) as f32 * row_h;
         }
+        // (このフレームで書き換えたら、呼び出し側が版を 1 つ上げる。描いたのは書き換えた後の本文)
+        mem.a11y_rev = rev + changed as u64;
         mem.a11y_rows = accesskit_rows(ui.ctx(), id, &a11y, ui.clip_rect(), index.total_chars(), range);
         // 文字位置 `c` の、画面上の 1 文字分の高さの細い矩形 (見えていない行でも求める)
         let char_rect = |ui: &Ui, c: CCursor| -> Rect {
@@ -1307,6 +1311,8 @@ fn word_at(text: &str, index: &LineIndex, c: usize) -> (usize, usize) {
 struct Editor<'a> {
     /// 編集欄の id (支援技術からの要求の宛先を見分ける)
     id: Id,
+    /// このフレームの始めの本文の版
+    rev: u64,
     text: &'a mut String,
     index: &'a mut LineIndex,
     hist: &'a mut History,
@@ -1498,8 +1504,15 @@ impl Editor<'_> {
                 data: Some(egui::accesskit::ActionData::SetTextSelection(sel)),
             }) if target.0 == self.id.value() => {
                 // 表示の行の終わりを指したら、その表示の行の終わりに置く (次の表示の行の始めではなく)
+                // (伝えたときと本文の版が違うか、表示の行の長さを超える位置なら捨てる)
                 let pos = |p: &egui::accesskit::TextPosition| {
-                    let &(_, start) = self.mem.a11y_rows.iter().find(|(n, _)| *n == p.node.0)?;
+                    if self.mem.a11y_rev != self.rev {
+                        return None;
+                    }
+                    let &(_, start, n) = self.mem.a11y_rows.iter().find(|(id, ..)| *id == p.node.0)?;
+                    if p.character_index > n {
+                        return None;
+                    }
                     Some(CCursor { index: (start + p.character_index).min(self.total()), prefer_next_row: p.character_index == 0 })
                 };
                 if let (Some(f), Some(a)) = (pos(&sel.focus), pos(&sel.anchor)) {
