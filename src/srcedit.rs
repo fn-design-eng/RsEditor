@@ -664,7 +664,8 @@ fn line_rects(g: &egui::Galley, a: usize, b: usize, eol: Option<f32>) -> Vec<Rec
 
 /// 支援技術 (スクリーンリーダーなど) に、複数行の入力欄として、見えている表示の行の文字と選択範囲を
 /// 伝える (egui の TextEdit と同じ形。本文全体は大きすぎることがあるので、画面に見えている表示の行だけ)。
-/// `rows` は描いた行 (先頭の文字位置, 文字数, 配置, 左上)、`clip` は見えている範囲、`total` は本文の文字数。
+/// `rows` は描いた行 (先頭の文字位置, 文字数, 配置, 左上)、`clip` は見えている範囲、`total` は本文の文字数、
+/// `rev` は描いた本文の版。
 /// 伝えた表示の行 (節の番号, 先頭の文字位置, 文字数) を返す
 fn accesskit_rows(
     ctx: &egui::Context,
@@ -673,9 +674,11 @@ fn accesskit_rows(
     clip: Rect,
     total: usize,
     range: CCursorRange,
+    rev: u64,
 ) -> Vec<(u64, usize, usize)> {
     use egui::accesskit;
-    let row_id = |lc: usize, row: usize| id.with(("srcedit_row", lc, row));
+    // (本文の版も含める。書き換えた後に届いた、前の版の行への要求を見分けるため)
+    let row_id = |lc: usize, row: usize| id.with(("srcedit_row", rev, lc, row));
     // 見えている表示の行 (行の番号, 表示の行の番号, 表示の行の先頭の文字位置)
     let mut vis: Vec<(usize, usize, usize)> = Vec::new();
     for (k, (lc, _, g, pos)) in rows.iter().enumerate() {
@@ -718,7 +721,9 @@ fn accesskit_rows(
             let (lc, n, g, pos) = &rows[k];
             let row = &g.rows[ri];
             let nid = row_id(*lc, ri);
-            out.push((nid.value(), start, row.char_count_excluding_newline()));
+            // (伝える文字数。行の終わりの改行も選べるよう、改行を付ける行は 1 つ多い)
+            let eol = ri + 1 == g.rows.len() && lc + n < total;
+            out.push((nid.value(), start, row.char_count_excluding_newline() + eol as usize));
             ctx.accesskit_node_builder(nid, |b| {
                 b.set_role(accesskit::Role::InlineTextBox);
                 let rect = row.rect.translate(pos.to_vec2());
@@ -1087,7 +1092,7 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
         }
         // (このフレームで書き換えたら、呼び出し側が版を 1 つ上げる。描いたのは書き換えた後の本文)
         mem.a11y_rev = rev + changed as u64;
-        mem.a11y_rows = accesskit_rows(ui.ctx(), id, &a11y, ui.clip_rect(), index.total_chars(), range);
+        mem.a11y_rows = accesskit_rows(ui.ctx(), id, &a11y, ui.clip_rect(), index.total_chars(), range, mem.a11y_rev);
         // 文字位置 `c` の、画面上の 1 文字分の高さの細い矩形 (見えていない行でも求める)
         let char_rect = |ui: &Ui, c: CCursor| -> Rect {
             let line = index.line_of_char(c.index);
