@@ -29382,6 +29382,25 @@ x");
         let row2 = row_of(&out, "XYZ");
         frame_hooked(&ctx, &mut app, &mut clock, vec![req(row2, 1), egui::Event::Text("R".into())]);
         assert!(app[0].text.ends_with("\nXRYZ"), "{:?}", app[0].text);
+        // 打って描き直した後に届いた、前の版の要求も捨てる
+        let out = frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let row2 = row_of(&out, "XRYZ");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text("S".into())]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![req(row2, 0), egui::Event::Text("T".into())]);
+        assert!(!app[0].text.contains("\nT"), "{:?}", app[0].text);
+        // 改行を含めて 1 行目を選び、打つと置き換わる
+        let out = frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let row1 = out.platform_output.accesskit_update.as_ref().unwrap().nodes.iter().find(|(_, n)| n.value().is_some_and(|v| v.starts_with("Qabcdef"))).map(|(i, _)| *i).unwrap();
+        let len = app[0].text.find('\n').unwrap() + 1;
+        let (a, b) = (ak::TextPosition { node: row1, character_index: 0 }, ak::TextPosition { node: row1, character_index: len });
+        let sel = egui::Event::AccessKitActionRequest(ak::ActionRequest {
+            action: ak::Action::SetTextSelection,
+            target: id,
+            data: Some(ak::ActionData::SetTextSelection(ak::TextSelection { anchor: a, focus: b })),
+        });
+        frame_hooked(&ctx, &mut app, &mut clock, vec![sel, egui::Event::Text("Q".into())]);
+        assert_eq!(app[0].text, "QXRSTYZ", "1 行目と改行が置き換わる");
     }
 
     /// 支援技術へ伝える単語の長さは 255 文字ずつに分ける (長い単語でも行の終わりまで届く)
