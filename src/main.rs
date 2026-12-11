@@ -584,6 +584,7 @@ fn replace_text_with_undo(
 /// 別の内容に戻ってしまわないように)
 fn reset_editor_state(ctx: &egui::Context, id: egui::Id) {
     srcedit::history(ctx, id).lock().clear();
+    srcedit::reset_width(ctx, id);
     let mut state = TextEditState::load(ctx, id).unwrap_or_default();
     state
         .cursor
@@ -29302,7 +29303,34 @@ x");
         let sel = node.text_selection().expect("選択範囲");
         assert_eq!(sel.focus.character_index, 2);
         let rows: Vec<&str> = upd.nodes.iter().filter(|(_, n)| n.role() == Role::InlineTextBox).filter_map(|(_, n)| n.value()).collect();
-        assert!(rows.contains(&"hello\n") && rows.contains(&"world\n"), "{rows:?}");
+        assert!(rows.contains(&"hello\n") && rows.contains(&"world"), "最後の行には改行を付けない: {rows:?}");
+        // 支援技術から選択を動かす要求 (2 行目の 3 文字目) の後に打つと、その位置に入る
+        let row2 = upd.nodes.iter().find(|(_, n)| n.value() == Some("world")).map(|(id, _)| *id).unwrap();
+        let pos = egui::accesskit::TextPosition { node: row2, character_index: 3 };
+        let req = egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::SetTextSelection,
+            target: id,
+            data: Some(egui::accesskit::ActionData::SetTextSelection(egui::accesskit::TextSelection { anchor: pos, focus: pos })),
+        });
+        frame_hooked(&ctx, &mut app, &mut clock, vec![req, egui::Event::Text("X".into())]);
+        assert_eq!(app[0].text, "hello\nworXld");
+    }
+
+    /// 支援技術へ伝える単語の長さは 255 文字ずつに分ける (長い単語でも行の終わりまで届く)
+    #[test]
+    fn lines_editor_accesskit_long_word() {
+        use egui::accesskit::Role;
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, &"a".repeat(300), 0);
+        app.core.sh.wrap = false;
+        ctx.enable_accesskit();
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let out = frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let upd = out.platform_output.accesskit_update.unwrap();
+        let n = upd.nodes.iter().map(|(_, n)| n).find(|n| n.role() == Role::InlineTextBox && n.value().is_some_and(|v| v.starts_with("aaa"))).unwrap();
+        let words: usize = n.word_lengths().iter().map(|&w| w as usize).sum();
+        assert_eq!(words, n.character_lengths().len());
+        assert_eq!(words, 300);
     }
 
     /// 折り返さないとき: PageDown で文書の端をまたいでも列を保つ。最終行より下のクリックは横の位置で選ぶ

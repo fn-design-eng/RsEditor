@@ -324,6 +324,9 @@ struct Mem {
     /// 折り返さないとき、これまでに配置した行のいちばん広い幅 (横のスクロールの大きさ。タブなどで
     /// バイト数からの見積もりより広い行があるため)
     max_w: f32,
+    /// 前の描画で支援技術に伝えた表示の行 (節の番号, その表示の行の先頭の文字位置)。支援技術から
+    /// 選択の要求が来たとき、位置を本文の文字位置に戻すため
+    a11y_rows: Vec<(u64, usize)>,
     /// 最後に操作した時刻 (キャレットの点滅を戻す)
     last_activity: f64,
     /// IME の変換中の文字の先頭 (文字位置。変換中でなければ `None`)
@@ -657,69 +660,107 @@ fn line_rects(g: &egui::Galley, a: usize, b: usize, eol: Option<f32>) -> Vec<Rec
     v
 }
 
-/// 支援技術 (スクリーンリーダーなど) に、複数行の入力欄として、見えている行の文字と選択範囲を伝える
-/// (egui の TextEdit と同じ形。本文全体は大きすぎることがあるので、見えている行だけ)。
-/// `rows` は見えている行 (先頭の文字位置, 文字数, 配置, 左上)
-fn accesskit_rows(ctx: &egui::Context, id: Id, rows: &[(usize, usize, Arc<egui::Galley>, egui::Pos2)], range: CCursorRange) {
+/// 支援技術 (スクリーンリーダーなど) に、複数行の入力欄として、見えている表示の行の文字と選択範囲を
+/// 伝える (egui の TextEdit と同じ形。本文全体は大きすぎることがあるので、画面に見えている表示の行だけ)。
+/// `rows` は描いた行 (先頭の文字位置, 文字数, 配置, 左上)、`clip` は見えている範囲、`total` は本文の文字数。
+/// 伝えた表示の行 (節の番号, 先頭の文字位置) を返す
+fn accesskit_rows(
+    ctx: &egui::Context,
+    id: Id,
+    rows: &[(usize, usize, Arc<egui::Galley>, egui::Pos2)],
+    clip: Rect,
+    total: usize,
+    range: CCursorRange,
+) -> Vec<(u64, usize)> {
     use egui::accesskit;
     let row_id = |lc: usize, row: usize| id.with(("srcedit_row", lc, row));
+    // 見えている表示の行 (行の番号, 表示の行の番号, 表示の行の先頭の文字位置)
+    let mut vis: Vec<(usize, usize, usize)> = Vec::new();
+    for (k, (lc, _, g, pos)) in rows.iter().enumerate() {
+        let mut off = *lc;
+        for (ri, row) in g.rows.iter().enumerate() {
+            if row.rect.translate(pos.to_vec2()).intersects(clip) {
+                vis.push((k, ri, off));
+            }
+            off += row.char_count_including_newline();
+        }
+    }
     // 文字位置の、見えている表示の行の中の位置 (見えていなければ `None`)
     let at = |c: CCursor| -> Option<accesskit::TextPosition> {
-        let (lc, _, g, _) = rows.iter().find(|(lc, n, _, _)| c.index >= *lc && c.index <= lc + n)?;
+        let (lc, n, g, _) = rows.iter().find(|(lc, n, _, _)| c.index >= *lc && c.index <= lc + n)?;
         let r = g.from_ccursor(CCursor { index: c.index - lc, prefer_next_row: c.prefer_next_row }).rcursor;
-        Some(accesskit::TextPosition { node: accesskit::NodeId(row_id(*lc, r.row).value()), character_index: r.column })
+        let k = rows.iter().position(|(l, ..)| l == lc)?;
+        let _ = n;
+        vis.iter().any(|&(vk, ri, _)| vk == k && ri == r.row).then(|| accesskit::TextPosition {
+            node: accesskit::NodeId(row_id(*lc, r.row).value()),
+            character_index: r.column,
+        })
     };
     let built = ctx.accesskit_node_builder(id, |b| {
         b.set_role(accesskit::Role::MultilineTextInput);
         b.set_default_action_verb(accesskit::DefaultActionVerb::Focus);
-        if let Some(focus) = at(range.primary) {
-            let anchor = at(range.secondary).unwrap_or(focus);
-            b.set_text_selection(accesskit::TextSelection { anchor, focus });
+        // 片方の端しか見えていなければ、見えている端だけを伝える
+        let (focus, anchor) = (at(range.primary), at(range.secondary));
+        if let Some(f) = focus.or(anchor) {
+            b.set_text_selection(accesskit::TextSelection { anchor: anchor.unwrap_or(f), focus: focus.unwrap_or(f) });
         }
     });
     if built.is_none() {
-        return; // 支援技術が使われていない
+        return Vec::new(); // 支援技術が使われていない
     }
+    let mut out = Vec::with_capacity(vis.len());
     ctx.with_accessibility_parent(id, || {
-        for (lc, _, g, pos) in rows {
-            for (ri, row) in g.rows.iter().enumerate() {
-                ctx.accesskit_node_builder(row_id(*lc, ri), |b| {
-                    b.set_role(accesskit::Role::InlineTextBox);
-                    let rect = row.rect.translate(pos.to_vec2());
-                    b.set_bounds(accesskit::Rect { x0: rect.min.x.into(), y0: rect.min.y.into(), x1: rect.max.x.into(), y1: rect.max.y.into() });
-                    b.set_text_direction(accesskit::TextDirection::LeftToRight);
-                    let mut value = String::with_capacity(row.glyphs.len());
-                    let (mut lens, mut xs, mut ws, mut words) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-                    let (mut was_end, mut word_start) = (false, 0usize);
-                    for gl in &row.glyphs {
-                        let w = gl.chr.is_alphanumeric() || gl.chr == '_';
-                        if w && was_end {
-                            words.push((lens.len() - word_start) as u8);
-                            word_start = lens.len();
-                        }
-                        was_end = !w;
-                        let old = value.len();
-                        value.push(gl.chr);
-                        lens.push((value.len() - old) as u8);
-                        xs.push(gl.pos.x - row.rect.min.x);
-                        ws.push(gl.advance_width);
+        for &(k, ri, start) in &vis {
+            let (lc, n, g, pos) = &rows[k];
+            let row = &g.rows[ri];
+            let nid = row_id(*lc, ri);
+            out.push((nid.value(), start));
+            ctx.accesskit_node_builder(nid, |b| {
+                b.set_role(accesskit::Role::InlineTextBox);
+                let rect = row.rect.translate(pos.to_vec2());
+                b.set_bounds(accesskit::Rect { x0: rect.min.x.into(), y0: rect.min.y.into(), x1: rect.max.x.into(), y1: rect.max.y.into() });
+                b.set_text_direction(accesskit::TextDirection::LeftToRight);
+                let mut value = String::with_capacity(row.glyphs.len());
+                let (mut lens, mut xs, mut ws, mut words) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                let (mut was_end, mut word_start) = (false, 0usize);
+                // 単語の長さは 1 バイトで持つので、長い単語は 255 文字ずつに分ける
+                let push_word = |words: &mut Vec<u8>, mut len: usize| {
+                    while len > 255 {
+                        words.push(255);
+                        len -= 255;
                     }
-                    if row.ends_with_newline || ri + 1 == g.rows.len() {
-                        value.push('\n');
-                        lens.push(1);
-                        xs.push(row.rect.width());
-                        ws.push(0.0);
+                    words.push(len as u8);
+                };
+                for gl in &row.glyphs {
+                    let w = gl.chr.is_alphanumeric() || gl.chr == '_';
+                    if w && was_end {
+                        push_word(&mut words, lens.len() - word_start);
+                        word_start = lens.len();
                     }
-                    words.push((lens.len() - word_start) as u8);
-                    b.set_value(value);
-                    b.set_character_lengths(lens);
-                    b.set_character_positions(xs);
-                    b.set_character_widths(ws);
-                    b.set_word_lengths(words);
-                });
-            }
+                    was_end = !w;
+                    let old = value.len();
+                    value.push(gl.chr);
+                    lens.push((value.len() - old) as u8);
+                    xs.push(gl.pos.x - row.rect.min.x);
+                    ws.push(gl.advance_width);
+                }
+                // 行の終わりの改行 (本文の最後の行には無い)
+                if ri + 1 == g.rows.len() && lc + n < total {
+                    value.push('\n');
+                    lens.push(1);
+                    xs.push(row.rect.width());
+                    ws.push(0.0);
+                }
+                push_word(&mut words, lens.len() - word_start);
+                b.set_value(value);
+                b.set_character_lengths(lens);
+                b.set_character_positions(xs);
+                b.set_character_widths(ws);
+                b.set_word_lengths(words);
+            });
         }
     });
+    out
 }
 
 /// 描いた結果
@@ -814,7 +855,7 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
         }
         let hist = history(&ctx, id);
         let mut hist = hist.lock();
-        let mut ed = Editor { text, index, hist: &mut hist, mem: &mut mem, range: &mut range, now, changed: false, follow: false };
+        let mut ed = Editor { id, text, index, hist: &mut hist, mem: &mut mem, range: &mut range, now, changed: false, follow: false };
         for e in &events {
             ed.event(ui, e, &layout, row_h);
         }
@@ -1040,7 +1081,7 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
             visible.push((line, y));
             y += g.rows.len().max(1) as f32 * row_h;
         }
-        accesskit_rows(ui.ctx(), id, &a11y, range);
+        mem.a11y_rows = accesskit_rows(ui.ctx(), id, &a11y, ui.clip_rect(), index.total_chars(), range);
         // 文字位置 `c` の、画面上の 1 文字分の高さの細い矩形 (見えていない行でも求める)
         let char_rect = |ui: &Ui, c: CCursor| -> Rect {
             let line = index.line_of_char(c.index);
@@ -1205,6 +1246,11 @@ fn press_at(text: &str, index: &LineIndex, range: &mut CCursorRange, mem: &mut M
 }
 
 /// 閉じた文書の編集欄の状態を、egui の記憶から取り除く
+/// 横のスクロールの大きさに覚えている行の幅を忘れる (読み直しなどで本文を入れ替えたとき)
+pub fn reset_width(ctx: &egui::Context, id: Id) {
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Mem>(id.with("srcedit")).max_w = 0.0);
+}
+
 pub fn forget(ctx: &egui::Context, id: Id) {
     ctx.data_mut(|d| {
         d.remove::<Mem>(id.with("srcedit"));
@@ -1257,6 +1303,8 @@ fn word_at(text: &str, index: &LineIndex, c: usize) -> (usize, usize) {
 
 /// 入力の処理の間の状態
 struct Editor<'a> {
+    /// 編集欄の id (支援技術からの要求の宛先を見分ける)
+    id: Id,
     text: &'a mut String,
     index: &'a mut LineIndex,
     hist: &'a mut History,
@@ -1439,6 +1487,24 @@ impl Editor<'_> {
         let [sa, sb] = self.range.sorted();
         let (sa, sb) = (sa.index, sb.index);
         match e {
+            // 支援技術から選択を動かす要求 (前の描画で伝えた表示の行の中の位置を、本文の文字位置に戻す)
+            Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::SetTextSelection,
+                target,
+                data: Some(egui::accesskit::ActionData::SetTextSelection(sel)),
+            }) if target.0 == self.id.value() => {
+                let pos = |p: &egui::accesskit::TextPosition| {
+                    let &(_, start) = self.mem.a11y_rows.iter().find(|(n, _)| *n == p.node.0)?;
+                    Some(CCursor { index: (start + p.character_index).min(self.total()), prefer_next_row: true })
+                };
+                if let (Some(f), Some(a)) = (pos(&sel.focus), pos(&sel.anchor)) {
+                    *self.range = CCursorRange::two(a, f);
+                    self.mem.pref_x = None;
+                    self.follow = true;
+                    self.hist.break_group();
+                    self.mem.last_activity = self.now;
+                }
+            }
             // 押した所から離れて放した (ドラッグ): 続けて押した回数の数えを切る
             // (移動と放すのが同じ描画に届いて、欄の方でドラッグと分からないときのため)
             // 押している間の動きと放す: 押した所から離れたらドラッグとして、届いた順に選択を広げる
