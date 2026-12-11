@@ -1208,6 +1208,8 @@ fn md_in_code_fence(text: &str, line_start: usize) -> bool {
 fn moves_caret(e: &egui::Event, dragging: bool) -> bool {
     match e {
         egui::Event::Key { pressed: true, .. } | egui::Event::PointerButton { .. } => true,
+        // 支援技術 (スクリーンリーダーなど) から選択を動かす要求
+        egui::Event::AccessKitActionRequest(r) => r.action == egui::accesskit::Action::SetTextSelection,
         egui::Event::PointerMoved(_) => dragging,
         _ => false,
     }
@@ -29314,6 +29316,37 @@ x");
         });
         frame_hooked(&ctx, &mut app, &mut clock, vec![req, egui::Event::Text("X".into())]);
         assert_eq!(app[0].text, "hello\nworXld");
+    }
+
+    /// 支援技術: 横にスクロールしても間の短い行を抜かない。同じ描画で先に本文が変わったら、選択の要求は
+    /// 古い位置に当てずに捨てる。表示の行の終わりを指したら、その表示の行の終わりに置く
+    #[test]
+    fn lines_editor_accesskit_rows_and_stale_request() {
+        use egui::accesskit::{self as ak, Role};
+        let t = Tmp::new();
+        let body = format!("{}\nHIDDEN\n{}", "a".repeat(300), "b".repeat(300));
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        app.core.sh.wrap = false;
+        ctx.enable_accesskit();
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::End, Modifiers::NONE)]);
+        let mut out = frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        for _ in 0..30 {
+            out = frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        }
+        let upd = out.platform_output.accesskit_update.unwrap();
+        let vals: Vec<&str> = upd.nodes.iter().filter(|(_, n)| n.role() == Role::InlineTextBox).filter_map(|(_, n)| n.value()).collect();
+        assert!(vals.contains(&"HIDDEN\n"), "{:?}", vals.iter().map(|v| &v[..v.len().min(8)]).collect::<Vec<_>>());
+        // 先に打ってから、前の描画の位置で選択の要求 → 要求は捨てる (打った後の位置のまま)
+        let id = ak::NodeId(editor_id(app[0].id).value());
+        let hidden = upd.nodes.iter().find(|(_, n)| n.value() == Some("HIDDEN\n")).map(|(i, _)| *i).unwrap();
+        let p = ak::TextPosition { node: hidden, character_index: 0 };
+        let req = egui::Event::AccessKitActionRequest(ak::ActionRequest {
+            action: ak::Action::SetTextSelection,
+            target: id,
+            data: Some(ak::ActionData::SetTextSelection(ak::TextSelection { anchor: p, focus: p })),
+        });
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text("++".into()), req, egui::Event::Text("Q".into())]);
+        assert!(app[0].text.starts_with(&format!("{}++Q\nHIDDEN", "a".repeat(300))), "古い位置に入れない");
     }
 
     /// 支援技術へ伝える単語の長さは 255 文字ずつに分ける (長い単語でも行の終わりまで届く)
