@@ -607,6 +607,31 @@ pub struct Params<'a> {
     pub fg: &'a [(std::ops::Range<usize>, Color32)],
 }
 
+/// この描画で本文に加えた書き換え (バイト位置, 消したバイト数, 入れたバイト数) の順の列で、
+/// 書き換える前の位置 `p` を書き換えた後の位置に移す (消した所の中は、その始めに寄せる)
+fn shift_fwd(edits: &[(usize, usize, usize)], mut p: usize) -> usize {
+    for &(at, rem, ins) in edits {
+        if p >= at + rem {
+            p = p - rem + ins;
+        } else if p > at {
+            p = at;
+        }
+    }
+    p
+}
+
+/// `shift_fwd` の逆 (書き換えた後の位置を、書き換える前の位置に戻す。入れた所の中は、その始めに寄せる)
+fn shift_back(edits: &[(usize, usize, usize)], mut p: usize) -> usize {
+    for &(at, rem, ins) in edits.iter().rev() {
+        if p >= at + ins {
+            p = p - ins + rem;
+        } else if p > at {
+            p = at;
+        }
+    }
+    p
+}
+
 /// 行 (本文の `lb..lb + s.len()`) の文字の色の区切り。色の無い所は `text_color`
 fn color_sections(s: &str, lb: usize, fg: &[(std::ops::Range<usize>, Color32)], font: &FontId, text_color: Color32) -> Vec<egui::text::LayoutSection> {
     let le = lb + s.len();
@@ -813,6 +838,7 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
     index.set_wrap(wrap_w.map(|w| (w, char_w)));
     let focused = ctx.memory(|m| m.has_focus(id));
     let mut changed = false;
+    let mut edits: Vec<(usize, usize, usize)> = Vec::new();
     // キーでキャレットを動かした・編集した (キャレットが見えるようにスクロールする)
     let mut follow = false;
 
@@ -864,12 +890,13 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
         }
         let hist = history(&ctx, id);
         let mut hist = hist.lock();
-        let mut ed = Editor { id, rev, text, index, hist: &mut hist, mem: &mut mem, range: &mut range, now, changed: false, follow: false };
+        let mut ed = Editor { id, rev, text, index, hist: &mut hist, mem: &mut mem, range: &mut range, now, changed: false, follow: false, edits: Vec::new() };
         for e in &events {
             ed.event(ui, e, &layout, row_h);
         }
         changed = ed.changed;
         follow = ed.follow;
+        edits = std::mem::take(&mut ed.edits);
         if changed {
             index.mark(rev + 1);
         }
@@ -990,12 +1017,27 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
             let (lb, le) = index.line_bytes(text, line);
             let s = &text[lb..le];
             // 色分けは描く行だけ (位置の計算は色の無い配置で行う。色で文字の幅は変わらない)
-            let g = if !changed && !p.fg.is_empty() && p.fg.partition_point(|(r, _)| r.end <= lb) < p.fg.len() {
+            // (この描画で書き換えたときは、書き換える前の本文の位置の色を、書き換えた分だけずらして使う)
+            let moved: Vec<(std::ops::Range<usize>, Color32)>;
+            let fg: &[(std::ops::Range<usize>, Color32)] = if edits.is_empty() {
+                p.fg
+            } else {
+                let (ob, oe) = (shift_back(&edits, lb), shift_back(&edits, le));
+                let k = p.fg.partition_point(|(r, _)| r.end <= ob);
+                moved = p.fg[k..]
+                    .iter()
+                    .take_while(|(r, _)| r.start <= oe)
+                    .map(|(r, c)| (shift_fwd(&edits, r.start)..shift_fwd(&edits, r.end), *c))
+                    .filter(|(r, _)| r.start < r.end)
+                    .collect();
+                &moved
+            };
+            let g = if !fg.is_empty() && fg.partition_point(|(r, _)| r.end <= lb) < fg.len() {
                 let mut job = match wrap_w {
                     Some(w) => LayoutJob::simple(s.to_owned(), p.font.clone(), p.text_color, w),
                     None => LayoutJob::simple_singleline(s.to_owned(), p.font.clone(), p.text_color),
                 };
-                job.sections = color_sections(s, lb, p.fg, &p.font, p.text_color);
+                job.sections = color_sections(s, lb, fg, &p.font, p.text_color);
                 match wrap_w {
                     Some(_) => ui.fonts(|f| crate::hang_wrapped_lines(f, job, p.markdown)),
                     None => ui.fonts(|f| f.layout_job(job)),
@@ -1012,7 +1054,9 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
             // 検索の一致
             // この描画で本文を変えたときは、検索の一致 (変える前の本文の位置) を描かない
             // (長い行に一致が多くても重くならないよう、見えている表示の行の範囲の一致だけを扱う)
-            if !changed && !p.highlights.is_empty() && p.highlights.partition_point(|&(_, e)| e <= lb) < p.highlights.len() {
+            // (この描画で書き換えたときは、一致の位置を書き換えた分だけずらす)
+            let hl = |k: usize| p.highlights.get(k).map(|&(a, b)| (shift_fwd(&edits, a), shift_fwd(&edits, b)));
+            if !p.highlights.is_empty() && p.highlights.partition_point(|&(_, e)| e <= shift_back(&edits, lb)) < p.highlights.len() {
                 let clip = ui.clip_rect();
                 // 見えている表示の行 (行の中の番号, 先頭の文字位置)
                 let mut vis: Vec<(usize, usize)> = Vec::new();
@@ -1048,10 +1092,15 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
                         }
                         cur_c
                     };
-                    let mut k = p.highlights.partition_point(|&(_, e)| e <= vb0.max(lb));
-                    while let Some(&(a, b)) = p.highlights.get(k) {
+                    let mut k = p.highlights.partition_point(|&(_, e)| e <= shift_back(&edits, vb0.max(lb)));
+                    while let Some((a, b)) = hl(k) {
                         if a > vb1 || a > le {
                             break;
+                        }
+                        if a >= b {
+                            // 書き換えで消えた一致
+                            k += 1;
+                            continue;
                         }
                         let (ca, cb) = (char_of(a), char_of(b));
                         let color = if Some(k) == p.current { p.colors.1 } else { p.colors.0 };
@@ -1326,6 +1375,9 @@ struct Editor<'a> {
     now: f64,
     changed: bool,
     follow: bool,
+    /// この描画で本文に加えた書き換え (バイト位置, 消したバイト数, 入れたバイト数)。色分けや検索の一致は
+    /// 書き換える前の本文の位置なので、描くときにこれで位置をずらす (色が 1 描画だけ消えてちらつかないよう)
+    edits: Vec<(usize, usize, usize)>,
 }
 
 impl Editor<'_> {
@@ -1391,6 +1443,7 @@ impl Editor<'_> {
         let removed = self.text[ba..bb].to_owned();
         self.text.replace_range(ba..bb, ins);
         self.index.apply_edit(self.text, ba, &removed, ins);
+        self.edits.push((ba, removed.len(), ins.len()));
         let caret = a + ins.chars().count();
         // 前の描画で支援技術に伝えた行の位置は、もう本文と合わない (同じ描画の後ろの選択の要求は捨てる)
         self.mem.a11y_rows.clear();
@@ -1729,7 +1782,11 @@ impl Editor<'_> {
     fn undo(&mut self, redo: bool) {
         // 行の表は、書き換えた所だけ直す (ほかの行の、描いて測った表示の行数を保つ)
         let index = &mut *self.index;
-        let apply = |t: &str, at: usize, removed: &str, ins: &str| index.apply_edit(t, at, removed, ins);
+        let edits = &mut self.edits;
+        let apply = |t: &str, at: usize, removed: &str, ins: &str| {
+            edits.push((at, removed.len(), ins.len()));
+            index.apply_edit(t, at, removed, ins)
+        };
         let res = if redo { self.hist.redo_with(self.text, apply) } else { self.hist.undo_with(self.text, apply) };
         if let Some(r) = res {
             self.mem.a11y_rows.clear();
@@ -2043,6 +2100,20 @@ mod tests {
         let secs = color_sections("zz", 100, &fg, &font, base);
         assert_eq!(secs.len(), 1);
         assert_eq!(secs[0].format.color, base);
+    }
+
+    /// 書き換えの前後の位置の移し合い: 書き換えより前はそのまま、後ろはずれる、中は始めに寄せる
+    #[test]
+    fn shift_positions_through_edits() {
+        // 5 の位置で 2 バイト消して 3 バイト入れ、続けて 0 に 1 バイト入れる
+        let e = [(5, 2, 3), (0, 0, 1)];
+        assert_eq!(shift_fwd(&e, 3), 4);
+        assert_eq!(shift_fwd(&e, 6), 6); // 消した所の中 → 5 → 頭に 1 入って 6
+        assert_eq!(shift_fwd(&e, 10), 12);
+        assert_eq!(shift_back(&e, 4), 3);
+        assert_eq!(shift_back(&e, 12), 10);
+        assert_eq!(shift_back(&e, 7), 5); // 入れた所の中 → 始め
+        assert_eq!(shift_fwd(&[], 9), 9);
     }
 
     #[test]
