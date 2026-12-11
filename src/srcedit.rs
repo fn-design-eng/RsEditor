@@ -620,6 +620,19 @@ fn shift_fwd(edits: &[(usize, usize, usize)], mut p: usize) -> usize {
     p
 }
 
+/// `shift_fwd` の、範囲の終わり用。終わりちょうどに入れた文字は範囲に含めない
+/// (一致や色の範囲のすぐ後ろに打った文字まで、色を付けない)
+fn shift_fwd_end(edits: &[(usize, usize, usize)], mut p: usize) -> usize {
+    for &(at, rem, ins) in edits {
+        if p > at + rem {
+            p = p - rem + ins;
+        } else if p > at {
+            p = at;
+        }
+    }
+    p
+}
+
 /// `shift_fwd` の逆 (書き換えた後の位置を、書き換える前の位置に戻す。入れた所の中は、その始めに寄せる)
 fn shift_back(edits: &[(usize, usize, usize)], mut p: usize) -> usize {
     for &(at, rem, ins) in edits.iter().rev() {
@@ -1027,7 +1040,7 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
                 moved = p.fg[k..]
                     .iter()
                     .take_while(|(r, _)| r.start <= oe)
-                    .map(|(r, c)| (shift_fwd(&edits, r.start)..shift_fwd(&edits, r.end), *c))
+                    .map(|(r, c)| (shift_fwd(&edits, r.start)..shift_fwd_end(&edits, r.end), *c))
                     .filter(|(r, _)| r.start < r.end)
                     .collect();
                 &moved
@@ -1055,7 +1068,7 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
             // この描画で本文を変えたときは、検索の一致 (変える前の本文の位置) を描かない
             // (長い行に一致が多くても重くならないよう、見えている表示の行の範囲の一致だけを扱う)
             // (この描画で書き換えたときは、一致の位置を書き換えた分だけずらす)
-            let hl = |k: usize| p.highlights.get(k).map(|&(a, b)| (shift_fwd(&edits, a), shift_fwd(&edits, b)));
+            let hl = |k: usize| p.highlights.get(k).map(|&(a, b)| (shift_fwd(&edits, a), shift_fwd_end(&edits, b)));
             if !p.highlights.is_empty() && p.highlights.partition_point(|&(_, e)| e <= shift_back(&edits, lb)) < p.highlights.len() {
                 let clip = ui.clip_rect();
                 // 見えている表示の行 (行の中の番号, 先頭の文字位置)
@@ -1098,8 +1111,8 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
                             break;
                         }
                         if a >= b {
-                            // 書き換えで消えた一致
-                            k += 1;
+                            // 書き換えで消えた一致は、まとめて飛ばす (ずらした終わりが `a` までのものは、どれも消えている)
+                            k += 1 + p.highlights[k + 1..].partition_point(|&(_, e)| shift_fwd_end(&edits, e) <= a);
                             continue;
                         }
                         let (ca, cb) = (char_of(a), char_of(b));
@@ -2114,6 +2127,15 @@ mod tests {
         assert_eq!(shift_back(&e, 12), 10);
         assert_eq!(shift_back(&e, 7), 5); // 入れた所の中 → 始め
         assert_eq!(shift_fwd(&[], 9), 9);
+        // 範囲の終わり: 終わりちょうどに入れた文字は含めない。始めちょうどに入れた文字も含めない
+        let ins = [(3, 0, 2)];
+        assert_eq!((shift_fwd(&ins, 0), shift_fwd_end(&ins, 3)), (0, 3));
+        assert_eq!((shift_fwd(&ins, 3), shift_fwd_end(&ins, 6)), (5, 8));
+        // 範囲の中に入れた文字は含める
+        assert_eq!((shift_fwd(&ins, 1), shift_fwd_end(&ins, 5)), (1, 7));
+        // 範囲ごと消したら空になる
+        let del = [(2, 5, 1)];
+        assert_eq!((shift_fwd(&del, 3), shift_fwd_end(&del, 7)), (2, 2));
     }
 
     #[test]

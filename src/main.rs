@@ -14351,7 +14351,8 @@ mod undo_tests {
         }
         assert_eq!(md_parse_line("- [ ] 今日").marker.unwrap().task.as_deref(), Some("[ ] "));
         assert_eq!(md_parse_line("- **今日**").prefix_len, 2);
-        assert!(md_enter_edit("- **今日**の一日", "- **今日**の一日".chars().count()).is_some());
+        // (位置はバイト。行の終わりで Enter)
+        assert!(md_enter_edit("- **今日**の一日", "- **今日**の一日".len()).is_some());
     }
 
     #[test]
