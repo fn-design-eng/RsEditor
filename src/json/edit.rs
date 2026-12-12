@@ -206,6 +206,23 @@ pub fn op(doc: &JsonDoc, src: &str, n: u32, op: Op) -> Option<Splice> {
             }
             let (text, then) = new_item(doc, src, node.parent);
             let head = doc.head(n);
+            // 行ごとに書いた所で、後ろの `,` に行末のコメントが続くなら、その行の後ろに足す
+            // (コメントが足した要素の説明に見えないように)
+            if let Some(ind) = line_indent(src, head) {
+                let e = node.end as usize;
+                if let Some(c) = comma_after(src, e).filter(|&c| is_blank(&src[e..c])) {
+                    if let Some(le) = line_comment_rest(src, c + 1).filter(|&le| src[c + 1..le].contains("//")) {
+                        let eol = match &src[le..] {
+                            r if r.starts_with("\r\n") => "\r\n",
+                            r if r.starts_with('\n') => "\n",
+                            _ => eol_before(src, head),
+                        };
+                        let sep = format!("{eol}{ind}");
+                        let caret = le + sep.len();
+                        return Some(Splice { range: le..le, text: format!("{sep}{text},"), caret, then: Some(then) });
+                    }
+                }
+            }
             let sep = match line_indent(src, head) {
                 Some(ind) => format!(",{}{ind}", eol_before(src, head)),
                 None => ", ".into(),
@@ -229,19 +246,7 @@ pub fn op(doc: &JsonDoc, src: &str, n: u32, op: Op) -> Option<Splice> {
             if node.parent == NONE {
                 return None;
             }
-            let (prev, next) = neighbors(doc, n);
-            let (range, caret) = match (prev, next) {
-                // 後ろの要素の書き始めまで消す (間の `,` と改行・字下げも)
-                (_, Some(nx)) => (doc.head(n)..doc.head(nx), doc.head(n)),
-                // 最後の要素: 前の要素の終わりから消す
-                (Some(pv), None) => (doc.nodes[pv as usize].end as usize..node.end as usize, doc.head(pv)),
-                // ただ 1 つの要素: 括弧の中を空にする
-                (None, None) => {
-                    let p = &doc.nodes[node.parent as usize];
-                    (p.start as usize + 1..p.end as usize - 1, doc.head(node.parent))
-                }
-            };
-            Some(Splice { range, text: String::new(), caret, then: None })
+            Some(delete(doc, src, n))
         }
         Op::MoveUp | Op::MoveDown => {
             let (prev, next) = neighbors(doc, n);
@@ -254,7 +259,132 @@ pub fn op(doc: &JsonDoc, src: &str, n: u32, op: Op) -> Option<Splice> {
     }
 }
 
-/// 数値・true/false/null の欄に打った文字を、JSON の値の原文にする
+/// 空白だけか
+fn is_blank(s: &str) -> bool {
+    s.chars().all(char::is_whitespace)
+}
+
+/// 位置 `at` から、空白とコメントを読み飛ばした所
+fn skip_trivia(src: &str, mut at: usize) -> usize {
+    let b = src.as_bytes();
+    loop {
+        while at < b.len() && (b[at] as char).is_ascii_whitespace() {
+            at += 1;
+        }
+        if src[at..].starts_with("//") {
+            at = src[at..].find('\n').map_or(src.len(), |i| at + i);
+        } else if src[at..].starts_with("/*") {
+            at = src[at + 2..].find("*/").map_or(src.len(), |i| at + 2 + i + 2);
+        } else {
+            return at;
+        }
+    }
+}
+
+/// 位置 `at` の後ろ (空白・コメントを除く) が `,` なら、その位置
+fn comma_after(src: &str, at: usize) -> Option<usize> {
+    let c = skip_trivia(src, at);
+    (src.as_bytes().get(c) == Some(&b',')).then_some(c)
+}
+
+/// 位置 `at` から行末までが、空白と行コメント (`//`) だけなら、行の中身の終わり (改行の前) の位置
+fn line_comment_rest(src: &str, at: usize) -> Option<usize> {
+    let le = src[at..].find('\n').map_or(src.len(), |i| at + i);
+    let le = if le > at && src.as_bytes()[le - 1] == b'\r' { le - 1 } else { le };
+    let t = src[at..le].trim_start_matches([' ', '\t']);
+    (t.is_empty() || t.starts_with("//")).then_some(le)
+}
+
+/// 位置 `at` の前の空白 (改行を含む) の始まり。`floor` より前には戻らない
+fn blank_before(src: &str, at: usize, floor: usize) -> usize {
+    let t = src[floor..at].trim_end_matches(char::is_whitespace);
+    floor + t.len()
+}
+
+/// 位置 `at` の後ろの、行の中の空白 (スペース・タブ) の終わり
+fn spaces_after(src: &str, at: usize) -> usize {
+    at + (src[at..].len() - src[at..].trim_start_matches([' ', '\t']).len())
+}
+
+/// 位置 `le` (行の中身の終わり) の改行の後ろ
+fn after_eol(src: &str, le: usize) -> usize {
+    if src[le..].starts_with("\r\n") {
+        le + 2
+    } else if src[le..].starts_with('\n') {
+        le + 1
+    } else {
+        le
+    }
+}
+
+/// 要素 `n` を消す。区切りの `,` と、その要素だけの行は消すが、ほかの要素のコメントは残す。
+/// その要素の行の行末コメントは、その要素の説明として一緒に消す
+fn delete(doc: &JsonDoc, src: &str, n: u32) -> Splice {
+    let node = &doc.nodes[n as usize];
+    let (h, e) = (doc.head(n), node.end as usize);
+    let own_line = line_indent(src, h).is_some();
+    let ls = h - line_indent(src, h).map_or(0, str::len);
+    let (prev, next) = neighbors(doc, n);
+    let mut cuts: Vec<Range<usize>> = Vec::new();
+    let caret;
+    match (prev, next) {
+        // 後ろに要素がある: 要素と、後ろの `,` を消す
+        (_, Some(nx)) => {
+            let c = comma_after(src, e).unwrap_or(e);
+            let joined = is_blank(&src[e..c]);
+            match line_comment_rest(src, c + 1).filter(|_| own_line && joined) {
+                // その要素だけの行: 行ごと (字下げ・行末コメント・改行も)
+                Some(le) => cuts.push(ls..after_eol(src, le)),
+                None => {
+                    if joined {
+                        cuts.push(h..spaces_after(src, c + 1));
+                    } else {
+                        cuts.push(h..e);
+                        cuts.push(c..spaces_after(src, c + 1));
+                    }
+                }
+            }
+            caret = doc.head(nx);
+        }
+        // 最後の要素: 前の要素の後ろの `,` と、要素 (と前の空白) を消す
+        (Some(pv), None) => {
+            let pe = doc.nodes[pv as usize].end as usize;
+            let c = comma_after(src, pe).unwrap_or(pe);
+            cuts.push(if is_blank(&src[pe..c]) { pe..c + 1 } else { c..c + 1 });
+            let mut end = e;
+            if own_line {
+                end = line_comment_rest(src, e).unwrap_or(e);
+            }
+            cuts.push(blank_before(src, h, c + 1)..end);
+            caret = doc.head(pv);
+        }
+        // ただ 1 つの要素: 要素と、その後ろの `,` (あれば) を消す
+        (None, None) => {
+            let open = doc.nodes[node.parent as usize].start as usize + 1;
+            let mut end = e;
+            if let Some(c) = comma_after(src, e).filter(|&c| is_blank(&src[e..c])) {
+                end = c + 1;
+            }
+            if own_line {
+                end = line_comment_rest(src, end).unwrap_or(end);
+            }
+            cuts.push(blank_before(src, h, open)..end);
+            caret = doc.head(node.parent);
+        }
+    }
+    let (a, b) = (cuts[0].start, cuts[cuts.len() - 1].end);
+    let mut text = String::new();
+    let mut at = a;
+    for c in &cuts {
+        text.push_str(&src[at..c.start]);
+        at = c.end;
+    }
+    // カーソルは消した所の後ろなら、消した分だけ前へ
+    let removed: usize = cuts.iter().filter(|c| c.end <= caret).map(|c| c.len()).sum();
+    let caret = if caret >= b { caret - removed } else { caret.min(a) };
+    Splice { range: a..b, text, caret, then: None }
+}
+
 /// 値の入力欄の中身から、値の原文を作る
 ///
 /// - 「"」で始まり「"」で終わる: JSON の文字列として読む (`"123"` で、数字のままの文字列。中の `"` は `\"`)
@@ -268,7 +398,8 @@ fn value_from_input(input: &str) -> Result<String, String> {
             _ => Err("「\"」で囲んだ文字列の書き方が正しくありません (中の「\"」は \\\" と書きます。\\n・\\t・\\\\・\\uXXXX も使えます)".into()),
         };
     }
-    if !t.is_empty() && parse::parse(t, Opts::default()).is_ok() {
+    // 値の全体が入力のすべてのときだけ (先頭の BOM などを読み飛ばしたものは、文字として扱う)
+    if !t.is_empty() && parse::parse(t, Opts::default()).is_ok_and(|d| d.nodes[0].start == 0 && d.nodes[0].end as usize == t.len()) {
         return Ok(t.to_string());
     }
     Ok(encode_str(input))
@@ -406,6 +537,44 @@ mod tests {
         assert_eq!(run_op("[1, 2,]", 2, Op::Delete).unwrap().0, "[1,]");
         assert_eq!(run_op("[1,]", 1, Op::Delete).unwrap().0, "[]", "末尾の , ごと空にする");
         assert!(run_op("[1]", 0, Op::Delete).is_none(), "根は消さない");
+        assert_eq!(run_op("[1, 2, 3]", 2, Op::Delete).unwrap().0, "[1, 3]");
+        assert_eq!(run_op("[\n  1\n]", 1, Op::Delete).unwrap().0, "[\n]");
+    }
+
+    #[test]
+    fn delete_keeps_other_comments() {
+        // 次の要素の前のコメントは残す
+        let s = "[\n  1,\n  // 2 の説明\n  2\n]";
+        let (out, rest) = run_op(s, 1, Op::Delete).unwrap();
+        assert_eq!(out, "[\n  // 2 の説明\n  2\n]");
+        assert!(rest.starts_with('2'));
+        // 前の要素の後ろのコメントは残す
+        assert_eq!(run_op("[1 /* 1 の説明 */, 2]", 2, Op::Delete).unwrap().0, "[1 /* 1 の説明 */]");
+        assert_eq!(run_op("[\n  1, // 1 の説明\n  2\n]", 2, Op::Delete).unwrap().0, "[\n  1 // 1 の説明\n]");
+        assert_eq!(run_op("[1, /* 2 の説明 */ 2, 3]", 2, Op::Delete).unwrap().0, "[1, /* 2 の説明 */ 3]");
+        // 消す要素の行の行末コメントは、一緒に消す
+        assert_eq!(run_op("[\n  1, // 1 の説明\n  2\n]", 1, Op::Delete).unwrap().0, "[\n  2\n]");
+        assert_eq!(run_op("[\n  1,\n  2 // 2 の説明\n]", 2, Op::Delete).unwrap().0, "[\n  1\n]");
+        assert_eq!(run_op("[\r\n  1, // c\r\n  2\r\n]", 1, Op::Delete).unwrap().0, "[\r\n  2\r\n]");
+        // ただ 1 つの要素: 括弧の中のコメントは残す
+        assert_eq!(run_op("[ /* a */ 1 ]", 1, Op::Delete).unwrap().0, "[ /* a */ ]");
+    }
+
+    #[test]
+    fn add_after_line_comment() {
+        // 後ろの `,` に行末コメントが続くなら、その行の後ろに足す
+        let s = "[\n  1, // 1 の説明\n  2\n]";
+        let (out, rest) = run_op(s, 1, Op::AddAfter).unwrap();
+        assert_eq!(out, "[\n  1, // 1 の説明\n  null,\n  2\n]");
+        assert!(rest.starts_with("null"));
+        let s = "[\r\n  1, // c\r\n  2\r\n]";
+        assert_eq!(run_op(s, 1, Op::AddAfter).unwrap().0, "[\r\n  1, // c\r\n  null,\r\n  2\r\n]");
+    }
+
+    #[test]
+    fn bom_is_not_a_value() {
+        let s = "[0]";
+        assert_eq!(run(s, 1, Field::Value, "\u{feff}1").unwrap(), "[\"\u{feff}1\"]", "BOM 付きは文字列");
     }
 
     #[test]

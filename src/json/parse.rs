@@ -222,6 +222,8 @@ struct P<'a> {
     collect: bool,
     soft: Vec<(usize, Soft)>,
     soft_n: usize,
+    /// 最後の読み飛ばせる誤りの場所 (覚えておく数の上限を超えた後も)
+    last_soft: Option<usize>,
 }
 
 /// 解析する。空 (空白とコメントだけ) のときも誤りを返す。誤りは最初の 1 つだけ
@@ -250,6 +252,7 @@ fn parse_with(text: &str, opts: Opts, collect: bool) -> Result<JsonDoc, Report> 
         collect,
         soft: Vec::new(),
         soft_n: 0,
+        last_soft: None,
     };
     // 先頭の BOM は読み飛ばす
     if text.starts_with('\u{FEFF}') {
@@ -259,6 +262,8 @@ fn parse_with(text: &str, opts: Opts, collect: bool) -> Result<JsonDoc, Report> 
     if hard.is_none() && p.soft_n == 0 {
         return Ok(JsonDoc { nodes: p.nodes });
     }
+    // 見つけた順は原文の順とは限らない (末尾の `,` は、後ろのコメントを読んでから分かる)。原文の順に並べる
+    p.soft.sort_by_key(|s| s.0);
     let mut at: Vec<usize> = p.soft.iter().map(|s| s.0).collect();
     let mut total = p.soft_n;
     let first = match p.soft.first() {
@@ -267,8 +272,10 @@ fn parse_with(text: &str, opts: Opts, collect: bool) -> Result<JsonDoc, Report> 
     };
     if let Some(h) = hard {
         // 閉じていない /* は、読み飛ばせる誤りと同じ場所になる (2 つに数えない)
-        if at.last() != Some(&h.byte) {
-            at.push(h.byte);
+        if p.last_soft != Some(h.byte) {
+            if at.len() < MAX_REPORTED {
+                at.push(h.byte);
+            }
             total += 1;
         }
     }
@@ -289,6 +296,7 @@ impl P<'_> {
             self.soft.push((byte, k));
         }
         self.soft_n += 1;
+        self.last_soft = Some(byte);
         Ok(())
     }
 
@@ -849,6 +857,14 @@ mod tests {
         let many = "[1,]".to_string() + &"//\n".repeat(MAX_REPORTED + 5);
         let r = parse_report(&many, Opts::default()).unwrap_err();
         assert_eq!((r.at.len(), r.total), (MAX_REPORTED, MAX_REPORTED + 6));
+        // 上限を超えた後の、閉じていない /* も 1 つに数える
+        let many = "/*x*/".repeat(MAX_REPORTED) + "/*";
+        let r = parse_report(&many, Opts::default()).unwrap_err();
+        assert_eq!((r.at.len(), r.total), (MAX_REPORTED, MAX_REPORTED + 1));
+        // 末尾の `,` の後ろにコメントがあっても、場所は原文の順
+        let r = parse_report("[1, /*c*/]", Opts::default()).unwrap_err();
+        assert_eq!((r.at.clone(), r.total, r.first.byte), (vec![2, 4], 2, 2));
+        assert!(r.first.msg.contains(","));
     }
 
     #[test]
