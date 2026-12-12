@@ -464,23 +464,6 @@ impl JsonView {
                 out.reveal = Some(e.byte);
             }
         }
-        // 入力欄を確定できなかった理由・エスケープのまま編集していること
-        if let Some(ed) = &self.editing {
-            if let Some(m) = &ed.err {
-                let red = if ui.visuals().dark_mode { Color32::from_rgb(255, 120, 110) } else { Color32::from_rgb(190, 30, 20) };
-                ui.label(egui::RichText::new(format!("⚠ {m}")).color(red));
-            } else if ed.raw {
-                ui.label(egui::RichText::new("エスケープの形のまま編集しています (\\n は改行、\\t はタブ)").weak());
-            } else if ed.field == Field::Value {
-                ui.label(
-                    egui::RichText::new(
-                        "数値・true・false・null はそのまま、ほかの文字は文字列になります (数字を文字列にするなら \"123\" のように「\"」で囲む)。\
-                         Enter で確定、Shift+Enter で改行、Tab でタブ、Esc で取りやめ",
-                    )
-                    .weak(),
-                );
-            }
-        }
         ui.separator();
 
         let Some(p) = &self.parsed else {
@@ -1069,7 +1052,7 @@ fn draw_editor(
             .margin(egui::Margin::symmetric(2.0, 0.0))
             .desired_width(te_rect.width());
         let r = ui.put(te_rect, te);
-        return editor_result(ui, ed, &r);
+        return editor_result(ui, ed, &r, font);
     }
     // 値: 複数行の欄。Enter で確定、Shift+Enter で改行、Tab でタブ (フォーカスは移さない)。
     // 下の行に重ねて描くので、手前の層に置く
@@ -1094,11 +1077,49 @@ fn draw_editor(
     if enter {
         return Some(Act::Commit { blur: false });
     }
-    editor_result(ui, ed, &r)
+    editor_result(ui, ed, &r, font)
+}
+
+/// 確定できなかった理由を、入力欄のすぐ下 (下に場所が無ければ上) に重ねて出す
+/// (上の帯に行を足すとツリー全体が下がるので、並びは動かさない)
+fn paint_editor_note(ui: &egui::Ui, ed: &Editing, field: egui::Rect, font: &FontId) {
+    let Some(m) = &ed.err else { return };
+    let v = ui.visuals();
+    let color = if v.dark_mode { Color32::from_rgb(255, 120, 110) } else { Color32::from_rgb(190, 30, 20) };
+    let text = format!("⚠ {m}");
+    let small = FontId::new(font.size * 0.85, egui::FontFamily::Proportional);
+    let clip = ui.clip_rect();
+    let wrap = (clip.right() - field.left() - 8.0).max(font.size * 12.0);
+    let g = ui.fonts(|f| f.layout(text, small, color, wrap));
+    let pad = egui::vec2(6.0, 3.0);
+    let size = g.size() + pad * 2.0;
+    let below = field.bottom() + 2.0;
+    let y = if below + size.y > clip.bottom() { field.top() - 2.0 - size.y } else { below };
+    let rect = egui::Rect::from_min_size(egui::pos2(field.left(), y), size);
+    let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, ui.id().with("json_edit_note"))).with_clip_rect(clip);
+    p.rect(rect, 3.0, v.window_fill, v.window_stroke);
+    p.galley(rect.min + pad, g, color);
 }
 
 /// 入力欄のフォーカスを移す・外れたら確定か取りやめにする
-fn editor_result(ui: &egui::Ui, ed: &mut Editing, r: &egui::Response) -> Option<Act> {
+fn editor_result(ui: &egui::Ui, ed: &mut Editing, r: &egui::Response, font: &FontId) -> Option<Act> {
+    // 打ち直し始めたら、確定できなかった理由は消す
+    if r.changed() {
+        ed.err = None;
+    }
+    paint_editor_note(ui, ed, r.rect, font);
+    // 入力の決まりは、欄にマウスを乗せたときだけ出す (理由を出している間は重ならないよう出さない)
+    if ed.err.is_none() {
+        let tip = if ed.raw {
+            "エスケープの形のまま編集しています (\\n は改行、\\t はタブ)\nEnter で確定、Esc で取りやめ"
+        } else if ed.field == Field::Value {
+            "Enter で確定、Shift+Enter で改行、Tab でタブ、Esc で取りやめ\n\
+             数値・true・false・null のほかは文字列になります (数字を文字列にするなら \"123\")"
+        } else {
+            "Enter で確定、Esc で取りやめ"
+        };
+        r.clone().on_hover_text(tip);
+    }
     if ed.focus {
         r.request_focus();
         ed.focus = false;
