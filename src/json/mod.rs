@@ -1,12 +1,14 @@
 //! JSON のビュー (v2.0.0-dev101〜)。
 //!
 //! - `parse`: 自前の小さなパーサ。値ごとに原文のバイト範囲を持つ
-//! - `view`: 解析結果を折りたためるツリーとして描く (今は読み取りだけ)
+//! - `view`: 解析結果を折りたためるツリーとして描く
+//! - `edit`: ツリーでの編集 (原文の一部の置き換えとして作る)
 //!
 //! 表示モード (ソース・分割・ツリー) は Markdown と同じ `ViewMode` を使う。
 
 use std::path::Path;
 
+pub mod edit;
 pub mod format;
 pub mod parse;
 pub mod source_hl;

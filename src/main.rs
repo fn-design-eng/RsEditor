@@ -11420,6 +11420,23 @@ impl Ctl<'_> {
         let win = self.w.id;
         let font_size = self.sh.font_size;
         let doc_id = self.docs[self.w.active].id;
+        // ツリーでの Ctrl+Z / Ctrl+Y (どの欄にもフォーカスが無いとき): ソースの編集欄と同じ履歴で戻す・進める
+        if ui.ctx().memory(|m| m.focused().is_none()) {
+            let req = ui.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Z)
+                    || i.consume_key(egui::Modifiers::COMMAND, Key::Y)
+                {
+                    Some(view::UndoReq::Redo)
+                } else if i.consume_key(egui::Modifiers::COMMAND, Key::Z) {
+                    Some(view::UndoReq::Undo)
+                } else {
+                    None
+                }
+            });
+            if let Some(req) = req {
+                self.apply_preview_undo(ui.ctx(), now, req);
+            }
+        }
         // 分割のときのスクロールの連動 (Markdown のプレビューと同じ仕組み)
         let set_scroll_y = self.w.md_sync.take_prev_set(doc_id);
         let d = &mut self.docs[self.w.active];
@@ -11434,6 +11451,9 @@ impl Ctl<'_> {
             set_scroll_y,
         };
         let mut out = d.json.show(ui, &inp);
+        if let Some((rev, sp)) = out.edit.take() {
+            self.apply_json_edit(ui.ctx(), now, rev, sp);
+        }
         if let Some(snap) = out.snap.take() {
             self.w.md_sync.note_prev(
                 doc_id,
@@ -11458,6 +11478,31 @@ impl Ctl<'_> {
             }
         }
         out.reveal
+    }
+
+    /// ツリーでの編集を本文に当てる (版 `rev` の本文に対するもののときだけ)。Ctrl+Z 1 回で元に戻せる
+    fn apply_json_edit(&mut self, ctx: &egui::Context, now: f64, rev: u64, sp: json::edit::Splice) {
+        let d = &mut self.docs[self.w.active];
+        let ok = d.rev == rev
+            && sp.range.end <= d.text.len()
+            && d.text.is_char_boundary(sp.range.start)
+            && d.text.is_char_boundary(sp.range.end);
+        if !ok {
+            return;
+        }
+        let new = sp.apply_to(&d.text);
+        let caret = search::byte_to_char(&new, sp.caret);
+        if !replace_text_with_undo(ctx, editor_id(d.id), &mut d.text, new, (caret, caret)) {
+            self.push_modal(Modal::Info(replace_error_message(&search::ReplaceError::OutOfMemory)));
+            return;
+        }
+        self.w.md_typing = None;
+        self.after_preview_change(ctx, now, caret);
+        let d = &self.docs[self.w.active];
+        if d.shows_source() {
+            self.w.scroll_req = Some((d.id, caret));
+        }
+        self.w.status = "書き換えました (Ctrl+Z で元に戻せます)".into();
     }
 
     /// JSON のタブの本文を整形・圧縮する。Ctrl+Z 1 回で元に戻せる。
@@ -11737,7 +11782,14 @@ impl Ctl<'_> {
         if want < recorded_undo_limit(ctx, id) {
             shrink_undo_history(ctx, id, &d.text, want);
         }
-        d.md = Some(MdCache { rev: d.rev, doc: markdown::parse(&d.text) });
+        if d.is_json() {
+            // ツリーもすぐ解析し直し、カーソルを置いた所の値を選ぶ
+            let byte = search::char_to_byte(&d.text, caret);
+            let lenient = json::is_lenient(d.path.as_deref());
+            d.json.after_edit(&d.text, d.rev, lenient, byte);
+        } else {
+            d.md = Some(MdCache { rev: d.rev, doc: markdown::parse(&d.text) });
+        }
         ctx.request_repaint();
     }
 
@@ -15449,6 +15501,80 @@ body
         app.run(&ctx, Action::SetView(ViewMode::Preview));
         app.run(&ctx, Action::JsonFormat(json::format::Style::Spaces2));
         assert_eq!(app[ci].text, "// c\n[\n\t1\n]");
+    }
+
+    /// ツリーでの書き換え: 本文に当て、すぐ解析し直して同じ値を選ぶ。ツリーだけの表示でも
+    /// Ctrl+Z / Ctrl+Y で戻す・進める。F2 で入力欄を開き、Enter で確定、Esc で取りやめる
+    #[test]
+    fn json_tree_edit_and_undo() {
+        let t = Tmp::new();
+        let js = t.file("a.json", b"{\"a\": 1, // x\n \"b\": \"x\"}");
+        let mut app = app();
+        open(&mut app, &js);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        let ji = app.tabs_iter().position(|d| d.path.as_deref() == Some(js.as_path())).unwrap();
+        app.active = ji;
+        // .json のコメントは誤りなので、編集できない
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert!(app[ji].json.error().is_some());
+        // コメントを消してから
+        let fixed = "{\"a\": 1,\n \"b\": \"x\"}".to_string();
+        app.ctl(|c| {
+            let d = &mut c.docs[c.w.active];
+            d.text = fixed.clone();
+            d.edited();
+        });
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        let rev = app[ji].rev;
+        assert_eq!(app[ji].json.tree_rev(), Some(rev));
+        let doc = json::parse::parse(&fixed, Default::default()).unwrap();
+        let sp = json::edit::rewrite(&doc, &fixed, 2, json::edit::Field::Value, "y\"", false).unwrap().unwrap();
+        app.ctl(|c| c.apply_json_edit(&ctx, 1.0, rev, sp.clone()));
+        assert_eq!(app[ji].text, "{\"a\": 1,\n \"b\": \"y\\\"\"}");
+        assert!(app[ji].dirty);
+        assert_eq!(app[ji].json.tree_rev(), Some(app[ji].rev), "すぐ解析し直す");
+        assert_eq!(app[ji].json.selected_path(), Some("$.b"), "書き換えた値を選ぶ");
+        // 古い版への書き換えは当てない
+        app.ctl(|c| c.apply_json_edit(&ctx, 1.0, rev, sp));
+        assert_eq!(app[ji].text, "{\"a\": 1,\n \"b\": \"y\\\"\"}");
+        // ツリーだけの表示で Ctrl+Z / Ctrl+Y
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Z, CTRL_MOD)], false);
+        assert_eq!(app[ji].text, fixed);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Y, CTRL_MOD)], false);
+        assert_eq!(app[ji].text, "{\"a\": 1,\n \"b\": \"y\\\"\"}");
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Z, CTRL_MOD)], false);
+        assert_eq!(app[ji].text, fixed);
+        // F2 で選んだ値の入力欄を開き、打って Enter で確定する
+        app.ctl(|c| {
+            let d = &mut c.docs[c.w.active];
+            let (t, r, l) = (d.text.clone(), d.rev, json::is_lenient(d.path.as_deref()));
+            d.json.after_edit(&t, r, l, t.find("\"a\"").unwrap());
+        });
+        assert_eq!(app[ji].json.selected_path(), Some("$.a"));
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::F2, Modifiers::NONE)], false);
+        assert!(app[ji].json.is_editing());
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::A, CTRL_MOD), egui::Event::Text("23".into())], false);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Enter, Modifiers::NONE)], false);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert!(!app[ji].json.is_editing());
+        assert_eq!(app[ji].text, "{\"a\": 23,\n \"b\": \"x\"}");
+        // JSON として読めない値は確定せず、欄を開いたまま
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::F2, Modifiers::NONE)], false);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::A, CTRL_MOD), egui::Event::Text("abc".into())], false);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Enter, Modifiers::NONE)], false);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert!(app[ji].json.is_editing());
+        assert_eq!(app[ji].text, "{\"a\": 23,\n \"b\": \"x\"}");
+        // Esc で取りやめる
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Escape, Modifiers::NONE)], false);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert!(!app[ji].json.is_editing());
+        assert_eq!(app[ji].text, "{\"a\": 23,\n \"b\": \"x\"}");
     }
 
     /// 名前を付けて保存で拡張子が変わると、モードも変わる
