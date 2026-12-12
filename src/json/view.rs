@@ -4,7 +4,8 @@
 //!   何番目かも含める) で覚える。本文を直して解析し直しても保たれる
 //! - 描くのは見えている行だけ (`ScrollArea::show_rows`)。子の多いノードは `CHILD_PAGE` 件ずつ出す
 //! - 解析に失敗したら、誤りの場所を上に出し、前に読めたツリーを薄く残す
-//! - 大きなファイル (`AUTO_MAX_BYTES` を超える) は自動では解析し直さず、ボタンで解析する
+//! - 大きな本文 (`BG_MIN_BYTES` を超える) は別のスレッドで解析する。とても大きなファイル (`AUTO_MAX_BYTES` を超える) は
+//!   自動では解析し直さず、ボタンで解析する
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -19,8 +20,9 @@ use super::edit::{self, Field, Op, Splice};
 use super::parse::{self, decode_str_limit, key_units, JsonDoc, Kind, Opts, NONE};
 use super::{path_string, segs_of};
 
-/// これより大きい本文は、入力のたびには解析し直さない
-pub const AUTO_MAX_BYTES: usize = 10 * 1024 * 1024;
+/// これより大きい本文は、入力のたびには解析し直さない (「ツリーを更新」のボタンで解析する)。
+/// 解析は別のスレッドで行うので画面は止まらないが、解析の間は古いツリーと新しいツリーの両方のメモリを使う
+pub const AUTO_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// 入力が止まってから解析し直すまでの待ち (秒)
 pub const DEBOUNCE_SECS: f64 = 0.2;
 /// これより大きい本文は、入力のたびの解析を別のスレッドで行う (画面を止めない)
@@ -209,6 +211,10 @@ pub struct JsonView {
     tried_tree: bool,
     /// 別のスレッドで解析している途中
     job: Option<Job>,
+    /// 解析が終わったら選ぶ値 (本文の版, バイト位置)。書き換えた直後の解析を、別のスレッドで行うとき
+    reveal_after: Option<(u64, usize)>,
+    /// `reveal_after` の値を選んだら開く入力欄 (足した要素のキー・値)
+    open_after: Option<Field>,
     /// `tried` の解析の誤り
     error: Option<ErrInfo>,
     st: TreeState,
@@ -381,6 +387,8 @@ impl JsonView {
         self.tried = None;
         self.tried_tree = false;
         self.job = None;
+        self.reveal_after = None;
+        self.open_after = None;
         self.error = None;
         self.st.rows = None;
         self.st.sel_node = None;
@@ -395,13 +403,23 @@ impl JsonView {
         // (ツリーだけの表示での Ctrl+Z などで、止まらないように)
         let force = text.len() <= AUTO_MAX_BYTES || self.parsed.is_some();
         self.refresh(text, rev, f64::INFINITY, lenient, force);
-        if self.error.is_none() {
+        if self.parsed.as_ref().is_some_and(|p| p.rev == rev) && self.error.is_none() {
             self.reveal_at(byte);
+            self.reveal_after = None;
+            self.open_after = None;
+        } else {
+            // 別のスレッドで解析している: 終わったら選ぶ
+            self.reveal_after = Some((rev, byte));
         }
     }
 
     /// 選んでいる値で、入力欄を開く (足した要素のキー・値をすぐ打てるように)
     pub fn open_editor(&mut self, field: Field) {
+        if self.reveal_after.is_some() {
+            // 書き換えた後の解析が終わっていない: 終わって値を選んでから開く
+            self.open_after = Some(field);
+            return;
+        }
         let (Some(p), Some(n)) = (&self.parsed, self.st.sel_node) else { return };
         if self.error.is_some() {
             return;
@@ -458,6 +476,14 @@ impl JsonView {
         self.editing = None;
     }
 
+    /// 開いている入力欄の中身を置き換える (テスト用。読み込みの途中など、フレームを回さずに打った状態にする)
+    #[cfg(test)]
+    pub fn set_editor_text(&mut self, text: &str) {
+        if let Some(e) = self.editing.as_mut() {
+            e.buf = text.into();
+        }
+    }
+
     /// 行の中の入力欄を開いているか
     pub fn is_editing(&self) -> bool {
         self.editing.is_some()
@@ -506,21 +532,26 @@ impl JsonView {
         if self.tried == Some((rev, lenient)) && (self.tried_tree || !tree) {
             return self.job.as_ref().map(|_| POLL_SECS);
         }
-        if force {
-            // この場で解析する: 途中の解析の結果は使わない (古い版で上書きしない)
+        // 同じ版の解析が途中なら、それを待つ
+        if self.job.as_ref().is_some_and(|j| j.rev == rev && j.lenient == lenient && (j.tree || !tree)) {
+            return Some(POLL_SECS);
+        }
+        let big = text.len() > BG_MIN_BYTES;
+        if force && !big {
+            // 小さい本文: この場で解析する。途中の古い版の解析の結果は使わない
             self.job = None;
         } else {
-            if text.len() > AUTO_MAX_BYTES {
+            if !force && text.len() > AUTO_MAX_BYTES {
                 return None;
             }
             if self.job.is_some() {
-                // 途中の解析が終わるまで、次を始めない (スレッドを積み上げない)
+                // 途中の解析が終わるまで、次を始めない (スレッドを積み上げない。終わったら、版が違うので始め直す)
                 return Some(POLL_SECS);
             }
-            if self.tried.is_some() && idle_secs < DEBOUNCE_SECS {
+            if !force && self.tried.is_some() && idle_secs < DEBOUNCE_SECS {
                 return Some(DEBOUNCE_SECS - idle_secs);
             }
-            if text.len() > BG_MIN_BYTES {
+            if big {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let src = text.to_string();
                 let spawned = std::thread::Builder::new().name("json-parse".into()).spawn(move || {
@@ -561,6 +592,10 @@ impl JsonView {
 
     /// 解析の結果を取り込む
     fn install(&mut self, rev: u64, lenient: bool, tree: bool, done: Done) {
+        if self.reveal_after.is_some_and(|(r, _)| r < rev) {
+            self.reveal_after = None;
+            self.open_after = None;
+        }
         self.tried = Some((rev, lenient));
         self.tried_tree = tree;
         match done {
@@ -574,6 +609,16 @@ impl JsonView {
                     .map(|i| i as u32);
                 self.parsed = Some(Parsed { rev, src, doc, ids });
                 self.st.rows = None;
+                // 書き換えた直後の解析なら、カーソルを置いた値を選ぶ
+                if let Some((r, byte)) = self.reveal_after {
+                    if r == rev {
+                        self.reveal_after = None;
+                        self.reveal_at(byte);
+                        if let Some(f) = self.open_after.take() {
+                            self.open_editor(f);
+                        }
+                    }
+                }
             }
             Ok(None) => {
                 // 誤りを調べただけ: ツリーを持たない (メモリを空ける)
@@ -1543,17 +1588,36 @@ mod tests {
         assert!(v.parsed.is_none());
     }
 
+    /// 別のスレッドの解析が終わるまで待つ
+    fn wait_job(v: &mut JsonView) {
+        let t0 = std::time::Instant::now();
+        while v.job.is_some() {
+            assert!(t0.elapsed().as_secs() < 60, "終わらない");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            v.poll_job();
+        }
+    }
+
+    /// `AUTO_MAX_BYTES` を超える (値の数は上限より少ない) 本文
+    fn huge_text() -> String {
+        let item = format!("\"{}\",", "x".repeat(100));
+        format!("[{}0]", item.repeat(AUTO_MAX_BYTES / item.len() + 1))
+    }
+
     #[test]
     fn big_text_needs_button() {
         let mut v = JsonView::default();
-        let big = format!("[{}0]", "1000,".repeat(AUTO_MAX_BYTES / 5 + 1));
+        let big = huge_text();
         assert_eq!(v.refresh(&big, 1, 9.0, false, false), None);
-        assert!(v.parsed.is_none(), "大きいものは自動では解析しない");
-        v.refresh(&big, 1, 0.0, false, true);
+        assert!(v.parsed.is_none() && v.job.is_none(), "とても大きいものは自動では解析しない");
+        // ボタン: 別のスレッドで解析する
+        assert!(v.refresh(&big, 1, 0.0, false, true).is_some());
+        wait_job(&mut v);
         assert!(v.parsed.is_some());
         // 値が多すぎるときは、ツリーを作らずに理由を出す (書き方の誤りではないので、波線は引かない)
         let many = format!("[{}0]", "0,".repeat(MAX_TREE_NODES));
         v.refresh(&many, 2, 0.0, false, true);
+        wait_job(&mut v);
         let e = v.error.as_ref().expect("理由を出す");
         assert!(e.msg.contains("ツリーにできません"), "{}", e.msg);
         assert!(v.errors_at(2, false).is_empty());
@@ -1793,20 +1857,33 @@ mod tests {
         // 書き換えた直後 (Ctrl+Z など) は、この場で解析する。途中の解析は使わない
         let s2 = format!("[{}2]", "1,".repeat(BG_MIN_BYTES / 2 + 1));
         assert!(v.refresh(&s2, 2, 1.0, false, false).is_some());
+        // 書き換えた直後も別のスレッドで解析し、終わったらカーソルの値を選ぶ
         let s3 = format!("[{}3]", "1,".repeat(BG_MIN_BYTES / 2 + 1));
-        v.after_edit(&s3, 3, false, 1);
-        assert!(v.job.is_none());
-        assert_eq!(v.parsed.as_ref().map(|p| p.rev), Some(3));
+        v.after_edit(&s3, 3, false, s3.len() - 2);
+        v.open_editor(Field::Value);
+        assert!(!v.is_editing(), "解析が終わるまで開かない");
+        let t0 = std::time::Instant::now();
+        while v.refresh(&s3, 3, 1.0, false, false).is_some() {
+            assert!(t0.elapsed().as_secs() < 30, "終わらない");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let p = v.parsed.as_ref().unwrap();
+        assert_eq!(p.rev, 3);
+        let n = v.st.sel_node.unwrap();
+        assert_eq!(&p.src[p.doc.nodes[n as usize].start as usize..p.doc.nodes[n as usize].end as usize], "3");
+        assert!(v.is_editing(), "選んでから入力欄を開く");
     }
 
     #[test]
     fn after_edit_skips_big_text_without_tree() {
         let mut v = JsonView::default();
-        let big = format!("[{}0]", "1000,".repeat(AUTO_MAX_BYTES / 5 + 1));
+        let big = huge_text();
         v.after_edit(&big, 1, false, 1);
-        assert!(v.parsed.is_none() && v.tried.is_none(), "「ツリーを更新」の前は解析しない");
+        assert!(v.parsed.is_none() && v.tried.is_none() && v.job.is_none(), "「ツリーを更新」の前は解析しない");
         v.refresh(&big, 1, 0.0, false, true);
+        wait_job(&mut v);
         v.after_edit(&big, 2, false, 1);
+        wait_job(&mut v);
         assert_eq!(v.parsed.as_ref().map(|p| p.rev), Some(2), "ツリーを作った後は、すぐ作り直す");
     }
 
