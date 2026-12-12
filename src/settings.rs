@@ -143,6 +143,8 @@ impl Settings {
                         s.new_tab_markdown = x;
                     }
                 }
+                // 試験中だった「新しい編集欄を使う」 (v2.0.0-dev で既定になった)。前の設定ファイルにあっても読み捨てる
+                "new_editor" => {}
                 "dataclasys_client" => {
                     s.dataclasys_client = sanitize_path_value(v);
                 }
