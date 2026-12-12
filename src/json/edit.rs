@@ -1,11 +1,11 @@
-//! ツリーでの編集 (値・キーの書き換え)。
+//! ツリーでの編集 (値・キーの書き換え、要素の追加・削除・並べ替え)。
 //!
 //! 編集は原文の一部の置き換え (`Splice`) として作る。置き換えるのはその値・キーの所だけで、
 //! 周りの書式やコメントはそのまま残す。本文への反映 (と Ctrl+Z の履歴) は呼ぶ側で行う。
 
 use std::ops::Range;
 
-use super::parse::{self, decode_str, key_units, JsonDoc, Kind, Opts};
+use super::parse::{self, decode_str, key_units, JsonDoc, Kind, Opts, NONE};
 
 /// 原文の `range` を `text` に置き換える。`caret` は置き換えた後の本文のバイト位置 (カーソルを置く所)
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,6 +13,8 @@ pub struct Splice {
     pub range: Range<usize>,
     pub text: String,
     pub caret: usize,
+    /// 当てた後、カーソルの所の値で開く入力欄 (足した要素のキー・値)
+    pub then: Option<Field>,
 }
 
 impl Splice {
@@ -124,7 +126,123 @@ pub fn rewrite(doc: &JsonDoc, src: &str, n: u32, f: Field, input: &str, raw: boo
         // メンバーなら、キーの先頭 (ツリーで同じ行を選び直すため)
         Field::Value => node.key_span().map_or(range.start, |k| k.start),
     };
-    Ok(Some(Splice { range, text, caret }))
+    Ok(Some(Splice { range, text, caret, then: None }))
+}
+
+/// 要素の操作
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    /// 同じ親の、直後に足す
+    AddAfter,
+    /// オブジェクト・配列の最後に足す
+    AddChild,
+    Delete,
+    MoveUp,
+    MoveDown,
+}
+
+/// 要素の書き始め・終わり (メンバーならキーから値の終わりまで)
+fn item(doc: &JsonDoc, n: u32) -> Range<usize> {
+    doc.head(n)..doc.nodes[n as usize].end as usize
+}
+
+/// 同じ親の、前と後ろの要素
+fn neighbors(doc: &JsonDoc, n: u32) -> (Option<u32>, Option<u32>) {
+    let node = &doc.nodes[n as usize];
+    let next = (node.next != NONE).then_some(node.next);
+    if node.index == 0 || node.parent == NONE {
+        return (None, next);
+    }
+    let prev = doc.children(node.parent).take_while(|&c| c != n).last();
+    (prev, next)
+}
+
+/// 位置 `at` が行の書き始め (前が空白だけ) なら、その字下げ
+fn line_indent(src: &str, at: usize) -> Option<&str> {
+    let ls = src[..at].rfind('\n').map_or(0, |i| i + 1);
+    let s = &src[ls..at];
+    s.chars().all(|c| c == ' ' || c == '\t').then_some(s)
+}
+
+/// 位置 `at` の行の前の改行 (`\r\n` か `\n`)
+fn eol_before(src: &str, at: usize) -> &'static str {
+    match src[..at].rfind('\n') {
+        Some(i) if i > 0 && src.as_bytes()[i - 1] == b'\r' => "\r\n",
+        _ => "\n",
+    }
+}
+
+/// 親 `parent` に足す要素の原文と、開く入力欄。オブジェクトなら、ほかと重ならないキーを付ける
+fn new_item(doc: &JsonDoc, src: &str, parent: u32) -> (String, Field) {
+    if doc.nodes[parent as usize].kind != Kind::Object {
+        return ("null".into(), Field::Value);
+    }
+    let keys: Vec<String> = doc.children(parent).filter_map(|c| doc.nodes[c as usize].key_span()).map(|k| decode_str(&src[k])).collect();
+    let mut name = "新しいキー".to_string();
+    let mut i = 2;
+    while keys.contains(&name) {
+        name = format!("新しいキー{i}");
+        i += 1;
+    }
+    (format!("{}: null", encode_str(&name)), Field::Key)
+}
+
+/// 要素 `n` を足す・消す・動かす。できない (根・端の要素を外へ動かすなど) なら `None`
+pub fn op(doc: &JsonDoc, src: &str, n: u32, op: Op) -> Option<Splice> {
+    let node = &doc.nodes[n as usize];
+    match op {
+        Op::AddAfter => {
+            if node.parent == NONE {
+                return None;
+            }
+            let (text, then) = new_item(doc, src, node.parent);
+            let head = doc.head(n);
+            let sep = match line_indent(src, head) {
+                Some(ind) => format!(",{}{ind}", eol_before(src, head)),
+                None => ", ".into(),
+            };
+            let at = node.end as usize;
+            Some(Splice { range: at..at, caret: at + sep.len(), text: sep + &text, then: Some(then) })
+        }
+        Op::AddChild => {
+            if !node.kind.is_container() {
+                return None;
+            }
+            if node.len == 0 {
+                let (text, then) = new_item(doc, src, n);
+                let at = node.start as usize + 1;
+                return Some(Splice { range: at..at, text, caret: at, then: Some(then) });
+            }
+            let last = doc.children(n).last()?;
+            self::op(doc, src, last, Op::AddAfter)
+        }
+        Op::Delete => {
+            if node.parent == NONE {
+                return None;
+            }
+            let (prev, next) = neighbors(doc, n);
+            let (range, caret) = match (prev, next) {
+                // 後ろの要素の書き始めまで消す (間の `,` と改行・字下げも)
+                (_, Some(nx)) => (doc.head(n)..doc.head(nx), doc.head(n)),
+                // 最後の要素: 前の要素の終わりから消す
+                (Some(pv), None) => (doc.nodes[pv as usize].end as usize..node.end as usize, doc.head(pv)),
+                // ただ 1 つの要素: 括弧の中を空にする
+                (None, None) => {
+                    let p = &doc.nodes[node.parent as usize];
+                    (p.start as usize + 1..p.end as usize - 1, doc.head(node.parent))
+                }
+            };
+            Some(Splice { range, text: String::new(), caret, then: None })
+        }
+        Op::MoveUp | Op::MoveDown => {
+            let (prev, next) = neighbors(doc, n);
+            let (a, b) = if op == Op::MoveUp { (prev?, n) } else { (n, next?) };
+            let (ra, rb) = (item(doc, a), item(doc, b));
+            let (ta, mid, tb) = (&src[ra.clone()], &src[ra.end..rb.start], &src[rb.clone()]);
+            let caret = if op == Op::MoveUp { ra.start } else { ra.start + tb.len() + mid.len() };
+            Some(Splice { range: ra.start..rb.end, text: format!("{tb}{mid}{ta}"), caret, then: None })
+        }
+    }
 }
 
 /// 数値・true/false/null の欄に打った文字を、JSON の値の原文にする
@@ -195,6 +313,75 @@ mod tests {
         assert_eq!(run(s, 1, Field::Value, "a\\nc").unwrap(), "[\"a\\nc\"]");
         assert!(run(s, 1, Field::Value, "a\"b").unwrap_err().contains("エスケープ"));
         assert!(run(s, 1, Field::Value, "a\\").unwrap_err().contains("エスケープ"));
+    }
+
+    /// 操作して、全文とカーソルの後ろを返す
+    fn run_op(s: &str, n: u32, o: Op) -> Option<(String, String)> {
+        let d = doc(s);
+        let sp = op(&d, s, n, o)?;
+        let out = sp.apply_to(s);
+        let rest = out[sp.caret..].to_string();
+        // 当てた後も JSON として読める
+        parse::parse(&out, Opts { lenient: true, ..Opts::default() }).unwrap_or_else(|e| panic!("{out:?}: {e:?}"));
+        Some((out, rest))
+    }
+
+    #[test]
+    fn add_items() {
+        let s = "{\n  \"a\": 1,\n  \"b\": [2, 3]\n}";
+        // 行ごとに書いたオブジェクト: 改行と字下げを合わせる。キーはほかと重ならない名前
+        let (out, rest) = run_op(s, 1, Op::AddAfter).unwrap();
+        assert_eq!(out, "{\n  \"a\": 1,\n  \"新しいキー\": null,\n  \"b\": [2, 3]\n}");
+        assert!(rest.starts_with("\"新しいキー\""));
+        assert_eq!(op(&doc(s), s, 1, Op::AddAfter).unwrap().then, Some(Field::Key));
+        // 1 行の配列: 「, 」で足す
+        assert_eq!(run_op(s, 3, Op::AddAfter).unwrap().0, "{\n  \"a\": 1,\n  \"b\": [2, null, 3]\n}");
+        assert_eq!(op(&doc(s), s, 3, Op::AddAfter).unwrap().then, Some(Field::Value));
+        // 子を足す: 最後の後ろへ。根のオブジェクトでも
+        assert_eq!(run_op(s, 2, Op::AddChild).unwrap().0, "{\n  \"a\": 1,\n  \"b\": [2, 3, null]\n}");
+        assert_eq!(run_op(s, 0, Op::AddChild).unwrap().0, "{\n  \"a\": 1,\n  \"b\": [2, 3],\n  \"新しいキー\": null\n}");
+        // 空のもの
+        assert_eq!(run_op("{\"o\": {}}", 1, Op::AddChild).unwrap().0, "{\"o\": {\"新しいキー\": null}}");
+        assert_eq!(run_op("[]", 0, Op::AddChild).unwrap().0, "[null]");
+        // 重ならない名前
+        assert_eq!(run_op("{\"新しいキー\": 1}", 1, Op::AddAfter).unwrap().0, "{\"新しいキー\": 1, \"新しいキー2\": null}");
+        // CRLF の本文では CRLF で
+        assert_eq!(run_op("[\r\n  1\r\n]", 1, Op::AddAfter).unwrap().0, "[\r\n  1,\r\n  null\r\n]");
+        // 根の後ろ・値の子には足さない
+        assert!(run_op("[1]", 0, Op::AddAfter).is_none());
+        assert!(run_op("[1]", 1, Op::AddChild).is_none());
+    }
+
+    #[test]
+    fn delete_items() {
+        let s = "{\n  \"a\": 1,\n  \"b\": 2,\n  \"c\": 3\n}";
+        let (out, rest) = run_op(s, 1, Op::Delete).unwrap();
+        assert_eq!(out, "{\n  \"b\": 2,\n  \"c\": 3\n}");
+        assert!(rest.starts_with("\"b\""), "後ろの要素を選ぶ");
+        assert_eq!(run_op(s, 2, Op::Delete).unwrap().0, "{\n  \"a\": 1,\n  \"c\": 3\n}");
+        let (out, rest) = run_op(s, 3, Op::Delete).unwrap();
+        assert_eq!(out, "{\n  \"a\": 1,\n  \"b\": 2\n}");
+        assert!(rest.starts_with("\"b\""), "最後なら前の要素を選ぶ");
+        assert_eq!(run_op("[[1]]", 2, Op::Delete).unwrap().0, "[[]]");
+        assert_eq!(run_op("[1, 2,]", 2, Op::Delete).unwrap().0, "[1,]");
+        assert_eq!(run_op("[1,]", 1, Op::Delete).unwrap().0, "[]", "末尾の , ごと空にする");
+        assert!(run_op("[1]", 0, Op::Delete).is_none(), "根は消さない");
+    }
+
+    #[test]
+    fn move_items() {
+        let s = "{\n  \"a\": 1, // x\n  \"b\": [2]\n}";
+        let (out, rest) = run_op(s, 2, Op::MoveUp).unwrap();
+        assert_eq!(out, "{\n  \"b\": [2], // x\n  \"a\": 1\n}", "コメントは間に残る");
+        assert!(rest.starts_with("\"b\""));
+        let (out, rest) = run_op(s, 1, Op::MoveDown).unwrap();
+        assert_eq!(out, "{\n  \"b\": [2], // x\n  \"a\": 1\n}");
+        assert!(rest.starts_with("\"a\""), "動かした要素を選ぶ");
+        assert!(run_op(s, 1, Op::MoveUp).is_none());
+        assert!(run_op(s, 2, Op::MoveDown).is_none());
+        assert!(run_op(s, 3, Op::MoveUp).is_none(), "ただ 1 つの要素");
+        assert!(run_op(s, 0, Op::MoveUp).is_none());
+        assert_eq!(run_op("[1, 2, 3]", 2, Op::MoveDown).unwrap().0, "[1, 3, 2]");
     }
 
     #[test]

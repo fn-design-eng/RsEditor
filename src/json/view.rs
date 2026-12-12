@@ -15,7 +15,7 @@ use eframe::egui;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId};
 
-use super::edit::{self, Field, Splice};
+use super::edit::{self, Field, Op, Splice};
 use super::parse::{self, decode_str_limit, key_units, JsonDoc, Kind, Opts, NONE};
 use super::{path_string, segs_of};
 
@@ -237,6 +237,8 @@ enum Act {
     CopyValue(u32),
     /// 行の中の入力欄を開く
     Edit(u32, Field),
+    /// 要素を足す・消す・動かす
+    Op(u32, Op),
     /// 入力欄を確定する (`blur`: Enter ではなく、ほかを押してフォーカスが外れた)
     Commit { blur: bool },
     Cancel,
@@ -260,6 +262,26 @@ impl JsonView {
         self.refresh(text, rev, f64::INFINITY, lenient, true);
         if self.error.is_none() {
             self.reveal_at(byte);
+        }
+    }
+
+    /// 選んでいる値で、入力欄を開く (足した要素のキー・値をすぐ打てるように)
+    pub fn open_editor(&mut self, field: Field) {
+        let (Some(p), Some(n)) = (&self.parsed, self.st.sel_node) else { return };
+        if self.error.is_some() {
+            return;
+        }
+        if let Some(st) = edit::start(&p.doc, &p.src, n, field) {
+            self.editing = Some(Editing {
+                node: n,
+                rev: p.rev,
+                field,
+                buf: st.text.clone(),
+                orig: st.text,
+                raw: st.raw,
+                focus: true,
+                err: None,
+            });
         }
     }
 
@@ -446,6 +468,13 @@ impl JsonView {
                 let field = if p.doc.nodes[n as usize].kind.is_container() { Field::Key } else { Field::Value };
                 acts.push(Act::Edit(n, field));
             }
+            // Alt+↑ / Alt+↓: 選んだ要素を前・後ろの要素と入れ替える
+            if free && ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp)) {
+                acts.push(Act::Op(n, Op::MoveUp));
+            }
+            if free && ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown)) {
+                acts.push(Act::Op(n, Op::MoveDown));
+            }
         }
         // 位置の表 (分割のときのスクロールの連動用)。行の一覧・行の高さが変わったときだけ作る
         let key = (p.rev, self.st.ver, drawn.row_h.to_bits());
@@ -580,6 +609,12 @@ impl JsonView {
                     focus: true,
                     err: None,
                 });
+            }
+            Act::Op(n, o) => {
+                if current {
+                    out.edit = edit::op(doc, src, n, o).map(|sp| (p.rev, sp));
+                    self.editing = None;
+                }
             }
             Act::Commit { blur } => {
                 let Some(ed) = self.editing.as_mut() else { return };
@@ -852,6 +887,29 @@ fn draw_tree(
                                     acts.push(Act::Edit(n, Field::Key));
                                     ui.close_menu();
                                 }
+                            }
+                            ui.separator();
+                            let is_root = node.parent == NONE;
+                            let mut item = |ui: &mut egui::Ui, on: bool, label: &str, key: &str, o: Op| {
+                                let mut b = egui::Button::new(label);
+                                if !key.is_empty() {
+                                    b = b.shortcut_text(key);
+                                }
+                                if ui.add_enabled(!dim && on, b).on_disabled_hover_text(why).clicked() {
+                                    acts.push(Act::Op(n, o));
+                                    ui.close_menu();
+                                }
+                            };
+                            if !is_root {
+                                item(ui, true, "後ろに追加", "", Op::AddAfter);
+                            }
+                            if node.kind.is_container() {
+                                item(ui, true, "子を追加", "", Op::AddChild);
+                            }
+                            if !is_root {
+                                item(ui, node.index > 0, "上へ", "Alt+↑", Op::MoveUp);
+                                item(ui, node.next != NONE, "下へ", "Alt+↓", Op::MoveDown);
+                                item(ui, true, "削除", "", Op::Delete);
                             }
                             if has_kids {
                                 ui.separator();

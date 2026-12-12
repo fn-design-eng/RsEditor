@@ -11498,7 +11498,11 @@ impl Ctl<'_> {
         }
         self.w.md_typing = None;
         self.after_preview_change(ctx, now, caret);
-        let d = &self.docs[self.w.active];
+        let d = &mut self.docs[self.w.active];
+        // 足した要素は、すぐキー・値を打てるように入力欄を開く
+        if let Some(f) = sp.then {
+            d.json.open_editor(f);
+        }
         if d.shows_source() {
             self.w.scroll_req = Some((d.id, caret));
         }
@@ -15575,6 +15579,26 @@ body
         frame(&ctx, &mut app, &mut time, vec![], false);
         assert!(!app[ji].json.is_editing());
         assert_eq!(app[ji].text, "{\"a\": 23,\n \"b\": \"x\"}");
+        // Alt+↓ で後ろの要素と入れ替え、動かした要素を選んだままにする。Ctrl+Z で戻る
+        assert_eq!(app[ji].json.selected_path(), Some("$.a"));
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::ArrowDown, Modifiers::ALT)], false);
+        assert_eq!(app[ji].text, "{\"b\": \"x\",\n \"a\": 23}");
+        assert_eq!(app[ji].json.selected_path(), Some("$.a"));
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Z, CTRL_MOD)], false);
+        assert_eq!(app[ji].text, "{\"a\": 23,\n \"b\": \"x\"}");
+        // 後ろに追加: キーの入力欄が開き、打った名前で確定する
+        let (text, rev) = (app[ji].text.clone(), app[ji].rev);
+        let doc = json::parse::parse(&text, Default::default()).unwrap();
+        let sp = json::edit::op(&doc, &text, 1, json::edit::Op::AddAfter).unwrap();
+        app.ctl(|c| c.apply_json_edit(&ctx, 2.0, rev, sp));
+        assert_eq!(app[ji].text, "{\"a\": 23, \"新しいキー\": null,\n \"b\": \"x\"}");
+        assert!(app[ji].json.is_editing());
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::A, CTRL_MOD), egui::Event::Text("k".into())], false);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Enter, Modifiers::NONE)], false);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert_eq!(app[ji].text, "{\"a\": 23, \"k\": null,\n \"b\": \"x\"}");
+        assert_eq!(app[ji].json.selected_path(), Some("$.k"));
     }
 
     /// 名前を付けて保存で拡張子が変わると、モードも変わる
