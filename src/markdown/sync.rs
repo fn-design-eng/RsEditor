@@ -250,6 +250,14 @@ impl MdSync {
         self.prev = Some(snap);
     }
 
+    /// プレビュー (JSON のツリー) の操作でソースのカーソルを動かした: プレビューを主のままにして、
+    /// ソースをプレビューに合わせる (ソースを先に動かすと、プレビューがソースに合わせて動いてしまう)
+    pub fn follow_preview(&mut self, doc_id: u64) {
+        self.ensure_doc(doc_id);
+        self.leader = Some(Side::Preview);
+        self.sig = None;
+    }
+
     /// 表示モードを切り替えた。ソースだけ・プレビューだけだった側を主にして、1 回合わせる
     pub fn mode_changed(&mut self, old_src: bool, old_prev: bool, new_src: bool, new_prev: bool) {
         self.src_set = None;
