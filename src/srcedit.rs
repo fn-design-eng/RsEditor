@@ -193,6 +193,11 @@ impl LineIndex {
     }
 
     /// この表が本文の版 `rev` に合っていると記す (自分で編集に合わせて直した後)
+    /// 版 `rev` の本文 `text` に合っているか
+    pub fn fits(&self, text: &str, rev: u64) -> bool {
+        self.rev == Some(rev) && self.len == text.len()
+    }
+
     pub fn mark(&mut self, rev: u64) {
         self.rev = Some(rev);
     }
@@ -251,7 +256,6 @@ impl LineIndex {
     }
 
     /// バイト位置 → 文字位置 (`b` は文字の境目)
-    #[cfg(test)]
     pub fn byte_to_char(&self, text: &str, b: usize) -> usize {
         let b = b.min(text.len());
         let line = self.line_of_byte(b);

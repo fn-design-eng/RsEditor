@@ -23,6 +23,12 @@ use super::{path_string, segs_of};
 pub const AUTO_MAX_BYTES: usize = 10 * 1024 * 1024;
 /// 入力が止まってから解析し直すまでの待ち (秒)
 pub const DEBOUNCE_SECS: f64 = 0.2;
+/// これより大きい本文は、入力のたびの解析を別のスレッドで行う (画面を止めない)
+pub const BG_MIN_BYTES: usize = 512 * 1024;
+/// 別のスレッドの解析が終わったかを見に来る間隔 (秒)
+const POLL_SECS: f64 = 0.05;
+/// ツリーにする値の数の上限 (整形と同じ。超えたらツリーを作らずに理由を出す)
+const MAX_TREE_NODES: usize = super::format::MAX_VALUES;
 /// 子をいくつずつ出すか
 pub const CHILD_PAGE: u32 = 1000;
 /// 値・キーをツリーに出す長さ (文字数)。長いものは「…」で切る
@@ -94,6 +100,8 @@ enum Row {
     Node(u32),
     /// 子の続き (`parent` の子を `shown` 件まで出した)
     More { parent: u32, shown: u32 },
+    /// 前を省いた子 (`parent` の子の先頭 `skipped` 件を出していない。`first` は出した最初の子)
+    Skipped { parent: u32, skipped: u32, first: u32 },
 }
 
 struct TreeState {
@@ -103,6 +111,8 @@ struct TreeState {
     toggled: HashSet<u64>,
     /// 子を何件まで出すか (識別子。無ければ `CHILD_PAGE`)
     limits: HashMap<u64, u32>,
+    /// 子の先頭を何件省くか (識別子。無ければ 0)。離れた所の値を見せるとき、そこまでの子をすべて並べない
+    skips: HashMap<u64, u32>,
     /// 選んだノードの識別子と、そのパス (`$.a[1]` の形。上の帯に出す)
     selected: Option<(u64, String)>,
     /// `selected` に当たる、今の解析結果のノード
@@ -121,6 +131,7 @@ impl Default for TreeState {
             depth_default: DEFAULT_OPEN_DEPTH,
             toggled: HashSet::new(),
             limits: HashMap::new(),
+            skips: HashMap::new(),
             selected: None,
             sel_node: None,
             ver: 0,
@@ -146,6 +157,46 @@ impl TreeState {
     fn limit(&self, id: u64) -> u32 {
         self.limits.get(&id).copied().unwrap_or(CHILD_PAGE)
     }
+
+    fn skip(&self, id: u64) -> u32 {
+        self.skips.get(&id).copied().unwrap_or(0)
+    }
+
+    /// 子の `index` 番目が出るようにする。今出している範囲のすぐ後・すぐ前 (`CHILD_PAGE` 件以内) なら
+    /// 範囲を広げ、離れていれば、その `CHILD_PAGE` 件の区切りだけを出す (間の子をすべて並べない)。
+    /// 変えたら `true`
+    fn show_child(&mut self, id: u64, index: u32) -> bool {
+        let (skip, lim) = (self.skip(id), self.limit(id));
+        if (skip..lim).contains(&index) {
+            return false;
+        }
+        let page = index / CHILD_PAGE * CHILD_PAGE;
+        let page_end = page.saturating_add(CHILD_PAGE);
+        // 広げても、出す件数をこれ以下に保つ
+        let cap = CHILD_PAGE.saturating_mul(10);
+        let (skip, lim) = if index >= lim && index < lim.saturating_add(CHILD_PAGE) && page_end - skip <= cap {
+            (skip, page_end)
+        } else if index < skip && index.saturating_add(CHILD_PAGE) >= skip && lim - page <= cap {
+            (page, lim)
+        } else {
+            (page, page_end)
+        };
+        self.set_window(id, skip, lim);
+        true
+    }
+
+    fn set_window(&mut self, id: u64, skip: u32, lim: u32) {
+        if skip == 0 {
+            self.skips.remove(&id);
+        } else {
+            self.skips.insert(id, skip);
+        }
+        if lim == CHILD_PAGE {
+            self.limits.remove(&id);
+        } else {
+            self.limits.insert(id, lim);
+        }
+    }
 }
 
 /// JSON のタブのツリーの状態。文書 (`Doc`) が持つ
@@ -154,6 +205,10 @@ pub struct JsonView {
     parsed: Option<Parsed>,
     /// 最後に解析を試みた (本文の版, コメントを許すか)
     tried: Option<(u64, bool)>,
+    /// `tried` の解析でツリーも作ったか (ソースだけの表示では、誤りを調べるだけでツリーを持たない)
+    tried_tree: bool,
+    /// 別のスレッドで解析している途中
+    job: Option<Job>,
     /// `tried` の解析の誤り
     error: Option<ErrInfo>,
     st: TreeState,
@@ -163,6 +218,53 @@ pub struct JsonView {
     blocks: Option<(u64, u64, u32, Arc<Vec<BlockPos>>)>,
     /// 行の中で書き換えている値・キー
     editing: Option<Editing>,
+}
+
+/// 解析の結果: ツリー (解析した本文, 値の表, 識別子) か、誤りを調べただけ (`None`) か、誤り
+type Done = Result<Option<(String, JsonDoc, Vec<u64>)>, ErrInfo>;
+
+/// 別のスレッドでの解析 (入力のたびの、大きな本文の解析)
+struct Job {
+    rev: u64,
+    lenient: bool,
+    tree: bool,
+    rx: std::sync::mpsc::Receiver<Done>,
+}
+
+/// 解析する。`tree` ならツリーにする値の表と識別子も返す (値の数に上限を付ける)
+fn analyze(text: &str, lenient: bool, tree: bool) -> Result<Option<(JsonDoc, Vec<u64>)>, ErrInfo> {
+    let opts = Opts { lenient, max_nodes: tree.then_some(MAX_TREE_NODES) };
+    match parse::parse_report(text, opts) {
+        Ok(doc) if tree => {
+            let ids = node_ids(&doc, text);
+            Ok(Some((doc, ids)))
+        }
+        Ok(_) => Ok(None),
+        Err(r) => Err(err_info(text, r)),
+    }
+}
+
+/// 解析の誤りのまとめを、出す形にする
+fn err_info(text: &str, r: parse::Report) -> ErrInfo {
+    let e = r.first;
+    let (line, col) = parse::line_col(text, e.byte);
+    if e.too_many {
+        // 書き方の誤りではないので、ソースに波線は引かない
+        let msg = format!("値が {} 個を超えるため、ツリーにできません", MAX_TREE_NODES);
+        return ErrInfo { byte: e.byte, line, col, msg, chs: Vec::new(), total: 1 };
+    }
+    // バイト位置を、前から順に 1 度だけ数えて文字位置にする
+    let mut chs = Vec::with_capacity(r.at.len());
+    let (mut b, mut ch) = (0, 0);
+    for &at in &r.at {
+        let at = at.min(text.len());
+        if at >= b {
+            ch += crate::search::byte_to_char(&text[b..], at - b);
+            b = at;
+        }
+        chs.push(ch);
+    }
+    ErrInfo { byte: e.byte, line, col, msg: e.msg, chs, total: r.total }
 }
 
 /// 行の中の入力欄
@@ -218,7 +320,7 @@ pub struct Input<'a> {
     pub lenient: bool,
     pub font_size: f32,
     pub salt: egui::Id,
-    /// ソースのカーソルの文字位置 (ソースが見えているときだけ。動いたら、その場所をツリーで選んで見せる)
+    /// ソースのカーソルのバイト位置 (ソースが見えているときだけ。動いたら、その場所をツリーで選んで見せる)
     pub caret: Option<usize>,
     /// このフレームで、ツリーのスクロール量をこの値にする (分割のときのスクロールの連動)
     pub set_scroll_y: Option<f32>,
@@ -258,6 +360,8 @@ enum Act {
     Select(u32),
     Reveal(u32),
     More(u32),
+    /// 省いた子の手前の `CHILD_PAGE` 件も出す
+    Less(u32),
     Subtree(u32, bool),
     CopyPath(u32),
     CopyValue(u32),
@@ -275,6 +379,8 @@ impl JsonView {
     pub fn forget(&mut self) {
         self.parsed = None;
         self.tried = None;
+        self.tried_tree = false;
+        self.job = None;
         self.error = None;
         self.st.rows = None;
         self.st.sel_node = None;
@@ -285,7 +391,10 @@ impl JsonView {
     /// 本文を書き換えた直後: すぐ解析し直し、カーソルを置いたバイト位置 `byte` の値を選ぶ
     pub fn after_edit(&mut self, text: &str, rev: u64, lenient: bool, byte: usize) {
         self.editing = None;
-        self.refresh(text, rev, f64::INFINITY, lenient, true);
+        // 大きな本文で、まだツリーを作っていない (「ツリーを更新」を押していない) なら解析しない
+        // (ツリーだけの表示での Ctrl+Z などで、止まらないように)
+        let force = text.len() <= AUTO_MAX_BYTES || self.parsed.is_some();
+        self.refresh(text, rev, f64::INFINITY, lenient, force);
         if self.error.is_none() {
             self.reveal_at(byte);
         }
@@ -307,20 +416,29 @@ impl JsonView {
         self.editing.as_ref().is_some_and(|e| e.buf != e.orig)
     }
 
-    /// 保存の前: 入力欄の書き換えを確定して、本文への置き換えを返す (`Ok(None)` は何もしなくてよい)。
+    /// 保存・表示の切り替えの前: 入力欄の書き換えを確定して、本文への置き換えを返す
+    /// (`Ok(None)` は何もしなくてよい。入力欄は閉じた)。`Ok(Some)` のときは、入力欄を開いたまま返す
+    /// (本文に当てると `after_edit` で閉じる。当てられなかったら、打った内容が残る)。
     /// 確定できなければ、入力欄を開いたまま理由を出し、その理由を返す
     pub fn commit_pending(&mut self, text: &str, rev: u64) -> Result<Option<(u64, Splice)>, String> {
         let Some(ed) = self.editing.as_mut() else { return Ok(None) };
-        let current = self.parsed.as_ref().filter(|p| p.rev == rev && p.rev == ed.rev && p.src == text && self.error.is_none());
-        let Some(p) = current.filter(|_| ed.buf != ed.orig) else {
+        if ed.buf == ed.orig {
             self.editing = None;
             return Ok(None);
+        }
+        let current = self.parsed.as_ref().filter(|p| p.rev == rev && p.rev == ed.rev && p.src == text && self.error.is_none());
+        let Some(p) = current else {
+            // 入力欄を開いた後で本文が変わった: 古い位置を書き換えないが、打った内容を黙って捨てない
+            let m = "入力欄を開いた後で本文が変わったため、確定できません (Esc で閉じてから、もう一度書き換えてください)".to_string();
+            ed.err = Some(m.clone());
+            ed.focus = true;
+            return Err(m);
         };
         match edit::rewrite(&p.doc, &p.src, ed.node, ed.field, &ed.buf, ed.raw) {
-            Ok(sp) => {
-                let rev = p.rev;
+            Ok(Some(sp)) => Ok(Some((p.rev, sp))),
+            Ok(None) => {
                 self.editing = None;
-                Ok(sp.map(|sp| (rev, sp)))
+                Ok(None)
             }
             Err(m) => {
                 ed.err = Some(m.clone());
@@ -333,6 +451,11 @@ impl JsonView {
     /// 開いている入力欄の識別子
     pub fn editor_id(&self) -> Option<egui::Id> {
         self.editing.as_ref().map(|e| e.id)
+    }
+
+    /// 入力欄を、確定せずに閉じる (読み直しなど、本文を丸ごと置き換える前)
+    pub fn cancel_edit(&mut self) {
+        self.editing = None;
     }
 
     /// 行の中の入力欄を開いているか
@@ -369,23 +492,80 @@ impl JsonView {
     /// 必要なら解析し直す。入力の途中なら、あと何秒待つかを返す。
     /// `force` はボタンでの更新 (大きなファイルでも、入力の途中でもすぐ解析する)
     pub fn refresh(&mut self, text: &str, rev: u64, idle_secs: f64, lenient: bool, force: bool) -> Option<f64> {
-        if self.tried == Some((rev, lenient)) {
-            return None;
+        self.refresh_with(text, rev, idle_secs, lenient, force, true)
+    }
+
+    /// ツリーを出さない (ソースだけの) 表示: 誤りの場所 (赤い波線) のためだけに解析する。
+    /// ツリーは持たない (前のツリーも手放す)。待つ秒数は `refresh` と同じ
+    pub fn check(&mut self, text: &str, rev: u64, idle_secs: f64, lenient: bool) -> Option<f64> {
+        self.refresh_with(text, rev, idle_secs, lenient, false, false)
+    }
+
+    fn refresh_with(&mut self, text: &str, rev: u64, idle_secs: f64, lenient: bool, force: bool, tree: bool) -> Option<f64> {
+        self.poll_job();
+        if self.tried == Some((rev, lenient)) && (self.tried_tree || !tree) {
+            return self.job.as_ref().map(|_| POLL_SECS);
         }
-        if !force {
+        if force {
+            // この場で解析する: 途中の解析の結果は使わない (古い版で上書きしない)
+            self.job = None;
+        } else {
             if text.len() > AUTO_MAX_BYTES {
                 return None;
+            }
+            if self.job.is_some() {
+                // 途中の解析が終わるまで、次を始めない (スレッドを積み上げない)
+                return Some(POLL_SECS);
             }
             if self.tried.is_some() && idle_secs < DEBOUNCE_SECS {
                 return Some(DEBOUNCE_SECS - idle_secs);
             }
-        }
-        self.tried = Some((rev, lenient));
-        match parse::parse_report(text, Opts { lenient, ..Opts::default() }) {
-            Ok(doc) => {
-                self.error = None;
+            if text.len() > BG_MIN_BYTES {
+                let (tx, rx) = std::sync::mpsc::channel();
                 let src = text.to_string();
-                let ids = node_ids(&doc, &src);
+                let spawned = std::thread::Builder::new().name("json-parse".into()).spawn(move || {
+                    let done = analyze(&src, lenient, tree).map(|o| o.map(|(doc, ids)| (src, doc, ids)));
+                    let _ = tx.send(done);
+                });
+                if spawned.is_ok() {
+                    self.job = Some(Job { rev, lenient, tree, rx });
+                    return Some(POLL_SECS);
+                }
+                // スレッドを作れなければ、この場で解析する
+            }
+        }
+        let done = analyze(text, lenient, tree).map(|o| o.map(|(doc, ids)| (text.to_string(), doc, ids)));
+        self.install(rev, lenient, tree, done);
+        None
+    }
+
+    /// 別のスレッドの解析が終わっていたら、結果を取り込む
+    fn poll_job(&mut self) {
+        let Some(j) = &self.job else { return };
+        let done = match j.rx.try_recv() {
+            Ok(done) => done,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            // スレッドが結果を返さずに終わった (メモリが足りないなど): 同じ版で繰り返さない
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(ErrInfo {
+                byte: 0,
+                line: 1,
+                col: 1,
+                msg: "解析できませんでした (メモリが足りない可能性があります)".into(),
+                chs: Vec::new(),
+                total: 1,
+            }),
+        };
+        let j = self.job.take().expect("上で確かめた");
+        self.install(j.rev, j.lenient, j.tree, done);
+    }
+
+    /// 解析の結果を取り込む
+    fn install(&mut self, rev: u64, lenient: bool, tree: bool, done: Done) {
+        self.tried = Some((rev, lenient));
+        self.tried_tree = tree;
+        match done {
+            Ok(Some((src, doc, ids))) => {
+                self.error = None;
                 self.st.sel_node = self
                     .st
                     .selected
@@ -395,24 +575,16 @@ impl JsonView {
                 self.parsed = Some(Parsed { rev, src, doc, ids });
                 self.st.rows = None;
             }
-            Err(r) => {
-                let e = r.first;
-                let (line, col) = parse::line_col(text, e.byte);
-                // バイト位置を、前から順に 1 度だけ数えて文字位置にする
-                let mut chs = Vec::with_capacity(r.at.len());
-                let (mut b, mut ch) = (0, 0);
-                for &at in &r.at {
-                    let at = at.min(text.len());
-                    if at >= b {
-                        ch += crate::search::byte_to_char(&text[b..], at - b);
-                        b = at;
-                    }
-                    chs.push(ch);
-                }
-                self.error = Some(ErrInfo { byte: e.byte, line, col, msg: e.msg, chs, total: r.total });
+            Ok(None) => {
+                // 誤りを調べただけ: ツリーを持たない (メモリを空ける)
+                self.error = None;
+                self.parsed = None;
+                self.st.rows = None;
+                self.st.sel_node = None;
+                self.blocks = None;
             }
+            Err(e) => self.error = Some(e),
         }
-        None
     }
 
     /// 上の帯とツリーを描く
@@ -513,7 +685,9 @@ impl JsonView {
         ui.separator();
 
         let Some(p) = &self.parsed else {
-            if self.error.is_none() && big {
+            if self.job.is_some() {
+                ui.label(egui::RichText::new("解析しています…").weak());
+            } else if self.error.is_none() && big {
                 ui.label(egui::RichText::new("「ツリーを更新」を押すと、ツリーを作ります").weak());
             }
             return out;
@@ -528,8 +702,7 @@ impl JsonView {
         if let Some(caret) = inp.caret.filter(|_| current) {
             if self.followed != Some((inp.rev, caret)) {
                 self.followed = Some((inp.rev, caret));
-                let byte = crate::search::char_to_byte(inp.text, caret);
-                self.reveal_at(byte);
+                self.reveal_at(caret);
             }
         }
         let Some(p) = &self.parsed else { return out };
@@ -607,10 +780,7 @@ impl JsonView {
                 self.st.set_open(x.depth, id, true);
                 changed = true;
             }
-            let need =
-                (doc.nodes[child as usize].index / CHILD_PAGE + 1).saturating_mul(CHILD_PAGE);
-            if self.st.limit(id) < need {
-                self.st.limits.insert(id, need);
+            if self.st.show_child(id, doc.nodes[child as usize].index) {
                 changed = true;
             }
             child = cur;
@@ -655,6 +825,13 @@ impl JsonView {
                 let id = ids[n as usize];
                 let lim = self.st.limit(id).saturating_add(CHILD_PAGE);
                 self.st.limits.insert(id, lim);
+                self.st.ver += 1;
+            }
+            Act::Less(n) => {
+                let id = ids[n as usize];
+                let skip = self.st.skip(id).saturating_sub(CHILD_PAGE);
+                let lim = self.st.limit(id);
+                self.st.set_window(id, skip, lim);
                 self.st.ver += 1;
             }
             Act::Subtree(n, open) => {
@@ -743,9 +920,23 @@ fn build_rows(doc: &JsonDoc, ids: &[u64], st: &TreeState) -> Vec<Row> {
     }
     rows.push(Row::Node(0));
     let mut stack: Vec<Frame> = Vec::new();
+    // 開いたノードの子をたどり始める (先頭を省くなら、省いた印の行を出して、その先から)
+    let open = |rows: &mut Vec<Row>, stack: &mut Vec<Frame>, n: u32| {
+        let node = &doc.nodes[n as usize];
+        let id = ids[n as usize];
+        let skip = st.skip(id).min(node.len.saturating_sub(1));
+        let mut cur = node.first_child;
+        for _ in 0..skip {
+            cur = doc.nodes[cur as usize].next;
+        }
+        if skip > 0 {
+            rows.push(Row::Skipped { parent: n, skipped: skip, first: cur });
+        }
+        stack.push(Frame { parent: n, cur, shown: skip, limit: st.limit(id).max(skip.saturating_add(1)) });
+    };
     let root = &doc.nodes[0];
     if root.kind.is_container() && root.len > 0 && st.is_open(0, ids[0]) {
-        stack.push(Frame { parent: 0, cur: root.first_child, shown: 0, limit: st.limit(ids[0]) });
+        open(&mut rows, &mut stack, 0);
     }
     while let Some(top) = stack.last_mut() {
         if top.cur == NONE {
@@ -764,7 +955,7 @@ fn build_rows(doc: &JsonDoc, ids: &[u64], st: &TreeState) -> Vec<Row> {
         rows.push(Row::Node(c));
         let id = ids[c as usize];
         if node.kind.is_container() && node.len > 0 && st.is_open(node.depth, id) {
-            stack.push(Frame { parent: c, cur: node.first_child, shown: 0, limit: st.limit(id) });
+            open(&mut rows, &mut stack, c);
         }
     }
     rows
@@ -912,7 +1103,7 @@ fn draw_tree(
                         let open = has_kids
                             && match rows.get(i + 1) {
                                 Some(Row::Node(m)) => doc.nodes[*m as usize].parent == n,
-                                Some(Row::More { parent, .. }) => *parent == n,
+                                Some(Row::More { parent, .. } | Row::Skipped { parent, .. }) => *parent == n,
                                 None => false,
                             };
                         let tri = egui::Rect::from_min_size(egui::pos2(rect.left() + x0, rect.top()), egui::vec2(tri_w, row_h));
@@ -1045,6 +1236,24 @@ fn draw_tree(
                         ui.painter().galley(egui::pos2(rect.left() + x0, gy), galley, pal.weak);
                         if resp.clicked() {
                             acts.push(Act::More(parent));
+                        }
+                    }
+                    Row::Skipped { parent, skipped, .. } => {
+                        let pn = &doc.nodes[parent as usize];
+                        let x0 = (pn.depth + 1) as f32 * indent_w + tri_w;
+                        let text = format!("… 前の {skipped} 件は省いています (クリックで前の {} 件も表示)", skipped.min(CHILD_PAGE));
+                        let galley = ui.fonts(|f| {
+                            f.layout_job(LayoutJob::simple_singleline(text, font.clone(), ui.visuals().hyperlink_color))
+                        });
+                        let w = (x0 + galley.size().x + 8.0).max(full_w);
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, row_h), egui::Sense::click());
+                        if resp.hovered() {
+                            ui.painter().rect_filled(rect, 2.0, ui.visuals().widgets.hovered.weak_bg_fill);
+                        }
+                        let gy = rect.center().y - galley.size().y / 2.0;
+                        ui.painter().galley(egui::pos2(rect.left() + x0, gy), galley, pal.weak);
+                        if resp.clicked() {
+                            acts.push(Act::Less(parent));
                         }
                     }
                 }
@@ -1204,11 +1413,14 @@ fn row_blocks(doc: &JsonDoc, rows: &[Row], row_h: f32) -> Vec<BlockPos> {
                 let start = doc.head(n).max(prev_end);
                 let end = match rows.get(i + 1) {
                     Some(Row::Node(m)) if doc.nodes[*m as usize].parent == n => doc.head(*m),
+                    // 子の先頭を省いた: 開き括弧までにする (省いた子は、次の印の行が受け持つ)
+                    Some(Row::Skipped { parent, .. }) if *parent == n => doc.nodes[n as usize].start as usize + 1,
                     _ => doc.nodes[n as usize].end as usize,
                 };
                 start..end.max(start)
             }
             Row::More { .. } => prev_end..prev_end,
+            Row::Skipped { first, .. } => prev_end..doc.head(first).max(prev_end),
         };
         prev_end = range.end;
         blocks.push((range, i as f32 * row_h, (i + 1) as f32 * row_h));
@@ -1333,11 +1545,22 @@ mod tests {
     #[test]
     fn big_text_needs_button() {
         let mut v = JsonView::default();
-        let big = format!("[{}0]", "0,".repeat(AUTO_MAX_BYTES / 2 + 1));
+        let big = format!("[{}0]", "1000,".repeat(AUTO_MAX_BYTES / 5 + 1));
         assert_eq!(v.refresh(&big, 1, 9.0, false, false), None);
         assert!(v.parsed.is_none(), "大きいものは自動では解析しない");
         v.refresh(&big, 1, 0.0, false, true);
         assert!(v.parsed.is_some());
+        // 値が多すぎるときは、ツリーを作らずに理由を出す (書き方の誤りではないので、波線は引かない)
+        let many = format!("[{}0]", "0,".repeat(MAX_TREE_NODES));
+        v.refresh(&many, 2, 0.0, false, true);
+        let e = v.error.as_ref().expect("理由を出す");
+        assert!(e.msg.contains("ツリーにできません"), "{}", e.msg);
+        assert!(v.errors_at(2, false).is_empty());
+        // ソースだけの表示の誤りの確かめには、上限を付けない
+        while v.check(&many, 3, 9.0, false).is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(v.error.is_none());
     }
 
     #[test]
@@ -1434,6 +1657,115 @@ mod tests {
         let c = p.doc.nodes[n as usize].parent;
         let arr = p.doc.nodes[c as usize].parent;
         assert_eq!(v.st.limit(p.ids[arr as usize]), 3000);
+        // 離れているので、前の 2,000 件は並べずに省く
+        assert_eq!(v.st.skip(p.ids[arr as usize]), 2000);
+        assert!(rows.iter().any(|r| matches!(r, Row::Skipped { skipped: 2000, .. })));
+    }
+
+    #[test]
+    fn far_children_are_windowed() {
+        let s = format!("[{}]", vec!["7"; 50_000].join(","));
+        let mut v = JsonView::default();
+        v.refresh(&s, 1, 1.0, false, false);
+        // 末尾の値を見せても、そこまでの子をすべては並べない
+        v.reveal_at(s.len() - 2);
+        let p = v.parsed.as_ref().unwrap();
+        let rows = build_rows(&p.doc, &p.ids, &v.st);
+        assert!(rows.len() <= 2 + CHILD_PAGE as usize, "{}", rows.len());
+        let n = v.st.sel_node.unwrap();
+        assert_eq!(p.doc.nodes[n as usize].index, 49_999);
+        assert!(rows.contains(&Row::Node(n)));
+        let Row::Node(first) = rows[2] else { panic!("省いた印の次は子") };
+        assert_eq!(rows[1], Row::Skipped { parent: 0, skipped: 49_000, first });
+        assert_eq!(p.doc.nodes[first as usize].index, 49_000);
+        // 位置の表: 省いた印の行は、省いた子の範囲を受け持つ (前から順)
+        let blocks = row_blocks(&p.doc, &rows, 10.0);
+        assert!(blocks.windows(2).all(|w| w[0].0.end <= w[1].0.start));
+        assert_eq!(blocks[0].0, 0..1);
+        // すぐ前の値は、範囲を広げて見せる
+        let root = p.ids[0];
+        assert!(v.st.show_child(root, 48_500));
+        assert_eq!((v.st.skip(root), v.st.limit(root)), (48_000, 50_000));
+        // 前の区切りも出す・続きを出す
+        let ctx = egui::Context::default();
+        let mut out = Out::default();
+        v.apply(&ctx, Act::Less(0), &mut out, true);
+        assert_eq!(v.st.skip(root), 47_000);
+        // 先頭の近くへ戻ったら、先頭の区切りだけ
+        assert!(v.st.show_child(root, 3));
+        assert_eq!((v.st.skip(root), v.st.limit(root)), (0, CHILD_PAGE));
+        assert!(v.st.skips.is_empty() && v.st.limits.is_empty());
+    }
+
+    #[test]
+    fn source_only_check_keeps_no_tree() {
+        let mut v = JsonView::default();
+        v.refresh("[1, 2]", 1, 1.0, false, false);
+        assert!(v.parsed.is_some());
+        // ソースだけの表示: 誤りだけ調べ、ツリーは手放す
+        assert_eq!(v.check("[1, 2, 3]", 2, 1.0, false), None);
+        assert!(v.parsed.is_none());
+        assert!(v.errors_at(2, false).is_empty());
+        assert_eq!(v.check("[1, /*c*/ 2]", 3, 1.0, false), None);
+        assert_eq!(v.errors_at(3, false), &[4]);
+        // ツリーを出したら、同じ版でもツリーを作る
+        v.check("[1]", 4, 1.0, false);
+        assert!(v.parsed.is_none());
+        v.refresh("[1]", 4, 1.0, false, false);
+        assert!(v.parsed.is_some());
+    }
+
+    #[test]
+    fn large_text_is_parsed_in_background() {
+        let s = format!("[{}0]", "1,".repeat(BG_MIN_BYTES / 2 + 1));
+        let mut v = JsonView::default();
+        assert_eq!(v.refresh(&s, 1, 1.0, false, false), Some(POLL_SECS), "別のスレッドで解析を始めた");
+        assert!(v.parsed.is_none() && v.job.is_some());
+        let t0 = std::time::Instant::now();
+        while v.refresh(&s, 1, 1.0, false, false).is_some() {
+            assert!(t0.elapsed().as_secs() < 30, "終わらない");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(v.job.is_none());
+        assert_eq!(v.parsed.as_ref().map(|p| p.rev), Some(1));
+        // 書き換えた直後 (Ctrl+Z など) は、この場で解析する。途中の解析は使わない
+        let s2 = format!("[{}2]", "1,".repeat(BG_MIN_BYTES / 2 + 1));
+        assert!(v.refresh(&s2, 2, 1.0, false, false).is_some());
+        let s3 = format!("[{}3]", "1,".repeat(BG_MIN_BYTES / 2 + 1));
+        v.after_edit(&s3, 3, false, 1);
+        assert!(v.job.is_none());
+        assert_eq!(v.parsed.as_ref().map(|p| p.rev), Some(3));
+    }
+
+    #[test]
+    fn after_edit_skips_big_text_without_tree() {
+        let mut v = JsonView::default();
+        let big = format!("[{}0]", "1000,".repeat(AUTO_MAX_BYTES / 5 + 1));
+        v.after_edit(&big, 1, false, 1);
+        assert!(v.parsed.is_none() && v.tried.is_none(), "「ツリーを更新」の前は解析しない");
+        v.refresh(&big, 1, 0.0, false, true);
+        v.after_edit(&big, 2, false, 1);
+        assert_eq!(v.parsed.as_ref().map(|p| p.rev), Some(2), "ツリーを作った後は、すぐ作り直す");
+    }
+
+    #[test]
+    fn stale_pending_edit_is_not_dropped() {
+        let mut v = JsonView::default();
+        v.refresh("[1]", 1, 1.0, false, false);
+        v.st.sel_node = Some(1);
+        v.open_editor(Field::Value);
+        v.editing.as_mut().unwrap().buf = "23".into();
+        // 本文が変わった後: 黙って捨てずに、理由を返す
+        assert!(v.commit_pending("[1] ", 2).is_err());
+        assert!(v.has_pending_edit());
+        // 同じ版なら、置き換えを返す (当てるまで入力欄は開いたまま)
+        let (rev, sp) = v.commit_pending("[1]", 1).unwrap().unwrap();
+        assert_eq!((rev, sp.apply_to("[1]")), (1, "[23]".to_string()));
+        assert!(v.has_pending_edit());
+        // 変えていなければ閉じるだけ
+        v.editing.as_mut().unwrap().buf = "1".into();
+        assert!(matches!(v.commit_pending("[1]", 1), Ok(None)));
+        assert!(!v.is_editing());
     }
 
     #[test]
