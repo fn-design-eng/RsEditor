@@ -13,6 +13,7 @@ mod instance;
 mod recovery;
 mod search;
 mod settings;
+mod srcedit;
 mod tabdrag;
 
 use eframe::egui;
@@ -25,7 +26,7 @@ use markdown::{view, MdDoc, ViewMode};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 const APP_NAME: &str = "RsEditor";
 
@@ -101,40 +102,6 @@ struct DocStats {
     lines: usize,
 }
 
-/// galley の各表示行が属する論理行の番号 (1 始まり)。行番号を、見えている行からだけ描くために使う。
-///
-/// galley そのものは持たない (egui が文字の描画用の画像 (フォントアトラス) を作り直したときに、
-/// 古い galley を使い回すと文字が崩れるため。galley は毎フレーム egui の
-/// キャッシュ (`Fonts::layout_job`) から受け取る)。どの galley の結果かを `Weak` で覚え、
-/// 同じ galley のときだけ使い回す (Weak は確保領域を生かすので、ポインタの再利用で
-/// 別の galley と取り違えることはない)
-struct RowLines {
-    galley: Weak<egui::Galley>,
-    lines: Vec<u32>,
-}
-
-/// 各表示行の論理行番号。`ends_with_newline` は各表示行が改行で終わるか
-fn row_line_numbers(ends_with_newline: impl Iterator<Item = bool>) -> Vec<u32> {
-    let mut line = 1u32;
-    ends_with_newline
-        .map(|nl| {
-            let n = line;
-            if nl {
-                line += 1;
-            }
-            n
-        })
-        .collect()
-}
-
-/// 画面の上端 `top` より下にかかる最初の表示行の番号 (二分探索)。
-/// `galley_pos_y` は galley の左上の画面上の y 座標
-fn first_visible_row(galley: &egui::Galley, galley_pos_y: f32, top: f32) -> usize {
-    galley
-        .rows
-        .partition_point(|r| galley_pos_y + r.rect.max.y < top)
-}
-
 /// 検索結果のキャッシュ。検索語・検索条件・文書の版が変わったときだけ作り直す。
 /// 一致は先頭から `search::MAX_STORED_MATCHES` 件までしか覚えない (表示の強調と件数表示用)
 struct FindCache {
@@ -181,6 +148,9 @@ struct Doc {
     /// DataClasys で復号して開いた文書か。文字コードを指定して開き直すときに、
     /// 復号してから指定の文字コードを適用するために覚える
     decrypted: bool,
+    /// 別のファイルへ保存したが、保存先を確かめられず、その保存先が暗号化されているか (平文の退避を止めるか) が
+    /// まだ決まっていない。やり直しの保存で結果が決まったときに `decrypted` へ反映して、消す
+    protect_pending: bool,
     /// 保存した直後に、保存先が書いた内容と一致するか確かめられなかった
     /// (`fileio::Written::Unverified`)。指紋が当てにならないので、次の保存の前に確認する
     disk_unverified: bool,
@@ -196,7 +166,8 @@ struct Doc {
     mixed_eol: bool,
     find_cache: Option<FindCache>,
     stats: Option<DocStats>,
-    row_lines: Option<RowLines>,
+    /// 新しい編集欄 (`srcedit`) の行の表。版が変わったら作り直す (使わないときは空)
+    src_index: srcedit::LineIndex,
     /// Markdown のタブの表示モード (Markdown でないタブでは使わず、常にソース)。
     /// 文書が持つので、タブを別のウィンドウへ移しても保たれる
     view_mode: ViewMode,
@@ -226,6 +197,19 @@ fn should_reparse(cache_rev: Option<u64>, rev: u64, idle_secs: f64) -> bool {
     match cache_rev {
         None => true,
         Some(r) => r != rev && idle_secs >= MD_DEBOUNCE_SECS,
+    }
+}
+
+/// 保存の確認の画面の保存先が Markdown のファイルか (そこから「名前を付けて保存」で選び直すときに使う)
+fn modal_dest_is_markdown(m: Option<&Modal>) -> bool {
+    match m {
+        Some(
+            Modal::Lossy { path, .. }
+            | Modal::LossyLoad { path, .. }
+            | Modal::Conflict { path, .. }
+            | Modal::Unverified { path, .. },
+        ) => markdown::is_markdown(Some(path)),
+        _ => false,
     }
 }
 
@@ -276,6 +260,7 @@ impl Doc {
             fingerprint: None,
             plain_digest: None,
             decrypted: false,
+            protect_pending: false,
             disk_unverified: false,
             cursor_idx: 0,
             line_col: (1, 1),
@@ -284,7 +269,7 @@ impl Doc {
             mixed_eol: false,
             find_cache: None,
             stats: None,
-            row_lines: None,
+            src_index: srcedit::LineIndex::default(),
             view_mode: ViewMode::Source,
             md_untitled: false,
             md: None,
@@ -474,6 +459,59 @@ struct FindState {
     focus_query: bool,
 }
 
+/// 検索・置換が対象にするペイン (Markdown の分割表示で、最後に触った側)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FindPane {
+    Source,
+    Preview,
+}
+
+/// 文書ごとの、プレビューの検索の状態 (前のフレームの一致と、今選んでいる一致)
+#[derive(Default)]
+struct PvFind {
+    /// `hits` を求めたときの検索語・大文字小文字の区別 (今の設定と違えば古い)
+    query: String,
+    case_sensitive: bool,
+    /// 前のフレームの一致 (表示の上から下の順)
+    hits: Vec<view::PreviewHit>,
+    /// 今選んでいる一致 (塊の識別と、塊の中の文字位置)
+    current: Option<(view::HitKey, std::ops::Range<usize>)>,
+    /// 次のフレームで、今の一致が見えるようにスクロールする
+    scroll: bool,
+    /// 前のフレームの縦のスクロール量 (見えている範囲の上端)
+    scroll_y: f32,
+    /// 検索バーが閉じている間に F3 が押された: 次のフレームで 1 回だけ検索して一覧を作り直し、
+    /// その結果で次 (true)・前 (false) へ移る
+    pending: Vec<(bool, String, bool)>,
+    /// 次のフレームで、バーが閉じていても 1 回だけ検索する (一覧の作り直し・選んだ一致へのスクロール)
+    refresh: bool,
+}
+
+impl PvFind {
+    /// 今の一致の次・前を選ぶ (最後まで行ったら先頭へ回る。今の一致が無いときは、見えている範囲の上端の
+    /// 次・前から)。選んだら次のフレームでスクロールする。(件数, 選んだ番号) を返す。一致が無ければ `None`
+    fn step(&mut self, forward: bool) -> Option<(usize, usize)> {
+        let n = self.hits.len();
+        if n == 0 {
+            return None;
+        }
+        let cur = self
+            .current
+            .as_ref()
+            .and_then(|(k, r)| self.hits.iter().position(|h| h.key == *k && h.pos == *r));
+        let next = match cur {
+            Some(i) if forward => (i + 1) % n,
+            Some(i) => (i + n - 1) % n,
+            None if forward => self.hits.iter().position(|h| h.bottom > self.scroll_y).unwrap_or(0),
+            None => self.hits.iter().rposition(|h| h.top < self.scroll_y).unwrap_or(n - 1),
+        };
+        let h = &self.hits[next];
+        self.current = Some((h.key, h.pos.clone()));
+        self.scroll = true;
+        Some((n, next))
+    }
+}
+
 /// 文書ごとの編集欄の id
 fn editor_id(doc_id: u64) -> egui::Id {
     egui::Id::new(("editor", doc_id))
@@ -496,55 +534,18 @@ fn set_editor_sel(ctx: &egui::Context, id: egui::Id, start: usize, end: usize) {
     state.store(ctx, id);
 }
 
-/// 本文の大きさに応じた、Undo 履歴の最大件数。
-///
-/// 履歴は各時点の本文を丸ごと持つので、大きな文書では件数を絞らないとメモリを使い尽くす。
-/// egui 0.29 の `TextEditState::undoer()` は履歴全体を複製して返し、複製を避ける API が
-/// 無い (複製の確保の失敗も捕まえられない)。そこで、複製されても困らない大きさに収まるよう、
-/// 文書の大きさに反比例して件数を減らす (全体で約 256 MiB、最小 2 件、最大 100 件)。
-fn undo_limit(text_len: usize) -> usize {
-    #[cfg(not(test))]
-    const BUDGET: usize = 256 * 1024 * 1024;
-    // テストでは、小さな文書で件数が絞られる状況を作れるよう、予算を差し替えられる
-    #[cfg(test)]
-    let budget = TEST_UNDO_BUDGET.with(|b| b.get()).unwrap_or(256 * 1024 * 1024);
-    #[cfg(not(test))]
-    let budget = BUDGET;
-    (budget / text_len.max(1)).clamp(2, 100)
-}
-
-#[cfg(test)]
-thread_local! {
-    static TEST_UNDO_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-}
-
-type Undoer = egui::util::undoer::Undoer<(CCursorRange, String)>;
-
-fn bounded_undoer(limit: usize) -> Undoer {
-    Undoer::with_settings(egui::util::undoer::Settings {
-        max_undos: limit,
-        ..Default::default()
-    })
-}
-
-/// 編集欄の Undo 履歴に設定している件数の上限 (egui の履歴からは読み出せないので、
-/// 設定したときに記録しておく)。記録が無ければ既定の 100
-#[derive(Clone, Copy)]
-struct UndoLimit(usize);
-
-fn recorded_undo_limit(ctx: &egui::Context, id: egui::Id) -> usize {
-    ctx.data(|d| d.get_temp::<UndoLimit>(id)).map_or(100, |l| l.0)
-}
-
 /// `replace_text_with_undo` の、失敗しうる準備 (複製・予約) をすべて済ませたもの。
 /// `apply` は失敗しない。保存のように「ディスクへ書いた後で画面を更新する」処理が、
 /// 書いた後に失敗して画面とファイルが食い違うことのないよう、準備だけを先にできるようにしてある
 struct PreparedReplace {
     new_text: String,
-    undoer: Undoer,
-    limit: usize,
+    /// 履歴に積む差分と、書き換える前の選択範囲
+    pending: srcedit::PendingEdit,
+    before: CCursorRange,
     range: CCursorRange,
 }
+
+
 
 /// 置換後の本文と Undo 履歴を用意する。メモリが足りずに複製できないときは `None`
 /// (何も変えない)
@@ -555,33 +556,14 @@ fn prepare_replace(
     new_text: String,
     new_sel: (usize, usize),
 ) -> Option<PreparedReplace> {
-    let (old_copy, new_copy) = (try_clone(text)?, try_clone(&new_text)?);
     let state = TextEditState::load(ctx, id).unwrap_or_default();
     let old_range = state
         .cursor
         .char_range()
         .unwrap_or_else(|| CCursorRange::one(CCursor::new(0)));
     let new_range = CCursorRange::two(CCursor::new(new_sel.0), CCursor::new(new_sel.1));
-    // 大きな文書では、履歴の件数を絞った新しい履歴にする (それ以前の履歴は捨てる)
-    let want = undo_limit(text.len().max(new_text.len()));
-    let recorded = recorded_undo_limit(ctx, id);
-    let (mut undoer, limit) = if want < recorded {
-        (bounded_undoer(want), want)
-    } else {
-        (state.undoer(), recorded)
-    };
-    undoer.add_undo(&(old_range, old_copy));
-    let new_state = (new_range, new_copy);
-    // 新しい編集なので、Undo 後に残っている Redo を捨てる。egui 0.29 の Undoer には
-    // Redo を消す API が無いが、最新の履歴と異なる状態で redo() を呼ぶと Redo が消える
-    let _ = undoer.redo(&new_state);
-    undoer.add_undo(&new_state);
-    Some(PreparedReplace {
-        new_text,
-        undoer,
-        limit,
-        range: new_range,
-    })
+    let pending = srcedit::PendingEdit::diff(text, &new_text)?;
+    Some(PreparedReplace { new_text, pending, before: old_range, range: new_range })
 }
 
 impl PreparedReplace {
@@ -589,10 +571,10 @@ impl PreparedReplace {
     fn apply(self, ctx: &egui::Context, id: egui::Id, text: &mut String) {
         let mut state = TextEditState::load(ctx, id).unwrap_or_default();
         *text = self.new_text;
-        state.set_undoer(self.undoer);
+        let now = ctx.input(|i| i.time);
+        srcedit::history(ctx, id).lock().push(self.pending, self.before, self.range, false, now);
         state.cursor.set_char_range(Some(self.range));
         state.store(ctx, id);
-        ctx.data_mut(|d| d.insert_temp(id, UndoLimit(self.limit)));
     }
 }
 
@@ -620,67 +602,16 @@ fn replace_text_with_undo(
     }
 }
 
-/// 確保に失敗しても落ちない文字列の複製
-fn try_clone(s: &str) -> Option<String> {
-    let mut v = String::new();
-    v.try_reserve_exact(s.len()).ok()?;
-    v.push_str(s);
-    Some(v)
-}
-
 /// 編集欄の Undo 履歴とキャレットを初期状態に戻す (文書を読み直したとき、読み直す前の履歴で
-/// 別の内容に戻ってしまわないように)。履歴の件数は、新しい本文の大きさ `text_len` に合わせる
-fn reset_editor_state(ctx: &egui::Context, id: egui::Id, text_len: usize) {
+/// 別の内容に戻ってしまわないように)
+fn reset_editor_state(ctx: &egui::Context, id: egui::Id) {
+    srcedit::history(ctx, id).lock().clear();
+    srcedit::reset_width(ctx, id);
     let mut state = TextEditState::load(ctx, id).unwrap_or_default();
-    let limit = undo_limit(text_len);
-    state.set_undoer(bounded_undoer(limit));
     state
         .cursor
         .set_char_range(Some(CCursorRange::one(CCursor::new(0))));
     state.store(ctx, id);
-    ctx.data_mut(|d| d.insert_temp(id, UndoLimit(limit)));
-}
-
-/// 編集や貼り付けで文書が大きくなり、Undo 履歴の件数の上限 (`undo_limit`) が下の段階に
-/// 入ったときに、履歴を新しい上限の履歴へ作り直す (最近の状態は残す)。
-///
-/// 読み込み時にだけ件数を決めると、空のタブへ大きな文章を貼り付けた文書などが、
-/// 既定の 100 件のまま巨大な本文を何十個も覚えてしまう。
-/// egui の `Undoer` には履歴を読み出す API が無いので、複製に対して `undo` を繰り返し呼んで
-/// 古い状態を順に取り出し、新しい `Undoer` へ古い方から積み直す。段階をまたいだときだけ
-/// 呼ぶので (編集のたびではない)、複製のコストは稀にしか掛からない。
-/// 現在の状態 (貼り付けの直後など) も取り消し点として積むので、貼り付けは Ctrl+Z で戻せる。
-/// 複製できないほどメモリが足りないときは何もしない (次の編集でもう一度試す)
-fn shrink_undo_history(ctx: &egui::Context, id: egui::Id, text: &str, want: usize) {
-    let mut state = TextEditState::load(ctx, id).unwrap_or_default();
-    let range = state
-        .cursor
-        .char_range()
-        .unwrap_or_else(|| CCursorRange::one(CCursor::new(0)));
-    let Some(copy) = try_clone(text) else {
-        return;
-    };
-    let current = (range, copy);
-    let mut old = state.undoer();
-    // 新しい方から、現在の状態を除いて want - 1 件まで取り出す
-    let mut recent = Vec::new();
-    let mut probe = current.clone();
-    while recent.len() + 1 < want {
-        let Some(prev) = old.undo(&probe).cloned() else {
-            break;
-        };
-        probe = prev.clone();
-        recent.push(prev);
-    }
-    drop(old);
-    let mut undoer = bounded_undoer(want);
-    while let Some(st) = recent.pop() {
-        undoer.add_undo(&st);
-    }
-    undoer.add_undo(&current);
-    state.set_undoer(undoer);
-    state.store(ctx, id);
-    ctx.data_mut(|d| d.insert_temp(id, UndoLimit(want)));
 }
 
 /// 閉じた文書の編集欄の状態 (Undo 履歴を含む) を、egui の記憶から取り除く。
@@ -688,8 +619,8 @@ fn shrink_undo_history(ctx: &egui::Context, id: egui::Id, text: &str, want: usiz
 fn forget_editor_state(ctx: &egui::Context, id: egui::Id) {
     ctx.data_mut(|d| {
         d.remove::<TextEditState>(id);
-        d.remove::<UndoLimit>(id);
     });
+    srcedit::forget(ctx, id);
 }
 
 /// 現在行の行頭からキャレット (バイト位置 `pos`) までの空白・タブ・全角スペース (U+3000)
@@ -863,7 +794,8 @@ fn md_parse_line(line: &str) -> MdLine {
     let after = line[k..e].to_string();
     // タスクの四角
     let mut task = None;
-    if line[e..].len() >= 3 && matches!(&line[e..e + 3], "[ ]" | "[x]" | "[X]") {
+    // (バイトで比べる。印の後ろが `**今` のような全角のとき、文字の途中で切らない)
+    if matches!(b.get(e..e + 3), Some(b"[ ]" | b"[x]" | b"[X]")) {
         let mut f = e + 3;
         if f == b.len() || b[f] == b' ' {
             while f < b.len() && f - (e + 3) < 4 && b[f] == b' ' {
@@ -1299,6 +1231,8 @@ fn md_in_code_fence(text: &str, line_start: usize) -> bool {
 fn moves_caret(e: &egui::Event, dragging: bool) -> bool {
     match e {
         egui::Event::Key { pressed: true, .. } | egui::Event::PointerButton { .. } => true,
+        // 支援技術 (スクリーンリーダーなど) から選択を動かす要求
+        egui::Event::AccessKitActionRequest(r) => r.action == egui::accesskit::Action::SetTextSelection,
         egui::Event::PointerMoved(_) => dragging,
         _ => false,
     }
@@ -1637,31 +1571,9 @@ fn md_source_colors(
     Some(colors)
 }
 
-/// 本文の文字位置 `c` の文字の下に、赤い波線を引く (JSON の書き方の誤りの場所)。
-/// 改行・本文の終わりのように幅の無い所では、数字 1 文字ぶんの幅に引く
-/// 誤りの場所 (文字位置、前から順) のうち、見えている行にあるものに赤い波線を引く
-fn paint_error_waves(ui: &egui::Ui, galley: &egui::Galley, pos: egui::Pos2, chs: &[usize], font: &egui::FontId) {
-    if chs.is_empty() {
-        return;
-    }
-    // 見えている行の文字の範囲
-    let clip = ui.clip_rect();
-    let (mut lo, mut hi, mut ci) = (usize::MAX, 0, 0);
-    for row in &galley.rows {
-        let n = row.char_count_including_newline();
-        if pos.y + row.rect.max.y >= clip.min.y && pos.y + row.rect.min.y <= clip.max.y {
-            lo = lo.min(ci);
-            hi = ci + n;
-        }
-        ci += n;
-    }
-    let from = chs.partition_point(|&c| c < lo);
-    for &c in chs[from..].iter().take_while(|&&c| c <= hi) {
-        paint_error_wave(ui, galley, pos, c, font);
-    }
-}
-
-fn paint_error_wave(ui: &egui::Ui, galley: &egui::Galley, pos: egui::Pos2, c: usize, font: &egui::FontId) {
+/// 本文の文字位置 `c` の文字の下に、赤い波線を引く (JSON の書き方の誤りの場所)。`galley` は `c` を含む行、
+/// `pos` はその左上 (`c` は行の中の文字位置)。改行・本文の終わりのように幅の無い所では、数字 1 文字ぶんの幅に引く
+pub(crate) fn paint_error_wave(ui: &egui::Ui, galley: &egui::Galley, pos: egui::Pos2, c: usize, font: &egui::FontId) {
     let r0 = galley.pos_from_ccursor(CCursor::new(c));
     let r1 = galley.pos_from_ccursor(CCursor::new(c + 1));
     let min_w = ui.fonts(|f| f.glyph_width(font, '0')).max(4.0);
@@ -1952,82 +1864,6 @@ fn hang_wrapped_lines(fonts: &egui::epaint::text::Fonts, job: egui::text::Layout
     })
 }
 
-/// 前景色の範囲 (`fg`, Markdown の色) と背景色の範囲 (`bg`, 検索の一致) を重ね、
-/// 全体を隙間なく覆う LayoutJob 用のセクションにする。範囲が本文の外・文字の途中なら無視する
-fn merge_color_sections(
-    text: &str,
-    font: &egui::FontId,
-    base: egui::Color32,
-    fg: &[(std::ops::Range<usize>, egui::Color32)],
-    bg: &[(std::ops::Range<usize>, egui::Color32)],
-) -> Vec<egui::text::LayoutSection> {
-    let valid = |r: &std::ops::Range<usize>| {
-        r.start < r.end && r.end <= text.len() && text.is_char_boundary(r.start) && text.is_char_boundary(r.end)
-    };
-    // 区切り位置 (昇順・重複なし)
-    let mut cuts = vec![0, text.len()];
-    for (r, _) in fg.iter().chain(bg.iter()).filter(|(r, _)| valid(r)) {
-        cuts.push(r.start);
-        cuts.push(r.end);
-    }
-    cuts.sort_unstable();
-    cuts.dedup();
-    let (mut fi, mut bi) = (0, 0);
-    let mut out = Vec::new();
-    for w in cuts.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        let find = |list: &[(std::ops::Range<usize>, egui::Color32)], i: &mut usize| {
-            while *i < list.len() && (!valid(&list[*i].0) || list[*i].0.end <= a) {
-                *i += 1;
-            }
-            list.get(*i).filter(|(r, _)| r.start <= a && b <= r.end).map(|(_, c)| *c)
-        };
-        let color = find(fg, &mut fi).unwrap_or(base);
-        let back = find(bg, &mut bi).unwrap_or(egui::Color32::TRANSPARENT);
-        out.push(egui::text::LayoutSection {
-            leading_space: 0.0,
-            byte_range: a..b,
-            format: egui::TextFormat { background: back, ..egui::TextFormat::simple(font.clone(), color) },
-        });
-    }
-    out
-}
-
-/// 一致箇所の背景を付けた LayoutJob 用のセクションを作る。全体を隙間なく覆うように並べる
-fn highlight_sections(
-    text: &str,
-    font: &egui::FontId,
-    color: egui::Color32,
-    ranges: &[(usize, usize)],
-    current: Option<usize>,
-    bg: (egui::Color32, egui::Color32),
-) -> Vec<egui::text::LayoutSection> {
-    let section = |range: std::ops::Range<usize>, back: egui::Color32| egui::text::LayoutSection {
-        leading_space: 0.0,
-        byte_range: range,
-        format: egui::TextFormat {
-            background: back,
-            ..egui::TextFormat::simple(font.clone(), color)
-        },
-    };
-    let mut out = Vec::new();
-    let mut pos = 0;
-    for (i, &(a, b)) in ranges.iter().enumerate() {
-        if a < pos || a >= b || b > text.len() {
-            continue;
-        }
-        if a > pos {
-            out.push(section(pos..a, egui::Color32::TRANSPARENT));
-        }
-        out.push(section(a..b, if Some(i) == current { bg.1 } else { bg.0 }));
-        pos = b;
-    }
-    if !out.is_empty() && pos < text.len() {
-        out.push(section(pos..text.len(), egui::Color32::TRANSPARENT));
-    }
-    out
-}
-
 /// 変換中 (未確定) の文字範囲 (文字位置, 昇順)。
 ///
 /// egui 0.29 の TextEdit は、Preedit の文字列を本文へ実際に挿入して選択状態にする
@@ -2075,10 +1911,10 @@ fn preedit_rects(galley: &egui::Galley, range: (usize, usize)) -> Vec<egui::Rect
 /// 変換対象の文節は太い下線と濃い背景、他の変換済み文節は細い下線、
 /// 未変換の入力は細い点線。文節の間には隙間を空ける。
 /// `segs` が空のときは未確定文字列全体を 1 つの範囲として描く。
+/// `rects` は文字範囲の、表示行ごとの画面上の矩形を返す
 fn paint_preedit(
     ui: &egui::Ui,
-    galley: &egui::Galley,
-    galley_pos: egui::Pos2,
+    rects: &dyn Fn((usize, usize)) -> Vec<egui::Rect>,
     range: (usize, usize),
     segs: &[ime::Segment],
     sel_fill: egui::Color32,
@@ -2088,7 +1924,6 @@ fn paint_preedit(
     use ime::Kind;
     let accent = ui.visuals().selection.stroke.color;
     let text_color = ui.visuals().text_color();
-    let off = galley_pos.to_vec2();
     let n = range.1 - range.0;
     // 背景は TextEdit の表示前に確保したスロットへ入れ、本文の下に描く
     let mut fills: Vec<egui::Shape> = Vec::new();
@@ -2096,13 +1931,11 @@ fn paint_preedit(
     if segs.is_empty() || segs.last().map(|s| s.range.end) != Some(n) {
         // 全体の薄い背景 (選択色の半透明)
         let tint = sel_fill.gamma_multiply(0.5);
-        for r in preedit_rects(galley, range) {
-            let r = r.translate(off);
+        for r in rects(range) {
             fills.push(egui::Shape::rect_filled(r, 0.0, tint));
         }
         set_fills(fills);
-        for r in preedit_rects(galley, range) {
-            let r = r.translate(off);
+        for r in rects(range) {
             painter.line_segment(
                 [
                     egui::pos2(r.min.x, r.max.y - 1.0),
@@ -2116,8 +1949,7 @@ fn paint_preedit(
     for (i, seg) in segs.iter().enumerate() {
         let last = i + 1 == segs.len();
         let (a, b) = (range.0 + seg.range.start, range.0 + seg.range.end);
-        for r in preedit_rects(galley, (a, b)) {
-            let r = r.translate(off);
+        for r in rects((a, b)) {
             // 文節の境目が分かるよう、末尾側を 1px 空ける
             let x1 = if last {
                 r.max.x
@@ -2195,7 +2027,9 @@ fn paint_preedit_for(
         let painter = ui
             .painter()
             .with_clip_rect(out.text_clip_rect.intersect(ui.clip_rect()));
-        paint_preedit(ui, &out.galley, out.galley_pos, r, segs, sel_fill, slot, &painter);
+        let off = out.galley_pos.to_vec2();
+        let rects = |r| preedit_rects(&out.galley, r).into_iter().map(|x| x.translate(off)).collect();
+        paint_preedit(ui, &rects, r, segs, sel_fill, slot, &painter);
     }
     set_ime_area(ui, out, range, segs);
 }
@@ -2367,11 +2201,11 @@ enum Modal {
     },
     /// 保存した直後に、保存先が書いた内容と一致するか確かめられなかった (他のプログラムが
     /// 直後に書き換えた可能性がある)。文書は変更ありのまま残している。`preserved` は、
-    /// 置き換えの直前に他のプログラムが書いていた版を退避した場所 (あれば)
+    /// 置き換えで退避した元のファイルを残した場所と理由 (あれば)
     Unverified {
         id: u64,
         path: PathBuf,
-        preserved: Option<PathBuf>,
+        preserved: Option<fileio::Kept>,
     },
     /// 未保存の編集を捨てて、指定した文字コードで読み直す
     ConfirmReload { id: u64, enc: Enc },
@@ -2656,6 +2490,8 @@ struct ImeGuard {
     os_composing: Option<bool>,
     /// 変換中のまま固まった状態を解除した (記録に書くための印。書いたら呼び出し側が下ろす)
     released: bool,
+    /// 解除のきっかけになったキー (記録に書く)
+    released_by: &'static str,
     /// 直近の Commit の後に、まだ取り除ける Tab の数 (候補を選んだ Tab が確定の後に届くことがある)。
     /// Enter で確定したときは 0 (確定の後の Tab は、表のセルの移動などの本物の Tab)
     commit_tab_budget: u32,
@@ -2665,6 +2501,14 @@ struct ImeGuard {
     /// 属する遅れた IME の通知 (Preedit / Commit / Disabled) は、次の変換の開始 (Enabled) まで捨てる
     /// (切り替え先の文書の本文や選択を変えないため)
     stale: bool,
+}
+
+/// 変換が動いている知らせか (固まっていない)
+fn ime_alive(e: &egui::Event) -> bool {
+    matches!(
+        e,
+        egui::Event::Ime(egui::ImeEvent::Preedit(_) | egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled)
+    )
 }
 
 impl ImeGuard {
@@ -2710,7 +2554,8 @@ impl ImeGuard {
     /// この挿入した空の Preedit は、上の偽の確定の判定には数えない。
     /// 変換中のまま固まった状態を解除する。未確定文字列は本文に残る (消さない)。
     /// egui の IME の状態は Disabled で戻す
-    fn release_stuck(&mut self, out: &mut Vec<egui::Event>) {
+    fn release_stuck(&mut self, out: &mut Vec<egui::Event>, key: &'static str) {
+        self.released_by = key;
         self.composing = false;
         self.preedit.clear();
         self.segs.clear();
@@ -2722,15 +2567,16 @@ impl ImeGuard {
 
     fn filter(&mut self, time: f64, events: &mut Vec<egui::Event>) {
         let mut out = Vec::with_capacity(events.len() + 1);
-        // それぞれの入力の後ろに、変換の通知 (Preedit / Commit) がまだあるか。あれば IME は動いている
+        let input: Vec<egui::Event> = events.drain(..).collect();
+        // それぞれの入力の後ろに、変換の通知がまだあるか。あれば IME は動いている
         // (固まっていない)。候補を長く考えた後の [Tab, Commit] を、固まりの解除と取り違えないため
-        let mut ime_after = vec![false; events.len()];
+        let mut ime_after = vec![false; input.len()];
         let mut seen = false;
-        for (k, e) in events.iter().enumerate().rev() {
+        for (k, e) in input.iter().enumerate().rev() {
             ime_after[k] = seen;
-            seen |= matches!(e, egui::Event::Ime(egui::ImeEvent::Preedit(_) | egui::ImeEvent::Commit(_)));
+            seen |= ime_alive(e);
         }
-        for (k, e) in events.drain(..).enumerate() {
+        for (k, e) in input.into_iter().enumerate() {
             if matches!(e, egui::Event::Ime(_)) {
                 self.last_ime_at = Some(time);
             }
@@ -2818,10 +2664,14 @@ impl ImeGuard {
                 } if !(modifiers.ctrl || modifiers.command || modifiers.alt) => {
                     if self.composing {
                         let idle = self.last_ime_at.is_some_and(|t| time - t >= Self::STUCK_SECS);
-                        if idle && self.os_composing != Some(true) && !ime_after[k] {
-                            // 変換中のまま固まっている: 変換を終えてから、本物の Tab として通す
-                            // (表のセルの移動などが、変換中として止められないように)
-                            self.release_stuck(&mut out);
+                        if idle && self.os_composing == Some(false) && !ime_after[k] {
+                            // 変換中のまま固まっている (IME の通知が途絶え、OS の IME には未確定の文字が無い):
+                            // 変換を終えてから、本物の Tab として通す (表のセルの移動などが止められないように)。
+                            // 候補を考えている間は OS に未確定の文字があるので、ここには来ない。
+                            // OS の状態が分からないときは通さない (候補を選ぶ Shift+Tab が字下げを消さないように。
+                            // 固まりは Enter で解ける)。
+                            // 同じ入力の後ろに変換の通知があれば、IME は動いているので候補を選んだ Tab として捨てる
+                            self.release_stuck(&mut out, "Tab");
                             out.push(e);
                         }
                         continue;
@@ -2845,6 +2695,8 @@ impl ImeGuard {
                     // (残すと、次の本物の Enter が 1 回だけ取り除かれてしまう)
                     self.enter_held_since = None;
                     self.commit_enter_budget = 0;
+                    // Enter が確定に使われた (押下が IME に取られて、離しただけが届いた場合も)。この後の Tab は本物
+                    self.commit_tab_budget = 0;
                     out.push(e);
                 }
                 egui::Event::Key {
@@ -2857,7 +2709,7 @@ impl ImeGuard {
                         if idle && self.os_composing != Some(true) {
                             // 変換中のまま固まっている: 変換を終える。この Enter は確定のつもりで押されたものなので、
                             // 改行としては通さない (押し続けの繰り返しも同じ押下の続きとして捨てる)
-                            self.release_stuck(&mut out);
+                            self.release_stuck(&mut out, "Enter");
                             self.enter_held_since = Some(time);
                             continue;
                         } else {
@@ -3152,6 +3004,10 @@ struct WinUi {
     find: FindState,
     /// このフレームの検索の現在位置 (件数の表示と強調で共有する)
     find_pos: FindPos,
+    /// Markdown の文書ごとに、最後に触ったペイン (検索の対象。分割表示のとき)
+    last_pane: HashMap<u64, FindPane>,
+    /// 文書ごとのプレビューの検索の状態
+    pv_find: HashMap<u64, PvFind>,
     /// 一致箇所を画面内にスクロールする要求 (文書id, 文字位置)。次の描画で処理する
     scroll_req: Option<(u64, usize)>,
     /// プレビューで見せる見出しの名前 (`#名前` のリンクを開いたとき。見せたら空にする)
@@ -3444,6 +3300,8 @@ impl WinUi {
             last_title: String::new(),
             find: FindState::default(),
             find_pos: FindPos::default(),
+            last_pane: HashMap::new(),
+            pv_find: HashMap::new(),
             scroll_req: None,
             md_scroll_to: None,
             format_cmd: None,
@@ -4089,6 +3947,7 @@ impl Doc {
             plain_digest: self.plain_digest,
             disk_unverified: self.disk_unverified,
             markdown: self.path.is_none() && self.md_untitled,
+            protect_pending: self.protect_pending,
             restored_from: None,
             cursor: self.cursor_idx,
             saved_at: recovery::now_secs(),
@@ -4099,10 +3958,14 @@ impl Doc {
     /// 自動退避から復元した文書。保存するまで「変更あり」のまま (元のファイルは書き換えない)。
     /// 元のファイルの指紋は退避した時点のものなので、その後にほかで書き換えられていれば、
     /// 保存のときに「ファイルが変更されています」の確認が出る
-    fn from_recovered(id: u64, untitled_no: usize, r: recovery::Record) -> Self {
+    /// `md_view` は最後に選んだ Markdown の表示モード (Markdown の文書のときだけ使う)
+    fn from_recovered(id: u64, untitled_no: usize, r: recovery::Record, md_view: ViewMode) -> Self {
         let mut d = Doc::blank(id, untitled_no);
         d.md_untitled = r.path.is_none() && r.markdown;
         d.path = r.path;
+        if d.is_md() {
+            d.view_mode = md_view;
+        }
         d.text = r.text;
         d.enc = r.enc;
         d.eol = r.eol;
@@ -4112,6 +3975,7 @@ impl Doc {
         d.plain_digest = r.plain_digest;
         // 保存の直後に保存先を確かめられなかった文書は、復元しても次の保存の前に確認する
         d.disk_unverified = r.disk_unverified;
+        d.protect_pending = r.protect_pending;
         d.cursor_idx = r.cursor.min(d.text.chars().count());
         d.line_col = line_col(&d.text, d.cursor_idx);
         // 保存済みの内容は分からない: どの内容とも一致しない要約にして、変更ありのままにする
@@ -4298,6 +4162,14 @@ impl Core {
         if self.has_pending_input(si) || self.has_pending_input(di) {
             return false;
         }
+        // 検索の今の一致と最後に触ったペインは、移した文書に付いていく (移動先の検索設定が同じときの一致だけ)
+        let carried = {
+            let sw = &mut self.windows[si];
+            // 移動元のウィンドウの今の検索設定と合わない選択 (別の検索語に変えた後に残ったもの) は引き継がない
+            let (q, cs) = (sw.ui.find.query.clone(), sw.ui.find.case_sensitive);
+            let pv = sw.ui.pv_find.remove(&doc).filter(|p| p.query == q && p.case_sensitive == cs);
+            (pv, sw.ui.last_pane.remove(&doc))
+        };
         let (src_id, src_vp, emptied) = {
             let sw = &mut self.windows[si];
             let from = sw.tabs.iter().position(|&t| t == doc).unwrap_or(0);
@@ -4331,6 +4203,17 @@ impl Core {
             dw.ui.focus_editor = true;
             dw.ui.deferred_events = None;
             dw.ui.deferred_raw = 0;
+            let (pv, pane) = carried;
+            if let Some(pane) = pane {
+                dw.ui.last_pane.insert(doc, pane);
+            }
+            if let Some(pv) = pv.filter(|p| p.query == dw.ui.find.query && p.case_sensitive == dw.ui.find.case_sensitive) {
+                // 一覧は移動先のレイアウトで作り直す。今の一致 (塊の識別と位置) だけ引き継ぐ
+                dw.ui.pv_find.insert(
+                    doc,
+                    PvFind { query: pv.query, case_sensitive: pv.case_sensitive, current: pv.current, ..Default::default() },
+                );
+            }
             (dw.ui.id, dw.ui.viewport)
         };
         // 読み込みの結果の取り込み先: 動かした文書の読み直しと、空になって閉じるウィンドウの頼み
@@ -8930,7 +8813,7 @@ impl Ctl<'_> {
                 let id = self.alloc_id();
                 let doc = Doc::from_loaded(id, path, loaded, self.sh.markdown_view, self.sh.json_view);
                 // Undo 履歴の件数を、本文の大きさに合わせる
-                reset_editor_state(ctx, editor_id(id), doc.text.len());
+                reset_editor_state(ctx, editor_id(id));
                 self.w.status = if follow {
                     format!(
                         "{} を開きました ({} / {}){}",
@@ -9007,13 +8890,14 @@ impl Ctl<'_> {
                 // 次に暗号化し直されたときに、暗号文を本文として読み込まないため)。
                 // 別の場所へ保存したときだけ、保存側でリセットする
                 d.decrypted |= loaded.decrypted;
+                d.protect_pending = false;
                 d.disk_unverified = false;
                 d.mark_saved();
                 d.edited();
                 d.cursor_idx = 0;
                 d.line_col = (1, 1);
                 // 読み直す前の Undo 履歴で、別の内容に戻ってしまわないようにする
-                reset_editor_state(ctx, editor_id(d.id), d.text.len());
+                reset_editor_state(ctx, editor_id(d.id));
                 self.w.status = format!("{} として再読み込みしました{}", d.enc.label(), notes);
                 if follow && self.docs[self.w.active].id == doc_id {
                     self.w.focus_editor = true;
@@ -9088,6 +8972,18 @@ impl Ctl<'_> {
             }
         };
         self.write_doc(ctx, idx, path, then, Confirmed::default())
+    }
+
+    /// 名前を付けて保存し、成功したら続きの操作 (`then`) を行う。`md` なら保存の画面の名前・種類を Markdown にする。
+    /// 印は保存の画面のこの 1 回だけに使い、続きの操作 (すべて保存の次の文書など) へ持ち越さない
+    fn save_as_then(&mut self, ctx: &egui::Context, idx: usize, md: bool, then: Then) -> bool {
+        self.w.save_as_md = md;
+        let ok = self.try_save(ctx, idx, true, then);
+        self.w.save_as_md = false;
+        if ok {
+            self.resume(ctx, then);
+        }
+        ok
     }
 
     /// 保存して、成功したら続きの操作 (`then`) を行う
@@ -9187,6 +9083,37 @@ impl Ctl<'_> {
     /// ディスクへ書く前にすべて済ませる。書いた後は失敗しない処理だけにして、
     /// 「ファイルは書けたのに画面が食い違ったまま、保存成功として閉じる・終了する」ことが
     /// ないようにする
+    /// 保存の後の確認で、保存先を書いた内容と確かめられなかったときに、もう一度だけ読み直す。
+    /// 書いた内容そのもの (先の確認のときは一時的に読めなかった) なら、その指紋。
+    /// DataClasys が使える PC で、保存先が暗号文に見える (文字に見えない) なら、サーバーが保存の
+    /// 直後に暗号化し直したとみなして、その暗号文の指紋 (復号はしない。待たない)。
+    /// 次の保存の前は、この暗号文の指紋と比べる (暗号文同士。同じなら復号しない)。
+    /// 文字に見えて違う (他のプログラムが書き換えた)・読めないときは `None`。
+    /// 返す真偽は「暗号化し直したと判定した」(書いた内容と一致したのではない)。
+    /// 呼び出し側は、これが真なら保存先を復号して開いたファイルと同じに扱う (平文の自動退避を作らない)
+    fn saved_then_reencrypted(&self, path: &Path, written: u64) -> Option<(Fingerprint, bool)> {
+        // ファイル全体をメモリに読まずに、少しずつ読んで要約を取る
+        let (head, now) = fileio::digest_with_head(path, dataclasys::SAMPLE)?;
+        now.digest()?;
+        if now.digest() == Some(written) {
+            fileio::trace(&format!("保存の後: 読み直したら書いた内容だった ({})", path.display()));
+            return Some((now, false));
+        }
+        // DataClasys が無い PC では、保存の直後に暗号化し直されることは無い
+        if !dataclasys::Env::system(dataclasys::SAVE_TIMEOUT).available() {
+            return None;
+        }
+        if dataclasys::looks_like_text(&head) {
+            fileio::trace(&format!("保存の後: 内容が書いたものと違う文字のファイル ({})", path.display()));
+            return None;
+        }
+        fileio::trace(&format!(
+            "保存の後: 暗号文に見えるので、サーバーが暗号化し直したとみなす (復号しない) ({})",
+            path.display()
+        ));
+        Some((now, true))
+    }
+
     fn write_doc(
         &mut self,
         ctx: &egui::Context,
@@ -9235,7 +9162,7 @@ impl Ctl<'_> {
         // 取り直すと、確認を待っている間に他のプログラムが作った・変えたファイルを、
         // 気づかずに承知したことにして上書きしてしまう。
         // 違っていれば確認し直す。実際に置き換える直前にも `atomic_write` が確かめる
-        let current = fileio::fingerprint(&path);
+        let mut current = fileio::fingerprint(&path);
         // 内容を最後まで読む指紋は、この保存の間に 1 回だけ取る (大きなファイルで UI を止めない)
         let mut fresh: Option<Option<Fingerprint>> = None;
         let mut digested = || {
@@ -9260,6 +9187,19 @@ impl Ctl<'_> {
                 },
             }
         };
+        // 属性 (更新日時・識別子) が違っても、内容が承知した内容と同じなら変わっていない。
+        // ネットワークドライブでは、保存の直後に属性が書いたときと違う値 (サーバーの値・覚えて
+        // おいた古い値) で返ることがあり、属性だけで比べると誤って「他で変更された」になる。
+        // 今の内容から取った指紋を承知した状態として使う (置き換えの直前の確認もそれで行う)
+        if !unverified && current != expected && current.is_some() {
+            if let Some(want) = expected.as_ref().and_then(|fp| fp.digest()) {
+                if let Some(now) = digested().filter(|n| n.digest() == Some(want)) {
+                    fileio::trace(&format!("保存の前: 属性は違うが内容は同じ ({})", path.display()));
+                    current = Some(now.clone());
+                    expected = Some(now);
+                }
+            }
+        }
         // DataClasys: 保存先が変わっていても、最後に知っていた内容 (平文) を暗号化し直しただけ
         // (サーバーの自動暗号化) なら、他のプログラムによる変更とはみなさず、確認せずに上書きする。
         // ディスクの内容は 1 回だけ読み、その内容から指紋も作る (調べた版と、上書きしてよいと認める
@@ -9279,6 +9219,7 @@ impl Ctl<'_> {
                             self.w.modals.push_back(Modal::Info(n));
                         }
                         if r.matched {
+                            current = Some(seen.clone());
                             expected = Some(seen);
                             unverified = false;
                         }
@@ -9354,7 +9295,8 @@ impl Ctl<'_> {
         } else {
             None
         };
-        let written = match fileio::atomic_write(&path, &bytes, &expect) {
+        let written_digest = fileio::content_digest(&bytes);
+        let written = match fileio::atomic_write_digested(&path, &bytes, written_digest, &expect) {
             Ok(w) => w,
             Err(fileio::WriteError::Conflict) => {
                 // 確認してから書くまでの間に、保存先がまた変わった。何も書き換えていない
@@ -9382,12 +9324,48 @@ impl Ctl<'_> {
             }
         };
 
+        // 保存先を確かめられなかったのは、一時的に読めなかったか、DataClasys のサーバーが保存の
+        // 直後に暗号化し直したためかもしれない。もう一度だけ読み直して判断する (復号はしない)。
+        // 暗号化し直したとみなしたら、その暗号文の指紋を保存先の状態として覚える (次の保存の前の確認用)
+        let reencrypted = match &written {
+            fileio::Written::Unverified | fileio::Written::Preserved { fp: None, .. } => {
+                self.saved_then_reencrypted(&path, written_digest)
+            }
+            _ => None,
+        };
+        // 書いた内容と一致したのではなく、暗号化し直したと判定したか
+        let reencrypted_by_server = matches!(reencrypted, Some((_, true)));
+        // 保存先が、書いた平文そのものだと確かめられたか (確かめられなかった間は、平文の退避の抑止を解かない)
+        let matched_plain = matches!(written, fileio::Written::Verified(_) | fileio::Written::Preserved { fp: Some(_), .. })
+            || matches!(reencrypted, Some((_, false)));
+        let written = match (written, reencrypted.map(|(fp, _)| fp)) {
+            (fileio::Written::Unverified, Some(fp)) => fileio::Written::Verified(fp),
+            (fileio::Written::Preserved { backup, changed, fp: None }, Some(fp)) => {
+                fileio::Written::Preserved { backup, changed, fp: Some(fp) }
+            }
+            (w, _) => w,
+        };
+
         // ここから先は失敗しない処理だけ
         let (md_view, json_view) = (self.sh.markdown_view, self.sh.json_view);
         let d = &mut self.docs[idx];
+        // 別のファイルへ保存したとき (大文字小文字だけ違うパスは同じファイル。保存の前に計算した `same_file`):
+        // そこは復号して開いたファイルではない。ただし、サーバーが保存先を暗号化し直したと判定したときは、
+        // 復号して開いたファイルと同じ (平文の自動退避を作らない)。保存先を確かめられなかったときは、
+        // 抑止を解かない。同じファイルへの上書きでは、この印を変えない
+        // 前の別名保存で確かめられなかった保存先 (`protect_pending`) は、やり直しで結果が決まったときに反映する
+        if !same_file || d.protect_pending {
+            if reencrypted_by_server {
+                d.decrypted = true;
+                d.protect_pending = false;
+            } else if matched_plain {
+                d.decrypted = false;
+                d.protect_pending = false;
+            } else if !same_file {
+                d.protect_pending = true;
+            }
+        }
         if d.path.as_deref() != Some(path.as_path()) {
-            // 別の場所へ保存した: そこは復号して開いたファイルではない
-            d.decrypted = false;
             // 表示モード: Markdown・JSON でなくなればソースへ。Markdown・JSON になったときは、
             // 最後に選んだモードへ (すでに同じ種類だったタブは、そのタブのモードを保つ)
             d.view_mode = if markdown::is_markdown(Some(&path)) {
@@ -9408,7 +9386,7 @@ impl Ctl<'_> {
         }
         d.path = Some(path.clone());
         // ディスクに書いた内容 (平文)。次の保存で、暗号化し直されただけかの判定に使う
-        d.plain_digest = Some(fileio::content_digest(&bytes));
+        d.plain_digest = Some(written_digest);
         let mut note = String::new();
         // 保存を「成功」として続き (タブを閉じる・終了) へ進めてよいか。
         // 他のプログラムの版を退避したときは、利用者に知らせて止める
@@ -9422,14 +9400,14 @@ impl Ctl<'_> {
                 d.disk_unverified = false;
             }
             fileio::Written::Unverified => unverified = true,
-            fileio::Written::Preserved { backup, fp } => {
+            fileio::Written::Preserved { backup, changed, fp } => {
                 finished = false;
                 unverified = fp.is_none();
                 if let Some(fp) = fp {
                     d.fingerprint = Some(fp);
                     d.disk_unverified = false;
                 }
-                preserved_at = Some(backup);
+                preserved_at = Some(fileio::Kept { backup, changed });
             }
         }
         if unverified {
@@ -9472,14 +9450,26 @@ impl Ctl<'_> {
             d.eol.label(),
             note
         );
-        if let Some(backup) = preserved_at {
+        if let Some(kept) = preserved_at {
+            let head = if kept.changed {
+                format!(
+                    "保存の直前に、他のプログラムがこのファイルを書き換えていました:\n{}\n\n\
+                     その版 (書き換えられた内容) は消さずに、次のファイルに残しました:\n{}",
+                    path.display(),
+                    kept.backup.display()
+                )
+            } else {
+                format!(
+                    "保存の前のこのファイルの控えを、安全に削除できなかったので、次のファイルに残しました:\n{}\n\n\
+                     (他のプログラムが開いていたなどのためです。内容が変わったとは限りません。\n\
+                     不要なら削除してかまいません)",
+                    kept.backup.display()
+                )
+            };
             self.w.modals.push_back(Modal::Info(format!(
-                "保存の直前に、他のプログラムがこのファイルを書き換えていました:\n{}\n\n\
-                 その版 (書き換えられた内容) は消さずに、次のファイルに残しました:\n{}\n\n\
+                "{head}\n\n\
                  保存先には、いま編集していた内容を書き込みました。\n\
-                 (タブを閉じる・終了する操作は中止しました)",
-                path.display(),
-                backup.display()
+                 (タブを閉じる・終了する操作は中止しました)"
             )));
         }
         finished
@@ -9633,6 +9623,44 @@ impl Ctl<'_> {
         }
     }
 
+    /// 検索の対象がプレビューか。プレビューだけの表示なら常にプレビュー、分割表示なら最後に触った側
+    /// (ソースの編集欄をフォーカス・クリックしていればソース)。Markdown でない文書はソース
+    fn find_in_preview(&self) -> bool {
+        let Some(d) = self.docs.get(self.w.active) else { return false };
+        if !d.shows_preview() {
+            return false;
+        }
+        !d.shows_source() || self.w.last_pane.get(&d.id) == Some(&FindPane::Preview)
+    }
+
+    /// プレビューの次 (forward) / 前の一致を選ぶ。前のフレームの一致の一覧から、今の一致の次・前を取る
+    /// (最後まで行ったら先頭へ回る)。今の一致が無いときは、見えている範囲の上端の次・前から。
+    /// 選んだ一致は、次のフレームで色が濃くなり、見えるようにスクロールする
+    fn find_jump_preview(&mut self, ctx: &egui::Context, forward: bool) {
+        let doc_id = self.docs[self.w.active].id;
+        let cs = self.w.find.case_sensitive;
+        if !self.w.find.open {
+            // バーが閉じている間は描画で検索していない: 次のフレームで 1 回だけ検索して一覧を作り直し、
+            // その結果で移る (文書・レイアウトが変わっていても、新しい一覧から選べる)
+            let st = self.w.pv_find.entry(doc_id).or_default();
+            // 解析を待つ間に押した順に持つ (上限を超えた分は捨てる)
+            // 要求を受けたときの検索語・大文字小文字の設定を結び付ける (変わっていたら適用時に捨てる)
+            if st.pending.len() < 64 {
+                st.pending.push((forward, self.w.find.query.clone(), self.w.find.case_sensitive));
+            }
+            st.refresh = true;
+            ctx.request_repaint();
+            return;
+        }
+        let st = self.w.pv_find.get_mut(&doc_id).filter(|s| s.query == self.w.find.query && s.case_sensitive == cs);
+        let Some((n, next)) = st.and_then(|s| s.step(forward)) else {
+            self.w.status = "見つかりません".into();
+            return;
+        };
+        self.w.status = format!("{} 件中 {} 件目を選択しました", n, next + 1);
+        ctx.request_repaint();
+    }
+
     /// 検索バーを開く。1行の選択範囲があれば検索語に入れる
     fn open_find(&mut self, ctx: &egui::Context, replace: bool) {
         let d = &self.docs[self.w.active];
@@ -9662,6 +9690,15 @@ impl Ctl<'_> {
             self.w.status = "検索語を入力してください".into();
             return;
         }
+        if self.find_in_preview() {
+            self.find_jump_preview(ctx, forward);
+            return;
+        }
+        self.find_jump_source(ctx, forward);
+    }
+
+    /// ソースの次 (forward) / 前の一致を選ぶ (プレビューだけの表示なら分割表示にする)
+    fn find_jump_source(&mut self, ctx: &egui::Context, forward: bool) {
         let cs = self.w.find.case_sensitive;
         let query = self.w.find.query.clone();
         let d = &mut self.docs[self.w.active];
@@ -9723,7 +9760,8 @@ impl Ctl<'_> {
         let be = search::char_to_byte(&d.text, sel_e);
         let is_match = search::is_exact_match(&d.text, bs, be, &query, cs);
         if !is_match {
-            self.find_jump(ctx, true);
+            // 置換はソースで行う (プレビューを探しているときも、ソースの次の一致を選ぶ)
+            self.find_jump_source(ctx, true);
             return;
         }
         let new_text = match search::replace_ranges(
@@ -10003,9 +10041,7 @@ impl Ctl<'_> {
                 self.save_then(ctx, self.w.active, true, Then::None);
             }
             Action::SaveAsMarkdown => {
-                self.w.save_as_md = true;
-                self.save_then(ctx, self.w.active, true, Then::None);
-                self.w.save_as_md = false;
+                self.save_as_then(ctx, self.w.active, true, Then::None);
             }
             Action::SelectTab(id) => {
                 if let Some(i) = self.index_of(id) {
@@ -10103,9 +10139,12 @@ impl Ctl<'_> {
                 }
             }
             Action::SaveAsFor(id, then) => {
+                // 確認の画面の保存先 (選んだ場所) が Markdown なら、選び直す画面も名前・種類を Markdown にする
+                // (「Markdown として保存」で選んだ場所の確認から選び直したとき、.txt に戻らないように)
+                let md_dest = modal_dest_is_markdown(self.w.modals.front());
                 self.pop_modal();
                 if let Some(i) = self.index_of(id) {
-                    self.save_then(ctx, i, true, then);
+                    self.save_as_then(ctx, i, md_dest, then);
                 }
             }
             Action::ReloadNow(id, enc) => {
@@ -10175,12 +10214,16 @@ impl Ctl<'_> {
                 acts.push(Action::CycleView);
             }
             // F3 も Shift 付きを先に判定する
-            if i.consume_shortcut(&sc(Modifiers::SHIFT, Key::F3)) {
-                acts.push(Action::FindPrev);
-            }
-            if i.consume_shortcut(&sc(Modifiers::NONE, Key::F3)) {
-                acts.push(Action::FindNext);
-            }
+            // 同じフレームに届いた F3 は、1 回ごとに 1 つの操作にして、届いた順に足す
+            i.events.retain(|e| match e {
+                egui::Event::Key { key: Key::F3, pressed: true, modifiers, .. }
+                    if !modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd =>
+                {
+                    acts.push(if modifiers.shift { Action::FindPrev } else { Action::FindNext });
+                    false
+                }
+                _ => true,
+            });
             if find_open && i.consume_key(Modifiers::NONE, Key::Escape) {
                 acts.push(Action::CloseFind);
             }
@@ -11245,7 +11288,23 @@ impl Ctl<'_> {
 
         // 件数の表示 (文書の検索結果キャッシュと、このフレームの現在位置を使う)
         let has_query = !self.w.find.query.is_empty();
-        let label = if has_query {
+        let pv_label = (has_query && self.find_in_preview()).then(|| {
+            let d = &self.docs[self.w.active];
+            let cs = self.w.find.case_sensitive;
+            let st = self.w.pv_find.get(&d.id).filter(|s| s.query == self.w.find.query && s.case_sensitive == cs);
+            match st {
+                Some(s) if !s.hits.is_empty() => {
+                    match s.current.as_ref().and_then(|(k, r)| s.hits.iter().position(|h| h.key == *k && h.pos == *r)) {
+                        Some(i) => format!("{} 件中 {} 件目", s.hits.len(), i + 1),
+                        None => format!("{} 件", s.hits.len()),
+                    }
+                }
+                _ => "見つかりません".to_owned(),
+            }
+        });
+        let label = if let Some(l) = pv_label {
+            l
+        } else if has_query {
             let d = &self.docs[self.w.active];
             let capped = d.find_cache.as_ref().is_some_and(|c| c.capped);
             let matches = d.matches();
@@ -11426,6 +11485,20 @@ impl Ctl<'_> {
                     ui.set_clip_rect(right.intersect(ui.clip_rect()));
                     jump = if is_json { self.json_pane(ui) } else { self.preview_pane(ui) };
                 });
+                // 最後に触ったペイン (検索の対象): 押した位置の側
+                if let Some(p) = ui.input(|i| i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten()) {
+                    let pane = if left.contains(p) {
+                        Some(FindPane::Source)
+                    } else if right.contains(p) {
+                        Some(FindPane::Preview)
+                    } else {
+                        None
+                    };
+                    if let Some(pane) = pane {
+                        let id = self.docs[self.w.active].id;
+                        self.w.last_pane.insert(id, pane);
+                    }
+                }
             }
             (false, true) => jump = if is_json { self.json_pane(ui) } else { self.preview_pane(ui) },
             _ => self.source_editor(ui),
@@ -11433,7 +11506,7 @@ impl Ctl<'_> {
         // 主の側に合わせて、もう一方のスクロール位置を決める (次のフレームで反映する)
         {
             let d = &self.docs[self.w.active];
-            if self.w.md_sync.step(&d.text, d.rev, src && prev) {
+            if self.w.md_sync.step(&d.text, d.rev, src && prev, &d.src_index) {
                 ui.ctx().request_repaint();
             }
         }
@@ -11627,11 +11700,47 @@ impl Ctl<'_> {
         // RsEditor でコピーした段落の貼り付け
         let blocks_clip = if pasting { clipboard_private(BLOCKS_CLIP_FORMAT) } else { None };
         let d = &mut self.docs[self.w.active];
+        // 検索の一致の一覧・今の一致へのスクロール (検索語があるとき。バーが閉じていても一覧は作り、
+        // F3 で続けられるようにする。色を付けるのはバーが開いているときだけ)
+        // 検索するのは、バーが開いているとき・閉じた後に F3 が押された次のフレーム (1 回だけ) だけ。
+        // 閉じている間は、最後の一覧と今の一致を持ったまま、描画では検索しない
+        let find = if self.w.find.query.is_empty() {
+            self.w.pv_find.remove(&d.id);
+            None
+        } else {
+            let (q, cs) = (self.w.find.query.clone(), self.w.find.case_sensitive);
+            let open = self.w.find.open;
+            let st = self.w.pv_find.entry(d.id).or_default();
+            let stale = d.md.as_ref().is_some_and(|m| m.rev != d.rev);
+            if !open && !st.pending.is_empty() && stale {
+                // バーが閉じていて F3 を待っている間、解析が本文に追いついていないフレームは、検索も一覧の更新も
+                // 今の一致の照合もしない (古い一覧で今の一致を消さないため)。追いついてから 1 回だけ検索する
+                st.refresh = true;
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                None
+            } else if !open && !std::mem::take(&mut st.refresh) {
+                None
+            } else {
+                if st.query != q || st.case_sensitive != cs {
+                    // 検索語が変わった: 古い一覧・今の一致は使わない (閉じている間の F3 の移動は新しい一覧から)
+                    st.current = None;
+                    st.scroll = false;
+                }
+                Some(view::PreviewFind {
+                    query: q,
+                    case_sensitive: cs,
+                    current: st.current.clone(),
+                    scroll_to_current: std::mem::take(&mut st.scroll),
+                    paint: open,
+                })
+            }
+        };
         let opts = view::ViewOpts {
             font_size: self.sh.font_size,
             base_dir: md_base_dir(d.path.as_deref()),
             scroll_to: scroll_to.clone(),
             set_scroll_y: self.w.md_sync.take_prev_set(d.id),
+            find,
         };
         // 入力の途中は古い解析結果のまま描き、入力が止まる頃に描き直す
         if let Some(wait) = d.md_refresh(now) {
@@ -11654,6 +11763,48 @@ impl Ctl<'_> {
             focus,
         };
         let out = view::show_edit(ui, &md.doc, &opts, &edit_in, salt);
+        if let Some(f) = &opts.find {
+            let st = self.w.pv_find.entry(d.id).or_default();
+            st.query = f.query.clone();
+            st.case_sensitive = f.case_sensitive;
+            st.hits = out.find_hits.clone();
+            st.scroll_y = out.scroll_y;
+            // 今の一致は、塊の識別と範囲で引き直す (文書が変わって無くなっていたら消す)
+            if let Some((k, r)) = &st.current {
+                if !st.hits.iter().any(|h| h.key == *k && h.pos == *r) {
+                    st.current = None;
+                }
+            }
+            // バーが閉じている間に押された F3: 作り直した一覧で移る。選んだ一致へは、次のフレームで 1 回だけ検索して
+            // スクロールする
+            // 解析が本文に追いついていない間 (入力の直後) は、古い解析結果で「見つかりません」を確定しないよう、
+            // 要求を持ったまま次のフレームでもう一度検索する
+            if !st.pending.is_empty() && md.rev != d.rev {
+                st.refresh = true;
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+            } else if !st.pending.is_empty() {
+                // 待っていた向きを、押した順に新しい一覧へ適用する (スクロールは最後に選んだ一致へ 1 回だけ)
+                // 検索の条件が変わった後の要求は捨てる (押していない「次」を新しい検索語に実行しない)
+                let mut last = None;
+                let mut applied = false;
+                for (forward, q, cs) in std::mem::take(&mut st.pending) {
+                    if q == self.w.find.query && cs == self.w.find.case_sensitive {
+                        applied = true;
+                        last = st.step(forward);
+                    }
+                }
+                if applied {
+                    match last {
+                        Some((n, next)) => {
+                            self.w.status = format!("{} 件中 {} 件目を選択しました", n, next + 1);
+                            st.refresh = true;
+                        }
+                        None => self.w.status = "見つかりません".into(),
+                    }
+                }
+                ui.ctx().request_repaint();
+            }
+        }
         // 段落のコピー: 文字・HTML・RsEditor の段落の 3 つの形で (入れられなければ文字だけ)
         if let Some(c) = &out.blocks_copy {
             if !clipboard_set3(&c.plain, &c.html, BLOCKS_CLIP_FORMAT, &c.md) {
@@ -11721,23 +11872,23 @@ impl Ctl<'_> {
         let caret = search::byte_to_char(&commit.text, at);
         let new_range = CCursorRange::one(CCursor::new(caret));
         if matches!(commit.kind, view::CommitKind::Revert | view::CommitKind::Redo) {
-            // 履歴を 1 つ戻す (進める) と同じ全文になるなら、履歴で戻す (やり直しもできるように)
-            let mut state = TextEditState::load(ctx, id).unwrap_or_default();
-            let range = state.cursor.char_range().unwrap_or_else(|| CCursorRange::one(CCursor::new(0)));
-            let mut undoer = state.undoer();
-            let Some(copy) = try_clone(&d.text) else { return };
-            let cur = (range, copy);
-            let res = if commit.kind == view::CommitKind::Revert { undoer.undo(&cur).cloned() } else { undoer.redo(&cur).cloned() };
-            if let Some((r, text)) = res {
-                if text == commit.text {
-                    d.text = text;
-                    state.set_undoer(undoer);
+            // 履歴を 1 つ戻す (進める) と同じ全文になるなら、履歴で戻す (やり直しもできるように)。
+            // 違ったら、戻した分を進め直して元に戻す
+            let hist = srcedit::history(ctx, id);
+            let mut h = hist.lock();
+            let revert = commit.kind == view::CommitKind::Revert;
+            let res = if revert { h.undo(&mut d.text) } else { h.redo(&mut d.text) };
+            if let Some(r) = res {
+                if d.text == commit.text {
+                    drop(h);
+                    let mut state = TextEditState::load(ctx, id).unwrap_or_default();
                     state.cursor.set_char_range(Some(r));
                     state.store(ctx, id);
                     self.w.md_typing = None;
                     self.after_preview_change(ctx, now, caret);
                     return;
                 }
+                let _ = if revert { h.redo(&mut d.text) } else { h.undo(&mut d.text) };
             }
         }
         match commit.kind {
@@ -11751,25 +11902,18 @@ impl Ctl<'_> {
                 let continuing = matches!(self.w.md_typing,
                     Some((doc, rev, t)) if doc == d.id && rev == d.rev && now - t < 1.0);
                 let mut state = TextEditState::load(ctx, id).unwrap_or_default();
+                let old_range = state.cursor.char_range().unwrap_or_else(|| CCursorRange::one(CCursor::new(0)));
+                // 差分を先に用意する (メモリが足りなければ、本文も変えない。履歴と本文が食い違わないように)
+                let Some(pending) = srcedit::PendingEdit::diff(&d.text, &commit.text) else { return };
+                d.text = commit.text;
+                let hist = srcedit::history(ctx, id);
+                let mut h = hist.lock();
                 if !continuing {
-                    // 打ち始めの前の状態を履歴の区切りにする (履歴の中に既にあれば何も足さない)
-                    let Some(old) = try_clone(&d.text) else { return };
-                    let old_range = state.cursor.char_range().unwrap_or_else(|| CCursorRange::one(CCursor::new(0)));
-                    let mut undoer = state.undoer();
-                    undoer.add_undo(&(old_range, old));
-                    // 新しい編集なので、Undo の後に残っている Redo を捨てる
-                    let _ = undoer.redo(&(new_range, String::new()));
-                    state.set_undoer(undoer);
+                    h.break_group();
                 }
+                h.push(pending, old_range, new_range, true, now);
                 state.cursor.set_char_range(Some(new_range));
                 state.store(ctx, id);
-                d.text = commit.text;
-                let limit = undo_limit(d.text.len());
-                ctx.data_mut(|m| {
-                    if m.get_temp::<UndoLimit>(id).is_none() {
-                        m.insert_temp(id, UndoLimit(limit));
-                    }
-                });
             }
         }
         self.after_preview_change(ctx, now, caret);
@@ -11784,22 +11928,21 @@ impl Ctl<'_> {
         let d = &mut self.docs[self.w.active];
         let id = editor_id(d.id);
         let mut state = TextEditState::load(ctx, id).unwrap_or_default();
-        let range = state.cursor.char_range().unwrap_or_else(|| CCursorRange::one(CCursor::new(0)));
-        let Some(copy) = try_clone(&d.text) else { return };
-        let mut undoer = state.undoer();
-        let cur = (range, copy);
-        let res = match req {
-            view::UndoReq::Undo => undoer.undo(&cur).cloned(),
-            view::UndoReq::Redo => undoer.redo(&cur).cloned(),
-        };
-        let Some((r, text)) = res else { return };
-        let caret = r.primary.index;
-        d.text = text;
-        state.set_undoer(undoer);
-        state.cursor.set_char_range(Some(r));
-        state.store(ctx, id);
-        self.w.md_typing = None;
-        self.after_preview_change(ctx, now, caret);
+        {
+            let res = {
+                let hist = srcedit::history(ctx, id);
+                let mut h = hist.lock();
+                match req {
+                    view::UndoReq::Undo => h.undo(&mut d.text),
+                    view::UndoReq::Redo => h.redo(&mut d.text),
+                }
+            };
+            let Some(r) = res else { return };
+            state.cursor.set_char_range(Some(r));
+            state.store(ctx, id);
+            self.w.md_typing = None;
+            self.after_preview_change(ctx, now, r.primary.index);
+        }
     }
 
     /// プレビューの操作で本文が変わった後の処理 (ソースの編集欄で変わったときと同じ)。
@@ -11811,11 +11954,6 @@ impl Ctl<'_> {
         d.update_dirty();
         d.cursor_idx = caret;
         d.line_col = line_col(&d.text, caret);
-        let id = editor_id(d.id);
-        let want = undo_limit(d.text.len());
-        if want < recorded_undo_limit(ctx, id) {
-            shrink_undo_history(ctx, id, &d.text, want);
-        }
         if d.is_json() {
             // ツリーもすぐ解析し直し、カーソルを置いた所の値を選ぶ
             let byte = search::char_to_byte(&d.text, caret);
@@ -12048,15 +12186,12 @@ impl Ctl<'_> {
     /// ソースの編集欄 (行番号・折り返し・検索の強調・IME・自動インデント)
     fn source_editor(&mut self, ui: &mut egui::Ui) {
         let font = egui::FontId::monospace(self.sh.font_size);
-        let wrap = self.sh.wrap;
         let show_ln = self.sh.show_line_numbers;
         let scroll_req = self.w.scroll_req.take();
         // 検索バーが開いていて検索語があるときだけ一致を強調する
         let find_on = self.w.find.open && !self.w.find.query.is_empty();
         let cs = self.w.find.case_sensitive;
-        let dark = ui.visuals().dark_mode;
         let composing = self.w.ime_guard.composing;
-        let segs = self.w.ime_guard.segs.clone();
         let auto_indent = self.sh.auto_indent;
         let indent_fullwidth = self.sh.indent_fullwidth;
         let d = &mut self.docs[self.w.active];
@@ -12085,235 +12220,119 @@ impl Ctl<'_> {
         }
         // 行数は版が変わったときだけ数え直す
         let (_, line_count) = d.stats();
-        // 以降は欄ごとに独立して借りる (本文を TextEdit に渡しながら、キャッシュも更新するため)
-        let is_md = d.is_md();
-        let is_json = d.is_json();
-        // JSON の書き方の誤りの位置 (今の本文の解析のときだけ。赤い波線を引く)
-        let json_errs: Vec<usize> =
-            if is_json { d.json.errors_at(d.rev, json::is_lenient(d.path.as_deref())).to_vec() } else { Vec::new() };
-        let Doc {
-            text,
-            find_cache,
-            row_lines,
-            cursor_idx,
-            line_col: line_col_pos,
-            id: doc_id,
-            rev: doc_rev,
-            ..
-        } = &mut *d;
-        let doc_id = *doc_id;
-        let doc_rev = *doc_rev;
-        // Markdown のソースの色分け (設定が有効な Markdown のタブだけ)
-        let md_color_on = self.sh.markdown_source_color && (is_md || is_json);
-        let md_cache = &mut self.w.md_src_color;
-        let find_cache = if find_on { find_cache.as_ref() } else { None };
-        let byte_ranges: &[(usize, usize)] = find_cache.map_or(&[], |c| c.byte_ranges.as_slice());
-        // 選択がちょうど一致箇所と同じなら、それを「現在の一致」として濃く表示する
-        // (このフレームの最初に求めた値。件数の表示と共有する)
+        self.source_editor_lines(ui, font, show_ln, scroll_req, find_on, composing, line_count);
+    }
+
+    /// ソースの編集欄 (新しい編集欄 `srcedit`: 見えている行だけを扱う。設定「新しい編集欄を使う」のとき)。
+    /// 選択範囲と取り消しの履歴は、今までの編集欄と同じ egui の `TextEditState` を使う
+    #[allow(clippy::too_many_arguments)]
+    fn source_editor_lines(
+        &mut self,
+        ui: &mut egui::Ui,
+        font: egui::FontId,
+        show_ln: bool,
+        scroll_req: Option<(u64, usize)>,
+        find_on: bool,
+        composing: bool,
+        line_count: usize,
+    ) {
+        let colors = match_colors(ui.visuals().dark_mode);
         let exact = if find_on { self.w.find_pos.exact } else { None };
-        let colors = match_colors(dark);
-
-        // 行番号の桁数 (行数は改行の数から求める)
-        let digits = line_count.to_string().len();
-        let cur_line = line_col_pos.0;
-
-        let mut scroll = if wrap {
-            egui::ScrollArea::vertical()
-        } else {
-            egui::ScrollArea::both()
-        };
+        let segs = self.w.ime_guard.segs.clone();
+        let wrap = self.sh.wrap;
+        let is_md = self.docs[self.w.active].is_md();
+        let doc_id = self.docs[self.w.active].id;
         // 分割のスクロール位置の同期 (一致箇所へのスクロールの要求があるときは、そちらを優先する)
         let src_set = self.w.md_sync.take_src_set(doc_id).filter(|_| scroll_req.is_none_or(|(r, _)| r != doc_id));
-        if let Some(y) = src_set {
-            scroll = scroll.vertical_scroll_offset(y);
-        }
-        let mut caret_state = (0usize, false);
-        let changed = ui.horizontal_top(|ui| {
-            // 行番号の欄はスクロール領域の「外」に置く。横スクロールしても左端に固定され、
-            // 縦位置だけを本文 (galley) の位置に合わせて描く
-            let gutter = if show_ln {
-                let char_w = ui.fonts(|f| f.glyph_width(&font, '0'));
-                let width = char_w * digits as f32 + GUTTER_PAD;
-                let height = ui.available_height();
-                Some(
-                    ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover())
-                        .0,
-                )
-            } else {
-                None
-            };
-            let shown = scroll
-                .id_salt(("scroll", doc_id))
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    // この描画で何回目のレイアウトか。egui の TextEdit は、描画の最初に 1 回
-                    // (編集前の本文で) レイアウトし、入力で本文が変わった場合だけもう一度
-                    // (編集後の本文で) レイアウトする。版番号 (rev) は描画の後で上げるので、
-                    // 検索結果 (編集前の本文の位置) の強調ができるのは 1 回目だけ。
-                    // 2 回目は本文が変わっているため、強調しない。
-                    //
-                    // 結果 (galley) は自前で使い回さず、毎回 egui の `Fonts::layout_job` に任せる。
-                    // egui は文字の描画用の画像 (フォントアトラス) を作り直すことがあり、その後は
-                    // 古い galley の文字の位置情報が無効になる。egui 自身のキャッシュは
-                    // それを考慮しているので、そちらに任せる
-                    let calls = std::cell::Cell::new(0u32);
-                    let mut layouter = |ui: &egui::Ui, s: &str, wrap_width: f32| {
-                        let first = calls.get() == 0;
-                        calls.set(calls.get() + 1);
-                        let text_color = ui.visuals().text_color();
-                        let mut job = egui::text::LayoutJob::simple(
-                            s.to_owned(),
-                            font.clone(),
-                            text_color,
-                            if wrap { wrap_width } else { f32::INFINITY },
-                        );
-                        // Markdown の色 (文字色だけ。字体・大きさは変えない)。版番号は描画の後で
-                        // 上げるので、使い回せるのは 1 回目だけ (2 回目は編集後の本文でその場で求める)
-                        let md_fg = if md_color_on {
-                            md_source_colors(
-                                md_cache,
-                                ui.ctx(),
-                                doc_id,
-                                first.then_some(doc_rev),
-                                s,
-                                ui.visuals(),
-                                is_json,
-                            )
-                        } else {
-                            None
-                        };
-                        let search = first && !byte_ranges.is_empty();
-                        if let Some(fg) = md_fg.as_deref().filter(|v| !v.is_empty() || search) {
-                            // 検索の一致の背景は、そのまま重ねる
-                            let bg: Vec<(std::ops::Range<usize>, egui::Color32)> = if search {
-                                byte_ranges
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, &(a, b))| (a..b, if Some(i) == exact { colors.1 } else { colors.0 }))
-                                    .collect()
-                            } else {
-                                Vec::new()
-                            };
-                            job.sections = merge_color_sections(s, &font, text_color, fg, &bg);
-                        } else if search {
-                            let sections = highlight_sections(
-                                s, &font, text_color, byte_ranges, exact, colors,
-                            );
-                            if !sections.is_empty() {
-                                job.sections = sections;
-                            }
-                        }
-                        // 折り返しの 2 行目以降は、行頭のインデントの幅だけ右へずらして描く
-                        ui.fonts(|f| if wrap { hang_wrapped_lines(f, job, is_md) } else { f.layout_job(job) })
-                    };
-                    let old_fill = hide_selection_fill(ui, composing);
-                    let fill_slot = reserve_preedit_slot(ui);
-                    let out = egui::TextEdit::multiline(&mut *text)
-                        .id(id)
-                        .frame(false)
-                        .lock_focus(true)
-                        .desired_width(if wrap {
-                            ui.available_width()
-                        } else {
-                            f32::INFINITY
-                        })
-                        .min_size(ui.available_size())
-                        .layouter(&mut layouter)
-                        .show(ui);
-                    ui.visuals_mut().selection.bg_fill = old_fill;
-                    paint_preedit_for(ui, &out, composing, &segs, old_fill, fill_slot);
-                    let changed = out.response.changed();
-                    // JSON の誤りの場所に赤い波線 (この描画で本文が変わったなら、位置が古いので引かない)
-                    if !changed {
-                        paint_error_waves(ui, &out.galley, out.galley_pos, &json_errs, &font);
-                    }
-                    let gy0 = out.galley_pos.y - ui.max_rect().min.y;
-                    if let Some(cr) = out.cursor_range {
-                        let idx = cr.primary.ccursor.index;
-                        // ソースを主にするのは、ソースでの操作でカーソルが動いたときだけ
-                        // (プレビューでの編集でカーソルを動かしたときは、プレビューが主のまま)
-                        caret_state = (idx, (idx != *cursor_idx || changed) && out.response.has_focus());
-                        if idx != *cursor_idx || changed {
-                            *cursor_idx = idx;
-                            *line_col_pos = line_col(text, idx);
-                        }
-                    }
-
-                    // 一致箇所を画面内に表示する (折り返し後の位置を含めて galley から求める)
-                    if let Some((req_id, idx)) = scroll_req {
-                        if req_id == doc_id {
-                            let rect = out
-                                .galley
-                                .pos_from_ccursor(CCursor::new(idx))
-                                .translate(out.galley_pos.to_vec2());
-                            ui.scroll_to_rect(rect, Some(egui::Align::Center));
-                        }
-                    }
-
-                    (out.galley.clone(), out.galley_pos, changed, gy0)
+        let d = &mut self.docs[self.w.active];
+        let id = editor_id(d.id);
+        let rev = d.rev;
+        // JSON のソースも同じ設定で色分けする。誤りの場所 (今の本文の解析のときだけ) には赤い波線を引く
+        let is_json = d.is_json();
+        let marks: Vec<usize> = if is_json { d.json.errors_at(rev, json::is_lenient(d.path.as_deref())).to_vec() } else { Vec::new() };
+        let Doc { text, find_cache, src_index, cursor_idx, line_col: line_col_pos, .. } = &mut *d;
+        // Markdown のソースの色 (今の編集欄と同じもの。この版の本文に合わせて求め、版ごとに使い回す)
+        let fg = if self.sh.markdown_source_color && (is_md || is_json) {
+            md_source_colors(&mut self.w.md_src_color, ui.ctx(), doc_id, Some(rev), text, ui.visuals(), is_json)
+        } else {
+            None
+        };
+        let highlights: &[(usize, usize)] = match find_cache {
+            Some(c) if find_on => c.byte_ranges.as_slice(),
+            _ => &[],
+        };
+        let digits = line_count.to_string().len();
+        let cur_line = line_col_pos.0;
+        let changed = ui
+            .horizontal_top(|ui| {
+                // 行番号の欄はスクロール領域の「外」に置く (横スクロールしても左端に固定する)
+                let gutter = show_ln.then(|| {
+                    let char_w = ui.fonts(|f| f.glyph_width(&font, '0'));
+                    let size = egui::vec2(char_w * digits as f32 + GUTTER_PAD, ui.available_height());
+                    ui.allocate_exact_size(size, egui::Sense::hover()).0
                 });
-            let (galley, galley_pos, changed, gy0) = shown.inner;
-            self.w.md_sync.note_src(
-                doc_id,
-                markdown::sync::SrcSnap {
-                    galley: galley.clone(),
-                    gy0,
-                    off: shown.state.offset.y,
-                    view_h: shown.inner_rect.height(),
-                    content_h: shown.content_size.y,
-                    caret: caret_state.0,
-                },
-                src_set.is_some(),
-                caret_state.1,
-            );
-
-            // 行番号: 論理行の先頭の行 (折り返しの 2 行目以降は番号を付けない) にだけ描く。
-            // 見えている行から描く (表示行の先頭からたどらない)
-            if let Some(g) = gutter {
-                let painter = ui.painter_at(g);
-                painter.rect_filled(g, 0.0, ui.visuals().faint_bg_color);
-                let weak = ui.visuals().weak_text_color();
-                let strong = ui.visuals().strong_text_color();
-                let lines = row_lines_for(row_lines, &galley);
-                let first = first_visible_row(&galley, galley_pos.y, g.top());
-                for i in first..galley.rows.len() {
-                    let row = &galley.rows[i];
-                    let y = galley_pos.y + row.rect.min.y;
-                    if y > g.bottom() {
-                        break; // 以降は画面の下 (描く必要なし)
+                let params = srcedit::Params {
+                    id,
+                    scroll_id: egui::Id::new(("scroll", doc_id)),
+                    font: font.clone(),
+                    text_color: ui.visuals().text_color(),
+                    highlights,
+                    current: exact,
+                    colors,
+                    composing,
+                    segs: &segs,
+                    wrap,
+                    markdown: is_md,
+                    fg: fg.as_deref().map_or(&[], |v| v.as_slice()),
+                    marks: &marks,
+                    scroll_to_char: scroll_req.filter(|(r, _)| *r == doc_id).map(|(_, c)| c),
+                    set_offset_y: src_set,
+                };
+                let out = srcedit::show(ui, text, src_index, rev, &params);
+                let mut caret = (*cursor_idx, false);
+                if let Some(r) = out.cursor {
+                    let idx = r.primary.index;
+                    caret = (idx, (idx != *cursor_idx || out.changed) && ui.ctx().memory(|m| m.has_focus(id)));
+                    if idx != *cursor_idx || out.changed {
+                        *cursor_idx = idx;
+                        let line = src_index.line_of_char(idx);
+                        *line_col_pos = (line + 1, idx - src_index.line_start_char(line) + 1);
                     }
-                    let line_no = lines[i];
-                    let line_start = i == 0 || lines[i - 1] != line_no;
-                    if line_start {
-                        let color = if line_no as usize == cur_line {
-                            strong
-                        } else {
-                            weak
-                        };
+                }
+                if let Some(g) = gutter {
+                    let painter = ui.painter_at(g);
+                    painter.rect_filled(g, 0.0, ui.visuals().faint_bg_color);
+                    let (weak, strong) = (ui.visuals().weak_text_color(), ui.visuals().strong_text_color());
+                    for &(line, y) in &out.visible {
+                        let no = line + 1;
                         painter.text(
                             egui::pos2(g.right() - GUTTER_PAD / 2.0, y),
                             egui::Align2::RIGHT_TOP,
-                            line_no.to_string(),
+                            no.to_string(),
                             font.clone(),
-                            color,
+                            if no == cur_line { strong } else { weak },
                         );
                     }
                 }
-            }
-            changed
-        })
-        .inner;
+                let snap = markdown::sync::SrcSnap {
+                    off: out.off,
+                    view_h: out.view_h,
+                    content_h: out.content_h,
+                    caret: caret.0,
+                    row_h: out.row_h,
+                    top: out.top,
+                };
+                (out.changed, snap, caret.1)
+            })
+            .inner;
+        let (changed, snap, caret_moved) = changed;
+        // 分割のスクロール連動のため、描いた様子を記す
+        self.w.md_sync.note_src(doc_id, snap, src_set.is_some(), caret_moved);
         if changed {
-            // 版を上げ、保存済みの内容と比べて変更あり (dirty) を更新する。
-            // キャッシュは版で判定するので、次の描画で作り直される
+            // 版を上げる (行の表は、上げた後の版に合っていると記してある)
             d.edited();
             d.last_edit_at = Some(ui.input(|i| i.time));
             d.update_dirty();
-            // 文書が大きくなって履歴の件数の段階が下がったら、履歴を作り直す
-            let want = undo_limit(d.text.len());
-            if want < recorded_undo_limit(ui.ctx(), id) {
-                shrink_undo_history(ui.ctx(), id, &d.text, want);
-            }
             ui.ctx().request_repaint();
         }
     }
@@ -12433,18 +12452,6 @@ fn replace_error_message(e: &search::ReplaceError) -> String {
 (文書は変更されていません)".to_string()
         }
     }
-}
-
-/// galley の各表示行の論理行番号。galley が変わったときだけ作り直す
-fn row_lines_for<'a>(cache: &'a mut Option<RowLines>, galley: &Arc<egui::Galley>) -> &'a [u32] {
-    let fresh = matches!(cache, Some(c) if Weak::ptr_eq(&c.galley, &Arc::downgrade(galley)));
-    if !fresh {
-        *cache = Some(RowLines {
-            galley: Arc::downgrade(galley),
-            lines: row_line_numbers(galley.rows.iter().map(|r| r.ends_with_newline)),
-        });
-    }
-    cache.as_ref().map_or(&[], |c| c.lines.as_slice())
 }
 
 /// 入力された文字列・貼り付けた文字列の改行を LF に統一する。
@@ -12705,9 +12712,10 @@ impl Ctl<'_> {
             self.w.ime_guard.filter(time, &mut raw_part);
             if std::mem::take(&mut self.w.ime_guard.released) {
                 self.sh.trace(&format!(
-                    "window {}: IME 変換中のまま {} 秒以上 Ime イベントが無いときに Enter が来たので、変換中の状態を解除した (OS の IME: {:?})",
+                    "window {}: IME 変換中のまま {} 秒以上 Ime イベントが無いときに {} が来たので、変換中の状態を解除した (OS の IME: {:?})",
                     self.w.id,
                     ImeGuard::STUCK_SECS,
+                    self.w.ime_guard.released_by,
                     self.w.ime_guard.os_composing
                 ));
             }
@@ -12891,6 +12899,12 @@ impl Ctl<'_> {
     /// このフレームの検索の現在位置を求める (選択範囲から 1 回だけ。件数の表示と、
     /// 現在の一致の強調で共有する。一覧は昇順なので二分探索)
     fn update_find_pos(&mut self, ctx: &egui::Context) {
+        // このウィンドウのタブに無くなった文書 (閉じた・別のウィンドウへ移した) の検索・ペインの記録を捨てる
+        if !self.w.pv_find.is_empty() || !self.w.last_pane.is_empty() {
+            let order = &self.docs.order;
+            self.w.pv_find.retain(|id, _| order.contains(id));
+            self.w.last_pane.retain(|id, _| order.contains(id));
+        }
         self.w.find_pos = FindPos::default();
         if !self.w.find.open || self.w.find.query.is_empty() {
             return;
@@ -13229,12 +13243,20 @@ impl Ctl<'_> {
                          閉じる・終了する操作は中止しました。",
                         path.display()
                     ));
-                    if let Some(p) = &preserved {
+                    if let Some(k) = &preserved {
                         ui.add_space(4.0);
-                        ui.label(format!(
-                            "また、置き換えの直前に他のプログラムが書いていた版は、次のファイルに残しました:\n{}",
-                            p.display()
-                        ));
+                        ui.label(if k.changed {
+                            format!(
+                                "また、置き換えの直前に他のプログラムが書いていた版は、次のファイルに残しました:\n{}",
+                                k.backup.display()
+                            )
+                        } else {
+                            format!(
+                                "また、保存の前のこのファイルの控えを、安全に削除できなかったので、\n\
+                                 次のファイルに残しました (内容が変わったとは限りません):\n{}",
+                                k.backup.display()
+                            )
+                        });
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -13366,7 +13388,7 @@ impl Ctl<'_> {
         } else {
             0
         };
-        let doc = Doc::from_recovered(id, untitled_no, found.rec);
+        let doc = Doc::from_recovered(id, untitled_no, found.rec, self.sh.markdown_view);
         let now = self.sh.clock();
         if let Some(sess) = &self.sh.recovery {
             // 元のファイルを書いておく: 移した後、元を消す前に落ちても、次の起動で見分けて消す
@@ -13394,7 +13416,7 @@ impl Ctl<'_> {
     /// 復元した文書を、このウィンドウのタブとして加えて選択する。起動したままの空のタブ 1 つ
     /// だけなら、それと置き換える
     fn place_restored(&mut self, ctx: &egui::Context, doc: Doc) {
-        reset_editor_state(ctx, editor_id(doc.id), doc.text.len());
+        reset_editor_state(ctx, editor_id(doc.id));
         // 退避したときのカーソルの位置へ (見えるようにスクロールする)
         set_editor_sel(ctx, editor_id(doc.id), doc.cursor_idx, doc.cursor_idx);
         self.w.scroll_req = Some((doc.id, doc.cursor_idx));
@@ -14104,27 +14126,6 @@ mod undo_tests {
         }
     }
 
-    /// 入力 → 置換 → Ctrl+Z で、置換だけが取り消され、直前の入力は残る
-    #[test]
-    fn undo_replace_all_keeps_typed_text() {
-        let mut h = Harness::new("abc abc");
-        h.focus(ed());
-        h.frame(2.0, vec![]);
-        h.type_text("X");
-        let typed = h.text.clone();
-        h.focus(field()); // 置換バーへ移動 (入力の直後、1 秒以内)
-        let new_text = search::replace_all(&h.text, "abc", "Z", true).unwrap().0;
-        replace_text_with_undo(&h.ctx, ed(), &mut h.text, new_text, (0, 0));
-        assert_eq!(h.text, typed.replace("abc", "Z"));
-        h.focus(ed()); // アプリは置換後に編集欄へフォーカスを戻す
-        h.key(Key::Z, Modifiers::COMMAND);
-        assert_eq!(h.text, typed, "1 回目の Ctrl+Z で置換前に戻る");
-        h.key(Key::Z, Modifiers::COMMAND);
-        assert_eq!(h.text, "abc abc", "2 回目の Ctrl+Z で入力も取り消される");
-        h.key(Key::Y, Modifiers::COMMAND);
-        assert_eq!(h.text, typed, "Ctrl+Y でやり直せる");
-    }
-
     /// 1 件ずつの置換は、Ctrl+Z 1 回で 1 件ずつ戻る
     #[test]
     fn undo_replace_one_step_by_step() {
@@ -14140,10 +14141,10 @@ mod undo_tests {
             replace_text_with_undo(&h.ctx, ed(), &mut h.text, t, (e, e));
         }
         assert_eq!(h.text, "b b a");
-        h.focus(ed());
-        h.key(Key::Z, Modifiers::COMMAND);
+        let hist = srcedit::history(&h.ctx, ed());
+        assert!(hist.lock().undo(&mut h.text).is_some());
         assert_eq!(h.text, "b a a");
-        h.key(Key::Z, Modifiers::COMMAND);
+        assert!(hist.lock().undo(&mut h.text).is_some());
         assert_eq!(h.text, "a a a");
     }
 
@@ -14695,6 +14696,22 @@ mod undo_tests {
     }
 
     /// Markdown のリスト・引用の行での Enter・BackSpace の書き換え
+    /// リストの印の後ろが全角の文字 (太字の `**今日**` など) でも、タスクの四角を見るときに落ちない
+    #[test]
+    fn md_list_line_with_wide_chars_after_marker() {
+        for line in ["- **今日**の一日", "- 今", "1. 今日", "- [今]", "- [ ]今日", "> - **今**"] {
+            let m = md_parse_line(line);
+            assert!(m.marker.is_some(), "{line}");
+            assert!(line.is_char_boundary(m.prefix_len), "{line}");
+            let _ = md_line_prefix(line);
+            let _ = hang_prefix_len(line, true);
+        }
+        assert_eq!(md_parse_line("- [ ] 今日").marker.unwrap().task.as_deref(), Some("[ ] "));
+        assert_eq!(md_parse_line("- **今日**").prefix_len, 2);
+        // (位置はバイト。行の終わりで Enter)
+        assert!(md_enter_edit("- **今日**の一日", "- **今日**の一日".len()).is_some());
+    }
+
     #[test]
     fn md_enter_and_backspace_rules() {
         let nl = |t: &str| md_enter_edit(t, t.len());
@@ -15071,38 +15088,6 @@ mod app_tests {
         raw.font_data.get_mut("jp_ui").unwrap().tweak.y_offset_factor = 0.0;
         let (mix, native) = cjk_center_diffs(&raw, 28.0, 2.0).unwrap();
         assert!(mix - native < -1.0, "補正なし: 混ぜたとき {mix} 日本語だけ {native}");
-    }
-
-    #[test]
-    fn 色の範囲と検索の背景を重ねる() {
-        use egui::Color32 as C;
-        let font = egui::FontId::monospace(14.0);
-        let text = "ab日本cd";
-        let (red, blue, base, yellow) = (C::RED, C::BLUE, C::WHITE, C::YELLOW);
-        let fg = vec![(0..2, red), (2..8, blue)];
-        // 一致は「本」(5..8) と範囲外・文字の途中 (無視される)
-        let bg = vec![(5..8, yellow), (3..4, yellow), (9..12, yellow)];
-        let secs = merge_color_sections(text, &font, base, &fg, &bg);
-        // 全体を隙間なく覆い、文字の境界で区切る
-        let mut pos = 0;
-        for s in &secs {
-            assert_eq!(s.byte_range.start, pos);
-            assert!(text.is_char_boundary(s.byte_range.end));
-            pos = s.byte_range.end;
-        }
-        assert_eq!(pos, text.len());
-        let at = |b: usize| secs.iter().find(|s| s.byte_range.contains(&b)).unwrap();
-        assert_eq!(at(0).format.color, red);
-        assert_eq!(at(0).format.background, C::TRANSPARENT);
-        assert_eq!(at(2).format.color, blue);
-        assert_eq!(at(5).format.color, blue, "一致の中でも文字色は Markdown の色");
-        assert_eq!(at(5).format.background, yellow, "一致の背景は残る");
-        assert_eq!(at(8).format.color, base, "色の範囲の外は基本色");
-        // 色の範囲が無くても全体を覆う
-        let only_bg = merge_color_sections(text, &font, base, &[], &[(2..5, yellow)]);
-        assert_eq!(only_bg.iter().map(|s| s.byte_range.len()).sum::<usize>(), text.len());
-        assert_eq!(only_bg[1].format.background, yellow);
-        assert_eq!(only_bg[1].format.color, base);
     }
 
     #[test]
@@ -15848,6 +15833,20 @@ body
         assert_eq!(save_dialog_name(None, "無題 2", true, true), "無題 2.md");
     }
 
+    /// 確認の画面から選び直すとき、保存先が Markdown なら Markdown の名前・種類で開く
+    #[test]
+    fn confirm_redialog_follows_markdown_destination() {
+        let md = PathBuf::from(r"D:\x\a.md");
+        let txt = PathBuf::from(r"D:\x\a.txt");
+        let lossy = |p: &PathBuf| Modal::LossyLoad { id: 1, path: p.clone(), then: Then::None, ok: Confirmed::default() };
+        assert!(modal_dest_is_markdown(Some(&lossy(&md))));
+        assert!(!modal_dest_is_markdown(Some(&lossy(&txt))));
+        let unv = Modal::Unverified { id: 1, path: md.clone(), preserved: None };
+        assert!(modal_dest_is_markdown(Some(&unv)));
+        assert!(!modal_dest_is_markdown(Some(&Modal::ConfirmExit)));
+        assert!(!modal_dest_is_markdown(None));
+    }
+
     /// 保存先の無い Markdown の文書は、自動退避から復元しても Markdown のまま
     #[test]
     fn recovered_untitled_markdown_stays_markdown() {
@@ -15862,8 +15861,12 @@ body
         let bytes = recovery::encode(&rec);
         let back = recovery::decode(&bytes).unwrap();
         assert!(back.markdown);
-        let d = Doc::from_recovered(99, 3, back);
+        let d = Doc::from_recovered(99, 3, back.clone(), ViewMode::Preview);
         assert!(d.is_md());
+        assert_eq!(d.view_mode, ViewMode::Preview, "最後に選んだモードで開く");
+        // Markdown でない文書はソース
+        let d = Doc::from_recovered(99, 3, recovery::Record { markdown: false, ..back }, ViewMode::Preview);
+        assert!(!d.is_md() && d.view_mode == ViewMode::Source);
         // 保存先のある文書は、印を書かない (拡張子で決まる)
         let mut d2 = Doc::blank(5, 0);
         d2.path = Some(PathBuf::from(r"D:\x\a.txt"));
@@ -15989,6 +15992,41 @@ body
     /// プレビューでの編集が本文に入り、ソースの履歴で Undo / Redo できる (続けて打った文字は 1 つにまとまる)
     #[test]
     fn md_preview_edit_goes_through_source_history() {
+        md_preview_history_case();
+    }
+
+    /// 分割表示で、新しい編集欄のソースを動かすとプレビューがついてくる。プレビューを動かすとソースも
+    #[test]
+    fn lines_editor_split_scroll_follows() {
+        let t = Tmp::new();
+        let mut src = String::new();
+        for i in 0..200 {
+            src += &format!("## 見出し {i}\n\n段落 {i} の本文。\n\n");
+        }
+        let md = t.file("a.md", src.as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        app.run(&ctx, Action::SetView(ViewMode::Split));
+        let mut time = 0.0;
+        for _ in 0..5 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        assert_eq!(app.md_sync.offsets(), (Some(0.0), Some(0.0)));
+        // ソースで文末へ
+        ctx.memory_mut(|m| m.request_focus(editor_id(app[0].id)));
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::End, CTRL_MOD)], false);
+        for _ in 0..40 {
+            time += 0.05;
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let (s, p) = app.md_sync.offsets();
+        assert!(s.unwrap() > 1000.0, "ソースが下へ: {s:?}");
+        assert!(p.unwrap() > 1000.0, "プレビューもついてくる: {p:?}");
+    }
+
+    fn md_preview_history_case() {
         let t = Tmp::new();
         let src = "# 見出し\n\nAlpha beta\n\nGamma\n";
         let md = t.file("a.md", src.as_bytes());
@@ -16026,6 +16064,75 @@ body
         assert_eq!(app[0].text, "# 見出し\n\nAlpha beta!?\n\nGamma\n");
         frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Z, Modifiers { shift: true, ..CTRL_MOD })], false);
         assert_eq!(app[0].text, "# 見出し\n\n**Alpha beta!?**\n\nGamma\n");
+    }
+
+    /// 分割表示で、プレビューの段落の一部を選んで太字にしても落ちない (ソースの欄は色分けしたまま)
+    #[test]
+    fn md_split_preview_bold_selection() {
+        let t = Tmp::new();
+        let src = "# 見出し\n\n本文の段落です。`code` もある\n\n- 項目\n";
+        let md = t.file("a.md", src.as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        app.run(&ctx, Action::SetView(ViewMode::Split));
+        let mut time = 0.0;
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let x = ctx.screen_rect().width() * 0.75;
+        let ptr = |y: f32, p: Option<bool>| {
+            let pos = egui::pos2(x, y);
+            let mut v = vec![egui::Event::PointerMoved(pos)];
+            if let Some(pressed) = p {
+                v.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            }
+            v
+        };
+        let mut y = 60.0;
+        while app.md_edit_info.is_none_or(|(_, i)| i.level.is_some()) {
+            assert!(y < 400.0, "段落をクリックできなかった");
+            for ev in [ptr(y, None), ptr(y, Some(true)), ptr(y, Some(false)), vec![], vec![]] {
+                frame(&ctx, &mut app, &mut time, ev, false);
+            }
+            y += 8.0;
+        }
+        // 段落の頭から 3 文字を選んで太字
+        let sh = Modifiers { shift: true, ..Modifiers::NONE };
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Home, Modifiers::NONE)], false);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![key_ev(Key::ArrowRight, sh)], false);
+        }
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::B, CTRL_MOD)], false);
+        for _ in 0..5 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        assert!(app[0].text.contains("**本文の**段落"), "{:?}", app[0].text);
+        // いろいろな範囲を選んで太字にし、取り消す
+        let plen = 16;
+        for st in 0..plen {
+            for n in 1..=(plen - st).min(12) {
+                frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Home, Modifiers::NONE)], false);
+                for _ in 0..st {
+                    frame(&ctx, &mut app, &mut time, vec![key_ev(Key::ArrowRight, Modifiers::NONE)], false);
+                }
+                let mut evs = vec![];
+                for _ in 0..n {
+                    evs.push(key_ev(Key::ArrowRight, sh));
+                }
+                frame(&ctx, &mut app, &mut time, evs, false);
+                frame(&ctx, &mut app, &mut time, vec![key_ev(Key::B, CTRL_MOD)], false);
+                frame(&ctx, &mut app, &mut time, vec![], false);
+                frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Z, CTRL_MOD)], false);
+                frame(&ctx, &mut app, &mut time, vec![], false);
+            }
+        }
+        // 段落全体も
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::A, CTRL_MOD)], false);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::B, CTRL_MOD)], false);
+        for _ in 0..5 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
     }
 
     /// 書式メニュー・ツールバーの指示 (`Action::Format`) が編集中のブロックに届く。編集中でなければ何も起きない
@@ -16074,7 +16181,8 @@ body
         assert_eq!(app[0].text, "Alpha beta\n\nZ\n");
     }
 
-    /// プレビューだけのタブで検索・置換すると分割に切り替わる。描画しても本文は変わらない
+    /// プレビューだけのタブの検索は、分割にせずプレビューの中を探す (置換は今までどおり分割にする)。
+    /// 描画しても本文は変わらない
     #[test]
     fn md_find_switches_preview_to_split_and_frames_run() {
         let t = Tmp::new();
@@ -16092,7 +16200,7 @@ body
         app.find.query = "abc".into();
         app.run(&ctx, Action::SetView(ViewMode::Preview));
         app.run(&ctx, Action::FindNext);
-        assert_eq!(app[0].view_mode, ViewMode::Split);
+        assert_eq!(app[0].view_mode, ViewMode::Preview, "プレビューを探すときは分割にしない");
         app.run(&ctx, Action::SetView(ViewMode::Preview));
         app.find.replacement = "z".into();
         app.run(&ctx, Action::ReplaceAll);
@@ -16106,6 +16214,432 @@ body
         assert_eq!(app[0].cursor_idx, "# 見出し\n\n".chars().count());
         assert_eq!(app.scroll_req, Some((app[0].id, app[0].cursor_idx)));
         assert!(app.focus_editor);
+    }
+
+    /// プレビューだけの表示の検索: 分割にならず、次・前が (回って) 進む。件数の表示は「N 件中 M 件目」
+    #[test]
+    fn md_find_in_preview_only_cycles_without_split() {
+        let t = Tmp::new();
+        let md = t.file("a.md", "# abc\n\nabc ABC\n".as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        app.find.open = true;
+        app.find.query = "abc".into();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            app.run(&ctx, Action::FindNext);
+            seen.push(app.status.clone());
+            frame(&ctx, &mut app, &mut time, vec![], false);
+            assert_eq!(app[0].view_mode, ViewMode::Preview);
+        }
+        assert_eq!(
+            seen,
+            ["3 件中 1 件目を選択しました", "3 件中 2 件目を選択しました", "3 件中 3 件目を選択しました", "3 件中 1 件目を選択しました"]
+        );
+        app.run(&ctx, Action::FindPrev);
+        assert_eq!(app.status, "3 件中 3 件目を選択しました");
+        // 大文字小文字を区別すると 2 件
+        app.find.case_sensitive = true;
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        app.run(&ctx, Action::FindNext);
+        assert!(app.status.starts_with("2 件中"), "{}", app.status);
+        app.find.query = "zzz".into();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        app.run(&ctx, Action::FindNext);
+        assert_eq!(app.status, "見つかりません");
+    }
+
+    /// 分割表示: 最後に触ったのがソースならソースを探し (今までどおり)、プレビューならプレビューを探す
+    #[test]
+    fn md_find_in_split_follows_last_pane() {
+        let t = Tmp::new();
+        let md = t.file("a.md", "abc\n\nabc\n".as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        app.run(&ctx, Action::SetView(ViewMode::Split));
+        app.find.open = true;
+        app.find.query = "abc".into();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let id = app[0].id;
+        assert!(!app.ctl(|c| c.find_in_preview()), "触っていなければソース");
+        app.run(&ctx, Action::FindNext);
+        assert!(app.scroll_req.is_some(), "ソースの一致を選ぶ");
+        app.scroll_req = None;
+        app.last_pane.insert(id, FindPane::Preview);
+        assert!(app.ctl(|c| c.find_in_preview()));
+        app.run(&ctx, Action::FindNext);
+        assert_eq!(app.status, "2 件中 1 件目を選択しました", "{}", app.status);
+        assert!(app.scroll_req.is_none(), "ソースは動かさない");
+        assert_eq!(app[0].view_mode, ViewMode::Split);
+        app.last_pane.insert(id, FindPane::Source);
+        assert!(!app.ctl(|c| c.find_in_preview()));
+    }
+
+    /// プレビューだけの表示で検索バーを閉じても、検索語が残っていれば F3 で続けられる
+    #[test]
+    fn md_find_continues_after_closing_bar_in_preview() {
+        let t = Tmp::new();
+        let md = t.file("a.md", "abc\n\nabc\n".as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        app.find.open = true;
+        app.find.query = "abc".into();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        app.run(&ctx, Action::FindNext);
+        assert_eq!(app.status, "2 件中 1 件目を選択しました");
+        app.run(&ctx, Action::CloseFind);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        assert!(!app.find.open);
+        // 閉じている間は、描画で検索しない
+        let n0 = view::find_searches();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        assert_eq!(view::find_searches(), n0, "バーが閉じている間は検索しない");
+        // F3: 次のフレームで 1 回だけ検索して一覧を作り直し、その結果で移る
+        app.run(&ctx, Action::FindNext);
+        assert_eq!(view::find_searches(), n0);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert_eq!(app.status, "2 件中 2 件目を選択しました", "{}", app.status);
+        assert_eq!(app[0].view_mode, ViewMode::Preview);
+        // 選んだ一致へスクロールするための検索を 1 回したあとは、また検索しない
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let n1 = view::find_searches();
+        assert!(n1 > n0);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        assert_eq!(view::find_searches(), n1);
+        // さらに F3 (今の一致は引き継がれて 1 件目へ回る)。文書が変わっていても新しい一覧で動く
+        app[0].text.push_str("\nabc\n");
+        app[0].edited();
+        app.run(&ctx, Action::FindNext);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        assert!(app.status.starts_with("3 件中"), "{}", app.status);
+    }
+
+    /// 編集直後 (プレビューの解析が古い間) に、バーを閉じた状態で F3 を押しても、古い解析結果で
+    /// 「見つかりません」を確定しない。解析が追いついてから移る
+    #[test]
+    fn md_find_pending_waits_for_fresh_parse() {
+        let t = Tmp::new();
+        let md = t.file("a.md", "x\n".as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        app.run(&ctx, Action::SetView(ViewMode::Split));
+        app.find.query = "abc".into();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let id = app[0].id;
+        app.last_pane.insert(id, FindPane::Preview);
+        // ソースに最初の一致を入力した直後
+        app[0].text = "abc\n".into();
+        app[0].edited();
+        app[0].last_edit_at = Some(time);
+        app.run(&ctx, Action::FindNext);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert_ne!(app.status, "見つかりません", "{}", app.status);
+        for _ in 0..12 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        assert_eq!(app.status, "1 件中 1 件目を選択しました", "{}", app.status);
+    }
+
+    /// 解析が古い間は、バーが閉じて F3 を待っていても、一覧と今の一致を更新しない。
+    /// 選んだ一致を消して元に戻した直後に F3 を押しても、再解析の後に次 (3 件目) へ進む
+    #[test]
+    fn md_find_keeps_current_until_fresh_parse() {
+        let t = Tmp::new();
+        let orig = "abc\n\nabc\n\nabc\n";
+        let md = t.file("a.md", orig.as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        app.run(&ctx, Action::SetView(ViewMode::Split));
+        app.find.open = true;
+        app.find.query = "abc".into();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let id = app[0].id;
+        app.last_pane.insert(id, FindPane::Preview);
+        app.run(&ctx, Action::FindNext);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        app.run(&ctx, Action::FindNext);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert_eq!(app.status, "3 件中 2 件目を選択しました");
+        app.run(&ctx, Action::CloseFind);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        // 2 件目を消して、プレビューに反映させる
+        app[0].text = "abc\n\nxyz\n\nabc\n".into();
+        app[0].edited();
+        app[0].last_edit_at = Some(time);
+        for _ in 0..10 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        // 元に戻した直後 (再解析の前) に F3
+        app[0].text = orig.into();
+        app[0].edited();
+        app[0].last_edit_at = Some(time);
+        app.run(&ctx, Action::FindNext);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        for _ in 0..12 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        assert_eq!(app.status, "3 件中 3 件目を選択しました", "{}", app.status);
+    }
+
+    /// 解析を待つ間に押した F3 / Shift+F3 は、押した順に適用する (最後の 1 回にまとめない)
+    #[test]
+    fn md_find_pending_keeps_order() {
+        let t = Tmp::new();
+        let orig = "abc\n\nabc\n\nabc\n";
+        let md = t.file("a.md", orig.as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        app.run(&ctx, Action::SetView(ViewMode::Split));
+        app.find.query = "abc".into();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let id = app[0].id;
+        app.last_pane.insert(id, FindPane::Preview);
+        // 解析が古い間に、F3, F3, Shift+F3: 1 件目 → 2 件目 → 1 件目 ではなく、順に適用して 1 → 2 → 1
+        app[0].text.push_str("\n");
+        app[0].edited();
+        app[0].last_edit_at = Some(time);
+        app.run(&ctx, Action::FindNext);
+        app.run(&ctx, Action::FindNext);
+        app.run(&ctx, Action::FindPrev);
+        for _ in 0..15 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        assert_eq!(app.status, "3 件中 1 件目を選択しました", "{}", app.status);
+    }
+
+    /// 移動元で別の検索語に変えた後は、その文書に残った古い選択を引き継がない
+    #[test]
+    fn move_doc_drops_selection_of_stale_query() {
+        let (mut core, _, _) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        let b = add_tab(&mut core, w1);
+        for w in [w1, w2] {
+            core.window_mut(w).unwrap().ui.find.query = "foo".into();
+        }
+        let key = view::HitKey { start: 0, idx: 0 };
+        core.window_mut(w1).unwrap().ui.pv_find.insert(
+            b,
+            PvFind { query: "foo".into(), current: Some((key, 0..3)), ..Default::default() },
+        );
+        // 同じウィンドウで検索語を変えた
+        core.window_mut(w1).unwrap().ui.find.query = "bar".into();
+        assert!(core.move_doc(b, w2, 0));
+        assert!(!win(&core, w2).ui.pv_find.contains_key(&b));
+    }
+
+    /// 同じフレームに届いた F3 / Shift+F3 は、回数も順序もそのまま適用する (実際のキーイベント)
+    #[test]
+    fn md_find_f3_events_in_one_frame_keep_count_and_order() {
+        let t = Tmp::new();
+        let md = t.file("a.md", "abc\n\nabc\n\nabc\n".as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        app.find.open = true;
+        app.find.query = "abc".into();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let f3 = |shift: bool| egui::Event::Key {
+            key: egui::Key::F3,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: if shift { Modifiers::SHIFT } else { Modifiers::NONE },
+        };
+        // 2 回: 1 件目 → 2 件目
+        frame(&ctx, &mut app, &mut time, vec![f3(false), f3(false)], false);
+        assert_eq!(app.status, "3 件中 2 件目を選択しました", "{}", app.status);
+        // 混ぜる (F3, Shift+F3, F3): 3 つとも 1 回ずつ適用される (2 件目から正味 +1 で 3 件目)
+        frame(&ctx, &mut app, &mut time, vec![f3(false), f3(true), f3(false)], false);
+        assert_eq!(app.status, "3 件中 3 件目を選択しました", "{}", app.status);
+    }
+
+    /// 今の一致が無く先頭にいる状態で、1 フレームに F3 → Shift+F3 の順で届くと末尾に着く
+    /// (逆順 Shift+F3 → F3 なら先頭に着く。順序の逆転を見分けるケース)
+    #[test]
+    fn md_find_f3_events_in_one_frame_keep_order() {
+        for (order, want) in [([false, true], 3), ([true, false], 1)] {
+            let t = Tmp::new();
+            let md = t.file("a.md", "abc\n\nabc\n\nabc\n".as_bytes());
+            let mut app = app();
+            open(&mut app, &md);
+            let ctx = app.core.sh.ctx.clone();
+            let mut time = 0.0;
+            app.run(&ctx, Action::SetView(ViewMode::Preview));
+            app.find.open = true;
+            app.find.query = "abc".into();
+            for _ in 0..3 {
+                frame(&ctx, &mut app, &mut time, vec![], false);
+            }
+            let f3 = |shift: bool| egui::Event::Key {
+                key: egui::Key::F3,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: if shift { Modifiers::SHIFT } else { Modifiers::NONE },
+            };
+            frame(&ctx, &mut app, &mut time, order.iter().map(|&s| f3(s)).collect(), false);
+            assert_eq!(app.status, format!("3 件中 {want} 件目を選択しました"), "{order:?}: {}", app.status);
+        }
+    }
+
+    /// 待っている間に検索語を変えたら、前の F3 は捨てる
+    #[test]
+    fn md_find_pending_dropped_when_query_changes() {
+        let t = Tmp::new();
+        let md = t.file("a.md", "abc\n\nabc\n".as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        app.run(&ctx, Action::SetView(ViewMode::Split));
+        app.find.query = "abc".into();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let id = app[0].id;
+        app.last_pane.insert(id, FindPane::Preview);
+        app[0].text.push_str("\n");
+        app[0].edited();
+        app[0].last_edit_at = Some(time);
+        app.run(&ctx, Action::FindNext);
+        app.find.query = "b".into();
+        app.status = "x".into();
+        for _ in 0..15 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        assert_eq!(app.status, "x", "古い要求は新しい検索語に適用しない: {}", app.status);
+        assert!(app.pv_find.get(&id).is_none_or(|s| s.pending.is_empty()));
+    }
+
+    /// 閉じた文書の検索・ペインの記録は消える
+    #[test]
+    fn closed_doc_find_state_is_dropped() {
+        let t = Tmp::new();
+        let md = t.file("a.md", "abc\n".as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        let id = app[0].id;
+        app.find.query = "abc".into();
+        app.pv_find.insert(id, PvFind::default());
+        app.last_pane.insert(id, FindPane::Preview);
+        app.pv_find.insert(987654, PvFind::default());
+        app.last_pane.insert(987654, FindPane::Preview);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert!(app.pv_find.contains_key(&id) && app.last_pane.contains_key(&id), "開いている文書のものは残す");
+        assert!(!app.pv_find.contains_key(&987654) && !app.last_pane.contains_key(&987654));
+    }
+
+    /// 文書を別のウィンドウへ移すと、今の一致 (移動先の検索設定が同じとき) と最後に触ったペインが付いていく。
+    /// 戻しても古い選択は復活しない
+    #[test]
+    fn move_doc_carries_preview_find_state() {
+        let (mut core, _, _) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        let b = add_tab(&mut core, w1);
+        for w in [w1, w2] {
+            core.window_mut(w).unwrap().ui.find.query = "q".into();
+        }
+        let key = view::HitKey { start: 4, idx: 1 };
+        {
+            let ui = &mut core.window_mut(w1).unwrap().ui;
+            ui.pv_find.insert(b, PvFind { query: "q".into(), current: Some((key, 2..3)), hits: vec![], ..Default::default() });
+            ui.last_pane.insert(b, FindPane::Preview);
+        }
+        assert!(core.move_doc(b, w2, 1));
+        assert!(!win(&core, w1).ui.pv_find.contains_key(&b) && !win(&core, w1).ui.last_pane.contains_key(&b));
+        assert_eq!(win(&core, w2).ui.pv_find[&b].current, Some((key, 2..3)));
+        assert_eq!(win(&core, w2).ui.last_pane[&b], FindPane::Preview);
+        // 戻す前に選択を外すと、戻した先にも古い選択は無い
+        core.window_mut(w2).unwrap().ui.pv_find.get_mut(&b).unwrap().current = None;
+        assert!(core.move_doc(b, w1, 0));
+        assert!(win(&core, w1).ui.pv_find[&b].current.is_none());
+        assert!(!win(&core, w2).ui.pv_find.contains_key(&b));
+        // 移動先の検索語が違えば、今の一致は引き継がない (ペインは引き継ぐ)
+        core.window_mut(w1).unwrap().ui.pv_find.get_mut(&b).unwrap().current = Some((key, 0..1));
+        core.window_mut(w2).unwrap().ui.find.query = "other".into();
+        assert!(core.move_doc(b, w2, 0));
+        assert!(!win(&core, w2).ui.pv_find.contains_key(&b));
+        assert_eq!(win(&core, w2).ui.last_pane[&b], FindPane::Preview);
+    }
+
+    /// 自動のフォーカス戻し (検索バーを閉じたとき) では、最後に触ったペインを変えない
+    #[test]
+    fn md_auto_focus_return_keeps_last_pane() {
+        let t = Tmp::new();
+        let md = t.file("a.md", "abc\n\nabc\n".as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        app.run(&ctx, Action::SetView(ViewMode::Split));
+        app.find.open = true;
+        app.find.query = "abc".into();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let id = app[0].id;
+        app.last_pane.insert(id, FindPane::Preview);
+        app.run(&ctx, Action::CloseFind);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        assert_eq!(app.last_pane.get(&id), Some(&FindPane::Preview));
+        app.run(&ctx, Action::OpenFind(false));
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        assert!(app.ctl(|c| c.find_in_preview()));
     }
 
     /// 文書を編集した状態にする (編集欄の変更と同じ手順)
@@ -16379,7 +16913,7 @@ body
 
     mod dc {
         use super::*;
-        use crate::dataclasys::test_support::{encrypt, install, sync_runner};
+        use crate::dataclasys::test_support::{encrypt, install, reencrypt, sync_runner};
         use crate::dataclasys::Runner;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
@@ -16533,7 +17067,7 @@ body
             let mut app = app();
             open(&mut app, &p);
             mtime_gap();
-            std::fs::write(&p, encrypt(b"same\r\n")).unwrap(); // 暗号化し直し
+            std::fs::write(&p, reencrypt(b"same\r\n")).unwrap(); // 暗号化し直し
             hold.store(true, Ordering::SeqCst);
             edit(&mut app, 0, |s| s.push_str("mine\n"));
             let ctx = app.core.sh.ctx.clone();
@@ -16641,7 +17175,7 @@ body
             let mut app = app();
             open(&mut app, &p);
             mtime_gap();
-            std::fs::write(&p, encrypt(b"same\r\n")).unwrap(); // 暗号化し直し (更新日時だけ変わる)
+            std::fs::write(&p, reencrypt(b"same\r\n")).unwrap(); // 暗号化し直し (平文は同じ)
             edit(&mut app, 0, |s| s.push_str("mine\n"));
             let ctx = app.core.sh.ctx.clone();
             app.run(&ctx, Action::Save);
@@ -16686,6 +17220,268 @@ body
             app.run(&ctx, Action::Save);
             assert!(app.modal().is_none());
             assert_eq!(std::fs::read(&p).unwrap(), b"a\r\nb\r\nc\r\n");
+        }
+
+        /// サーバーが保存の直後に暗号化し直しても (平文は書いた内容)、保存済みにして続きへ進む
+        #[test]
+        fn reencryption_right_after_save_is_verified() {
+            let _g = install(sync_runner());
+            let t = Tmp::new();
+            let p = t.file("r.txt", &encrypt(b"a\r\n"));
+            let mut app = app();
+            open(&mut app, &p);
+            let ctx = app.core.sh.ctx.clone();
+            edit(&mut app, 0, |s| s.push_str("b\n"));
+            crate::fileio::test_hooks::after_replace(|t| std::fs::write(t, reencrypt(b"a\r\nb\r\n")).unwrap());
+            app.run(&ctx, Action::Save);
+            assert!(app.modal().is_none());
+            assert!(!app[0].dirty && !app[0].disk_unverified);
+            // 次の保存も確認せずに進む (暗号文の指紋を覚えている)
+            edit(&mut app, 0, |s| s.push_str("c\n"));
+            app.run(&ctx, Action::Save);
+            assert!(app.modal().is_none());
+            assert_eq!(std::fs::read(&p).unwrap(), b"a\r\nb\r\nc\r\n");
+        }
+
+        /// 復号して開いた文書を別名で保存し、その保存先も直後に暗号化し直されたら、平文の退避を止める印
+        /// (`decrypted`) を保つ。普通の別名保存 (書いた内容と一致) では、今までどおり外れる
+        #[test]
+        fn save_as_keeps_decrypted_only_when_reencrypted() {
+            for reenc in [true, false] {
+                let _g = install(sync_runner());
+                let t = Tmp::new();
+                let p = t.file("s.txt", &encrypt(b"a\r\n"));
+                let mut app = app();
+                open(&mut app, &p);
+                assert!(app[0].decrypted);
+                let ctx = app.core.sh.ctx.clone();
+                edit(&mut app, 0, |s| s.push_str("b\n"));
+                if reenc {
+                    crate::fileio::test_hooks::after_replace(|t| {
+                        let plain = std::fs::read(t).unwrap();
+                        std::fs::write(t, reencrypt(&plain)).unwrap()
+                    });
+                }
+                let q = t.0.join("copy.md");
+                assert!(app.write_doc(&ctx, 0, q, Then::None, Confirmed::default()));
+                assert_eq!(app[0].decrypted, reenc, "reenc={reenc}");
+                // 保存先が変わった後に編集しても、暗号化し直された文書は平文の退避の対象にならない
+                edit(&mut app, 0, |s| s.push_str("c\n"));
+                assert_eq!(recoverable(&app[0]), !reenc, "reenc={reenc}");
+            }
+        }
+
+        /// 別名保存の結果を確かめられなかった間は、平文の退避の抑止を解かない
+        #[test]
+        fn save_as_unverified_keeps_decrypted() {
+            let _g = install(sync_runner());
+            let t = Tmp::new();
+            let p = t.file("s.txt", &encrypt(b"a\r\n"));
+            let mut app = app();
+            open(&mut app, &p);
+            let ctx = app.core.sh.ctx.clone();
+            edit(&mut app, 0, |s| s.push_str("b\n"));
+            // 保存の直後に、書いた内容と違う平文に差し替わった (保存先を確かめられない)
+            crate::fileio::test_hooks::after_replace(|t| std::fs::write(t, b"other\r\n").unwrap());
+            let q = t.0.join("copy.md");
+            app.write_doc(&ctx, 0, q, Then::None, Confirmed::default());
+            assert!(app[0].disk_unverified, "保存先を確かめられなかった");
+            assert!(app[0].decrypted, "確かめられなかったので抑止を保つ");
+            assert!(!recoverable(&app[0]));
+        }
+
+        /// 確かめられなかった別名保存をやり直したとき、確定した結果を退避の抑止に反映する
+        #[test]
+        fn save_as_retry_applies_the_confirmed_protection() {
+            // (最初に復号して開くか, やり直しで暗号化し直されるか)
+            for (decrypted_first, reenc_on_retry) in [(false, true), (true, false)] {
+                let _g = install(sync_runner());
+                let t = Tmp::new();
+                let p = if decrypted_first { t.file("s.txt", &encrypt(b"a\r\n")) } else { t.file("s.txt", b"a\r\n") };
+                let mut app = app();
+                open(&mut app, &p);
+                assert_eq!(app[0].decrypted, decrypted_first);
+                let ctx = app.core.sh.ctx.clone();
+                edit(&mut app, 0, |s| s.push_str("b\n"));
+                // 1 回目: 保存の直後に別の平文へ差し替わり、保存先を確かめられない
+                crate::fileio::test_hooks::after_replace(|t| std::fs::write(t, b"other\r\n").unwrap());
+                let q = t.0.join("copy.md");
+                app.write_doc(&ctx, 0, q.clone(), Then::None, Confirmed::default());
+                assert!(app[0].disk_unverified && app[0].protect_pending);
+                assert_eq!(app[0].decrypted, decrypted_first, "確かめられない間は変えない");
+                // やり直し (同じ保存先。確認の画面を経る)
+                edit(&mut app, 0, |s| s.push_str("c\n"));
+                assert!(!app.write_doc(&ctx, 0, q.clone(), Then::None, Confirmed::default()));
+                let seen = app
+                    .window()
+                    .ui
+                    .modals
+                    .iter()
+                    .find_map(|m| if let Modal::Conflict { seen, .. } = m { Some(seen.clone()) } else { None })
+                    .expect("確認の画面が出る");
+                if reenc_on_retry {
+                    crate::fileio::test_hooks::after_replace(|t| {
+                        let plain = std::fs::read(t).unwrap();
+                        std::fs::write(t, reencrypt(&plain)).unwrap()
+                    });
+                }
+                let ok = Confirmed { conflict: Some(seen), ..Confirmed::default() };
+                assert!(app.write_doc(&ctx, 0, q, Then::None, ok));
+                assert!(!app[0].protect_pending, "結果が決まったので印は消える");
+                assert_eq!(app[0].decrypted, reenc_on_retry, "decrypted_first={decrypted_first}");
+                edit(&mut app, 0, |s| s.push_str("d\n"));
+                assert_eq!(recoverable(&app[0]), !reenc_on_retry);
+            }
+        }
+
+        /// 確かめられなかった別名保存の後に自動退避から復元しても、やり直しで暗号化し直しを確かめたら抑止する
+        #[test]
+        fn recovered_pending_save_as_applies_protection_on_retry() {
+            let _g = install(sync_runner());
+            let t = Tmp::new();
+            let p = t.file("s.txt", b"a\r\n");
+            let mut app = app();
+            open(&mut app, &p);
+            let ctx = app.core.sh.ctx.clone();
+            edit(&mut app, 0, |s| s.push_str("b\n"));
+            crate::fileio::test_hooks::after_replace(|t| std::fs::write(t, b"other\r\n").unwrap());
+            let q = t.0.join("copy.md");
+            app.write_doc(&ctx, 0, q.clone(), Then::None, Confirmed::default());
+            assert!(app[0].protect_pending && !app[0].decrypted);
+            // 退避の記録を経て復元する
+            let rec = recovery::decode(&recovery::encode(&app[0].recovery_record())).unwrap();
+            assert!(rec.protect_pending);
+            let id = app[0].id;
+            app[0] = Doc::from_recovered(id, 1, rec, ViewMode::Preview);
+            assert!(app[0].protect_pending);
+            // 同じ保存先へ保存し直し、暗号化し直されたと確かめられる
+            app.write_doc(&ctx, 0, q.clone(), Then::None, Confirmed::default());
+            let seen = app
+                .window()
+                .ui
+                .modals
+                .iter()
+                .find_map(|m| if let Modal::Conflict { seen, .. } = m { Some(seen.clone()) } else { None })
+                .expect("確認の画面が出る");
+            crate::fileio::test_hooks::after_replace(|t| {
+                let plain = std::fs::read(t).unwrap();
+                std::fs::write(t, reencrypt(&plain)).unwrap()
+            });
+            let ok = Confirmed { conflict: Some(seen), ..Confirmed::default() };
+            assert!(app.write_doc(&ctx, 0, q, Then::None, ok));
+            assert!(app[0].decrypted && !app[0].protect_pending);
+            edit(&mut app, 0, |s| s.push_str("c\n"));
+            assert!(!recoverable(&app[0]));
+        }
+
+        /// 大文字小文字だけ違うパスへの保存は同じファイルへの保存。復号して開いた印を保つ (Windows)
+        #[cfg(windows)]
+        #[test]
+        fn save_with_case_only_different_path_keeps_decrypted() {
+            let _g = install(sync_runner());
+            let t = Tmp::new();
+            let p = t.file("Report.md", &encrypt(b"a\r\n"));
+            let mut app = app();
+            open(&mut app, &p);
+            assert!(app[0].decrypted);
+            let ctx = app.core.sh.ctx.clone();
+            edit(&mut app, 0, |s| s.push_str("b\n"));
+            let q = t.0.join("report.md");
+            assert!(app.write_doc(&ctx, 0, q, Then::None, Confirmed::default()), "保存に成功する");
+            let after = std::fs::read(&p).unwrap();
+            assert_eq!(after, b"a\r\nb\r\n", "保存先に編集後の本文が書かれた");
+            assert!(app[0].decrypted, "同じファイルなので印を保つ");
+            assert!(!recoverable(&app[0]));
+        }
+
+        /// 保存の直後に暗号化し直されたときは、復号せずに保存済みにする (待たない)。
+        /// 空の文書でも同じ
+        #[test]
+        fn reencryption_right_after_save_is_trusted_without_decrypting() {
+            for (initial, added) in [(&b"a\r\n"[..], Some("b\n")), (&b"a\r\n"[..], None)] {
+                let calls = Arc::new(AtomicUsize::new(0));
+                let calls2 = calls.clone();
+                let inner = sync_runner();
+                let runner: Arc<Runner> = Arc::new(move |c, f, to| {
+                    calls2.fetch_add(1, Ordering::SeqCst);
+                    inner(c, f, to)
+                });
+                let _g = install(runner);
+                let t = Tmp::new();
+                let p = t.file("e.txt", &encrypt(initial));
+                let mut app = app();
+                open(&mut app, &p);
+                let opened = calls.load(Ordering::SeqCst);
+                let ctx = app.core.sh.ctx.clone();
+                match added {
+                    Some(a) => edit(&mut app, 0, |s| s.push_str(a)),
+                    None => edit(&mut app, 0, |s| s.clear()),
+                }
+                crate::fileio::test_hooks::after_replace(|t| {
+                    let plain = std::fs::read(t).unwrap();
+                    std::fs::write(t, reencrypt(&plain)).unwrap()
+                });
+                app.run(&ctx, Action::Save);
+                assert!(app.modal().is_none());
+                assert!(!app[0].dirty && !app[0].disk_unverified);
+                assert_eq!(calls.load(Ordering::SeqCst), opened, "保存で復号しない");
+                // 次の保存も、暗号文同士で比べて同じなので、復号せずに進む
+                edit(&mut app, 0, |s| s.push_str("c\n"));
+                app.run(&ctx, Action::Save);
+                assert!(app.modal().is_none());
+                assert_eq!(calls.load(Ordering::SeqCst), opened, "次の保存でも復号しない");
+            }
+        }
+
+        /// DataClasys があっても、保存の直後に何度か開けず、最後の読み直しで書いた平文そのものを
+        /// 読めたら、保存済みにする
+        #[test]
+        fn plain_text_readable_only_on_last_reread_is_saved() {
+            let _g = install(sync_runner());
+            let t = Tmp::new();
+            let p = t.file("plain.txt", b"a\r\n");
+            let mut app = app();
+            open(&mut app, &p);
+            let ctx = app.core.sh.ctx.clone();
+            edit(&mut app, 0, |s| s.push_str("b\n"));
+            crate::fileio::test_hooks::unreadable_after_replace();
+            app.run(&ctx, Action::Save);
+            assert!(app.modal().is_none());
+            assert!(!app[0].dirty && !app[0].disk_unverified);
+        }
+
+        /// 保存の直後に暗号文に見えるものへ変わっていれば、中身が何であれ、暗号化し直したと
+        /// みなす (復号して確かめない。保存の直後のごく短い間の差し替えは見逃すと決めた)
+        #[test]
+        fn any_ciphertext_right_after_save_is_taken_as_reencryption() {
+            let _g = install(sync_runner());
+            let t = Tmp::new();
+            let p = t.file("c.txt", &encrypt(b"a\r\n"));
+            let mut app = app();
+            open(&mut app, &p);
+            let ctx = app.core.sh.ctx.clone();
+            edit(&mut app, 0, |s| s.push_str("b\n"));
+            crate::fileio::test_hooks::after_replace(|t| std::fs::write(t, reencrypt(b"someone else\r\n")).unwrap());
+            app.run(&ctx, Action::Save);
+            assert!(!app[0].disk_unverified);
+            assert!(app.modal().is_none());
+        }
+
+        /// 保存の直後に、書いた内容と違う文字のファイル (平文) へ差し替わったら、これまでどおり
+        /// 保存済みにしない
+        #[test]
+        fn different_plaintext_right_after_save_is_unverified() {
+            let _g = install(sync_runner());
+            let t = Tmp::new();
+            let p = t.file("u.txt", &encrypt(b"a\r\n"));
+            let mut app = app();
+            open(&mut app, &p);
+            let ctx = app.core.sh.ctx.clone();
+            edit(&mut app, 0, |s| s.push_str("b\n"));
+            crate::fileio::test_hooks::after_replace(|t| std::fs::write(t, b"other\r\n").unwrap());
+            app.run(&ctx, Action::Save);
+            assert!(app[0].disk_unverified);
+            assert!(matches!(app.modal(), Some(Modal::Unverified { .. })));
         }
 
         /// 平文が違う暗号化ファイルへ置き換わっていたら、これまでどおり確認する
@@ -16754,7 +17550,7 @@ body
             let mut app = app();
             open(&mut app, &p);
             mtime_gap();
-            std::fs::write(&p, encrypt(b"x\r\n")).unwrap();
+            std::fs::write(&p, reencrypt(b"x\r\n")).unwrap();
             edit(&mut app, 0, |s| s.push_str("mine\n"));
             let ctx = app.core.sh.ctx.clone();
             app.run(&ctx, Action::Save);
@@ -16999,10 +17795,9 @@ body
                 assert_eq!(app[0].text, "a\\b", "画面の文字も保存内容に");
                 assert!(!app[0].dirty);
                 // Ctrl+Z で ¥ に戻せるよう、履歴に積んである
-                let state = TextEditState::load(&ctx, editor_id(id)).unwrap();
-                let mut u = state.undoer();
-                let cur = (CCursorRange::default(), app[0].text.clone());
-                assert!(u.undo(&cur).is_some_and(|(_, s)| s == "a\u{a5}b"));
+                let mut t = app[0].text.clone();
+                assert!(srcedit::history(&ctx, editor_id(id)).lock().undo(&mut t).is_some());
+                assert_eq!(t, "a\u{a5}b");
             }
         }
     }
@@ -17062,9 +17857,9 @@ body
             "xyz".into(),
             (0, 0)
         ));
-        reset_editor_state(&ctx, id, text.len());
-        let mut u = TextEditState::load(&ctx, id).unwrap().undoer();
-        assert!(u.undo(&(CCursorRange::default(), text)).is_none());
+        reset_editor_state(&ctx, id);
+        assert!(srcedit::history(&ctx, id).lock().undo(&mut text).is_none());
+        assert_eq!(text, "xyz");
     }
 
     /// 閉じる要求と最初の入力が同じ描画に届いても、未保存として確認する
@@ -17155,42 +17950,6 @@ body
         assert_eq!(d.stats(), (7, 3));
     }
 
-    /// 行番号用: 折り返した表示行も、論理行の番号を持つ
-    #[test]
-    fn row_line_numbers_follow_logical_lines() {
-        assert_eq!(
-            row_line_numbers([false, true, true, false, false, true].into_iter()),
-            vec![1, 1, 2, 3, 3, 3]
-        );
-        let ctx = egui::Context::default();
-        let _ = ctx.run(egui::RawInput::default(), |_| {});
-        let font = egui::FontId::monospace(14.0);
-        let galley = ctx.fonts(|f| {
-            f.layout(
-                "aaaa bbbb cccc\nd\n\ne".into(),
-                font,
-                egui::Color32::WHITE,
-                30.0, // 狭くして折り返させる
-            )
-        });
-        let lines = row_line_numbers(galley.rows.iter().map(|r| r.ends_with_newline));
-        assert!(galley.rows.len() > 4, "折り返している");
-        assert_eq!(*lines.first().unwrap(), 1);
-        assert_eq!(*lines.last().unwrap(), 4);
-        // 見える範囲の先頭行を二分探索で求める
-        let y0 = 100.0;
-        assert_eq!(first_visible_row(&galley, y0, 0.0), 0);
-        let second = &galley.rows[1].rect;
-        let top = y0 + (second.min.y + second.max.y) / 2.0;
-        assert_eq!(first_visible_row(&galley, y0, top), 1);
-        assert_eq!(first_visible_row(&galley, y0, 1.0e6), galley.rows.len());
-        // 同じ galley (Arc) なら作り直さない
-        let mut cache = None;
-        let p1 = row_lines_for(&mut cache, &galley).as_ptr();
-        let p2 = row_lines_for(&mut cache, &galley).as_ptr();
-        assert_eq!(p1, p2);
-    }
-
     /// 貼り付け・入力の改行は LF にそろえる (単独の CR が本文に入らない)
     #[test]
     fn pasted_and_typed_text_newlines_are_normalized() {
@@ -17259,16 +18018,41 @@ body
         let mut ev = vec![tab(Modifiers::NONE)];
         g.filter(10.0, &mut ev);
         assert!(ev.is_empty() && g.composing);
-        // 変換中のまま固まっている (IME の通知が途絶え、OS は変換中でない・分からない): 変換を終えて Tab を通す
-        for os in [Some(false), None] {
+        // OS の状態が分からない: 候補を選ぶ Shift+Tab かもしれないので、固まりを解かずに取り除く
+        let mut g = ImeGuard::default();
+        g.filter(1.0, &mut vec![preedit("よそく")]);
+        g.os_composing = None;
+        let mut ev = vec![tab(Modifiers::SHIFT)];
+        g.filter(10.0, &mut ev);
+        assert!(ev.is_empty() && g.composing && !g.released);
+        // 変換中のまま固まっている (IME の通知が途絶え、OS は変換中でない): 変換を終えて Tab を通す
+        for os in [Some(false)] {
             let mut g = ImeGuard::default();
             g.filter(1.0, &mut vec![preedit("よそく")]);
             g.os_composing = os;
-            let mut ev = vec![tab(Modifiers::SHIFT)];
+            let mut ev = vec![tab(Modifiers::SHIFT), egui::Event::Text("x".into())];
             g.filter(10.0, &mut ev);
-            assert!(!g.composing && g.released, "{os:?}");
-            assert_eq!(ev, vec![egui::Event::Ime(egui::ImeEvent::Disabled), tab(Modifiers::SHIFT)], "{os:?}");
+            assert!(!g.composing && g.released && g.released_by == "Tab", "{os:?}");
+            assert_eq!(
+                ev,
+                vec![egui::Event::Ime(egui::ImeEvent::Disabled), tab(Modifiers::SHIFT), egui::Event::Text("x".into())],
+                "{os:?}"
+            );
+            // 同じ入力の後ろに確定が続く: IME は動いているので、候補を選んだ Tab として捨てる
+            let mut g = ImeGuard::default();
+            g.filter(1.0, &mut vec![preedit("よそく")]);
+            g.os_composing = os;
+            let mut ev = vec![tab(Modifiers::NONE), commit()];
+            g.filter(10.0, &mut ev);
+            assert_eq!(ev, vec![commit()], "{os:?}");
+            assert!(!g.released);
         }
+        // 確定の Enter の押下が IME に取られて、離しただけが届いた: その後の Tab は本物
+        let mut g = ImeGuard::default();
+        g.filter(1.0, &mut vec![preedit("かな")]);
+        let mut ev = vec![commit(), enter_up.clone(), tab(Modifiers::NONE)];
+        g.filter(1.1, &mut ev);
+        assert_eq!(ev, vec![commit(), enter_up.clone(), tab(Modifiers::NONE)]);
         // 候補を長く考えた後の [Tab, Commit]: IME は動いているので、固まりの解除と取り違えない
         for os in [Some(false), None] {
             let mut g = ImeGuard::default();
@@ -17313,6 +18097,7 @@ body
             let mut ev = vec![enter_ev()];
             g.filter(10.0, &mut ev);
             assert!(!g.composing && g.released && !ev.iter().any(is_enter), "{os:?}");
+            assert_eq!(g.released_by, "Enter");
         }
         // 解除の後、押し直した本物の Enter は通る
         let mut g = ImeGuard::default();
@@ -17798,27 +18583,6 @@ body
             search::find_all(&app[0].text, "abc", false).len()
         );
         assert_eq!(app[0].rev, 2);
-        // 自前の galley キャッシュは持たない (メモリ・フォントアトラス作り直しの問題を避ける)
-        assert!(app[0].row_lines.is_some());
-    }
-
-    /// 行番号用の表は、同じ galley のときだけ使い回し、galley が変われば (フォントアトラスの
-    /// 作り直しや本文の変更で egui が新しい galley を作れば) 作り直す。galley 自体は持たない
-    #[test]
-    fn row_lines_do_not_keep_galley_alive() {
-        let ctx = egui::Context::default();
-        let _ = ctx.run(egui::RawInput::default(), |_| {});
-        let font = egui::FontId::monospace(14.0);
-        let mut cache = None;
-        let lay = |text: &str| {
-            ctx.fonts(|f| f.layout(text.into(), font.clone(), egui::Color32::WHITE, 100.0))
-        };
-        let g1 = lay("a\nb\nc");
-        assert_eq!(row_lines_for(&mut cache, &g1), &[1, 2, 3]);
-        // 表が持つのは Weak だけ (galley の寿命は egui のキャッシュが決める)
-        assert!(cache.as_ref().is_some_and(|c| c.galley.strong_count() >= 1));
-        let g2 = lay("a\nb");
-        assert_eq!(row_lines_for(&mut cache, &g2), &[1, 2], "別の galley なら作り直す");
     }
 
     // ---- 読み直し (項目 1)
@@ -18120,7 +18884,6 @@ body
             (0, 0)
         ));
         assert!(TextEditState::load(&ctx, editor_id(id)).is_some());
-        assert_eq!(recorded_undo_limit(&ctx, editor_id(id)), 100);
         app.close_now(1);
         assert!(TextEditState::load(&ctx, editor_id(id)).is_none());
         // 置き換えられた (空のタブ → 開いたファイル) 文書の状態も残さない
@@ -18131,40 +18894,6 @@ body
         assert!(replace_text_with_undo(&ctx, editor_id(blank_id), &mut s, "".into(), (0, 0)));
         open(&mut app, &p);
         assert!(TextEditState::load(&ctx, editor_id(blank_id)).is_none());
-    }
-
-    /// 大きな文書ほど履歴の件数を絞る (全体で約 256 MiB に収める)
-    #[test]
-    fn undo_history_is_bounded_by_document_size() {
-        assert_eq!(undo_limit(0), 100);
-        assert_eq!(undo_limit(1024 * 1024), 100);
-        assert_eq!(undo_limit(10 * 1024 * 1024), 25);
-        assert_eq!(undo_limit(64 * 1024 * 1024), 4);
-        assert_eq!(undo_limit(1024 * 1024 * 1024), 2, "最小 2 件");
-        let ctx = egui::Context::default();
-        let id = editor_id(11);
-        reset_editor_state(&ctx, id, 64 * 1024 * 1024);
-        assert_eq!(recorded_undo_limit(&ctx, id), 4);
-        // 実際に、件数を超えた古い履歴は捨てられる
-        let mut u = bounded_undoer(2);
-        for i in 0..6 {
-            u.add_undo(&(CCursorRange::default(), format!("state {i}")));
-        }
-        let mut cur = (CCursorRange::default(), "state 6".to_string());
-        let mut steps = 0;
-        while let Some(prev) = u.undo(&cur).cloned() {
-            cur = prev;
-            steps += 1;
-            assert!(steps < 10);
-        }
-        assert!(steps <= 2, "{steps}");
-        // 大きな文書の置換では、履歴を絞った新しい履歴にする
-        let id2 = editor_id(12);
-        let mut text = "a".repeat(8 * 1024 * 1024);
-        let new_text = "b".repeat(8 * 1024 * 1024);
-        assert!(replace_text_with_undo(&ctx, id2, &mut text, new_text, (0, 0)));
-        assert_eq!(recorded_undo_limit(&ctx, id2), undo_limit(8 * 1024 * 1024));
-        assert_eq!(text.as_bytes()[0], b'b');
     }
 
     // ---- 保存の安全 (項目 11)
@@ -18208,9 +18937,8 @@ body
         assert!(TextEditState::load(&ctx, id).is_none());
         p.apply(&ctx, id, &mut text);
         assert_eq!(text, "a\\b");
-        let mut u = TextEditState::load(&ctx, id).unwrap().undoer();
-        let cur = (CCursorRange::default(), text.clone());
-        assert!(u.undo(&cur).is_some_and(|(_, s)| s == "a\u{a5}b"));
+        assert!(srcedit::history(&ctx, id).lock().undo(&mut text).is_some());
+        assert_eq!(text, "a\u{a5}b");
     }
 
     // ---- 検索 (項目 5 / 16)
@@ -18262,9 +18990,9 @@ body
         assert!(app[0].find_cache.is_none(), "一覧は作らない");
         assert!(app.status.contains("500000 件"), "{}", app.status);
         // Ctrl+Z 相当で元に戻せる
-        let mut u = TextEditState::load(&ctx, editor_id(app[0].id)).unwrap().undoer();
-        let cur = (CCursorRange::default(), app[0].text.clone());
-        assert!(u.undo(&cur).is_some_and(|(_, s)| s.len() == 500_000));
+        let mut t = app[0].text.clone();
+        assert!(srcedit::history(&ctx, editor_id(app[0].id)).lock().undo(&mut t).is_some());
+        assert_eq!(t.len(), 500_000);
         // 上限を超える置換は、何も変えずに断る
         let mut app = TestApp::blank(egui::Context::default());
         app[0].text = "a".repeat(2000);
@@ -18406,6 +19134,27 @@ body
         assert!(!app[0].dirty);
     }
 
+    /// すでにある別のファイルを保存先に選び、確認の画面の間に属性 (更新日時) だけが変わっても、
+    /// 内容が同じなら確認し直さずに保存する
+    #[test]
+    fn save_as_existing_target_with_attribute_only_change_saves() {
+        let t = Tmp::new();
+        let target = t.file("B.txt", b"old");
+        let mut app = app();
+        let ctx = app.core.sh.ctx.clone();
+        app[0].enc = Enc::Legacy(encoding_rs::SHIFT_JIS);
+        edit(&mut app, 0, |s| s.push('\u{a5}'));
+        assert!(!app.write_doc(&ctx, 0, target.clone(), Then::None, Confirmed::default()));
+        let m = std::fs::metadata(&target).unwrap().modified().unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&target).unwrap();
+        f.set_modified(m - std::time::Duration::from_secs(7)).unwrap();
+        drop(f);
+        confirm(&mut app); // 「それでも保存」
+        assert!(app.modal().is_none(), "{:?}", app.status);
+        assert_eq!(std::fs::read(&target).unwrap(), [0x5C]);
+        assert!(!app[0].dirty);
+    }
+
     /// 同じく、他のプログラムが保存先を更新した場合 (すでにある保存先を選んだとき)
     #[test]
     fn save_as_existing_target_updated_during_warning_asks_again() {
@@ -18421,6 +19170,78 @@ body
         confirm(&mut app);
         assert!(matches!(app.modal(), Some(Modal::Conflict { .. })));
         assert_eq!(std::fs::read(&target).unwrap(), b"updated by another program");
+    }
+
+    /// ネットワークドライブのように、保存先の属性 (更新日時) だけが読み込み・保存のときと違って
+    /// 返っても、内容が同じなら「他で変更された」とは確認せずに保存する
+    /// 保存の後の確認で一時的に開けなくても、読み直して書いた内容そのものなら保存済みにする
+    /// DataClasys が無い PC では、保存の直後に文字に見えない内容へ変わっても、暗号化し直したとはみなさない
+    #[test]
+    fn binary_right_after_save_without_dataclasys_is_unverified() {
+        let t = Tmp::new();
+        let p = t.file("a.txt", b"one\r\n");
+        let mut app = app();
+        open(&mut app, &p);
+        let ctx = app.core.sh.ctx.clone();
+        edit(&mut app, 0, |s| s.push_str("two\n"));
+        crate::fileio::test_hooks::after_replace(|t| std::fs::write(t, [0u8, 1, 2, 0xff, 0, 0xfe, 3, 0]).unwrap());
+        app.run(&ctx, Action::Save);
+        assert!(app[0].disk_unverified);
+    }
+
+    /// (DataClasys が無くても)
+    #[test]
+    fn unreadable_right_after_save_then_same_content_is_saved() {
+        let t = Tmp::new();
+        let p = t.file("a.txt", b"one\r\n");
+        let mut app = app();
+        open(&mut app, &p);
+        let ctx = app.core.sh.ctx.clone();
+        edit(&mut app, 0, |s| s.push_str("two\n"));
+        crate::fileio::test_hooks::unreadable_after_replace();
+        app.run(&ctx, Action::Save);
+        assert!(app.modal().is_none());
+        assert!(!app[0].dirty && !app[0].disk_unverified);
+        assert_eq!(app[0].fingerprint, crate::fileio::fingerprint_digested(&p));
+        // 空の文書でも同じ
+        edit(&mut app, 0, |s| s.clear());
+        crate::fileio::test_hooks::unreadable_after_replace();
+        app.run(&ctx, Action::Save);
+        assert!(app.modal().is_none());
+        assert!(!app[0].dirty && !app[0].disk_unverified);
+        assert_eq!(std::fs::read(&p).unwrap(), b"");
+    }
+
+    #[test]
+    fn attribute_only_change_does_not_ask_before_save() {
+        let shift = |p: &Path| {
+            let m = std::fs::metadata(p).unwrap().modified().unwrap();
+            let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+            f.set_modified(m - std::time::Duration::from_secs(7)).unwrap();
+        };
+        let t = Tmp::new();
+        let p = t.file("f.txt", b"one");
+        let mut app = app();
+        open(&mut app, &p);
+        let ctx = app.core.sh.ctx.clone();
+        shift(&p);
+        edit(&mut app, 0, |s| s.push('!'));
+        app.run(&ctx, Action::Save);
+        assert!(app.modal().is_none(), "{:?}", app.modal().map(|_| ()));
+        assert_eq!(std::fs::read(&p).unwrap(), b"one!");
+        assert!(!app[0].dirty && !app[0].disk_unverified);
+        // 保存の後にも属性だけ変わる
+        shift(&p);
+        edit(&mut app, 0, |s| s.push('?'));
+        app.run(&ctx, Action::Save);
+        assert!(app.modal().is_none());
+        assert_eq!(std::fs::read(&p).unwrap(), b"one!?");
+        // 内容が変わっていれば、これまでどおり確認する
+        std::fs::write(&p, b"other").unwrap();
+        edit(&mut app, 0, |s| s.push('#'));
+        app.run(&ctx, Action::Save);
+        assert!(matches!(app.modal(), Some(Modal::Conflict { .. })));
+        assert_eq!(std::fs::read(&p).unwrap(), b"other");
     }
 
     /// 保存の直後に保存先を確かめられなかったとき (`disk_unverified`) は、次の保存の前に確認する
@@ -18858,6 +19679,32 @@ x");
 
     /// 最後の確認と置き換えの間に他のプログラムが書いた版は、消さずに見つけやすい名前で残し、
     /// 知らせて、閉じる・終了する操作を止める。何も無ければ控えは残らない
+    /// 控えを (ほかのプログラムが書き込み用に開いていたので) 念のため残しただけなら、
+    /// 「書き換えていました」とは言わない
+    #[cfg(windows)]
+    #[test]
+    fn backup_kept_only_for_safety_is_reported_without_blaming() {
+        let t = Tmp::new();
+        let p = t.file("f.txt", b"one");
+        let mut app = app();
+        open(&mut app, &p);
+        let ctx = app.core.sh.ctx.clone();
+        edit(&mut app, 0, |s| s.push_str("-mine"));
+        let held = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let h2 = held.clone();
+        fileio::test_hooks::before_replace(move |t| {
+            *h2.borrow_mut() = Some(std::fs::OpenOptions::new().write(true).open(t).unwrap());
+        });
+        app.run(&ctx, Action::Save);
+        drop(held.borrow_mut().take());
+        let Some(Modal::Info(msg)) = app.modal() else {
+            panic!("控えを残したことを知らせるはず");
+        };
+        assert!(msg.contains("安全に削除できなかった"), "{msg}");
+        assert!(!msg.contains("書き換えていました"), "{msg}");
+        assert!(!app[0].dirty);
+    }
+
     #[test]
     fn version_written_before_replace_is_preserved_and_reported() {
         let t = Tmp::new();
@@ -18887,6 +19734,7 @@ x");
         assert_eq!(kept.len(), 1, "{kept:?}");
         assert_eq!(std::fs::read(&kept[0]).unwrap(), b"external version");
         assert!(msg.contains(&kept[0].display().to_string()), "{msg}");
+        assert!(msg.contains("書き換えていました"), "内容が違ったと分かっている: {msg}");
         assert!(!app[0].dirty, "保存先には書けている");
         // 何も起きなければ、控えを残さずに普通に閉じる
         app.run(&ctx, Action::DismissModal);
@@ -19766,88 +20614,6 @@ x");
         };
         app.hook(ctx, &mut raw);
         ctx.run(raw, |ctx| app.update_ui(ctx, 0))
-    }
-
-    /// 編集や貼り付けで文書が大きくなったら、Undo 履歴の件数の段階を下げる。
-    /// 貼り付け直前までの最近の履歴は残り、貼り付けは Ctrl+Z で戻せる
-    #[test]
-    fn growing_document_shrinks_undo_limit_and_keeps_recent_history() {
-        // テストでは予算を小さくして、小さな文書で件数が絞られる状況を作る
-        TEST_UNDO_BUDGET.with(|b| b.set(Some(4500)));
-        let ctx = egui::Context::default();
-        let mut app = TestApp::blank(ctx.clone());
-        let id = editor_id(app[0].id);
-        let mut t = 0.0;
-        for _ in 0..3 {
-            frame(&ctx, &mut app, &mut t, vec![], false);
-        }
-        let settle = |ctx: &egui::Context, app: &mut TestApp, t: &mut f64| {
-            for _ in 0..25 {
-                frame(ctx, app, t, vec![], false);
-            }
-        };
-        frame(&ctx, &mut app, &mut t, vec![egui::Event::Text("ab".into())], false);
-        settle(&ctx, &mut app, &mut t);
-        frame(&ctx, &mut app, &mut t, vec![egui::Event::Text(" more".into())], false);
-        settle(&ctx, &mut app, &mut t);
-        assert_eq!(app[0].text, "ab more");
-        assert_eq!(recorded_undo_limit(&ctx, id), 100, "小さな文書は既定の件数");
-        // 大きな文章を貼り付ける
-        let big = "x".repeat(1000);
-        frame(&ctx, &mut app, &mut t, vec![egui::Event::Paste(big.clone())], false);
-        assert_eq!(app[0].text, format!("ab more{big}"));
-        let want = undo_limit(app[0].text.len());
-        assert!(want < 100);
-        assert_eq!(recorded_undo_limit(&ctx, id), want, "段階が下がった");
-        // 履歴の件数は新しい上限以内。貼り付けは 1 回の Ctrl+Z で戻り、その前の状態も残っている
-        let z = || egui::Event::Key {
-            key: Key::Z,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::COMMAND,
-        };
-        frame(&ctx, &mut app, &mut t, vec![z()], false);
-        assert_eq!(app[0].text, "ab more", "貼り付けが取り消される");
-        frame(&ctx, &mut app, &mut t, vec![z()], false);
-        assert_eq!(app[0].text, "ab", "その前の履歴も残っている");
-        // 履歴の長さは新しい上限を超えない (これ以上遡ると上限で打ち切られる)
-        let mut steps = 2;
-        loop {
-            let before = app[0].text.clone();
-            frame(&ctx, &mut app, &mut t, vec![z()], false);
-            if app[0].text == before {
-                break;
-            }
-            steps += 1;
-            assert!(steps <= want, "{steps} > {want}");
-        }
-        TEST_UNDO_BUDGET.with(|b| b.set(None));
-    }
-
-    /// 履歴を作り直す関数そのもの: 古い状態を新しい上限の件数だけ残す
-    #[test]
-    fn shrink_undo_history_keeps_newest_states() {
-        let ctx = egui::Context::default();
-        let id = editor_id(31);
-        let mut state = TextEditState::default();
-        let mut u = bounded_undoer(100);
-        for i in 0..10 {
-            u.add_undo(&(CCursorRange::one(CCursor::new(0)), format!("state {i}")));
-        }
-        state.set_undoer(u);
-        state.store(&ctx, id);
-        shrink_undo_history(&ctx, id, "current text", 4);
-        assert_eq!(recorded_undo_limit(&ctx, id), 4);
-        let mut u = TextEditState::load(&ctx, id).unwrap().undoer();
-        let mut cur = (CCursorRange::one(CCursor::new(0)), "current text".to_string());
-        let mut seen = Vec::new();
-        while let Some(prev) = u.undo(&cur).cloned() {
-            seen.push(prev.1.clone());
-            cur = prev;
-            assert!(seen.len() < 10);
-        }
-        assert_eq!(seen, ["state 9", "state 8", "state 7"], "最近の 3 件 + 現在の状態");
     }
 
     /// 「置換」は、選択範囲の文字列そのものが検索語に一致するなら、その選択範囲を置換する。
@@ -28334,6 +29100,7 @@ x");
                     plain_digest: None,
                     disk_unverified: false,
                     markdown: false,
+                    protect_pending: false,
                     restored_from: None,
                     cursor: 0,
                     saved_at: recovery::now_secs(),
@@ -28602,6 +29369,7 @@ x");
                 plain_digest: None,
                 disk_unverified: true,
                 markdown: false,
+                protect_pending: false,
                 restored_from: None,
                 cursor: 4,
                 saved_at: recovery::now_secs(),
@@ -28811,6 +29579,990 @@ x");
         assert!(app.write_doc(&ctx, 0, p.clone(), Then::None, Confirmed::default()));
         rec_tick(&mut app, REC_T * 2.0);
         assert!(!file.exists());
+    }
+
+    // ---- 新しい編集欄 (srcedit) ----
+
+    /// 新しい編集欄で開いた、フォーカスのあるアプリ。キャレットは `sel` に置く
+    fn lines_app(t: &Tmp, body: &str, sel: usize) -> (egui::Context, TestApp, f64) {
+        lines_app_named(t, "a.txt", body, sel)
+    }
+
+    fn lines_app_named(t: &Tmp, name: &str, body: &str, sel: usize) -> (egui::Context, TestApp, f64) {
+        let p = t.file(name, body.as_bytes());
+        let ctx = egui::Context::default();
+        let mut app = TestApp::blank(ctx.clone());
+        let mut clock = 0.0;
+        app.open_path(p);
+        wait_loads(&mut app);
+        app.focus_editor = true;
+        for _ in 0..3 {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        }
+        set_editor_sel(&ctx, editor_id(app[0].id), sel, sel);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        (ctx, app, clock)
+    }
+
+    fn sel_of(ctx: &egui::Context, app: &TestApp) -> Option<(usize, usize)> {
+        editor_sel(ctx, editor_id(app[0].id))
+    }
+
+    /// 打った文字が入り、続けて打った分は 1 回の Ctrl+Z で戻り、Ctrl+Y で進む
+    #[test]
+    fn lines_editor_types_and_undoes() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "abc\ndef", 1);
+        assert!(app.editor_focused, "フォーカスがある");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text("X".into())]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text("あ".into())]);
+        assert_eq!(app[0].text, "aXあbc\ndef");
+        assert_eq!(sel_of(&ctx, &app), Some((3, 3)));
+        assert_eq!(app[0].line_col, (1, 4));
+        assert!(app[0].dirty);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+        assert_eq!(app[0].text, "abc\ndef");
+        assert_eq!(sel_of(&ctx, &app), Some((1, 1)));
+        assert!(!app[0].dirty);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Y)]);
+        assert_eq!(app[0].text, "aXあbc\ndef");
+        // 時間を空けて打った文字は、別の取り消しになる
+        clock += 2.0;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text("Y".into())]);
+        assert_eq!(app[0].text, "aXあYbc\ndef");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+        assert_eq!(app[0].text, "aXあbc\ndef");
+    }
+
+    /// 移動・選択・削除のキー
+    #[test]
+    fn lines_editor_keys() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "hello world\nab\nxyz", 8);
+        let sh = |k| key_ev(k, Modifiers::SHIFT);
+        // 下へ (横の位置は短い行の終わりに詰まり、次の行では元の位置に戻る)
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::ArrowDown, Modifiers::NONE)]);
+        assert_eq!(sel_of(&ctx, &app), Some((14, 14)));
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::ArrowDown, Modifiers::NONE)]);
+        assert_eq!(sel_of(&ctx, &app), Some((18, 18)), "xyz の終わり (3 文字しかない)");
+        // Home → Shift+End で行を選び、打つと置き換わる
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::Home, Modifiers::NONE), sh(Key::End)]);
+        assert_eq!(sel_of(&ctx, &app), Some((15, 18)));
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text("Q".into())]);
+        assert_eq!(app[0].text, "hello world\nab\nQ");
+        // Ctrl+Home、Ctrl+→ (単語)、Ctrl+Backspace
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::Home, Modifiers::COMMAND)]);
+        assert_eq!(sel_of(&ctx, &app), Some((0, 0)));
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::ArrowRight, Modifiers::COMMAND)]);
+        assert_eq!(sel_of(&ctx, &app), Some((6, 6)));
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::Backspace, Modifiers::COMMAND)]);
+        assert_eq!(app[0].text, "world\nab\nQ");
+        // 行頭の Backspace は前の行とつながる。Delete は後ろの文字を消す
+        set_editor_sel(&ctx, editor_id(app[0].id), 6, 6);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::Backspace, Modifiers::NONE)]);
+        assert_eq!(app[0].text, "worldab\nQ");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::Delete, Modifiers::NONE)]);
+        assert_eq!(app[0].text, "worldb\nQ");
+        assert_eq!(app[0].line_col, (1, 6));
+        // Ctrl+A → 削除
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::A), key_ev(Key::Delete, Modifiers::NONE)]);
+        assert_eq!(app[0].text, "");
+    }
+
+    /// 自動インデント付きの Enter と、Shift+Tab
+    #[test]
+    fn lines_editor_enter_keeps_indent() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "    a", 5);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![enter_ev(), egui::Event::Text("b".into())]);
+        for _ in 0..3 {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        }
+        assert_eq!(app[0].text, "    a\n    b");
+        assert_eq!(app[0].line_col, (2, 6));
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::Tab, Modifiers::SHIFT)]);
+        assert_eq!(app[0].text, "    a\nb");
+        assert_eq!(sel_of(&ctx, &app), Some((7, 7)));
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::Tab, Modifiers::NONE)]);
+        assert_eq!(app[0].text, "    a\nb\t");
+    }
+
+    /// コピー・切り取り・貼り付け (複数行)。貼り付けた後も行と列が合っている
+    #[test]
+    fn lines_editor_clipboard() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "one\ntwo", 0);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::End, Modifiers::SHIFT)]);
+        let out = frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Cut]);
+        assert_eq!(out.platform_output.copied_text, "one");
+        assert_eq!(app[0].text, "\ntwo");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::End, Modifiers::COMMAND), egui::Event::Paste("x\ny\nz".into())]);
+        assert_eq!(app[0].text, "\ntwox\ny\nz");
+        assert_eq!(app[0].line_col, (4, 2));
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::ArrowUp, Modifiers::NONE)]);
+        assert_eq!(app[0].line_col, (3, 2));
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+        assert_eq!(app[0].text, "\ntwo");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+        assert_eq!(app[0].text, "one\ntwo");
+    }
+
+    /// IME: 変換中の文字は本文に入って選ばれ、確定で置き換わる。取り消しは確定の前の状態へ
+    #[test]
+    fn lines_editor_ime_commit() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "ab", 1);
+        let ime = |e| egui::Event::Ime(e);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Enabled), ime(egui::ImeEvent::Preedit("か".into()))]);
+        assert_eq!(app[0].text, "aかb");
+        assert_eq!(sel_of(&ctx, &app), Some((1, 2)));
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Preedit("漢字".into()))]);
+        assert_eq!(app[0].text, "a漢字b");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Commit("漢字".into()))]);
+        for _ in 0..3 {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        }
+        assert_eq!(app[0].text, "a漢字b");
+        assert_eq!(sel_of(&ctx, &app), Some((3, 3)));
+        clock += 2.0;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+        assert_eq!(app[0].text, "ab");
+    }
+
+    /// 検索の一致を描いている間に、一致より前へ多バイトの文字を入れても panic しない
+    /// (変えたその描画では、変える前の一致の位置を使わない)
+    #[test]
+    fn lines_editor_find_highlight_after_edit_no_panic() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "ab", 0);
+        app.find.open = true;
+        app.find.query = "b".into();
+        for _ in 0..3 {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        }
+        app.focus_editor = true;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        set_editor_sel(&ctx, editor_id(app[0].id), 0, 0);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Paste("あ".into())]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        assert_eq!(app[0].text, "あab");
+    }
+
+    /// 確認の画面が出ている間は、後ろの編集欄に入力が届かない
+    #[test]
+    fn lines_editor_ignores_input_under_modal() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "abc", 0);
+        app.modals.push_back(Modal::Info("x".into()));
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::Delete, Modifiers::NONE), egui::Event::Text("z".into())]);
+        assert_eq!(app[0].text, "abc");
+    }
+
+    /// 押して放すのが同じ描画に届いた速いクリックでも、キャレットが動く
+    #[test]
+    fn lines_editor_fast_click_moves_caret() {
+        let t = Tmp::new();
+        let body: String = (0..100).map(|i| format!("line{i}\n")).collect();
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        set_editor_sel(&ctx, editor_id(app[0].id), 0, 3);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let pos = egui::pos2(120.0, 300.0);
+        let b = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(pos), b(true), b(false)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let (s0, s1) = sel_of(&ctx, &app).unwrap();
+        assert_eq!(s0, s1, "選択を畳む");
+        assert!(app[0].line_col.0 > 5, "押した行へ動く: {:?}", app[0].line_col);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text("Z".into())]);
+        assert!(app[0].text.starts_with("line0\n"), "前の選択を上書きしない");
+    }
+
+    /// IME の 1 回の変換は、候補を選ぶのに時間がかかっても、取り消し 1 回で変換の前に戻る
+    #[test]
+    fn lines_editor_ime_slow_conversion_undoes_whole() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "", 0);
+        let ime = |e| egui::Event::Ime(e);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Enabled), ime(egui::ImeEvent::Preedit("か".into()))]);
+        clock += 3.0;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Preedit("蚊".into()))]);
+        clock += 3.0;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Preedit(String::new())), ime(egui::ImeEvent::Commit("蚊".into()))]);
+        for _ in 0..3 {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        }
+        assert_eq!(app[0].text, "蚊");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+        assert_eq!(app[0].text, "", "途中の「か」に戻らない");
+    }
+
+    /// 選んだ文字を IME で置き換えて確定したら (確定の直前に空の変換中の文字が来ても)、
+    /// 取り消し 1 回で元の文字に戻る
+    #[test]
+    fn lines_editor_ime_replaces_selection_one_undo() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "A旧B", 0);
+        set_editor_sel(&ctx, editor_id(app[0].id), 1, 2);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let ime = |e| egui::Event::Ime(e);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Enabled)]);
+        // 変換が始まる前の、IME の通知の無い描画
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Preedit("しん".into()))]);
+        assert_eq!(app[0].text, "AしんB", "選んだ文字を置き換える");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Preedit("新".into()))]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Preedit(String::new())), ime(egui::ImeEvent::Commit("新".into()))]);
+        for _ in 0..3 {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        }
+        assert_eq!(app[0].text, "A新B");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+        assert_eq!(app[0].text, "A旧B");
+    }
+
+    /// クリックと貼り付けが同じ描画に届いた後の入力は、貼った文字の後ろに入る
+    #[test]
+    fn lines_editor_click_paste_then_type_keeps_order() {
+        let t = Tmp::new();
+        let body: String = (0..100).map(|i| format!("line{i}\n")).collect();
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        let pos = egui::pos2(120.0, 300.0);
+        let b = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(pos), b(true), b(false), egui::Event::Paste("X".into())]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text("Y".into())]);
+        assert!(app[0].text.contains("XY"), "{}", &app[0].text[..80]);
+    }
+
+    /// ダブルクリックの 2 回目と同じ描画に届いた貼り付けは、選んだ単語を置き換える
+    #[test]
+    fn lines_editor_double_click_paste_same_frame() {
+        let t = Tmp::new();
+        let body: String = (0..100).map(|i| format!("word{i} other{i}\n")).collect();
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        let pos = egui::pos2(120.0, 300.0);
+        let b = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(pos), b(true), b(false)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(true), b(false), egui::Event::Paste("X".into())]);
+        let replaced = app[0].text.lines().any(|l| l.starts_with("X other") || (l.starts_with("word") && l.ends_with(" X")));
+        assert!(replaced, "単語を置き換える");
+    }
+
+    /// スクロールバーの出ない短い文書では、右端の余白のクリックと同時の貼り付けも、クリックした所へ入る
+    #[test]
+    fn lines_editor_right_edge_click_paste_without_scrollbar() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "abc", 0);
+        set_editor_sel(&ctx, editor_id(app[0].id), 0, 1);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        // 右端 (スクロールバーの来る所)。1 行だけなので、下の方を押しても 1 行目の終わり
+        let pos = egui::pos2(795.0, 300.0);
+        let b = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(pos)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(true), b(false), egui::Event::Paste("X".into())]);
+        assert_eq!(app[0].text, "abcX");
+    }
+
+    /// ドラッグの後すぐに押しても、ダブルクリックにならない
+    #[test]
+    fn lines_editor_click_after_drag_is_single() {
+        let t = Tmp::new();
+        let body: String = (0..100).map(|i| format!("word{i} other{i}\n")).collect();
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        let p0 = egui::pos2(110.0, 300.0);
+        let p1 = egui::pos2(200.0, 300.0);
+        let b = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(p0, true)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p1)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(p1, false)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0), b(p0, true), b(p0, false)]);
+        let (a, z) = sel_of(&ctx, &app).unwrap();
+        assert_eq!(a, z, "単語を選ばず、キャレットだけ");
+        // 移動と放すのが同じ描画に届いたドラッグの後でも同じ
+        clock += 1.0;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(p0, true)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p1), b(p1, false)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0), b(p0, true), b(p0, false)]);
+        let (a, z) = sel_of(&ctx, &app).unwrap();
+        assert_eq!(a, z, "移動と放すのが同じ描画でも、キャレットだけ");
+    }
+
+    /// 最後の移動と放すのが同じ描画に届いても、放した位置まで選ぶ。行ってから戻って放した
+    /// 短いドラッグの直後のクリックも、ダブルクリックにならない
+    #[test]
+    fn lines_editor_drag_release_same_frame() {
+        let t = Tmp::new();
+        let body: String = (0..100).map(|i| format!("word{i} other{i}\n")).collect();
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        let (p0, p1, p2) = (egui::pos2(100.0, 300.0), egui::pos2(150.0, 300.0), egui::pos2(200.0, 300.0));
+        let b = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        // 別々の描画で放したときの選択
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(p0, true)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p1)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p2)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(p2, false)]);
+        let want = sel_of(&ctx, &app).unwrap();
+        assert_ne!(want.0, want.1);
+        // 最後の移動と放すのが同じ描画
+        clock += 1.0;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(p0, true)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p1)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p2), b(p2, false)]);
+        assert_eq!(sel_of(&ctx, &app), Some(want), "放した位置まで");
+        // 行って戻って放す (同じ描画)、すぐ押す
+        clock += 1.0;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(p0, true)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p1), egui::Event::PointerMoved(p0), b(p0, false)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(p0, true), b(p0, false)]);
+        let (a, z) = sel_of(&ctx, &app).unwrap();
+        assert_eq!(a, z, "ダブルクリックにならない");
+    }
+
+    /// ドラッグの終わりと同じ描画に届いた入力・動き: 放した位置まで選んでから処理する。
+    /// 最初の動きと放すのが同じ描画でも選ぶ。右ボタンのドラッグでは選ばない
+    #[test]
+    fn lines_editor_drag_end_orders() {
+        let t = Tmp::new();
+        let body: String = (0..100).map(|i| format!("abcdefghij{i}\n")).collect();
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        let (p0, p1, p2) = (egui::pos2(100.0, 300.0), egui::pos2(130.0, 300.0), egui::pos2(160.0, 300.0));
+        let b = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        // 基準: 別々の描画
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(p0, true)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p1)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p2)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(p2, false)]);
+        let want = sel_of(&ctx, &app).unwrap();
+        assert_ne!(want.0, want.1);
+        // 放した後の動きが同じ描画: 放した位置まで
+        clock += 1.0;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0), b(p0, true)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p1)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p2), b(p2, false), egui::Event::PointerMoved(p1)]);
+        assert_eq!(sel_of(&ctx, &app), Some(want), "放した後の動きでは変えない");
+        // 最初の動きと放すのが同じ描画
+        clock += 1.0;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0), b(p0, true)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p2), b(p2, false)]);
+        assert_eq!(sel_of(&ctx, &app), Some(want), "短いドラッグでも選ぶ");
+        // 放すのと入力が同じ描画: 選んだ範囲を置き換える
+        clock += 1.0;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0), b(p0, true)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p1)]);
+        let before = app[0].text.clone();
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p2), b(p2, false), egui::Event::Text("X".into())]);
+        let removed = before.chars().count() + 1 - app[0].text.chars().count();
+        assert_eq!(removed, want.1 - want.0, "放した位置までを置き換える");
+        // 右ボタンのドラッグでは選ばない
+        clock += 1.0;
+        let r = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+        let caret = sel_of(&ctx, &app).unwrap();
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0), r(p0, true)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p1)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p2), r(p2, false)]);
+        let after = sel_of(&ctx, &app).unwrap();
+        assert_eq!(after.0, after.1, "右ボタンでは範囲を選ばない: {caret:?} -> {after:?}");
+    }
+
+    /// フォーカスの無い欄を押して、同じ描画で動かしても、押した位置から選ぶ
+    #[test]
+    fn lines_editor_unfocused_press_and_move_same_frame() {
+        let t = Tmp::new();
+        let body: String = (0..100).map(|i| format!("abcdefghij{i}\n")).collect();
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        let (p0, p1, p2) = (egui::pos2(100.0, 300.0), egui::pos2(130.0, 300.0), egui::pos2(160.0, 300.0));
+        let b = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0), b(p0, true)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p2)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(p2, false)]);
+        let want = sel_of(&ctx, &app).unwrap();
+        clock += 1.0;
+        ctx.memory_mut(|m| m.surrender_focus(editor_id(app[0].id)));
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(p0, true), egui::Event::PointerMoved(p1)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p2)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(p2, false)]);
+        assert_eq!(sel_of(&ctx, &app), Some(want));
+    }
+
+    /// ドラッグの途中で切り取ったら、そのドラッグは終わり (放しても残りを選び直さない)
+    #[test]
+    fn lines_editor_cut_during_drag_ends_it() {
+        let t = Tmp::new();
+        let body: String = (0..100).map(|i| format!("abcdefghij{i}\n")).collect();
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        let (p0, p1, p2) = (egui::pos2(100.0, 300.0), egui::pos2(130.0, 300.0), egui::pos2(160.0, 300.0));
+        let b = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p0), b(p0, true)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p1)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p2)]);
+        let (a, z) = sel_of(&ctx, &app).unwrap();
+        let before = app[0].text.chars().count();
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Cut]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p2 + egui::vec2(10.0, 0.0))]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(p2 + egui::vec2(10.0, 0.0), false), egui::Event::Text("X".into())]);
+        assert_eq!(app[0].text.chars().count(), before - (z - a) + 1, "切り取った分だけ減り、X が増える");
+    }
+
+    /// ダブルクリックで選んで、ボタンを押したまま切り取り、そのままドラッグしても、選択は本文の中
+    #[test]
+    fn lines_editor_cut_during_word_drag_stays_in_text() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "abcdef", 0);
+        let p = egui::pos2(100.0, 300.0);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p)]);
+        let b = |pressed| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(true), b(false)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(true)]);
+        assert_eq!(sel_of(&ctx, &app), Some((0, 6)));
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Cut]);
+        assert_eq!(app[0].text, "");
+        for dx in [20.0, 40.0, 60.0] {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(p + egui::vec2(dx, 0.0))]);
+        }
+        let (a, z) = sel_of(&ctx, &app).unwrap();
+        assert!(a == 0 && z == 0, "本文の長さを超えない: {a} {z}");
+    }
+
+    /// 縦のスクロールバーを押しても、本文の選択は変わらない
+    #[test]
+    fn lines_editor_scrollbar_press_keeps_selection() {
+        let t = Tmp::new();
+        let body = "abc\n".repeat(500);
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        set_editor_sel(&ctx, editor_id(app[0].id), 0, 2);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let pos = egui::pos2(795.0, 120.0);
+        let b = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(pos)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(true)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![b(false)]);
+        assert_eq!(sel_of(&ctx, &app), Some((0, 2)));
+    }
+
+    /// 変換中の文字を消して空になったら (確定も無効の通知も来なくても)、矢印や Backspace が効く
+    #[test]
+    fn lines_editor_ime_emptied_keys_work() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "ab", 1);
+        let ime = |e| egui::Event::Ime(e);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Enabled), ime(egui::ImeEvent::Preedit("か".into()))]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Preedit(String::new()))]);
+        assert_eq!(app[0].text, "ab");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::ArrowLeft, Modifiers::NONE)]);
+        assert_eq!(sel_of(&ctx, &app), Some((0, 0)));
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::Delete, Modifiers::NONE)]);
+        assert_eq!(app[0].text, "b");
+    }
+
+    /// 速いクリックと貼り付けが同じ描画に届いたら、クリックで動かしたキャレットの所へ貼る
+    #[test]
+    fn lines_editor_fast_click_then_paste_same_frame() {
+        let t = Tmp::new();
+        let body: String = (0..100).map(|i| format!("line{i}\n")).collect();
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        set_editor_sel(&ctx, editor_id(app[0].id), 0, 3);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let pos = egui::pos2(120.0, 300.0);
+        let b = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(pos), b(true), b(false), egui::Event::Paste("X".into())]);
+        // その描画のうちに本文に入っている (保存などが追い越さない)
+        assert!(app[0].text.starts_with("line0\n"), "前の選択を上書きしない");
+        assert!(app[0].dirty);
+        assert!(app[0].text.contains('X'), "クリックした所へ貼る");
+        assert!(app[0].line_col.0 > 5);
+    }
+
+    /// 変換中の行をスクロールで隠しても、候補窓の位置は欄の見えている所に収める
+    #[test]
+    fn lines_editor_ime_area_stays_in_view() {
+        let t = Tmp::new();
+        let body = "x\n".repeat(2000);
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        let ime = |e| egui::Event::Ime(e);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Enabled), ime(egui::ImeEvent::Preedit("か".into()))]);
+        let pos = egui::pos2(300.0, 300.0);
+        let mut last = None;
+        for _ in 0..10 {
+            let out = frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(pos), egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Page, delta: egui::vec2(0.0, -3.0), modifiers: Modifiers::NONE }]);
+            last = out.platform_output.ime;
+        }
+        let o = last.expect("IME の位置を出す");
+        assert!(o.rect.min.y >= 0.0 && o.rect.max.y <= 600.0 + 10.0, "画面の中: {:?}", o.rect);
+        assert!(o.rect.min.y > 40.0, "上に隠れた行の位置ではなく、欄の上の端: {:?}", o.rect);
+    }
+
+    /// 変換中のまま変換が終わった扱いになったら (ほかの文書へ移ったときなど)、
+    /// 変換中の印を消し、矢印や Backspace が効き、次の入力で選んである文字を上書きしない
+    #[test]
+    fn lines_editor_ime_ended_outside_clears_state() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "ab", 1);
+        let ime = |e| egui::Event::Ime(e);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Enabled), ime(egui::ImeEvent::Preedit("か".into()))]);
+        assert_eq!(app[0].text, "aかb");
+        app.ime_guard.composing = false;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        assert_eq!(sel_of(&ctx, &app), Some((2, 2)), "選択を畳む");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::ArrowLeft, Modifiers::NONE)]);
+        assert_eq!(sel_of(&ctx, &app), Some((1, 1)), "矢印が効く");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text("x".into())]);
+        assert_eq!(app[0].text, "axかb");
+    }
+
+    /// 折り返し: 上下・Home/End は表示の行で動く。行番号は行の頭にだけ。
+    /// 長い行の続きの表示の行をクリックすると、その位置へ
+    #[test]
+    fn lines_editor_wraps_long_lines() {
+        let t = Tmp::new();
+        let long = "word ".repeat(200);
+        let body = format!("{long}\nnext");
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        assert!(app.core.sh.wrap);
+        let id = editor_id(app[0].id);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::End, Modifiers::NONE)]);
+        let (e, _) = sel_of(&ctx, &app).unwrap();
+        assert!(e > 0 && e < 200, "表示の行の終わり: {e}");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::Home, Modifiers::NONE)]);
+        assert_eq!(sel_of(&ctx, &app), Some((0, 0)));
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::ArrowDown, Modifiers::NONE)]);
+        let (d, _) = sel_of(&ctx, &app).unwrap();
+        assert!(d > 0 && d < 1000, "同じ行の次の表示の行: {d}");
+        assert_eq!(app[0].line_col.0, 1);
+        // 次の表示の行の始めで Home を押しても、その表示の行の始めのまま (前の表示の行へ戻らない)
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::Home, Modifiers::NONE)]);
+        let (h, _) = sel_of(&ctx, &app).unwrap();
+        assert!(h > 0 && h <= d, "{h} {d}");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::End, Modifiers::NONE)]);
+        let (e2, _) = sel_of(&ctx, &app).unwrap();
+        assert!(e2 > h && e2 < 1000, "{e2}");
+        // 最後の行まで下りる
+        for _ in 0..60 {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::ArrowDown, Modifiers::NONE)]);
+        }
+        assert_eq!(app[0].line_col.0, 2, "次の行へ");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::ArrowUp, Modifiers::NONE)]);
+        assert_eq!(app[0].line_col.0, 1);
+        // 打っても、表は本文に合ったまま
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text("Z".into())]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let _ = id;
+        assert!(app[0].text.contains('Z'));
+    }
+
+    /// 折り返し: 下矢印は 1 表示の行ずつ (飛ばさない)。下から長い行へ上がると、その最後の表示の行へ。
+    /// 取り消しの後もキャレットが見える所にある
+    #[test]
+    fn lines_editor_wrap_vertical_and_undo() {
+        let t = Tmp::new();
+        let long = "word ".repeat(300);
+        let body = format!("{long}\nEND");
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        // 下矢印を 1 回ずつ押し、毎回 Home の位置 (表示の行の始め) が増えていく = 飛ばさない
+        let mut starts = Vec::new();
+        for _ in 0..20 {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::ArrowDown, Modifiers::NONE)]);
+            frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::Home, Modifiers::NONE)]);
+            let (h, _) = sel_of(&ctx, &app).unwrap();
+            if app[0].line_col.0 == 1 {
+                starts.push(h);
+            }
+        }
+        let gaps: Vec<usize> = starts.windows(2).map(|w| w[1] - w[0]).collect();
+        let first = gaps[0];
+        assert!(gaps.iter().all(|&g| g > 0 && g <= first + 6), "表示の行を飛ばさない: {gaps:?}");
+        // 最後の行から上へ: 長い行の最後の表示の行へ
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::End, Modifiers::COMMAND)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::ArrowUp, Modifiers::NONE)]);
+        let (u, _) = sel_of(&ctx, &app).unwrap();
+        assert!(u > long.len() - 120, "長い行の最後の表示の行: {u}");
+        // 文末で打って取り消し: キャレットは見える所にある
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::End, Modifiers::COMMAND)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text("X".into())]);
+        clock += 2.0;
+        let mut out = frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+        for _ in 0..40 {
+            out = frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        }
+        let o = out.platform_output.ime.expect("キャレットの位置");
+        assert!(o.cursor_rect.min.y > 0.0 && o.cursor_rect.max.y < 600.0, "見える所: {:?}", o.cursor_rect);
+    }
+
+    /// 折り返した 2 つ目の表示の行の始めで → ← と押すと、同じ表示の行の始めに戻る (前の表示の行の終わりではなく)
+    #[test]
+    fn lines_editor_wrap_left_right_at_boundary() {
+        let t = Tmp::new();
+        let body = "word ".repeat(300);
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::ArrowDown, Modifiers::NONE)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::Home, Modifiers::NONE)]);
+        let o1 = frame_hooked(&ctx, &mut app, &mut clock, vec![]).platform_output.ime.unwrap().cursor_rect;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::ArrowRight, Modifiers::NONE)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::ArrowLeft, Modifiers::NONE)]);
+        let o2 = frame_hooked(&ctx, &mut app, &mut clock, vec![]).platform_output.ime.unwrap().cursor_rect;
+        assert!((o1.min.y - o2.min.y).abs() < 1.0 && (o1.min.x - o2.min.x).abs() < 1.0, "{o1:?} {o2:?}");
+    }
+
+    /// Markdown の色分けをしたまま、打つ・改行・取り消しをしても落ちない (書き換えたフレームは古い色を使わない)
+    #[test]
+    fn lines_editor_md_colors_survive_edits() {
+        let t = Tmp::new();
+        let body = "# 見出し\n\n- 項目 `code` **太字**\n\n```rust\nfn main() {}\n```\n";
+        let (ctx, mut app, mut clock) = lines_app_named(&t, "a.md", body, 3);
+        assert!(app.core.sh.markdown_source_color && app[0].is_md());
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        for ev in [egui::Event::Text("あ".into()), key_ev(Key::Enter, Modifiers::NONE), egui::Event::Text("#".into()), ctrl_key(Key::Z), key_ev(Key::Delete, Modifiers::NONE)] {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![ev]);
+            frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        }
+        assert!(app[0].text.starts_with("# 見"), "{:?}", app[0].text);
+    }
+
+    /// Markdown の色分けは、打った描画でも消えない (打つたびに色がちらつかない)
+    #[test]
+    fn lines_editor_md_colors_kept_on_typing_frame() {
+        // 描いた文字のうち、`needle` を含む配置の、その文字の色
+        fn color_of(out: &egui::FullOutput, needle: &str) -> Option<egui::Color32> {
+            out.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Text(t) => {
+                    let at = t.galley.job.text.find(needle)?;
+                    t.galley.job.sections.iter().find(|s| s.byte_range.contains(&at)).map(|s| s.format.color)
+                }
+                _ => None,
+            })
+        }
+        let t = Tmp::new();
+        let body = "# 見出し\n\n本文 `code` です\n";
+        let (ctx, mut app, mut clock) = lines_app_named(&t, "a.md", body, 0);
+        let idle = frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let (h0, c0) = (color_of(&idle, "見出し").unwrap(), color_of(&idle, "code").unwrap());
+        assert_ne!(h0, c0, "見出しとコードは別の色");
+        // 文書の頭に打つ (後ろの色の位置がずれる) 描画でも、同じ色で描く
+        let typed = frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text("x".into())]);
+        assert_eq!(app[0].text, format!("x{body}"));
+        assert_eq!(color_of(&typed, "code"), Some(c0), "打った描画でもコードの色");
+        // 消す描画でも同じ
+        let del = frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::Delete, Modifiers::NONE)]);
+        assert_eq!(color_of(&del, "code"), Some(c0), "消した描画でもコードの色");
+    }
+
+    /// 折り返さないとき、タブの多い行の終わりまで横にスクロールできる (End でキャレットが見える所へ)
+    #[test]
+    fn lines_editor_nowrap_scrolls_to_end_of_tab_line() {
+        let t = Tmp::new();
+        let body = "a\t".repeat(100) + "END";
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        app.core.sh.wrap = false;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::End, Modifiers::NONE)]);
+        let mut out = frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        for _ in 0..40 {
+            out = frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        }
+        let r = out.platform_output.ime.expect("キャレットの位置").cursor_rect;
+        let w = ctx.screen_rect().width();
+        assert!(r.min.x > 0.0 && r.min.x < w, "キャレットが見える: {r:?} 幅 {w}");
+    }
+
+    /// Ctrl+K は行の終わりまで、Ctrl+U は行の始めまで消す。行の終わりの Ctrl+K は改行を消す
+    #[test]
+    fn lines_editor_ctrl_k_and_u() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "abcDEF\nxyz", 3);
+        let ctrl = |k| key_ev(k, Modifiers::CTRL);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl(Key::K)]);
+        assert_eq!(app[0].text, "abc\nxyz");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl(Key::K)]);
+        assert_eq!(app[0].text, "abcxyz");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl(Key::U)]);
+        assert_eq!(app[0].text, "xyz");
+        assert_eq!(sel_of(&ctx, &app), Some((0, 0)));
+    }
+
+    /// Shift+Tab → 取り消し → やり直しで、キャレットは字下げを戻した後の位置 (行頭ではない)
+    #[test]
+    fn lines_editor_unindent_redo_keeps_caret() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "    abc", 7);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::Tab, Modifiers::SHIFT)]);
+        assert_eq!((app[0].text.as_str(), sel_of(&ctx, &app)), ("abc", Some((3, 3))));
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+        assert_eq!(app[0].text, "    abc");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Y)]);
+        assert_eq!((app[0].text.as_str(), sel_of(&ctx, &app)), ("abc", Some((3, 3))));
+    }
+
+    /// 支援技術には、複数行の入力欄として、見えている行の文字と選択範囲を伝える
+    #[test]
+    fn lines_editor_exposes_accesskit() {
+        use egui::accesskit::Role;
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "hello\nworld", 2);
+        ctx.enable_accesskit();
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let out = frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let upd = out.platform_output.accesskit_update.expect("更新");
+        let id = egui::accesskit::NodeId(editor_id(app[0].id).value());
+        let node = upd.nodes.iter().find(|(n, _)| *n == id).map(|(_, n)| n).expect("編集欄の節");
+        assert_eq!(node.role(), Role::MultilineTextInput);
+        let sel = node.text_selection().expect("選択範囲");
+        assert_eq!(sel.focus.character_index, 2);
+        let rows: Vec<&str> = upd.nodes.iter().filter(|(_, n)| n.role() == Role::InlineTextBox).filter_map(|(_, n)| n.value()).collect();
+        assert!(rows.contains(&"hello\n") && rows.contains(&"world"), "最後の行には改行を付けない: {rows:?}");
+        // 支援技術から選択を動かす要求 (2 行目の 3 文字目) の後に打つと、その位置に入る
+        let row2 = upd.nodes.iter().find(|(_, n)| n.value() == Some("world")).map(|(id, _)| *id).unwrap();
+        let pos = egui::accesskit::TextPosition { node: row2, character_index: 3 };
+        let req = egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::SetTextSelection,
+            target: id,
+            data: Some(egui::accesskit::ActionData::SetTextSelection(egui::accesskit::TextSelection { anchor: pos, focus: pos })),
+        });
+        frame_hooked(&ctx, &mut app, &mut clock, vec![req, egui::Event::Text("X".into())]);
+        assert_eq!(app[0].text, "hello\nworXld");
+    }
+
+    /// 支援技術: 横にスクロールしても間の短い行を抜かない。同じ描画で先に本文が変わったら、選択の要求は
+    /// 古い位置に当てずに捨てる。表示の行の終わりを指したら、その表示の行の終わりに置く
+    #[test]
+    fn lines_editor_accesskit_rows_and_stale_request() {
+        use egui::accesskit::{self as ak, Role};
+        let t = Tmp::new();
+        let body = format!("{}\nHIDDEN\n{}", "a".repeat(300), "b".repeat(300));
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        app.core.sh.wrap = false;
+        ctx.enable_accesskit();
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::End, Modifiers::NONE)]);
+        let mut out = frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        for _ in 0..30 {
+            out = frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        }
+        let upd = out.platform_output.accesskit_update.unwrap();
+        let vals: Vec<&str> = upd.nodes.iter().filter(|(_, n)| n.role() == Role::InlineTextBox).filter_map(|(_, n)| n.value()).collect();
+        assert!(vals.contains(&"HIDDEN\n"), "{:?}", vals.iter().map(|v| &v[..v.len().min(8)]).collect::<Vec<_>>());
+        // 先に打ってから、前の描画の位置で選択の要求 → 要求は捨てる (打った後の位置のまま)
+        let id = ak::NodeId(editor_id(app[0].id).value());
+        let hidden = upd.nodes.iter().find(|(_, n)| n.value() == Some("HIDDEN\n")).map(|(i, _)| *i).unwrap();
+        let p = ak::TextPosition { node: hidden, character_index: 0 };
+        let req = egui::Event::AccessKitActionRequest(ak::ActionRequest {
+            action: ak::Action::SetTextSelection,
+            target: id,
+            data: Some(ak::ActionData::SetTextSelection(ak::TextSelection { anchor: p, focus: p })),
+        });
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text("++".into()), req, egui::Event::Text("Q".into())]);
+        assert!(app[0].text.starts_with(&format!("{}++Q\nHIDDEN", "a".repeat(300))), "古い位置に入れない");
+    }
+
+    /// 支援技術: 編集欄の外で本文が変わった後に届いた、前の位置の選択の要求は捨てる。
+    /// 打った後の描画で伝えた位置の要求は受ける
+    #[test]
+    fn lines_editor_accesskit_stale_after_outside_edit() {
+        use egui::accesskit as ak;
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "abc\nXYZ", 0);
+        ctx.enable_accesskit();
+        let id = ak::NodeId(editor_id(app[0].id).value());
+        let row_of = |out: &egui::FullOutput, v: &str| {
+            out.platform_output.accesskit_update.as_ref().unwrap().nodes.iter().find(|(_, n)| n.value() == Some(v)).map(|(i, _)| *i).unwrap()
+        };
+        let req = |node, at| {
+            let p = ak::TextPosition { node, character_index: at };
+            egui::Event::AccessKitActionRequest(ak::ActionRequest {
+                action: ak::Action::SetTextSelection,
+                target: id,
+                data: Some(ak::ActionData::SetTextSelection(ak::TextSelection { anchor: p, focus: p })),
+            })
+        };
+        let out = frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let row2 = row_of(&out, "XYZ");
+        // 外で置換してから、前の位置の要求
+        app.find.query = "abc".into();
+        app.find.replacement = "abcdef".into();
+        app.run(&ctx, Action::ReplaceAll);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![req(row2, 0), egui::Event::Text("Q".into())]);
+        assert!(!app[0].text.contains("\nQXYZ") && !app[0].text.contains("dQef"), "{:?}", app[0].text);
+        // 打った後の描画で伝えた位置なら受ける
+        let out = frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let row2 = row_of(&out, "XYZ");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![req(row2, 1), egui::Event::Text("R".into())]);
+        assert!(app[0].text.ends_with("\nXRYZ"), "{:?}", app[0].text);
+        // 打って描き直した後に届いた、前の版の要求も捨てる
+        let out = frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let row2 = row_of(&out, "XRYZ");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text("S".into())]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![req(row2, 0), egui::Event::Text("T".into())]);
+        assert!(!app[0].text.contains("\nT"), "{:?}", app[0].text);
+        // 改行を含めて 1 行目を選び、打つと置き換わる
+        let out = frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let row1 = out.platform_output.accesskit_update.as_ref().unwrap().nodes.iter().find(|(_, n)| n.value().is_some_and(|v| v.starts_with("Qabcdef"))).map(|(i, _)| *i).unwrap();
+        let len = app[0].text.find('\n').unwrap() + 1;
+        let (a, b) = (ak::TextPosition { node: row1, character_index: 0 }, ak::TextPosition { node: row1, character_index: len });
+        let sel = egui::Event::AccessKitActionRequest(ak::ActionRequest {
+            action: ak::Action::SetTextSelection,
+            target: id,
+            data: Some(ak::ActionData::SetTextSelection(ak::TextSelection { anchor: a, focus: b })),
+        });
+        frame_hooked(&ctx, &mut app, &mut clock, vec![sel, egui::Event::Text("Q".into())]);
+        assert_eq!(app[0].text, "QXRSTYZ", "1 行目と改行が置き換わる");
+    }
+
+    /// 支援技術へ伝える単語の長さは 255 文字ずつに分ける (長い単語でも行の終わりまで届く)
+    #[test]
+    fn lines_editor_accesskit_long_word() {
+        use egui::accesskit::Role;
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, &"a".repeat(300), 0);
+        app.core.sh.wrap = false;
+        ctx.enable_accesskit();
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let out = frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        let upd = out.platform_output.accesskit_update.unwrap();
+        let n = upd.nodes.iter().map(|(_, n)| n).find(|n| n.role() == Role::InlineTextBox && n.value().is_some_and(|v| v.starts_with("aaa"))).unwrap();
+        let words: usize = n.word_lengths().iter().map(|&w| w as usize).sum();
+        assert_eq!(words, n.character_lengths().len());
+        assert_eq!(words, 300);
+    }
+
+    /// 折り返さないとき: PageDown で文書の端をまたいでも列を保つ。最終行より下のクリックは横の位置で選ぶ
+    #[test]
+    fn lines_editor_nowrap_page_and_below_click() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "abcdef\nabcdef\nabcdef", 9);
+        app.core.sh.wrap = false;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::PageDown, Modifiers::NONE)]);
+        assert_eq!(sel_of(&ctx, &app), Some((16, 16)), "最終行の同じ列");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::PageDown, Modifiers::NONE)]);
+        assert_eq!(sel_of(&ctx, &app), Some((20, 20)), "端の行からは文末");
+    }
+
+    /// 変換中の候補窓の位置は、欄全体ではなく、未確定の文字の所の細い矩形にする
+    /// (欄全体を渡すと、候補窓が欄の外に出る)
+    #[test]
+    fn lines_editor_ime_area_is_at_preedit() {
+        let t = Tmp::new();
+        let body = "x\n".repeat(50) + "abc";
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 100 + 2);
+        let ime = |e| egui::Event::Ime(e);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Enabled)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Preedit("かな".into()))]);
+        // キャレットが見える所までスクロールした後 (スクロールは少しずつ動く)
+        let mut out = frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        for _ in 0..30 {
+            out = frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        }
+        assert!(app.ime_guard.composing);
+        let o = out.platform_output.ime.expect("IME の位置を出す");
+        assert!(o.rect.height() < 40.0, "細い矩形: {:?}", o.rect);
+        assert!(o.rect.width() <= 2.0, "{:?}", o.rect);
+        // 未確定の文字の先頭 (キャレットの所) にあり、候補窓のための余白だけ上下に広い
+        assert!((o.rect.center().y - o.cursor_rect.center().y).abs() < 1.0, "{:?} {:?}", o.rect, o.cursor_rect);
+        assert!(o.rect.min.x <= o.cursor_rect.min.x, "先頭はキャレットより左か同じ");
+        assert!(o.rect.height() > o.cursor_rect.height());
+    }
+
+    /// 外から本文を変えても (置換など)、行の表は作り直され、範囲の外の選択は詰められる
+    #[test]
+    fn lines_editor_follows_outside_changes() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "a\nb\nc\nd", 7);
+        let id = editor_id(app[0].id);
+        let mut text = app[0].text.clone();
+        assert!(replace_text_with_undo(&ctx, id, &mut text, "x".into(), (1, 1)));
+        app[0].text = text;
+        app[0].edited();
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text("y".into())]);
+        assert_eq!(app[0].text, "xy");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+        assert_eq!(app[0].text, "x");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+        assert_eq!(app[0].text, "a\nb\nc\nd");
+    }
+
+    /// 新しい編集欄の履歴は本文を写さない (22 MB 相当の文書で打っても、履歴は打った分だけ)
+    #[test]
+    fn lines_editor_history_keeps_only_diffs() {
+        let t = Tmp::new();
+        let body = "0123456789\n".repeat(200_000);
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 5);
+        for c in ["a", "b", "c"] {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text(c.into())]);
+        }
+        clock += 2.0;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Paste("xyz\n".into())]);
+        let id = editor_id(app[0].id);
+        let h = srcedit::history(&ctx, id);
+        assert!(h.lock().bytes_for_test() < 100, "履歴は差分だけ: {}", h.lock().bytes_for_test());
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+        assert_eq!(app[0].text, body);
+        assert!(!app[0].dirty);
+    }
+
+    /// 1 件ずつの置換・すべて置換は、新しい編集欄でも Ctrl+Z 1 回で 1 回分戻る
+    #[test]
+    fn lines_editor_undo_replace() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "abc abc abc", 0);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text("X".into())]);
+        clock += 2.0;
+        app.find.query = "abc".into();
+        app.find.replacement = "Z".into();
+        app.run(&ctx, Action::ReplaceAll);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        assert_eq!(app[0].text, "XZ Z Z");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+        assert_eq!(app[0].text, "Xabc abc abc");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+        assert_eq!(app[0].text, "abc abc abc");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Y)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Y)]);
+        assert_eq!(app[0].text, "XZ Z Z");
+    }
+
+    /// クリックでキャレットが動き、ダブルクリックで単語を選ぶ
+    #[test]
+    fn lines_editor_click_and_double_click() {
+        let t = Tmp::new();
+        let body: String = (0..100).map(|i| format!("word{i} other{i}\n")).collect();
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        let pos = egui::pos2(120.0, 300.0);
+        let btn = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(pos)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![btn(true)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![btn(false)]);
+        let (a, b) = sel_of(&ctx, &app).unwrap();
+        assert_eq!(a, b);
+        assert!(app[0].line_col.0 > 5, "下の方の行へ動く: {:?}", app[0].line_col);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![btn(true)]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![btn(false)]);
+        let (a, b) = sel_of(&ctx, &app).unwrap();
+        let picked: String = app[0].text.chars().skip(a).take(b - a).collect();
+        assert!(picked.starts_with("other") || picked.starts_with("word"), "単語を選ぶ: {picked:?}");
+    }
+
+    /// 検索の強調・一致へのスクロール・行番号を出しても落ちない (描画の確認)
+    #[test]
+    fn lines_editor_draws_find_and_scrolls() {
+        let t = Tmp::new();
+        let body: String = (0..2000).map(|i| format!("line {i} あいう\n")).collect();
+        let (ctx, mut app, mut clock) = lines_app(&t, &body, 0);
+        app.find.open = true;
+        app.find.query = "line 1500".into();
+        let c = body.find("line 1500").unwrap();
+        let id = app[0].id;
+        app.scroll_req = Some((id, search::byte_to_char(&body, c)));
+        for _ in 0..3 {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        }
+        frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::End, Modifiers::COMMAND)]);
+        assert_eq!(app[0].line_col.0, 2001);
     }
 }
 

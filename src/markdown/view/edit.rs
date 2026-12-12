@@ -56,6 +56,12 @@ pub enum FormatCmd {
     Footnote,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// 編集できる表で、セルの文字の位置を計算した回数 (テスト用。見えていないセルを飛ばすことの確認)
+    static TABLE_POS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// 表のセルの範囲のコピー。クリップボードに 3 つの形で入れる
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableCopy {
@@ -3008,7 +3014,9 @@ fn passive_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, idx: usize, base: Ba
     // 複数の段落の選択の色 (文字の後ろ)
     let sel_slot = cx.ed.as_ref().is_some_and(|e| e.msel.is_some()).then(|| ui.painter().add(egui::Shape::Noop));
     let width = ui.available_width();
+    let find_slot = cx.find_slot(ui.painter());
     let label = ui.add(Label::new(galley.clone()).selectable(false));
+    cx.find_galley(ui, find_slot, &galley, label.rect.min, &[]);
     capture_center(cx, ui, &galley, label.rect.min);
     // 文字のない右側のクリックも受け取る (行の末尾にカーソルを置く)
     let full = egui::Rect::from_min_size(label.rect.min, egui::vec2(width.max(label.rect.width()), label.rect.height()));
@@ -3097,6 +3105,11 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
         At::Leaf { block, .. } => Some(block.src.clone()),
         _ => None,
     };
+    // 検索の一致の記録は、原文のあるブロックだけ
+    cx.find_scope(match &at {
+        At::Leaf { block, .. } => Some(block.src.start),
+        _ => None,
+    });
     // 隣の編集できる葉 (矢印キーの移動先)
     // (`from_top`: いまいる最上位のブロック。まだ原文にない最上位の段落なら None、`slot_pos`: その位置)
     let (prev_i, next_i, is_top, list, quote_leaf, from_top, slot_pos) = {
@@ -3526,6 +3539,7 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
     // 表のセルの画像は、今までどおり文字で示す
     let img_env = (!is_cell).then(|| ImgEnv::new(ui, cx.opts.base_dir.as_deref()));
     let captured: std::cell::RefCell<Option<RichJob>> = std::cell::RefCell::new(None);
+    let find_on = cx.find_on();
     let out = {
         let Active { buf, rich, .. } = &mut st;
         let th = &cx.th;
@@ -3564,6 +3578,7 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
         };
         let old_fill = crate::hide_selection_fill(ui, composing);
         let bg_idx = ui.painter().add(egui::Shape::Noop);
+        let find_slot = find_on.then(|| ui.painter().add(egui::Shape::Noop));
         let fill_slot = crate::reserve_preedit_slot(ui);
         let out = egui::TextEdit::multiline(buf)
             .id(te_id)
@@ -3577,9 +3592,10 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
             .show(ui);
         ui.visuals_mut().selection.bg_fill = old_fill;
         crate::paint_preedit_for(ui, &out, composing, input.segs, old_fill, fill_slot);
-        (out, bg_idx)
+        (out, bg_idx, find_slot)
     };
-    let (out, bg_idx) = out;
+    let (out, bg_idx, find_slot) = out;
+    cx.find_galley(ui, find_slot, &out.galley, out.galley_pos, &[]);
     let rj = captured.into_inner();
     if let (At::Leaf { li, .. }, None) = (&at, st.cell) {
         let ed = cx.ed.as_mut().expect("ed");
@@ -3962,6 +3978,16 @@ pub(super) fn render_table_edit(cx: &mut Cx, ui: &mut egui::Ui, aligns: &[Align]
             for (c, cell) in line.iter_mut().enumerate() {
                 let crect = egui::Rect::from_min_max(at(xs[c], ys[r]), at(xs[c + 1], ys[r + 1]));
                 let a = aligns.get(c).copied().unwrap_or(Align::None);
+                // 編集中でなく、検索もしていない、見えていないセルは、文字の位置を計算せずに飛ばす
+                // (操作に使うセルの矩形だけ記録する)
+                if !cell.active && !cx.find_on() && !ui.is_rect_visible(crect) {
+                    if let Some(ed) = cx.ed.as_mut() {
+                        ed.rects.push(crect);
+                    }
+                    continue;
+                }
+                #[cfg(test)]
+                TABLE_POS_CALLS.with(|c| c.set(c.get() + 1));
                 let ink = if cell.rich.text.is_empty() { None } else { ref_ink_center(&ctx, &cell.galley, &[], usize::MAX) };
                 let pos = snap_pos(cell_text_pos(crect, cell.galley.size(), ink, a, TABLE_PAD.x), ctx.pixels_per_point());
                 let here = cell.li.zip(cell.block).and_then(|(li, b)| {
@@ -4000,7 +4026,12 @@ pub(super) fn render_table_edit(cx: &mut Cx, ui: &mut egui::Ui, aligns: &[Align]
                     }
                     continue;
                 }
+                if cx.find_on() {
+                    cx.find_scope(cell.block.map(|b| b.src.start));
+                }
                 if !ui.is_rect_visible(crect) {
+                    // 見えていないセルも一致を記録する (次・前の移動のため)
+                    cx.find_galley(ui, None, &cell.galley, pos, &[]);
                     if let Some(ed) = cx.ed.as_mut() {
                         ed.rects.push(crect);
                     }
@@ -4008,6 +4039,9 @@ pub(super) fn render_table_edit(cx: &mut Cx, ui: &mut egui::Ui, aligns: &[Align]
                 }
                 let Some(rj) = cell.rj.take() else { continue };
                 let bg_idx = rj.marks.iter().any(|m| m.kind == MarkKind::Code).then(|| p.add(egui::Shape::Noop));
+                // コードの背景 → 検索の背景 → 文字の順
+                let find_slot = cx.find_slot(&p);
+                cx.find_galley(ui, find_slot, &cell.galley, pos, &[]);
                 p.galley(pos, cell.galley.clone(), text);
                 paint_decorations(cx, ui, &cell.galley, pos, &rj, bg_idx);
                 let Some((li, _, ca)) = here else { continue };
@@ -4337,7 +4371,9 @@ fn passive_code(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, li: usize, id: egui::
             };
             job.wrap.max_width = f32::INFINITY;
             let galley = ui.fonts(|f| f.layout_job(job));
+            let find_slot = cx.find_slot(ui.painter());
             let r = ui.add(Label::new(galley.clone()).wrap_mode(TextWrapMode::Extend).selectable(false));
+            cx.find_galley(ui, find_slot, &galley, r.rect.min, &[]);
             // 横にはみ出すときは、下にスクロールバーの分の余白を取る (バーが最後の行に重ならないように)
             if galley.size().x > view_w + 0.5 {
                 ui.add_space(hbar_room(ui));
@@ -4497,6 +4533,8 @@ fn active_code(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, li: usize, id: egui::I
     let mut galley_out = None;
     let mut text_out = None;
     let mut hscroll = None;
+    let find_on = cx.find_on();
+    let mut code_find_slot = None;
     let fr = egui::Frame::none().fill(code_bg).rounding(4.0).inner_margin(8.0).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         // 言語の欄 (右上)
@@ -4531,6 +4569,7 @@ fn active_code(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, li: usize, id: egui::I
         }
         let so = sa.show(ui, |ui| {
             let old_fill = crate::hide_selection_fill(ui, composing);
+            code_find_slot = find_on.then(|| ui.painter().add(egui::Shape::Noop));
             let fill_slot = crate::reserve_preedit_slot(ui);
             let out = egui::TextEdit::multiline(&mut st.buf)
                 .id(te_id)
@@ -4547,6 +4586,9 @@ fn active_code(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, li: usize, id: egui::I
             if out.galley.size().x > col_w + 0.5 {
                 ui.add_space(hbar_room(ui));
             }
+            // 検索の一致 (横スクロールの中で。枠の外へはみ出さず、はみ出した一致は枠を動かして見せる)
+            cx.find_scope(Some(b.src.start));
+            cx.find_galley(ui, code_find_slot, &out.galley, out.galley_pos, &[]);
             galley_out = Some((out.galley.clone(), out.galley_pos, out.response.has_focus()));
             text_out = Some(out);
         });
@@ -5458,6 +5500,10 @@ mod tests {
         no_auto: bool,
         /// 次のフレームで、編集欄へのフォーカスの指示を渡す
         focus: bool,
+        /// 検索 (色付け・一致の一覧)
+        find: Option<PreviewFind>,
+        /// 最後のフレームの検索の一致
+        hits: Vec<PreviewHit>,
     }
 
     impl H {
@@ -5487,6 +5533,8 @@ mod tests {
                 blocks_clip: None,
                 no_auto: false,
                 focus: false,
+                find: None,
+                hits: Vec::new(),
             };
             h.frame(vec![], None);
             h.frame(vec![], None);
@@ -5503,7 +5551,7 @@ mod tests {
                 modifiers: self.mods,
                 ..Default::default()
             };
-            let opts = ViewOpts { font_size: 14.0, base_dir: None, scroll_to: None, set_scroll_y: self.scroll.take() };
+            let opts = ViewOpts { font_size: 14.0, base_dir: None, scroll_to: None, set_scroll_y: self.scroll.take(), find: self.find.clone() };
             let focus = std::mem::take(&mut self.focus);
             let ein = EditIn {
                 text: &self.text,
@@ -5546,6 +5594,7 @@ mod tests {
                 self.bcopy = Some(c.clone());
             }
             self.top = top;
+            self.hits = out.find_hits.clone();
             self.blocks = out.block_pos.clone();
             self.info = out.edit_info;
             if let Some(u) = out.undo_req {
@@ -8397,5 +8446,119 @@ short
         assert!(r.set_link(3..4, None));
         assert_eq!(r.style_at(3..4).link, None);
         assert_eq!(r.style_at(3..4).link_title, None);
+    }
+
+    // ---- プレビューの検索 (段 1) ----
+
+    /// 編集できる表でも、検索していないとき、見えていないセルの文字の位置は計算しない
+    #[test]
+    fn editable_table_skips_offscreen_cells_unless_finding() {
+        let mut src = String::from("| h |\n|---|\n");
+        for i in 0..200 {
+            src.push_str(&format!("| c{i} |\n"));
+        }
+        let mut h = H::new(&src);
+        h.settle();
+        TABLE_POS_CALLS.with(|c| c.set(0));
+        h.frame(vec![], None);
+        let n = TABLE_POS_CALLS.with(|c| c.get());
+        assert!(n < 60, "見えているセルだけ: {n}");
+        h.find = find_of("c", false);
+        h.settle();
+        TABLE_POS_CALLS.with(|c| c.set(0));
+        h.frame(vec![], None);
+        assert!(TABLE_POS_CALLS.with(|c| c.get()) >= 201, "検索中は全セル");
+        assert_eq!(h.hits.len(), 200);
+        // セルをクリックして編集に入れる (操作が壊れていない)
+        h.find = None;
+        h.settle();
+        let y = h.top + 12.0 + 40.0;
+        h.frame(h.ptr(30.0, y, None), None);
+        h.frame(h.ptr(30.0, y, Some(true)), None);
+        h.frame(h.ptr(30.0, y, Some(false)), None);
+        h.settle();
+        assert!(h.info.is_some(), "セルをクリックして編集に入れる");
+    }
+
+    fn find_of(q: &str, cs: bool) -> Option<PreviewFind> {
+        Some(PreviewFind { query: q.into(), case_sensitive: cs, current: None, scroll_to_current: false, paint: true })
+    }
+
+    const FIND_DOC: &str = "# 見出し abc\n\nAlpha abc Abc\n\n| h | abc |\n|---|---|\n| abc | x |\n\n```\nabc code\n```\n";
+
+    /// 段落・見出し・表のセル・コードブロックの一致が、上から順に出る。大文字小文字の区別に従う
+    #[test]
+    fn find_hits_in_all_kinds_in_order() {
+        let mut h = H::new(FIND_DOC);
+        h.find = find_of("abc", false);
+        h.settle();
+        assert_eq!(h.hits.len(), 6, "{:?}", h.hits);
+        let tops: Vec<f32> = h.hits.iter().map(|x| x.top).collect();
+        assert!(tops.windows(2).all(|w| w[0] <= w[1]), "上から順: {tops:?}");
+        assert!(h.hits.iter().all(|x| x.bottom > x.top));
+        // 見出し・段落 (2 件)・表 (2 件)・コード
+        let starts: Vec<usize> = h.hits.iter().map(|x| x.key.start).collect();
+        assert_eq!(starts[0], 0);
+        assert_eq!(starts[1], starts[2]);
+        assert_eq!(h.hits[1].range, 6..9);
+        assert_eq!(h.hits[2].range, 10..13);
+        h.find = find_of("abc", true);
+        h.settle();
+        assert_eq!(h.hits.len(), 5, "大文字小文字を区別: {:?}", h.hits);
+        h.find = None;
+        h.settle();
+        assert!(h.hits.is_empty(), "検索しないときは何も記録しない");
+        h.find = find_of("", false);
+        h.settle();
+        assert!(h.hits.is_empty());
+    }
+
+    /// 数式の場所取りの文字・画像の代わりの文字には一致しない
+    #[test]
+    fn find_skips_math_placeholders() {
+        let mut h = H::new("$i$ x i\n\n![a](none.png) i\n");
+        h.find = find_of("i", false);
+        h.settle();
+        assert_eq!(h.hits.len(), 2, "{:?}", h.hits);
+        assert!(h.hits[0].range.start >= 2, "数式の場所取りの後ろ: {:?}", h.hits[0]);
+    }
+
+    /// 編集中の段落でも一致が出る。今の一致は引き直せる
+    #[test]
+    fn find_hits_in_active_paragraph_and_cell() {
+        let mut h = H::new(FIND_DOC);
+        h.find = find_of("abc", false);
+        h.settle();
+        let before = h.hits.clone();
+        // 段落を編集中にする
+        h.click_block(1);
+        assert_eq!(h.hits.len(), before.len());
+        assert_eq!(h.hits, before.iter().cloned().map(|mut x| {
+            x.top = h.hits.iter().find(|y| y.key == x.key && y.pos == x.pos).unwrap().top;
+            x.bottom = h.hits.iter().find(|y| y.key == x.key && y.pos == x.pos).unwrap().bottom;
+            x
+        }).collect::<Vec<_>>());
+        // 表のセルを編集中にする
+        h.click_block(2);
+        assert_eq!(h.hits.len(), before.len(), "{:?}", h.hits);
+    }
+
+    /// 今の一致にスクロールする
+    #[test]
+    fn find_scrolls_to_current_hit() {
+        let mut src = String::new();
+        for i in 0..60 {
+            src.push_str(&format!("行 {i}\n\n"));
+        }
+        src.push_str("末尾 needle\n");
+        let mut h = H::new(&src);
+        h.find = find_of("needle", false);
+        h.settle();
+        assert_eq!(h.hits.len(), 1);
+        let hit = h.hits[0].clone();
+        h.find = Some(PreviewFind { current: Some((hit.key, hit.pos.clone())), scroll_to_current: true, ..h.find.clone().unwrap() });
+        let out = h.frame(vec![], None);
+        h.settle();
+        assert!(out.scroll_y > 0.0 || h.frame(vec![], None).scroll_y > 0.0);
     }
 }

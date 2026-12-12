@@ -30,7 +30,7 @@ const STALE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// 途中の内容 (空・先頭だけ) のまま少し止まることがあるため
 const STABLE_POLLS: u32 = 2;
 /// 「文字のファイルか」の判定に使う先頭のバイト数
-const SAMPLE: usize = 4096;
+pub const SAMPLE: usize = 4096;
 
 /// クライアントをファイルに対して実行する処理 (クライアントのパス, 対象ファイル, 待ち時間)。
 /// 実際のクライアントは終了まで待つ。テストでは、ファイルを書き換えるだけの代役を渡す
@@ -600,8 +600,19 @@ pub mod test_support {
         v
     }
 
+    /// 暗号化し直した印 (暗号文の末尾。復号では読み飛ばす)
+    const REENCRYPTED: &[u8] = &[0xff, 0x00, 0xff];
+
+    /// 同じ平文を暗号化し直したもの (本物と同じく、暗号文のバイト列は前と変わる)
+    pub fn reencrypt(plain: &[u8]) -> Vec<u8> {
+        let mut v = encrypt(plain);
+        v.extend_from_slice(REENCRYPTED);
+        v
+    }
+
     pub fn decrypt(cipher: &[u8]) -> Option<Vec<u8>> {
         let rest = cipher.strip_prefix(CIPHER_PREFIX)?;
+        let rest = rest.strip_suffix(REENCRYPTED).unwrap_or(rest);
         Some(rest.iter().map(|b| b ^ 0x5a).collect())
     }
 
