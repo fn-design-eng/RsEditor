@@ -731,6 +731,8 @@ mod tests {
                     }
                     row += 1;
                 } else {
+                    // 行頭の `|` の書き忘れ (行末にだけ `|` がある行)
+                    assert!(!t.ends_with('|'), "{at}: 表の行の始めに | がありません");
                     cols = None;
                 }
             }
