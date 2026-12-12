@@ -162,7 +162,7 @@ enum Soft {
 impl Soft {
     fn msg(self) -> &'static str {
         match self {
-            Soft::Comment => "JSON ではコメントを書けません (.jsonc で保存してください)",
+            Soft::Comment => ".json ではコメントを書けません (.jsonc で保存してください)",
             Soft::Comma => "最後の要素の後に余分な「,」があります",
         }
     }
