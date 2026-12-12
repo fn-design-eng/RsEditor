@@ -473,8 +473,11 @@ impl JsonView {
                 ui.label(egui::RichText::new("エスケープの形のまま編集しています (\\n は改行、\\t はタブ)").weak());
             } else if ed.field == Field::Value {
                 ui.label(
-                    egui::RichText::new("数値・true・false・null はそのまま、ほかの文字は文字列になります (数字を文字列にするなら \"123\" のように「\"」で囲む)")
-                        .weak(),
+                    egui::RichText::new(
+                        "数値・true・false・null はそのまま、ほかの文字は文字列になります (数字を文字列にするなら \"123\" のように「\"」で囲む)。\
+                         Enter で確定、Shift+Enter で改行、Tab でタブ、Esc で取りやめ",
+                    )
+                    .weak(),
                 );
             }
         }
@@ -1058,12 +1061,44 @@ fn draw_editor(
             egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(w, rect.height()))
         }
     };
-    let te = egui::TextEdit::singleline(&mut ed.buf)
-        .id(inp.salt.with("json_edit"))
+    let id = inp.salt.with("json_edit");
+    if ed.field == Field::Key {
+        let te = egui::TextEdit::singleline(&mut ed.buf)
+            .id(id)
+            .font(font.clone())
+            .margin(egui::Margin::symmetric(2.0, 0.0))
+            .desired_width(te_rect.width());
+        let r = ui.put(te_rect, te);
+        return editor_result(ui, ed, &r);
+    }
+    // 値: 複数行の欄。Enter で確定、Shift+Enter で改行、Tab でタブ (フォーカスは移さない)。
+    // 下の行に重ねて描くので、手前の層に置く
+    // (consume_key は Shift を区別しないので、Shift の無い Enter だけを自分で取り除く)
+    let enter = ui.memory(|m| m.has_focus(id))
+        && ui.input_mut(|i| {
+            let at = i.events.iter().position(|e| {
+                matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } if modifiers.is_none())
+            });
+            at.map(|at| i.events.remove(at)).is_some()
+        });
+    let te = egui::TextEdit::multiline(&mut ed.buf)
+        .id(id)
         .font(font.clone())
         .margin(egui::Margin::symmetric(2.0, 0.0))
-        .desired_width(te_rect.width());
-    let r = ui.put(te_rect, te);
+        .desired_width(te_rect.width())
+        .desired_rows(1)
+        .lock_focus(true)
+        .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter));
+    let layer = egui::LayerId::new(egui::Order::Foreground, id);
+    let r = ui.with_layer_id(layer, |ui| ui.put(te_rect, te)).inner;
+    if enter {
+        return Some(Act::Commit { blur: false });
+    }
+    editor_result(ui, ed, &r)
+}
+
+/// 入力欄のフォーカスを移す・外れたら確定か取りやめにする
+fn editor_result(ui: &egui::Ui, ed: &mut Editing, r: &egui::Response) -> Option<Act> {
     if ed.focus {
         r.request_focus();
         ed.focus = false;
