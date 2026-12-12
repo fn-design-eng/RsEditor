@@ -15,6 +15,7 @@ use eframe::egui;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId};
 
+use super::edit::{self, Field, Splice};
 use super::parse::{self, decode_str_limit, key_units, JsonDoc, Kind, Opts, NONE};
 use super::{path_string, segs_of};
 
@@ -157,6 +158,25 @@ pub struct JsonView {
     followed: Option<(u64, usize)>,
     /// 行ごとの位置の表 (解析の版, 開閉の版, 行の高さ, 表)。どれかが変わったときだけ作り直す
     blocks: Option<(u64, u64, u32, Arc<Vec<BlockPos>>)>,
+    /// 行の中で書き換えている値・キー
+    editing: Option<Editing>,
+}
+
+/// 行の中の入力欄
+struct Editing {
+    node: u32,
+    /// どの解析のノードか (解析し直したら閉じる)
+    rev: u64,
+    field: Field,
+    buf: String,
+    /// 最初の中身 (変えずに確定したら何もしない)
+    orig: String,
+    /// エスケープの形のまま編集している
+    raw: bool,
+    /// 次に描くときにフォーカスを移す
+    focus: bool,
+    /// 確定できなかった理由
+    err: Option<String>,
 }
 
 /// 行の (原文のバイト範囲, 上端, 下端)
@@ -202,6 +222,8 @@ pub struct Out {
     pub repaint_after: Option<f64>,
     /// 描いたツリーの様子 (ツリーを描いたときだけ)
     pub snap: Option<TreeSnap>,
+    /// ツリーでの編集: 版 (`.0`) の本文への置き換え。Ctrl+Z で戻せるよう、呼ぶ側で本文に当てる
+    pub edit: Option<(u64, Splice)>,
 }
 
 /// 行の操作 (描き終えてからまとめて行う)
@@ -213,6 +235,11 @@ enum Act {
     Subtree(u32, bool),
     CopyPath(u32),
     CopyValue(u32),
+    /// 行の中の入力欄を開く
+    Edit(u32, Field),
+    /// 入力欄を確定する (`blur`: Enter ではなく、ほかを押してフォーカスが外れた)
+    Commit { blur: bool },
+    Cancel,
 }
 
 impl JsonView {
@@ -224,6 +251,28 @@ impl JsonView {
         self.st.rows = None;
         self.st.sel_node = None;
         self.blocks = None;
+        self.editing = None;
+    }
+
+    /// 本文を書き換えた直後: すぐ解析し直し、カーソルを置いたバイト位置 `byte` の値を選ぶ
+    pub fn after_edit(&mut self, text: &str, rev: u64, lenient: bool, byte: usize) {
+        self.editing = None;
+        self.refresh(text, rev, f64::INFINITY, lenient, true);
+        if self.error.is_none() {
+            self.reveal_at(byte);
+        }
+    }
+
+    /// 行の中の入力欄を開いているか
+    #[cfg(test)]
+    pub fn is_editing(&self) -> bool {
+        self.editing.is_some()
+    }
+
+    /// 選んだ所のパス (今のツリーにあるときだけ)
+    #[cfg(test)]
+    pub fn selected_path(&self) -> Option<&str> {
+        self.st.selected.as_ref().filter(|_| self.st.sel_node.is_some()).map(|(_, p)| p.as_str())
     }
 
     /// 今の本文の書き方の誤りの文字位置 (前から順。解析が版 `rev` の本文に追いついているときだけ)
@@ -351,6 +400,15 @@ impl JsonView {
                 out.reveal = Some(e.byte);
             }
         }
+        // 入力欄を確定できなかった理由・エスケープのまま編集していること
+        if let Some(ed) = &self.editing {
+            if let Some(m) = &ed.err {
+                let red = if ui.visuals().dark_mode { Color32::from_rgb(255, 120, 110) } else { Color32::from_rgb(190, 30, 20) };
+                ui.label(egui::RichText::new(format!("⚠ {m}")).color(red));
+            } else if ed.raw {
+                ui.label(egui::RichText::new("エスケープの形のまま編集しています (\\n は改行、\\t はタブ)").weak());
+            }
+        }
         ui.separator();
 
         let Some(p) = &self.parsed else {
@@ -361,6 +419,10 @@ impl JsonView {
         };
         // 行の一覧は、解析し直したか、開閉を変えたときだけ作り直す (カーソルを追って開いた後で)
         let current = current && self.error.is_none() && p.rev == inp.rev;
+        // 本文が変わった (古いツリー) なら、入力欄を閉じる (古い位置を書き換えない)
+        if self.editing.as_ref().is_some_and(|e| !current || e.rev != p.rev) {
+            self.editing = None;
+        }
         // ソースのカーソルが動いたら、その場所の値を選び、見えるように親を開く
         if let Some(caret) = inp.caret.filter(|_| current) {
             if self.followed != Some((inp.rev, caret)) {
@@ -376,7 +438,15 @@ impl JsonView {
             self.st.rows = Some((p.rev, self.st.ver, rows));
         }
         let rows = &self.st.rows.as_ref().expect("作ったばかり").2;
-        let (acts, drawn) = draw_tree(ui, p, rows, self.st.sel_node, inp, !current);
+        let (mut acts, drawn) = draw_tree(ui, p, rows, self.st.sel_node, inp, !current, &mut self.editing);
+        // F2: 選んだ値 (オブジェクト・配列ならキー) を書き換える (ほかの欄にフォーカスが無いとき)
+        if let Some(n) = self.st.sel_node.filter(|_| current && self.editing.is_none()) {
+            let free = ui.ctx().memory(|m| m.focused().is_none());
+            if free && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2)) {
+                let field = if p.doc.nodes[n as usize].kind.is_container() { Field::Key } else { Field::Value };
+                acts.push(Act::Edit(n, field));
+            }
+        }
         // 位置の表 (分割のときのスクロールの連動用)。行の一覧・行の高さが変わったときだけ作る
         let key = (p.rev, self.st.ver, drawn.row_h.to_bits());
         let blocks = match &self.blocks {
@@ -491,6 +561,45 @@ impl JsonView {
             }
             Act::CopyPath(n) => ctx.copy_text(path_string(&segs_of(doc, src, n))),
             Act::CopyValue(n) => ctx.copy_text(src[node_of(n).span()].to_string()),
+            Act::Edit(n, field) => {
+                if !current {
+                    return;
+                }
+                let Some(st) = edit::start(doc, src, n, field) else { return };
+                if self.st.sel_node != Some(n) {
+                    self.st.selected = Some((ids[n as usize], path_string(&segs_of(doc, src, n))));
+                    self.st.sel_node = Some(n);
+                }
+                self.editing = Some(Editing {
+                    node: n,
+                    rev: p.rev,
+                    field,
+                    buf: st.text.clone(),
+                    orig: st.text,
+                    raw: st.raw,
+                    focus: true,
+                    err: None,
+                });
+            }
+            Act::Commit { blur } => {
+                let Some(ed) = self.editing.as_mut() else { return };
+                if !current || ed.rev != p.rev || ed.buf == ed.orig {
+                    self.editing = None;
+                    return;
+                }
+                match edit::rewrite(doc, src, ed.node, ed.field, &ed.buf, ed.raw) {
+                    Ok(sp) => {
+                        out.edit = sp.map(|sp| (p.rev, sp));
+                        self.editing = None;
+                    }
+                    Err(m) => {
+                        // 打った文字は捨てずに、理由を出す (Enter なら欄にフォーカスを戻す)
+                        ed.err = Some(m);
+                        ed.focus = !blur;
+                    }
+                }
+            }
+            Act::Cancel => self.editing = None,
         }
     }
 }
@@ -575,6 +684,13 @@ fn str_preview(raw: &str) -> String {
 
 /// ノードの行の文字 (キーと値)
 fn row_job(doc: &JsonDoc, src: &str, n: u32, font: &FontId, pal: &Pal) -> LayoutJob {
+    let mut job = key_job(doc, src, n, font, pal);
+    push_value(&mut job, doc, src, n, font, pal);
+    job
+}
+
+/// 行の前半 (キーと `: `、配列の要素なら番号と `: `)
+fn key_job(doc: &JsonDoc, src: &str, n: u32, font: &FontId, pal: &Pal) -> LayoutJob {
     let node = &doc.nodes[n as usize];
     let mut job = LayoutJob::default();
     let add = |job: &mut LayoutJob, s: &str, c: Color32| job.append(s, 0.0, TextFormat::simple(font.clone(), c));
@@ -584,14 +700,20 @@ fn row_job(doc: &JsonDoc, src: &str, n: u32, font: &FontId, pal: &Pal) -> Layout
     } else if node.parent != NONE {
         add(&mut job, &format!("{}: ", node.index), pal.weak);
     }
-    match node.kind {
-        Kind::Object => add(&mut job, &format!("{{{} 個}}", node.len), pal.weak),
-        Kind::Array => add(&mut job, &format!("[{} 件]", node.len), pal.weak),
-        Kind::String => add(&mut job, &format!("\"{}\"", str_preview(&src[node.span()])), pal.string),
-        Kind::Number => add(&mut job, &one_line(&src[node.span()]), pal.number),
-        Kind::True | Kind::False | Kind::Null => add(&mut job, &src[node.span()], pal.lit),
-    }
     job
+}
+
+/// 行の後半 (値)
+fn push_value(job: &mut LayoutJob, doc: &JsonDoc, src: &str, n: u32, font: &FontId, pal: &Pal) {
+    let node = &doc.nodes[n as usize];
+    let add = |job: &mut LayoutJob, s: &str, c: Color32| job.append(s, 0.0, TextFormat::simple(font.clone(), c));
+    match node.kind {
+        Kind::Object => add(job, &format!("{{{} 個}}", node.len), pal.weak),
+        Kind::Array => add(job, &format!("[{} 件]", node.len), pal.weak),
+        Kind::String => add(job, &format!("\"{}\"", str_preview(&src[node.span()])), pal.string),
+        Kind::Number => add(job, &one_line(&src[node.span()]), pal.number),
+        Kind::True | Kind::False | Kind::Null => add(job, &src[node.span()], pal.lit),
+    }
 }
 
 /// 描いたツリーの様子
@@ -603,7 +725,16 @@ struct Drawn {
 }
 
 /// ツリーを描き、行の操作を返す。`dim` は古い・誤りのある間 (薄く描く)
-fn draw_tree(ui: &mut egui::Ui, p: &Parsed, rows: &[Row], sel: Option<u32>, inp: &Input, dim: bool) -> (Vec<Act>, Drawn) {
+#[allow(clippy::too_many_arguments)]
+fn draw_tree(
+    ui: &mut egui::Ui,
+    p: &Parsed,
+    rows: &[Row],
+    sel: Option<u32>,
+    inp: &Input,
+    dim: bool,
+    editing: &mut Option<Editing>,
+) -> (Vec<Act>, Drawn) {
     let mut acts = Vec::new();
     let (doc, src) = (&p.doc, p.src.as_str());
     let font = FontId::monospace(inp.font_size);
@@ -657,13 +788,31 @@ fn draw_tree(ui: &mut egui::Ui, p: &Parsed, rows: &[Row], sel: Option<u32>, inp:
                             painter.add(egui::Shape::convex_polygon(pts, pal.weak, egui::Stroke::NONE));
                         }
                         let gy = rect.center().y - galley.size().y / 2.0;
-                        painter.galley(egui::pos2(tri.right(), gy), galley, pal.weak);
+                        match editing.as_mut().filter(|e| e.node == n) {
+                            Some(ed) => {
+                                if let Some(a) = draw_editor(ui, ed, doc, src, n, rect, tri.right(), &font, &pal, inp) {
+                                    acts.push(a);
+                                }
+                            }
+                            None => {
+                                ui.painter().galley(egui::pos2(tri.right(), gy), galley, pal.weak);
+                            }
+                        }
                         let on_tri = resp.interact_pointer_pos().is_some_and(|q| q.x < tri.right() && q.x >= tri.left() - 2.0);
                         if resp.clicked() {
                             acts.push(if has_kids && on_tri { Act::Toggle(n) } else { Act::Select(n) });
                         }
+                        // ダブルクリック: オブジェクト・配列は開閉、ほかは値の書き換え (古いツリーならソースで表示)
                         if resp.double_clicked() && !on_tri {
-                            acts.push(if has_kids { Act::Toggle(n) } else { Act::Reveal(n) });
+                            acts.push(if has_kids {
+                                Act::Toggle(n)
+                            } else if node.kind.is_container() {
+                                Act::Select(n)
+                            } else if dim {
+                                Act::Reveal(n)
+                            } else {
+                                Act::Edit(n, Field::Value)
+                            });
                         }
                         if resp.secondary_clicked() {
                             acts.push(Act::Select(n));
@@ -684,6 +833,25 @@ fn draw_tree(ui: &mut egui::Ui, p: &Parsed, rows: &[Row], sel: Option<u32>, inp:
                             if ui.button("値をコピー").clicked() {
                                 acts.push(Act::CopyValue(n));
                                 ui.close_menu();
+                            }
+                            ui.separator();
+                            let why = "ツリーが今の本文と合っていないため使えません (誤りを直すか、ツリーを更新すると使えます)";
+                            if !node.kind.is_container() {
+                                let b = ui.add_enabled(!dim, egui::Button::new("値を編集").shortcut_text("F2")).on_disabled_hover_text(why);
+                                if b.clicked() {
+                                    acts.push(Act::Edit(n, Field::Value));
+                                    ui.close_menu();
+                                }
+                            }
+                            if node.key_span().is_some() {
+                                let mut b = egui::Button::new("キーの名前を変更");
+                                if node.kind.is_container() {
+                                    b = b.shortcut_text("F2");
+                                }
+                                if ui.add_enabled(!dim, b).on_disabled_hover_text(why).clicked() {
+                                    acts.push(Act::Edit(n, Field::Key));
+                                    ui.close_menu();
+                                }
                             }
                             if has_kids {
                                 ui.separator();
@@ -727,6 +895,59 @@ fn draw_tree(ui: &mut egui::Ui, p: &Parsed, rows: &[Row], sel: Option<u32>, inp:
         content_h: shown.content_size.y,
     };
     (acts, drawn)
+}
+
+/// 行の中の入力欄を描く。`x` は文字の書き始め。確定・取りやめの操作を返す
+#[allow(clippy::too_many_arguments)]
+fn draw_editor(
+    ui: &mut egui::Ui,
+    ed: &mut Editing,
+    doc: &JsonDoc,
+    src: &str,
+    n: u32,
+    rect: egui::Rect,
+    x: f32,
+    font: &FontId,
+    pal: &Pal,
+    inp: &Input,
+) -> Option<Act> {
+    let min_w = inp.font_size * 8.0;
+    let te_rect = match ed.field {
+        Field::Value => {
+            let kg = ui.fonts(|f| f.layout_job(key_job(doc, src, n, font, pal)));
+            let gy = rect.center().y - kg.size().y / 2.0;
+            let x1 = x + kg.size().x;
+            ui.painter().galley(egui::pos2(x1 - kg.size().x, gy), kg, pal.weak);
+            egui::Rect::from_min_max(egui::pos2(x1, rect.top()), egui::pos2((rect.right() - 8.0).max(x1 + min_w), rect.bottom()))
+        }
+        Field::Key => {
+            // キーの欄の後ろに、値をそのまま出す
+            let w = ui.fonts(|f| f.layout_no_wrap(ed.buf.clone(), font.clone(), pal.key).size().x) + inp.font_size * 4.0;
+            let w = w.max(min_w);
+            let mut job = LayoutJob::default();
+            job.append(": ", 0.0, TextFormat::simple(font.clone(), pal.weak));
+            push_value(&mut job, doc, src, n, font, pal);
+            let vg = ui.fonts(|f| f.layout_job(job));
+            let gy = rect.center().y - vg.size().y / 2.0;
+            ui.painter().galley(egui::pos2(x + w, gy), vg, pal.weak);
+            egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(w, rect.height()))
+        }
+    };
+    let te = egui::TextEdit::singleline(&mut ed.buf)
+        .id(inp.salt.with("json_edit"))
+        .font(font.clone())
+        .margin(egui::Margin::symmetric(2.0, 0.0))
+        .desired_width(te_rect.width());
+    let r = ui.put(te_rect, te);
+    if ed.focus {
+        r.request_focus();
+        ed.focus = false;
+    }
+    if r.lost_focus() {
+        let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+        return Some(if esc { Act::Cancel } else { Act::Commit { blur: !enter } });
+    }
+    None
 }
 
 /// 行ごとの原文の範囲と縦位置。範囲は行の書き始めから、開いているなら最初の子の書き始め、
