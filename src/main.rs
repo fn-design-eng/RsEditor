@@ -4,6 +4,7 @@
 mod dataclasys;
 mod encoding;
 mod fileio;
+mod help;
 mod ime;
 #[cfg(windows)]
 mod instance;
@@ -1300,6 +1301,8 @@ enum Action {
     /// 文書 (id) のタブを選択する (タブのドラッグを離したとき。同じフレームの他の操作で
     /// 並びが変わっても取り違えない)
     SelectDoc(u64),
+    /// ヘルプ (使い方・ライセンス・バージョン情報) の窓を開く
+    ShowHelp(help::HelpPage),
 }
 
 /// タブの題名の左の空き。選択中のタブの題名を、選択の背景 (青) の左端からこの幅だけ離して書く。
@@ -1850,6 +1853,8 @@ struct WinUi {
     focus_editor: bool,
     last_title: String,
     find: FindState,
+    /// ヘルプの窓 (使い方・ライセンス・バージョン情報) の状態
+    help: help::HelpState,
     /// このフレームの検索の現在位置 (件数の表示と強調で共有する)
     find_pos: FindPos,
     /// 一致箇所を画面内にスクロールする要求 (文書id, 文字位置)。次の描画で処理する
@@ -2128,6 +2133,7 @@ impl WinUi {
             focus_editor: true,
             last_title: String::new(),
             find: FindState::default(),
+            help: help::HelpState::default(),
             find_pos: FindPos::default(),
             scroll_req: None,
             tab_shown: None,
@@ -8732,6 +8738,7 @@ impl Ctl<'_> {
                 self.pop_modal();
                 self.open_path_checked(path, true, Some(enc));
             }
+            Action::ShowHelp(page) => self.w.help.open_page(page),
             Action::DismissModal => {
                 let popped = self.w.modals.pop_front();
                 // 通知を閉じるのを待っていた保存の続きを再開する
@@ -8777,6 +8784,9 @@ impl Ctl<'_> {
             }
             if i.consume_shortcut(&sc(c, Key::H)) {
                 acts.push(Action::OpenFind(true));
+            }
+            if i.consume_shortcut(&sc(Modifiers::NONE, Key::F1)) {
+                acts.push(Action::ShowHelp(help::HelpPage::Usage));
             }
             // F3 も Shift 付きを先に判定する
             if i.consume_shortcut(&sc(Modifiers::SHIFT, Key::F3)) {
@@ -8900,6 +8910,26 @@ impl Ctl<'_> {
                     } else {
                         egui::Visuals::light()
                     });
+                }
+            });
+
+            ui.menu_button("ヘルプ", |ui| {
+                let items: [(&str, &str, help::HelpPage); 3] = [
+                    ("使い方", "F1", help::HelpPage::Usage),
+                    ("ライセンス", "", help::HelpPage::Licenses),
+                    ("バージョン情報", "", help::HelpPage::About),
+                ];
+                for (i, (label, key, page)) in items.into_iter().enumerate() {
+                    if i == 2 {
+                        ui.separator();
+                    }
+                    if ui
+                        .add(egui::Button::new(label).shortcut_text(key))
+                        .clicked()
+                    {
+                        acts.push(Action::ShowHelp(page));
+                        ui.close_menu();
+                    }
                 }
             });
         });
@@ -10626,6 +10656,13 @@ impl Ctl<'_> {
         // バックグラウンドの読み込みが終わっていれば取り込む。編集欄の処理の後に行う
         // (フレームの最初に行うと、このフレームの入力が、取り込みで切り替わった新しいタブへ届く)
         self.poll_loads(ctx);
+
+        // ヘルプの窓 (非モーダル)。確認の画面が出ている間は描かない (ヘルプをクリックして
+        // 前に出すと、確認の画面が隠れて操作できないように見えるため。状態は残すので、
+        // 確認が済めば同じページがまた出る)
+        if self.w.modals.is_empty() {
+            help::show(ctx, &mut self.w.help, ("help", self.w.id));
+        }
 
         // 確認の画面の答えは、文書の id を持っているので、取り込みの後でよい
         if let Some(m) = self.w.modals.front().cloned() {

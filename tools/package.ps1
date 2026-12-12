@@ -2,6 +2,7 @@
 #
 # 使い方 (リポジトリのルートで):  pwsh tools\package.ps1
 #
+# 0. assets\THIRD_PARTY_LICENSES.txt が今の Cargo.lock から作った内容と同じか確かめる (古ければ中止)
 # 1. cargo build --release --target x86_64-pc-windows-msvc --locked を行い、
 #    cargo が報告した exe (compiler-artifact の executable) を検査する
 #    (exe は x64 の PE で、バージョン情報が Cargo.toml の version と一致することを確認する)
@@ -31,6 +32,26 @@ if (-not (Test-Path $sevenZip)) { throw "7-Zip が見つかりません: $sevenZ
 $version = (Select-String -Path 'Cargo.toml' -Pattern '^version\s*=\s*"([^"]+)"' |
     Select-Object -First 1).Matches[0].Groups[1].Value
 Write-Host "version: $version"
+
+# 0. アプリに埋め込む assets\THIRD_PARTY_LICENSES.txt が、今の Cargo.lock から作った内容と同じか確かめる
+#    (ヘルプの「ライセンス」に出る文書。古いまま配らないため。改行コードの違いは無視する)
+$tpTmp = Join-Path ([System.IO.Path]::GetTempPath()) ("third_party_licenses-" + [Guid]::NewGuid().ToString('N') + '.txt')
+try {
+    python tools\third_party_licenses.py $tpTmp
+    if ($LASTEXITCODE -ne 0) { throw 'THIRD_PARTY_LICENSES.txt の作成に失敗しました' }
+    if (-not (Test-Path 'assets\THIRD_PARTY_LICENSES.txt')) {
+        throw 'assets/THIRD_PARTY_LICENSES.txt が古くなっています。python tools\third_party_licenses.py assets\THIRD_PARTY_LICENSES.txt で作り直してください'
+    }
+    $want = [System.IO.File]::ReadAllText($tpTmp) -replace "`r`n", "`n"
+    $have = [System.IO.File]::ReadAllText((Join-Path $root 'assets\THIRD_PARTY_LICENSES.txt')) -replace "`r`n", "`n"
+    # 文字コードの値で比べる (-cne は文化圏の規則で比べ、違う文字列を同じとみなすことがある)
+    if (-not [string]::Equals($want, $have, [System.StringComparison]::Ordinal)) {
+        throw 'assets/THIRD_PARTY_LICENSES.txt が古くなっています。python tools\third_party_licenses.py assets\THIRD_PARTY_LICENSES.txt で作り直してください'
+    }
+}
+finally {
+    if (Test-Path $tpTmp) { Remove-Item $tpTmp -Force -ErrorAction SilentlyContinue }
+}
 
 # 1. ビルド (ターゲットと Cargo.lock を固定し、できた exe のパスは cargo の出力から得る)
 $cargoOut = & cargo build --release --target $Target --locked --message-format=json-render-diagnostics
