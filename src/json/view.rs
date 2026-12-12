@@ -29,15 +29,17 @@ const PREVIEW_CHARS: usize = 200;
 /// 最初に開いておく深さ (根と、その子のオブジェクト・配列まで)
 const DEFAULT_OPEN_DEPTH: u32 = 2;
 
-/// 解析の誤り (行・列は 1 から)
+/// 解析の誤り。`byte`・行・列 (1 から)・`msg` は一番前の誤り
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ErrInfo {
     pub byte: usize,
-    /// `byte` の文字位置 (ソースの赤い波線に使う。毎フレーム数え直さないよう、解析のときに求める)
-    pub ch: usize,
     pub line: usize,
     pub col: usize,
     pub msg: String,
+    /// すべての誤りの文字位置 (前から順。ソースの赤い波線に使う。毎フレーム数え直さないよう、解析のときに求める)
+    pub chs: Vec<usize>,
+    /// 誤りの数 (`chs` は多いときは上限まで)
+    pub total: usize,
 }
 
 /// 解析できた結果。`src` は解析した本文 (ツリーの文字はここから取る。本文がその後に変わっても安全)
@@ -224,9 +226,12 @@ impl JsonView {
         self.blocks = None;
     }
 
-    /// 今の本文の書き方の誤りの文字位置 (解析が版 `rev` の本文に追いついているときだけ)
-    pub fn error_at(&self, rev: u64, lenient: bool) -> Option<usize> {
-        self.error.as_ref().filter(|_| self.tried == Some((rev, lenient))).map(|e| e.ch)
+    /// 今の本文の書き方の誤りの文字位置 (前から順。解析が版 `rev` の本文に追いついているときだけ)
+    pub fn errors_at(&self, rev: u64, lenient: bool) -> &[usize] {
+        match self.error.as_ref().filter(|_| self.tried == Some((rev, lenient))) {
+            Some(e) => &e.chs,
+            None => &[],
+        }
     }
 
     /// 今の誤り
@@ -256,7 +261,7 @@ impl JsonView {
             }
         }
         self.tried = Some((rev, lenient));
-        match parse::parse(text, Opts { lenient, ..Opts::default() }) {
+        match parse::parse_report(text, Opts { lenient, ..Opts::default() }) {
             Ok(doc) => {
                 self.error = None;
                 let src = text.to_string();
@@ -270,10 +275,21 @@ impl JsonView {
                 self.parsed = Some(Parsed { rev, src, doc, ids });
                 self.st.rows = None;
             }
-            Err(e) => {
+            Err(r) => {
+                let e = r.first;
                 let (line, col) = parse::line_col(text, e.byte);
-                let ch = crate::search::byte_to_char(text, e.byte);
-                self.error = Some(ErrInfo { byte: e.byte, ch, line, col, msg: e.msg });
+                // バイト位置を、前から順に 1 度だけ数えて文字位置にする
+                let mut chs = Vec::with_capacity(r.at.len());
+                let (mut b, mut ch) = (0, 0);
+                for &at in &r.at {
+                    let at = at.min(text.len());
+                    if at >= b {
+                        ch += crate::search::byte_to_char(&text[b..], at - b);
+                        b = at;
+                    }
+                    chs.push(ch);
+                }
+                self.error = Some(ErrInfo { byte: e.byte, line, col, msg: e.msg, chs, total: r.total });
             }
         }
         None
@@ -324,7 +340,10 @@ impl JsonView {
         // 誤りは、今の本文の解析のものだけを出す (直した後に古い位置を出さない)
         if let Some(e) = self.error.as_ref().filter(|_| current) {
             let red = if ui.visuals().dark_mode { Color32::from_rgb(255, 120, 110) } else { Color32::from_rgb(190, 30, 20) };
-            let text = format!("⚠ {} 行 {} 列: {}", e.line, e.col, e.msg);
+            let mut text = format!("⚠ {} 行 {} 列: {}", e.line, e.col, e.msg);
+            if e.total > 1 {
+                text += &format!(" (ほかに {} か所)", e.total - 1);
+            }
             let r = ui
                 .add(egui::Label::new(egui::RichText::new(text).color(red)).sense(egui::Sense::click()))
                 .on_hover_text("クリックで、ソースのその位置へ移る");
@@ -1005,9 +1024,23 @@ mod tests {
         v.refresh(s, 3, 1.0, false, false);
         let e = v.error().unwrap();
         assert_eq!(&s[e.byte..e.byte + 1], "1");
-        assert_eq!(v.error_at(3, false), Some(6));
-        assert_eq!(v.error_at(3, true), None, "コメントを許すかが違う解析のものは使わない");
-        assert_eq!(v.error_at(4, false), None);
+        assert_eq!(v.errors_at(3, false), [6]);
+        assert!(v.errors_at(3, true).is_empty(), "コメントを許すかが違う解析のものは使わない");
+        assert!(v.errors_at(4, false).is_empty());
+    }
+
+    /// .json のコメントと末尾の余分な `,` は、すべての場所に波線を引く
+    #[test]
+    fn all_comments_and_trailing_commas_are_marked() {
+        let s = "{\"あ\": [1,], // い\n \"う\": 2,}";
+        let mut v = JsonView::default();
+        v.refresh(s, 1, 1.0, false, false);
+        let e = v.error().unwrap();
+        assert_eq!((e.line, e.col, e.total), (1, 9, 3));
+        let marked: Vec<char> = v.errors_at(1, false).iter().map(|&c| s.chars().nth(c).unwrap()).collect();
+        assert_eq!(marked, [',', '/', ',']);
+        v.refresh(s, 2, 1.0, true, false);
+        assert!(v.error().is_none(), ".jsonc では誤りではない");
     }
 
     #[test]

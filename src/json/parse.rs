@@ -4,6 +4,8 @@
 //! - オブジェクトのキーは書いた順のまま、同じ名前のキーもそのまま残す
 //! - 深い入れ子でもスタックが溢れないよう、再帰を使わずに読む
 //! - `.jsonc` では `//`・`/* */` のコメントと、末尾の余分な `,` を受け付ける
+//! - `.json` でも、コメントと末尾の余分な `,` は読み飛ばして続け、その場所をすべて覚える
+//!   (`parse_report`。取り除けば正しくなる誤りなので、続きのつくりを読み違えない)
 //!
 //! ノードは 1 本の配列 (`JsonDoc::nodes`) に、先頭から順 (前順) に並べる。`nodes[0]` が根。
 
@@ -150,6 +152,36 @@ pub struct ParseError {
     pub too_many: bool,
 }
 
+/// 読み飛ばして続けられる誤り (`.json` のコメントと、末尾の余分な `,`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Soft {
+    Comment,
+    Comma,
+}
+
+impl Soft {
+    fn msg(self) -> &'static str {
+        match self {
+            Soft::Comment => "JSON ではコメントを書けません (.jsonc で保存してください)",
+            Soft::Comma => "最後の要素の後に余分な「,」があります",
+        }
+    }
+}
+
+/// 覚えておく誤りの場所の数の上限 (数はすべて数える)
+pub const MAX_REPORTED: usize = 1000;
+
+/// 誤りのまとめ (`parse_report`)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    /// 一番前の誤り
+    pub first: ParseError,
+    /// 誤りの場所 (バイト位置、前から順。`first` を含む。多いときは `MAX_REPORTED` 個ほどまで)
+    pub at: Vec<usize>,
+    /// 誤りの数
+    pub total: usize,
+}
+
 /// 解析の設定
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Opts {
@@ -186,12 +218,27 @@ struct P<'a> {
     lenient: bool,
     max_nodes: usize,
     nodes: Vec<Node>,
+    /// 読み飛ばせる誤りを覚えて続ける (しないなら、最初の誤りで止まる)
+    collect: bool,
+    soft: Vec<(usize, Soft)>,
+    soft_n: usize,
 }
 
-/// 解析する。空 (空白とコメントだけ) のときも誤りを返す
+/// 解析する。空 (空白とコメントだけ) のときも誤りを返す。誤りは最初の 1 つだけ
 pub fn parse(text: &str, opts: Opts) -> Result<JsonDoc, ParseError> {
+    parse_with(text, opts, false).map_err(|r| r.first)
+}
+
+/// 解析する。`.json` のコメントと末尾の余分な `,` は読み飛ばして続け、誤りの場所をすべて返す
+/// (他の誤りでは、そこで止まる)。一番前の誤りは `parse` と同じ
+pub fn parse_report(text: &str, opts: Opts) -> Result<JsonDoc, Report> {
+    parse_with(text, opts, true)
+}
+
+fn parse_with(text: &str, opts: Opts, collect: bool) -> Result<JsonDoc, Report> {
     if text.len() >= NONE as usize {
-        return Err(ParseError { byte: 0, msg: "ファイルが大きすぎるため、ツリーにできません".into(), too_many: false });
+        let first = ParseError { byte: 0, msg: "ファイルが大きすぎるため、ツリーにできません".into(), too_many: false };
+        return Err(Report { first, at: vec![0], total: 1 });
     }
     let mut p = P {
         s: text.as_bytes(),
@@ -200,18 +247,49 @@ pub fn parse(text: &str, opts: Opts) -> Result<JsonDoc, ParseError> {
         lenient: opts.lenient,
         max_nodes: opts.max_nodes.unwrap_or(usize::MAX),
         nodes: Vec::new(),
+        collect,
+        soft: Vec::new(),
+        soft_n: 0,
     };
     // 先頭の BOM は読み飛ばす
     if text.starts_with('\u{FEFF}') {
         p.i = 3;
     }
-    p.run()?;
-    Ok(JsonDoc { nodes: p.nodes })
+    let hard = p.run().err();
+    if hard.is_none() && p.soft_n == 0 {
+        return Ok(JsonDoc { nodes: p.nodes });
+    }
+    let mut at: Vec<usize> = p.soft.iter().map(|s| s.0).collect();
+    let mut total = p.soft_n;
+    let first = match p.soft.first() {
+        Some(&(byte, k)) => ParseError { byte, msg: k.msg().into(), too_many: false },
+        None => hard.clone().expect("誤りがある"),
+    };
+    if let Some(h) = hard {
+        // 閉じていない /* は、読み飛ばせる誤りと同じ場所になる (2 つに数えない)
+        if at.last() != Some(&h.byte) {
+            at.push(h.byte);
+            total += 1;
+        }
+    }
+    Err(Report { first, at, total })
 }
 
 impl P<'_> {
     fn err<T>(&self, byte: usize, msg: impl Into<String>) -> Result<T, ParseError> {
         Err(ParseError { byte, msg: msg.into(), too_many: false })
+    }
+
+    /// 読み飛ばせる誤り。覚えて続けるか、そこで止まる
+    fn soft(&mut self, byte: usize, k: Soft) -> Result<(), ParseError> {
+        if !self.collect {
+            return self.err(byte, k.msg());
+        }
+        if self.soft.len() < MAX_REPORTED {
+            self.soft.push((byte, k));
+        }
+        self.soft_n += 1;
+        Ok(())
     }
 
     fn peek(&self) -> Option<u8> {
@@ -230,7 +308,7 @@ impl P<'_> {
                 Some(b' ' | b'\t' | b'\n' | b'\r') => self.i += 1,
                 Some(b'/') if self.s.get(self.i + 1) == Some(&b'/') => {
                     if !self.lenient {
-                        return self.err(self.i, "JSON ではコメントを書けません (.jsonc なら書けます)");
+                        self.soft(self.i, Soft::Comment)?;
                     }
                     while let Some(c) = self.peek() {
                         if c == b'\n' {
@@ -241,7 +319,7 @@ impl P<'_> {
                 }
                 Some(b'/') if self.s.get(self.i + 1) == Some(&b'*') => {
                     if !self.lenient {
-                        return self.err(self.i, "JSON ではコメントを書けません (.jsonc なら書けます)");
+                        self.soft(self.i, Soft::Comment)?;
                     }
                     let start = self.i;
                     self.i += 2;
@@ -359,7 +437,7 @@ impl P<'_> {
                         self.ws()?;
                         if self.peek() == Some(close) {
                             if !self.lenient {
-                                return self.err(comma, "最後の要素の後に余分な「,」があります");
+                                self.soft(comma, Soft::Comma)?;
                             }
                             self.i += 1;
                             self.close(&mut stack);
@@ -744,6 +822,34 @@ mod tests {
         assert!(parse("/* open", o).unwrap_err().msg.contains("*/"));
         assert!(parse("[,]", o).is_err(), "値の無い , は受け付けない");
         assert!(parse("// only", o).unwrap_err().msg.contains("空"));
+    }
+
+    /// `.json` のコメントと末尾の余分な `,` は、すべての場所を返す。他の誤りではそこで止まる
+    #[test]
+    fn report_lists_comments_and_trailing_commas() {
+        let s = "// a\n{\"x\": [1,], /* b */ \"y\": 2,}";
+        let r = parse_report(s, Opts::default()).unwrap_err();
+        assert_eq!(r.first, parse(s, Opts::default()).unwrap_err(), "一番前の誤りは parse と同じ");
+        assert!(r.first.msg.contains(".jsonc で保存"), "{}", r.first.msg);
+        let at: Vec<&str> = r.at.iter().map(|&b| &s[b..b + 1]).collect();
+        assert_eq!(at, ["/", ",", "/", ","]);
+        assert_eq!(r.total, 4);
+        // 読み飛ばした後の他の誤りで止まる
+        let s = "[1,] // c\n[2 3] // d";
+        let r = parse_report(s, Opts::default()).unwrap_err();
+        assert_eq!(r.at.len(), 3, "{r:?}");
+        assert!(r.first.msg.contains(","));
+        assert_eq!(&s[r.at[2]..r.at[2] + 1], "[");
+        // 閉じていない /* は 1 つに数える
+        let r = parse_report("[1] /* open", Opts::default()).unwrap_err();
+        assert_eq!((r.at.len(), r.total), (1, 1));
+        // .jsonc では誤りではない。誤りの無い本文はそのまま読める
+        assert!(parse_report("[1,] // c", Opts { lenient: true, ..Opts::default() }).is_ok());
+        assert!(parse_report("[1]", Opts::default()).is_ok());
+        // 多くても覚えるのは上限まで、数はすべて数える
+        let many = "[1,]".to_string() + &"//\n".repeat(MAX_REPORTED + 5);
+        let r = parse_report(&many, Opts::default()).unwrap_err();
+        assert_eq!((r.at.len(), r.total), (MAX_REPORTED, MAX_REPORTED + 6));
     }
 
     #[test]

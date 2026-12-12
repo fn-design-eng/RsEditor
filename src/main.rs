@@ -1638,6 +1638,28 @@ fn md_source_colors(
 
 /// 本文の文字位置 `c` の文字の下に、赤い波線を引く (JSON の書き方の誤りの場所)。
 /// 改行・本文の終わりのように幅の無い所では、数字 1 文字ぶんの幅に引く
+/// 誤りの場所 (文字位置、前から順) のうち、見えている行にあるものに赤い波線を引く
+fn paint_error_waves(ui: &egui::Ui, galley: &egui::Galley, pos: egui::Pos2, chs: &[usize], font: &egui::FontId) {
+    if chs.is_empty() {
+        return;
+    }
+    // 見えている行の文字の範囲
+    let clip = ui.clip_rect();
+    let (mut lo, mut hi, mut ci) = (usize::MAX, 0, 0);
+    for row in &galley.rows {
+        let n = row.char_count_including_newline();
+        if pos.y + row.rect.max.y >= clip.min.y && pos.y + row.rect.min.y <= clip.max.y {
+            lo = lo.min(ci);
+            hi = ci + n;
+        }
+        ci += n;
+    }
+    let from = chs.partition_point(|&c| c < lo);
+    for &c in chs[from..].iter().take_while(|&&c| c <= hi) {
+        paint_error_wave(ui, galley, pos, c, font);
+    }
+}
+
 fn paint_error_wave(ui: &egui::Ui, galley: &egui::Galley, pos: egui::Pos2, c: usize, font: &egui::FontId) {
     let r0 = galley.pos_from_ccursor(CCursor::new(c));
     let r1 = galley.pos_from_ccursor(CCursor::new(c + 1));
@@ -11981,7 +12003,8 @@ impl Ctl<'_> {
         let is_md = d.is_md();
         let is_json = d.is_json();
         // JSON の書き方の誤りの位置 (今の本文の解析のときだけ。赤い波線を引く)
-        let json_err = if is_json { d.json.error_at(d.rev, json::is_lenient(d.path.as_deref())) } else { None };
+        let json_errs: Vec<usize> =
+            if is_json { d.json.errors_at(d.rev, json::is_lenient(d.path.as_deref())).to_vec() } else { Vec::new() };
         let Doc {
             text,
             find_cache,
@@ -12115,8 +12138,8 @@ impl Ctl<'_> {
                     paint_preedit_for(ui, &out, composing, &segs, old_fill, fill_slot);
                     let changed = out.response.changed();
                     // JSON の誤りの場所に赤い波線 (この描画で本文が変わったなら、位置が古いので引かない)
-                    if let Some(ch) = json_err.filter(|_| !changed) {
-                        paint_error_wave(ui, &out.galley, out.galley_pos, ch, &font);
+                    if !changed {
+                        paint_error_waves(ui, &out.galley, out.galley_pos, &json_errs, &font);
                     }
                     let gy0 = out.galley_pos.y - ui.max_rect().min.y;
                     if let Some(cr) = out.cursor_range {
@@ -15363,8 +15386,8 @@ body
         // ソースだけの表示でも、赤い波線を引く位置が分かる
         app.run(&ctx, Action::SetView(ViewMode::Source));
         frame(&ctx, &mut app, &mut time, vec![], false);
-        assert_eq!(app[bi].json.error_at(app[bi].rev, false), Some(6), "文字位置");
-        assert_eq!(app[bi].json.error_at(app[bi].rev + 1, false), None, "古い本文の誤りは引かない");
+        assert_eq!(app[bi].json.errors_at(app[bi].rev, false), [6], "文字位置");
+        assert!(app[bi].json.errors_at(app[bi].rev + 1, false).is_empty(), "古い本文の誤りは引かない");
         // ツリーで選んだ所へ、ソースのカーソルを移す (表示モードは変えない)
         app.run(&ctx, Action::SetView(ViewMode::Split));
         app.ctl(|c| c.move_source_cursor(&ctx, 6));
