@@ -374,7 +374,17 @@ impl JsonView {
         };
         let big = inp.text.len() > AUTO_MAX_BYTES;
 
-        // 上の帯: 開閉のボタンと、選んだ所のパス
+        // 上の帯の 上へ・下へ・削除 が使えるか (今の本文のツリーで、根でない要素を選んでいるとき)
+        let editable = self.tried == Some((inp.rev, inp.lenient))
+            && self.error.is_none()
+            && self.parsed.as_ref().is_some_and(|p| p.rev == inp.rev);
+        let target = self.st.sel_node.filter(|_| editable).and_then(|n| {
+            let node = &self.parsed.as_ref()?.doc.nodes[n as usize];
+            (node.parent != NONE).then_some((n, node.index > 0, node.next != NONE))
+        });
+        let mut bar_op: Option<(u32, Op)> = None;
+
+        // 上の帯: 開閉のボタン、並べ替え・削除のボタン、選んだ所のパス
         ui.horizontal(|ui| {
             if ui.button("すべて展開").clicked() {
                 self.st.depth_default = u32::MAX;
@@ -386,6 +396,17 @@ impl JsonView {
                 self.st.toggled.clear();
                 self.st.ver += 1;
             }
+            ui.separator();
+            let why = "ツリーで要素 (根でないもの) を選ぶと使えます";
+            let mut op_button = |ui: &mut egui::Ui, on: bool, label: &str, tip: &str, o: Op| {
+                let r = ui.add_enabled(on, egui::Button::new(label)).on_hover_text(tip).on_disabled_hover_text(why);
+                if r.clicked() {
+                    bar_op = target.map(|(n, _, _)| (n, o));
+                }
+            };
+            op_button(ui, target.is_some_and(|t| t.1), "↑ 上へ", "選んだ要素を 1 つ前と入れ替える (Alt+↑)", Op::MoveUp);
+            op_button(ui, target.is_some_and(|t| t.2), "↓ 下へ", "選んだ要素を 1 つ後ろと入れ替える (Alt+↓)", Op::MoveDown);
+            op_button(ui, target.is_some(), "削除", "選んだ要素を消す (Ctrl+Z で元に戻せます)", Op::Delete);
             // 選んだ所が今のツリーにあるときだけ出す (本文から消えたら隠す。識別子は覚えておき、戻れば選び直す)
             if let Some((_, p)) = self.st.selected.as_ref().filter(|_| self.st.sel_node.is_some()) {
                 if ui.button("パスをコピー").clicked() {
@@ -461,6 +482,9 @@ impl JsonView {
         }
         let rows = &self.st.rows.as_ref().expect("作ったばかり").2;
         let (mut acts, drawn) = draw_tree(ui, p, rows, self.st.sel_node, inp, !current, &mut self.editing);
+        if let Some((n, o)) = bar_op.filter(|_| current) {
+            acts.push(Act::Op(n, o));
+        }
         // F2: 選んだ値 (オブジェクト・配列ならキー) を書き換える (ほかの欄にフォーカスが無いとき)
         if let Some(n) = self.st.sel_node.filter(|_| current && self.editing.is_none()) {
             let free = ui.ctx().memory(|m| m.focused().is_none());
