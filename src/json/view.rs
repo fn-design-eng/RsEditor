@@ -386,12 +386,22 @@ impl JsonView {
 
         // 上の帯: 開閉のボタン、並べ替え・削除のボタン、選んだ所のパス
         ui.horizontal(|ui| {
-            if ui.button("すべて展開").clicked() {
+            // ツリーが無いとき・もうその形のときは押せない
+            let has_tree = self.parsed.is_some();
+            let plain = self.st.toggled.is_empty();
+            let all_open = plain && self.st.depth_default == u32::MAX;
+            let all_shut = plain && self.st.depth_default == 1;
+            let no_tree = "ツリーがまだありません";
+            let r = ui.add_enabled(has_tree && !all_open, egui::Button::new("すべて展開"));
+            let r = if has_tree { r.on_disabled_hover_text("すべて開いています") } else { r.on_disabled_hover_text(no_tree) };
+            if r.clicked() {
                 self.st.depth_default = u32::MAX;
                 self.st.toggled.clear();
                 self.st.ver += 1;
             }
-            if ui.button("すべてたたむ").clicked() {
+            let r = ui.add_enabled(has_tree && !all_shut, egui::Button::new("すべてたたむ"));
+            let r = if has_tree { r.on_disabled_hover_text("すべてたたんでいます") } else { r.on_disabled_hover_text(no_tree) };
+            if r.clicked() {
                 self.st.depth_default = 1;
                 self.st.toggled.clear();
                 self.st.ver += 1;
