@@ -111,6 +111,8 @@ struct TreeState {
     ver: u64,
     /// 行の一覧 (解析の版, `ver`, 行)
     rows: Option<(u64, u64, Vec<Row>)>,
+    /// (解析の版, `ver`, すべて開いているか, 根のほかはすべてたたんでいるか)。上の帯のボタン用
+    shape: Option<(u64, u64, bool, bool)>,
 }
 
 impl Default for TreeState {
@@ -123,6 +125,7 @@ impl Default for TreeState {
             sel_node: None,
             ver: 0,
             rows: None,
+            shape: None,
         }
     }
 }
@@ -386,11 +389,19 @@ impl JsonView {
 
         // 上の帯: 開閉のボタン、並べ替え・削除のボタン、選んだ所のパス
         ui.horizontal(|ui| {
-            // ツリーが無いとき・もうその形のときは押せない
+            // ツリーが無いとき・もうその形のときは押せない (開閉を変えたか、解析し直したときだけ数え直す)
             let has_tree = self.parsed.is_some();
-            let plain = self.st.toggled.is_empty();
-            let all_open = plain && self.st.depth_default == u32::MAX;
-            let all_shut = plain && self.st.depth_default == 1;
+            let (all_open, all_shut) = match &self.parsed {
+                Some(p) => match self.st.shape {
+                    Some((r, v, o, s)) if r == p.rev && v == self.st.ver => (o, s),
+                    _ => {
+                        let (o, s) = tree_shape(&p.doc, &p.ids, &self.st);
+                        self.st.shape = Some((p.rev, self.st.ver, o, s));
+                        (o, s)
+                    }
+                },
+                None => (false, false),
+            };
             let no_tree = "ツリーがまだありません";
             let r = ui.add_enabled(has_tree && !all_open, egui::Button::new("すべて展開"));
             let r = if has_tree { r.on_disabled_hover_text("すべて開いています") } else { r.on_disabled_hover_text(no_tree) };
@@ -674,6 +685,23 @@ impl JsonView {
 }
 
 /// 開いているノードをたどって、行の一覧を作る (再帰を使わない)
+/// (中身のあるオブジェクト・配列がすべて開いているか, 根のほかはすべてたたんでいて根は開いているか)
+fn tree_shape(doc: &JsonDoc, ids: &[u64], st: &TreeState) -> (bool, bool) {
+    let (mut all_open, mut all_shut) = (true, true);
+    for (i, n) in doc.nodes.iter().enumerate() {
+        if !n.kind.is_container() || n.len == 0 {
+            continue;
+        }
+        let open = st.is_open(n.depth, ids[i]);
+        all_open &= open;
+        all_shut &= open == (n.depth == 0);
+        if !all_open && !all_shut {
+            break;
+        }
+    }
+    (all_open, all_shut)
+}
+
 fn build_rows(doc: &JsonDoc, ids: &[u64], st: &TreeState) -> Vec<Row> {
     struct Frame {
         parent: u32,
@@ -1073,6 +1101,21 @@ mod tests {
         let d = parse::parse(s, Opts::default()).unwrap();
         let ids = node_ids(&d, s);
         (d, ids, s.to_string())
+    }
+
+    #[test]
+    fn tree_shape_follows_open_state() {
+        let src = r#"{"a": {"b": [1, {"c": 2}]}, "e": [], "f": 1}"#;
+        let (d, ids, _) = parsed(src);
+        let mut st = TreeState::default();
+        assert_eq!(tree_shape(&d, &ids, &st), (false, false), "既定は深さ 2 まで開く");
+        st.depth_default = u32::MAX;
+        assert_eq!(tree_shape(&d, &ids, &st), (true, false));
+        st.depth_default = 1;
+        assert_eq!(tree_shape(&d, &ids, &st), (false, true));
+        let small = r#"{"a": [1], "b": 2}"#;
+        let (d, ids, _) = parsed(small);
+        assert_eq!(tree_shape(&d, &ids, &TreeState::default()), (true, false), "小さいファイルは開いた直後にすべて開いている");
     }
 
     /// パス (`$.a`) のノードの識別子 (同じ名前のキーなら最初のもの)
