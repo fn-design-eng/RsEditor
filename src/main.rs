@@ -15566,6 +15566,26 @@ body
         frame(&ctx, &mut app, &mut time, vec![], false);
         assert!(!app[ji].json.is_editing());
         assert_eq!(app[ji].text, "{\"a\": 23,\n \"b\": \"x\"}");
+        // Shift+Enter で改行、Tab でタブを入れる (文字列の \n・\t になる)。Ctrl+Z で戻す
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::F2, Modifiers::NONE)], false);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        let typed = [
+            vec![key_ev(Key::A, CTRL_MOD), egui::Event::Text("p".into())],
+            vec![key_ev(Key::Enter, Modifiers::SHIFT)],
+            vec![egui::Event::Text("q".into())],
+            vec![key_ev(Key::Tab, Modifiers::NONE)],
+            vec![egui::Event::Text("r".into())],
+        ];
+        for (i, evs) in typed.into_iter().enumerate() {
+            frame(&ctx, &mut app, &mut time, evs, false);
+            assert!(app[ji].json.is_editing(), "{i} 番目の入力の後も欄は開いたまま");
+        }
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Enter, Modifiers::NONE)], false);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert!(!app[ji].json.is_editing());
+        assert_eq!(app[ji].text, "{\"a\": \"p\\nq\\tr\",\n \"b\": \"x\"}");
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Z, CTRL_MOD)], false);
+        assert_eq!(app[ji].text, "{\"a\": 23,\n \"b\": \"x\"}");
         // 「"」で囲んだのに文字列として読めない値は確定せず、欄を開いたまま
         frame(&ctx, &mut app, &mut time, vec![key_ev(Key::F2, Modifiers::NONE)], false);
         frame(&ctx, &mut app, &mut time, vec![], false);
