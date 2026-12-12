@@ -15692,9 +15692,13 @@ body
         app.run(&ctx, Action::Save);
         app.run(&ctx, Action::Reload(Enc::Utf8));
         assert_eq!(app.core.sh.loads.len(), 1);
+        // (フレームを回すと読み込みが先に終わることがあるので、読み込みの途中に直接打った状態にする)
         select(&mut app, 1);
-        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::F2, Modifiers::NONE)], false);
-        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::A, CTRL_MOD), egui::Event::Text("4".into())], false);
+        app.ctl(|c| {
+            let d = &mut c.docs[c.w.active];
+            d.json.open_editor(json::edit::Field::Value);
+            d.json.set_editor_text("4");
+        });
         wait_loads(&mut app);
         assert!(app.status.contains("読み込み中に変更されたため、開き直しを中止しました"), "{}", app.status);
         assert!(app[ji].json.has_pending_edit());
