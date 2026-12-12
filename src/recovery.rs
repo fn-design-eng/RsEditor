@@ -84,6 +84,9 @@ pub struct Record {
     pub disk_unverified: bool,
     /// 保存先の無い Markdown の文書 (`Doc::md_untitled`)。復元しても Markdown として扱う
     pub markdown: bool,
+    /// 別名保存の保存先の保護の状態がまだ決まっていない (`Doc::protect_pending`)。
+    /// 復元しても、やり直しの保存で結果が決まったときに退避の抑止へ反映する
+    pub protect_pending: bool,
     /// 復元して移した文書なら、元の退避のファイル (`file_key`)
     pub restored_from: Option<String>,
     /// カーソルの位置 (文字の番号)
@@ -210,6 +213,7 @@ pub fn encode(r: &Record) -> Vec<u8> {
     kv("digest", &r.plain_digest.map(|d| d.to_string()).unwrap_or_default());
     kv("unverified", b(r.disk_unverified));
     kv("markdown", b(r.markdown));
+    kv("pending", b(r.protect_pending));
     kv("from", &r.restored_from.as_deref().map(one_line).unwrap_or_default());
     kv("cursor", &r.cursor.to_string());
     kv("saved", &r.saved_at.to_string());
@@ -286,6 +290,13 @@ pub fn decode(bytes: &[u8]) -> Result<Record, String> {
         },
         // 後から足した項目: 無ければ Markdown でない
         markdown: opt("markdown") == "1",
+        // 後から足した項目: 無ければ false
+        protect_pending: match map.get("pending").copied() {
+            None => false,
+            Some("0") => false,
+            Some("1") => true,
+            Some(_) => return Err("pending の値が違う".into()),
+        },
         restored_from: Some(opt("from")).filter(|v| !v.is_empty()).map(str::to_owned),
         cursor: num("cursor")? as usize,
         saved_at: num("saved")?,
@@ -945,6 +956,9 @@ fn disk_state(r: &Record) -> DiskState {
         (_, None) if r.fingerprint.is_some() => DiskState::Missing,
         (None, None) => DiskState::Same,
         (Some(a), Some(b)) if *a == b => DiskState::Same,
+        // 属性だけ違う (ネットワークドライブでは、同じファイルでも違う値で返ることがある):
+        // 内容の要約を知っていれば、内容で比べる
+        (Some(a), Some(_)) if fileio::same_content(p, a) => DiskState::Same,
         _ => DiskState::Changed,
     }
 }
@@ -1331,6 +1345,7 @@ mod tests {
             plain_digest: None,
             disk_unverified: false,
             markdown: false,
+            protect_pending: false,
             restored_from: None,
             cursor: 0,
             saved_at: 1000 + id,
@@ -1347,6 +1362,22 @@ mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    /// `protect_pending` の印: 書いて読める。印の無い前の版の退避は false
+    #[test]
+    fn protect_pending_round_trip_and_old_format() {
+        let r = Record { protect_pending: true, ..rec(1, "x") };
+        assert!(decode(&encode(&r)).unwrap().protect_pending);
+        let s = String::from_utf8(encode(&rec(1, "x"))).unwrap();
+        assert!(s.contains("\npending=0\n"));
+        let old = s.replace("pending=0\n", "");
+        assert!(!decode(old.as_bytes()).unwrap().protect_pending);
+        // 不正な値 (2・空) は受け付けない
+        for bad in ["pending=2\n", "pending=\n"] {
+            let s2 = s.replace("pending=0\n", bad);
+            assert!(decode(s2.as_bytes()).is_err(), "{bad}");
+        }
     }
 
     /// `markdown` の印: 書いて読める。印の無い前の版の退避は Markdown でない
@@ -1394,6 +1425,7 @@ mod tests {
                     plain_digest: Some(u64::MAX - 1),
                     disk_unverified: i % 2 == 1,
                     markdown: false,
+                    protect_pending: false,
                     restored_from: Some("123-4-0/doc-5.txt".into()),
                     cursor: 3,
                     saved_at: 42,
@@ -1775,6 +1807,34 @@ mod tests {
         fs::write(&p, b"new").unwrap();
         assert_eq!(disk_state(&r2), DiskState::Changed);
         assert_eq!(disk_state(&rec(3, "x")), DiskState::Same);
+    }
+
+    /// 属性 (更新日時) だけ変わって内容が同じなら、変わっていないものとして扱う。
+    /// 内容の要約を知らないときは、これまでどおり属性で判断する
+    #[test]
+    fn disk_state_ignores_attribute_only_change() {
+        let t = Tmp::new();
+        let p = t.0.join("f.txt");
+        fs::write(&p, b"one").unwrap();
+        let digested = Record {
+            path: Some(p.clone()),
+            fingerprint: fileio::fingerprint_digested(&p),
+            ..rec(1, "x")
+        };
+        let bare = Record {
+            path: Some(p.clone()),
+            fingerprint: fileio::fingerprint(&p),
+            ..rec(2, "x")
+        };
+        let f = fs::OpenOptions::new().write(true).open(&p).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7);
+        f.set_modified(old).unwrap();
+        drop(f);
+        assert_eq!(disk_state(&digested), DiskState::Same);
+        assert_eq!(disk_state(&bare), DiskState::Changed);
+        // (大きさも変える: 同じ大きさだと、更新日時の細かさによっては属性が同じに見える)
+        fs::write(&p, b"three").unwrap();
+        assert_eq!(disk_state(&digested), DiskState::Changed);
     }
 
     #[test]
