@@ -15566,10 +15566,10 @@ body
         frame(&ctx, &mut app, &mut time, vec![], false);
         assert!(!app[ji].json.is_editing());
         assert_eq!(app[ji].text, "{\"a\": 23,\n \"b\": \"x\"}");
-        // JSON として読めない値は確定せず、欄を開いたまま
+        // 「"」で囲んだのに文字列として読めない値は確定せず、欄を開いたまま
         frame(&ctx, &mut app, &mut time, vec![key_ev(Key::F2, Modifiers::NONE)], false);
         frame(&ctx, &mut app, &mut time, vec![], false);
-        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::A, CTRL_MOD), egui::Event::Text("abc".into())], false);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::A, CTRL_MOD), egui::Event::Text("\"a\"b\"".into())], false);
         frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Enter, Modifiers::NONE)], false);
         frame(&ctx, &mut app, &mut time, vec![], false);
         assert!(app[ji].json.is_editing());

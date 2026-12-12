@@ -35,8 +35,8 @@ pub enum Field {
     Key,
 }
 
-/// 入力欄の最初の中身と、エスケープのまま編集するか
-/// (改行などの制御文字や、対になっていないサロゲートを含む文字列は、1 行の欄で崩さないよう `\n` の形のまま出す)
+/// 入力欄の最初の中身と、エスケープのまま編集するか (キーだけ)
+/// (改行などの制御文字や、対になっていないサロゲートを含むキーは、1 行の欄で崩さないよう `\n` の形のまま出す)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Start {
     pub text: String,
@@ -62,7 +62,14 @@ pub fn start(doc: &JsonDoc, src: &str, n: u32, f: Field) -> Option<Start> {
         Field::Key => node.key_span().map(|k| start_of_str(&src[k])),
         Field::Value => match node.kind {
             Kind::Object | Kind::Array => None,
-            Kind::String => Some(start_of_str(&src[node.span()])),
+            Kind::String => {
+                // そのまま出して確定し直しても同じ文字列に戻るなら、引用符なしで出す。
+                // 数値・true などに読める文字列、「"」で囲まれた文字列、改行などを含む文字列は、原文 (引用符付き) で出す
+                let raw = &src[node.span()];
+                let st = start_of_str(raw);
+                let plain = !st.raw && value_from_input(&st.text).is_ok_and(|t| t == encode_str(&st.text));
+                Some(Start { text: if plain { st.text } else { raw.to_string() }, raw: false })
+            }
             _ => Some(Start { text: src[node.span()].to_string(), raw: false }),
         },
     }
@@ -103,8 +110,8 @@ fn str_from_input(input: &str, raw: bool) -> Result<String, String> {
 
 /// 値・キーを、入力欄の中身 `input` に書き換える。変わらないなら `Ok(None)`
 ///
-/// - キー・文字列の値: 打った文字をそのまま文字列にする (`raw` ならエスケープの形のまま読む)
-/// - 数値・true/false/null の値: JSON の値として読めるものだけ受け付ける (`"abc"` と打てば文字列になる)
+/// - キー: 打った文字をそのまま文字列にする (`raw` ならエスケープの形のまま読む)
+/// - 値: `value_from_input` (元の値の種類によらない)
 pub fn rewrite(doc: &JsonDoc, src: &str, n: u32, f: Field, input: &str, raw: bool) -> Result<Option<Splice>, String> {
     let node = &doc.nodes[n as usize];
     let (range, text) = match f {
@@ -114,8 +121,7 @@ pub fn rewrite(doc: &JsonDoc, src: &str, n: u32, f: Field, input: &str, raw: boo
         }
         Field::Value => match node.kind {
             Kind::Object | Kind::Array => return Err("オブジェクト・配列はまとめて書き換えられません".into()),
-            Kind::String => (node.span(), str_from_input(input, raw)?),
-            _ => (node.span(), scalar_from_input(input)?),
+            _ => (node.span(), value_from_input(input)?),
         },
     };
     if src[range.clone()] == text {
@@ -246,15 +252,23 @@ pub fn op(doc: &JsonDoc, src: &str, n: u32, op: Op) -> Option<Splice> {
 }
 
 /// 数値・true/false/null の欄に打った文字を、JSON の値の原文にする
-fn scalar_from_input(input: &str) -> Result<String, String> {
+/// 値の入力欄の中身から、値の原文を作る
+///
+/// - 「"」で始まり「"」で終わる: JSON の文字列として読む (`"123"` で、数字のままの文字列。中の `"` は `\"`)
+/// - 数値・true・false・null (と `[]`・`{}` などの JSON の値) として読める: その値
+/// - ほか: 打った文字をそのまま文字列にする
+fn value_from_input(input: &str) -> Result<String, String> {
     let t = input.trim();
-    if t.is_empty() {
-        return Err("値を入れてください (null・true・false・数値、または \"文字\")".into());
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        return match parse::parse(t, Opts::default()) {
+            Ok(d) if d.nodes.len() == 1 && d.nodes[0].kind == Kind::String => Ok(t.to_string()),
+            _ => Err("「\"」で囲んだ文字列の書き方が正しくありません (中の「\"」は \\\" と書きます。\\n・\\t・\\\\・\\uXXXX も使えます)".into()),
+        };
     }
-    match parse::parse(t, Opts::default()) {
-        Ok(_) => Ok(t.to_string()),
-        Err(e) => Err(format!("JSON の値として読めません: {}", e.msg)),
+    if !t.is_empty() && parse::parse(t, Opts::default()).is_ok() {
+        return Ok(t.to_string());
     }
+    Ok(encode_str(input))
 }
 
 #[cfg(test)]
@@ -281,12 +295,17 @@ mod tests {
         let d = doc(s);
         let kids: Vec<u32> = d.children(0).collect();
         assert_eq!(start(&d, s, kids[0], Field::Key).unwrap(), Start { text: "a\"b".into(), raw: false });
-        assert_eq!(start(&d, s, kids[0], Field::Value).unwrap(), Start { text: "x\\ty".into(), raw: true }, "タブは制御文字");
+        assert_eq!(start(&d, s, kids[0], Field::Value).unwrap(), Start { text: "\"x\\ty\"".into(), raw: false }, "タブは制御文字");
         assert_eq!(start(&d, s, kids[1], Field::Value).unwrap(), Start { text: "1.50".into(), raw: false });
-        assert_eq!(start(&d, s, kids[2], Field::Value).unwrap(), Start { text: "改行\\n".into(), raw: true });
-        assert_eq!(start(&d, s, kids[3], Field::Value).unwrap(), Start { text: "\\uD800".into(), raw: true });
+        assert_eq!(start(&d, s, kids[2], Field::Value).unwrap(), Start { text: "\"改行\\n\"".into(), raw: false });
+        assert_eq!(start(&d, s, kids[3], Field::Value).unwrap(), Start { text: "\"\\uD800\"".into(), raw: false });
         assert!(start(&d, s, kids[4], Field::Value).is_none(), "オブジェクトは書き換えない");
         assert!(start(&d, s, 0, Field::Key).is_none(), "根にキーは無い");
+        // 確定し直すと別の種類になる文字列は、引用符付きで出す
+        let s = r#"["abc", "123", "true", " null ", "\"q\"", "a\"b", "", "[]"]"#;
+        let d = doc(s);
+        let texts: Vec<String> = d.children(0).map(|c| start(&d, s, c, Field::Value).unwrap().text).collect();
+        assert_eq!(texts, ["abc", "\"123\"", "\"true\"", "\" null \"", "\"\\\"q\\\"\"", "a\"b", "", "\"[]\""]);
     }
 
     #[test]
@@ -297,8 +316,17 @@ mod tests {
         assert_eq!(run(s, 2, Field::Value, " true ").unwrap(), "{\n  \"a\": \"x\", // c\n  \"b\": true\n}");
         assert_eq!(run(s, 2, Field::Value, "\"1\"").unwrap(), "{\n  \"a\": \"x\", // c\n  \"b\": \"1\"\n}", "引用符付きは文字列");
         assert_eq!(run(s, 2, Field::Value, "[]").unwrap(), "{\n  \"a\": \"x\", // c\n  \"b\": []\n}");
-        assert!(run(s, 2, Field::Value, "True").unwrap_err().contains("読めません"));
-        assert!(run(s, 2, Field::Value, "  ").unwrap_err().contains("値を入れて"));
+        // 数値・true/false/null に読めない文字は、元が数値でも文字列にする
+        assert_eq!(run(s, 2, Field::Value, "True").unwrap(), "{\n  \"a\": \"x\", // c\n  \"b\": \"True\"\n}");
+        assert_eq!(run(s, 2, Field::Value, "").unwrap(), "{\n  \"a\": \"x\", // c\n  \"b\": \"\"\n}");
+        // 数字は、元が文字列でも数値にする
+        assert_eq!(run(s, 1, Field::Value, "-2.5").unwrap(), "{\n  \"a\": -2.5, // c\n  \"b\": 1\n}");
+        assert_eq!(run(s, 1, Field::Value, "null").unwrap(), "{\n  \"a\": null, // c\n  \"b\": 1\n}");
+        // 「"」で囲めば、数字のままの文字列
+        assert_eq!(run(s, 1, Field::Value, "\"7\"").unwrap(), "{\n  \"a\": \"7\", // c\n  \"b\": 1\n}");
+        assert!(run(s, 1, Field::Value, "\"a\"b\"").unwrap_err().contains("囲んだ"));
+        // 片側だけの「"」は、そのまま文字
+        assert_eq!(run(s, 1, Field::Value, "\"a").unwrap(), "{\n  \"a\": \"\\\"a\", // c\n  \"b\": 1\n}");
         // 変わらなければ何もしない
         let d = doc(s);
         assert_eq!(rewrite(&d, s, 1, Field::Value, "x", false), Ok(None));
@@ -309,10 +337,15 @@ mod tests {
 
     #[test]
     fn raw_strings_are_checked() {
+        // 値: 改行を含む文字列は引用符付きの原文で出し、JSON の文字列として読む
         let s = "[\"a\\nb\"]";
-        assert_eq!(run(s, 1, Field::Value, "a\\nc").unwrap(), "[\"a\\nc\"]");
-        assert!(run(s, 1, Field::Value, "a\"b").unwrap_err().contains("エスケープ"));
-        assert!(run(s, 1, Field::Value, "a\\").unwrap_err().contains("エスケープ"));
+        assert_eq!(run(s, 1, Field::Value, "\"a\\nc\"").unwrap(), "[\"a\\nc\"]");
+        assert!(run(s, 1, Field::Value, "\"a\\\"").unwrap_err().contains("囲んだ"));
+        // キー: エスケープの形のまま読む
+        let s = "{\"a\\nb\": 1}";
+        assert_eq!(run(s, 1, Field::Key, "a\\nc").unwrap(), "{\"a\\nc\": 1}");
+        assert!(run(s, 1, Field::Key, "a\"b").unwrap_err().contains("エスケープ"));
+        assert!(run(s, 1, Field::Key, "a\\").unwrap_err().contains("エスケープ"));
     }
 
     /// 操作して、全文とカーソルの後ろを返す

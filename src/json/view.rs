@@ -471,6 +471,11 @@ impl JsonView {
                 ui.label(egui::RichText::new(format!("⚠ {m}")).color(red));
             } else if ed.raw {
                 ui.label(egui::RichText::new("エスケープの形のまま編集しています (\\n は改行、\\t はタブ)").weak());
+            } else if ed.field == Field::Value {
+                ui.label(
+                    egui::RichText::new("数値・true・false・null はそのまま、ほかの文字は文字列になります (数字を文字列にするなら \"123\" のように「\"」で囲む)")
+                        .weak(),
+                );
             }
         }
         ui.separator();
