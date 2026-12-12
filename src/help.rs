@@ -299,7 +299,8 @@ fn render_table(
             natural[c] = natural[c].max(w);
         }
     }
-    let avail = (ui.available_width() - gap * (n as f32 - 1.0) - 4.0).max(40.0 * n as f32);
+    // 実際に使える幅をそのまま渡す (`fit_columns` が最小の幅も含めて、この幅に収める)
+    let avail = (ui.available_width() - gap * (n as f32 - 1.0) - 4.0).max(0.0);
     let widths = fit_columns(&natural, avail);
     egui::Grid::new(("help_table", no))
         .striped(true)
@@ -707,18 +708,35 @@ mod tests {
     fn page_tables_have_consistent_columns() {
         for (name, body) in PAGES {
             let mut cols: Option<usize> = None;
+            // 表の何行目か (0 が見出し、1 が区切りの行)
+            let mut row = 0;
+            let mut tables = 0;
             for (no, line) in body.lines().enumerate() {
                 let t = line.trim();
-                if t.starts_with('|') && t.ends_with('|') && t.len() > 1 {
+                let at = format!("{name} の {} 行目", no + 1);
+                if t.starts_with('|') {
+                    // 行末の `|` の書き忘れ
+                    assert!(t.ends_with('|') && t.len() > 1, "{at}: 表の行の終わりに | がありません");
                     let n = t.matches('|').count() - 1;
                     match cols {
-                        None => cols = Some(n),
-                        Some(c) => assert_eq!(c, n, "{name} の {} 行目: 表の列数が合いません", no + 1),
+                        None => {
+                            cols = Some(n);
+                            row = 0;
+                            tables += 1;
+                        }
+                        Some(c) => assert_eq!(c, n, "{at}: 表の列数が合いません"),
                     }
+                    if row == 1 {
+                        assert!(is_table_sep(t), "{at}: 見出しの次の行が区切りの行 (|---|) ではありません");
+                    }
+                    row += 1;
                 } else {
                     cols = None;
                 }
             }
+            // 書いた表が、すべて表として読まれていること
+            let parsed = parse(body).iter().filter(|b| matches!(b, Block::Table { .. })).count();
+            assert_eq!(parsed, tables, "{name}: 表として読まれなかった表があります");
         }
     }
 
