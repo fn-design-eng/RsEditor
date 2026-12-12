@@ -300,14 +300,14 @@ impl MdSync {
         match leader {
             Side::Source => {
                 let top = map.char_at(src.off);
-                let byte = char_to_byte(text, top);
+                let byte = char_to_byte(text, rev, index, top);
                 let t = y_at(pts, byte);
                 let mut tt = follower_target(src.off, src_max, t, prev_max);
                 // ソースで見えているカーソルは、プレビューでも見えるようにする
                 // (ソースが先頭・末尾にある (スクロールできない場合も) ときも、先頭・末尾に合わせるより優先する)
                 let cy = map.y_of(src.caret);
                 if cy >= src.off && cy <= src.off + src.view_h {
-                    let cp = y_at(pts, char_to_byte(text, src.caret));
+                    let cp = y_at(pts, char_to_byte(text, rev, index, src.caret));
                     if cp < tt || cp > tt + prev.view_h * 0.9 {
                         tt = (cp - prev.view_h * 0.3).clamp(0.0, prev_max);
                     }
@@ -319,7 +319,7 @@ impl MdSync {
             }
             Side::Preview => {
                 let byte = byte_at(pts, prev.off);
-                let ch = byte_to_char(text, byte);
+                let ch = byte_to_char(text, rev, index, byte);
                 let y = map.y_of(ch);
                 let tt = follower_target(prev.off, prev_max, y, src_max);
                 if should_apply(src.off, tt) {
@@ -332,14 +332,21 @@ impl MdSync {
     }
 }
 
-fn char_to_byte(text: &str, c: usize) -> usize {
+/// 文字位置 → バイト位置。行の表が今の本文に合っていれば、それで引く (大きな本文で先頭から数えない)
+fn char_to_byte(text: &str, rev: u64, index: &LineIndex, c: usize) -> usize {
+    if index.fits(text, rev) {
+        return index.char_to_byte(text, c);
+    }
     text.char_indices().nth(c).map_or(text.len(), |(b, _)| b)
 }
 
-fn byte_to_char(text: &str, b: usize) -> usize {
+fn byte_to_char(text: &str, rev: u64, index: &LineIndex, b: usize) -> usize {
     let mut b = b.min(text.len());
     while !text.is_char_boundary(b) {
         b -= 1;
+    }
+    if index.fits(text, rev) {
+        return index.byte_to_char(text, b);
     }
     text[..b].chars().count()
 }

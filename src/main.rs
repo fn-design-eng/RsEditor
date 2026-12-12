@@ -1574,7 +1574,8 @@ fn md_source_colors(
 /// 本文の文字位置 `c` の文字の下に、赤い波線を引く (JSON の書き方の誤りの場所)。`galley` は `c` を含む行、
 /// `pos` はその左上 (`c` は行の中の文字位置)。改行・本文の終わりのように幅の無い所では、数字 1 文字ぶんの幅に引く
 pub(crate) fn paint_error_wave(ui: &egui::Ui, galley: &egui::Galley, pos: egui::Pos2, c: usize, font: &egui::FontId) {
-    let r0 = galley.pos_from_ccursor(CCursor::new(c));
+    // 折り返しの境目では、同じ文字位置が前の行の終わりと次の行の頭の両方を指す: 文字のある次の行の頭を取る
+    let r0 = galley.pos_from_ccursor(CCursor { index: c, prefer_next_row: true });
     let r1 = galley.pos_from_ccursor(CCursor::new(c + 1));
     let min_w = ui.fonts(|f| f.glyph_width(font, '0')).max(4.0);
     let same_row = (r1.min.y - r0.min.y).abs() < 0.5 && r1.min.x > r0.min.x;
@@ -8872,7 +8873,8 @@ impl Ctl<'_> {
                     .path
                     .as_deref()
                     .is_some_and(|p| fileio::FileKey::of(p).same_as(&key));
-                if d.generation != generation || !same_path {
+                // ツリーの入力欄で打ち始めた書き換えも、本文の編集と同じく守る
+                if d.generation != generation || !same_path || d.json.has_pending_edit() {
                     self.w.status = "読み込み中に変更されたため、開き直しを中止しました".into();
                     return;
                 }
@@ -8916,25 +8918,9 @@ impl Ctl<'_> {
                 self.w.status = format!("「{}」のツリーの入力欄を確定してから保存してください", self.docs[idx].title());
                 return false;
             }
-            let d = &mut self.docs[idx];
-            let eid = d.json.editor_id();
-            let res = d.json.commit_pending(&d.text, d.rev);
-            if res.is_ok() {
-                // 閉じた入力欄のフォーカスを外す (残っていると、続く F2・Ctrl+Z がツリーに届かない)
-                if let Some(eid) = eid {
-                    ctx.memory_mut(|m| m.surrender_focus(eid));
-                }
-            }
-            match res {
-                Ok(Some((rev, sp))) => {
-                    let now = ctx.input(|i| i.time);
-                    self.apply_json_edit(ctx, now, rev, sp);
-                }
-                Ok(None) => {}
-                Err(m) => {
-                    self.w.status = format!("保存しませんでした: ツリーの入力欄を確定できません ({m})");
-                    return false;
-                }
+            if let Err(m) = self.commit_tree_edit(ctx) {
+                self.w.status = format!("保存しませんでした: ツリーの入力欄を確定できません ({m})");
+                return false;
             }
         }
         let d = &self.docs[idx];
@@ -9539,6 +9525,9 @@ impl Ctl<'_> {
             return;
         }
         let key = fileio::FileKey::of(&path);
+        // ツリーの入力欄で打ったままの内容は、捨ててよいと確かめた後 (または打っていない)。
+        // 閉じておき、読み込み中に打ち始めたものだけを、取り込むときに見分ける
+        self.docs[i].json.cancel_edit();
         let generation = self.docs[i].generation;
         let known_encrypted = self.docs[i].decrypted;
         self.start_load(
@@ -9600,6 +9589,16 @@ impl Ctl<'_> {
             return;
         }
         let (os, op) = (d.shows_source(), d.shows_preview());
+        // ツリーを隠す前に、入力欄で打ったままの書き換えを確定する (隠したままソースを編集すると、
+        // 古い版の入力欄になって当てられなくなる)。確定できなければ切り替えない
+        if d.is_json() && op && mode == ViewMode::Source && d.json.has_pending_edit() {
+            let ctx = self.sh.ctx.clone();
+            if let Err(m) = self.commit_tree_edit(&ctx) {
+                self.w.status = format!("表示を切り替えませんでした: ツリーの入力欄を確定できません ({m})");
+                return;
+            }
+        }
+        let d = &mut self.docs[self.w.active];
         d.view_mode = mode;
         let (ns, np) = (d.shows_source(), d.shows_preview());
         self.w.md_sync.mode_changed(os, op, ns, np);
@@ -11452,7 +11451,7 @@ impl Ctl<'_> {
                 // ソースだけの表示でも、誤りの場所 (赤い波線) のために解析する
                 let idle = d.last_edit_at.map_or(f64::INFINITY, |t| now - t);
                 let lenient = json::is_lenient(d.path.as_deref());
-                if let Some(wait) = d.json.refresh(&d.text, d.rev, idle, lenient, false) {
+                if let Some(wait) = d.json.check(&d.text, d.rev, idle, lenient) {
                     ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait + 0.01));
                 }
             }
@@ -11550,7 +11549,14 @@ impl Ctl<'_> {
             lenient: json::is_lenient(d.path.as_deref()),
             font_size,
             salt: egui::Id::new(("json_tree", win, d.id)),
-            caret: d.shows_source().then_some(d.cursor_idx),
+            // バイト位置にして渡す (行の表が今の本文に合っていれば、大きな本文でも先頭から数えない)
+            caret: d.shows_source().then(|| {
+                if d.src_index.fits(&d.text, d.rev) {
+                    d.src_index.char_to_byte(&d.text, d.cursor_idx)
+                } else {
+                    search::char_to_byte(&d.text, d.cursor_idx)
+                }
+            }),
             set_scroll_y,
         };
         let mut out = d.json.show(ui, &inp);
@@ -11584,20 +11590,27 @@ impl Ctl<'_> {
     }
 
     /// ツリーでの編集を本文に当てる (版 `rev` の本文に対するもののときだけ)。Ctrl+Z 1 回で元に戻せる
-    fn apply_json_edit(&mut self, ctx: &egui::Context, now: f64, rev: u64, sp: json::edit::Splice) {
+    /// 当てたら `true`。版が違う・置き換えられなかった (メモリ不足) ときは何も変えずに `false`
+    fn apply_json_edit(&mut self, ctx: &egui::Context, now: f64, rev: u64, sp: json::edit::Splice) -> bool {
         let d = &mut self.docs[self.w.active];
         let ok = d.rev == rev
             && sp.range.end <= d.text.len()
             && d.text.is_char_boundary(sp.range.start)
             && d.text.is_char_boundary(sp.range.end);
         if !ok {
-            return;
+            return false;
         }
         let new = sp.apply_to(&d.text);
+        if new == d.text {
+            // 同じ値どうしの入れ替えなど、本文が変わらない: 履歴に何も積まれないので、
+            // 書き換えたことにしない (直後の Ctrl+Z が、その前の編集を戻してしまう)
+            self.w.status = "変わりませんでした".into();
+            return true;
+        }
         let caret = search::byte_to_char(&new, sp.caret);
         if !replace_text_with_undo(ctx, editor_id(d.id), &mut d.text, new, (caret, caret)) {
             self.push_modal(Modal::Info(replace_error_message(&search::ReplaceError::OutOfMemory)));
-            return;
+            return false;
         }
         self.w.md_typing = None;
         self.after_preview_change(ctx, now, caret);
@@ -11610,6 +11623,28 @@ impl Ctl<'_> {
             self.w.scroll_req = Some((d.id, caret));
         }
         self.w.status = "書き換えました (Ctrl+Z で元に戻せます)".into();
+        true
+    }
+
+    /// 選んでいるタブの、JSON のツリーの入力欄で打ったままの書き換えを確定して本文に入れる
+    /// (保存・ツリーを隠す前)。確定できない・本文に当てられないときは、入力欄を開いたまま理由を返す
+    fn commit_tree_edit(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        let d = &mut self.docs[self.w.active];
+        let eid = d.json.editor_id();
+        let res = d.json.commit_pending(&d.text, d.rev)?;
+        if let Some((rev, sp)) = res {
+            let now = ctx.input(|i| i.time);
+            if !self.apply_json_edit(ctx, now, rev, sp) {
+                return Err("本文に当てられませんでした".into());
+            }
+        }
+        // 本文が変わらなかった書き換えでも閉じる
+        self.docs[self.w.active].json.cancel_edit();
+        // 閉じた入力欄のフォーカスを外す (残っていると、続く F2・Ctrl+Z がツリーに届かない)
+        if let Some(eid) = eid {
+            ctx.memory_mut(|m| m.surrender_focus(eid));
+        }
+        Ok(())
     }
 
     /// JSON のタブの本文を整形・圧縮する。Ctrl+Z 1 回で元に戻せる。
@@ -15597,6 +15632,68 @@ body
         frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Escape, Modifiers::NONE)], false);
         frame(&ctx, &mut app, &mut time, vec![], false);
         assert!(!app[ji].json.is_editing());
+    }
+
+    /// ツリーを隠す前に入力欄を確定する。確定できなければ切り替えない。読み直しの途中に打った入力を守る。
+    /// 本文が変わらない入れ替えは、書き換えたことにしない
+    #[test]
+    fn json_tree_editor_survives_view_switch_and_reload() {
+        let t = Tmp::new();
+        let js = t.file("a.json", b"[1, 1]");
+        let mut app = app();
+        open(&mut app, &js);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        let ji = app.tabs_iter().position(|d| d.path.as_deref() == Some(js.as_path())).unwrap();
+        app.active = ji;
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        let select = |app: &mut TestApp, byte: usize| {
+            app.ctl(|c| {
+                let d = &mut c.docs[c.w.active];
+                let (t, r, l) = (d.text.clone(), d.rev, json::is_lenient(d.path.as_deref()));
+                d.json.after_edit(&t, r, l, byte);
+            })
+        };
+        // 同じ値どうしの入れ替え: 本文も版も変えず、元に戻せるとは言わない
+        select(&mut app, 1);
+        let rev = app[ji].rev;
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::ArrowDown, Modifiers::ALT)], false);
+        assert_eq!((app[ji].text.as_str(), app[ji].rev), ("[1, 1]", rev));
+        assert_eq!(app.status, "変わりませんでした");
+        // 打ったまま Ctrl+E でソースだけにすると、確定してから切り替える
+        select(&mut app, 1);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::F2, Modifiers::NONE)], false);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::A, CTRL_MOD), egui::Event::Text("23".into())], false);
+        app.run(&ctx, Action::SetView(ViewMode::Source));
+        assert_eq!(app[ji].text, "[23, 1]");
+        assert_eq!(app[ji].view_mode, ViewMode::Source);
+        assert!(!app[ji].json.is_editing());
+        // 確定できない入力なら、切り替えない
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        select(&mut app, 1);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::F2, Modifiers::NONE)], false);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::A, CTRL_MOD), egui::Event::Text("\"a\"b\"".into())], false);
+        app.run(&ctx, Action::SetView(ViewMode::Source));
+        assert_eq!(app[ji].view_mode, ViewMode::Preview);
+        assert_eq!(app[ji].text, "[23, 1]");
+        assert!(app.status.contains("表示を切り替えませんでした"), "{}", app.status);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Escape, Modifiers::NONE)], false);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert!(!app[ji].json.is_editing());
+        // 読み直しの途中にツリーで打ち始めた書き換えは、読み直しで消さない
+        app.run(&ctx, Action::Save);
+        app.run(&ctx, Action::Reload(Enc::Utf8));
+        assert_eq!(app.core.sh.loads.len(), 1);
+        select(&mut app, 1);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::F2, Modifiers::NONE)], false);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::A, CTRL_MOD), egui::Event::Text("4".into())], false);
+        wait_loads(&mut app);
+        assert!(app.status.contains("読み込み中に変更されたため、開き直しを中止しました"), "{}", app.status);
+        assert!(app[ji].json.has_pending_edit());
     }
 
     #[test]

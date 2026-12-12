@@ -74,6 +74,12 @@ fn colorize_max(text: &str, pal: &Palette, max: usize) -> Option<Vec<(Range<usiz
                     }
                     j = (j + 2).min(b.len());
                 }
+                Some(b'/') if b.get(j + 1) == Some(&b'/') => {
+                    // 行コメントは行の終わりまで
+                    while j < b.len() && b[j] != b'\n' {
+                        j += 1;
+                    }
+                }
                 Some(b':') => return true,
                 _ => return false,
             }
@@ -172,6 +178,16 @@ mod tests {
                 ("1", p.number),
                 ("// tail", p.comment),
             ]
+        );
+    }
+
+    #[test]
+    fn key_before_line_comment() {
+        let p = pal();
+        let s = "{\n  \"name\" // 名前\n  : \"RsEditor\"\n}";
+        assert_eq!(
+            spans(s),
+            vec![(r#""name""#, p.key), ("// 名前", p.comment), (r#""RsEditor""#, p.string)]
         );
     }
 
