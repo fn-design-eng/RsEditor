@@ -1070,7 +1070,8 @@ fn draw_tree(
         // 開いた入力欄の行が見えていなければ、見える所までスクロールする (描くのは見えている行だけなので)
         ed.scroll = false;
         if let Some(i) = rows.iter().position(|r| *r == Row::Node(ed.node)) {
-            let sid = ui.make_persistent_id(inp.salt);
+            // ScrollArea は `id_salt` をもう一度 `Id::new` に通してから、識別子にする
+            let sid = ui.make_persistent_id(egui::Id::new(inp.salt));
             let off = egui::scroll_area::State::load(ui.ctx(), sid).map_or(0.0, |s| s.offset.y);
             let view_h = ui.available_height().max(row_h);
             let (top, bottom) = (i as f32 * row_h, (i + 1) as f32 * row_h);
@@ -1660,6 +1661,67 @@ mod tests {
         // 離れているので、前の 2,000 件は並べずに省く
         assert_eq!(v.st.skip(p.ids[arr as usize]), 2000);
         assert!(rows.iter().any(|r| matches!(r, Row::Skipped { skipped: 2000, .. })));
+    }
+
+    #[test]
+    fn opening_editor_keeps_scroll() {
+        let s = format!("[{}]", (0..300).map(|i| format!("{{\"k\": \"v{i}\"}}")).collect::<Vec<_>>().join(", "));
+        let ctx = egui::Context::default();
+        let mut v = JsonView::default();
+        let mut offs = Vec::new();
+        let mut run = |v: &mut JsonView, set: Option<f32>, evs: Vec<egui::Event>| {
+            let mut off = 0.0;
+            let inp_ev = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                events: evs,
+                ..Default::default()
+            };
+            let _ = ctx.run(inp_ev, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let inp = Input {
+                        text: &s,
+                        rev: 1,
+                        idle_secs: 1.0,
+                        lenient: false,
+                        font_size: 14.0,
+                        salt: egui::Id::new("t"),
+                        caret: None,
+                        set_scroll_y: set,
+                    };
+                    let out = v.show(ui, &inp);
+                    off = out.snap.map_or(-1.0, |s| s.off);
+                });
+            });
+            off
+        };
+        offs.push(run(&mut v, None, vec![]));
+        offs.push(run(&mut v, Some(2000.0), vec![]));
+        offs.push(run(&mut v, None, vec![]));
+        // 見えている行 (上から 5 行目あたり) の値を選んで入力欄を開く
+        // 2000 px 付近の行 (見えている) と、その 900 px 下の行 (見えていない) の値
+        let rh = ctx.fonts(|f| f.row_height(&FontId::monospace(14.0))) + 4.0;
+        let (n, m) = {
+            let p = v.parsed.as_ref().unwrap();
+            let rows = &v.st.rows.as_ref().unwrap().2;
+            let value_at = |y: f32| {
+                let Row::Node(n) = rows[(y / rh) as usize] else { panic!() };
+                if p.doc.nodes[n as usize].kind.is_container() { p.doc.nodes[n as usize].first_child } else { n }
+            };
+            (value_at(2000.0 + 5.0 * rh), value_at(2900.0))
+        };
+        v.st.sel_node = Some(n);
+        v.open_editor(Field::Value);
+        for _ in 0..4 {
+            offs.push(run(&mut v, None, vec![]));
+        }
+        assert!(v.is_editing());
+        assert!(offs[2..].iter().all(|&o| o == 2000.0), "見えている行の入力欄を開いても、スクロールしない: {offs:?}");
+        // 見えていない行なら、見える所までスクロールする
+        v.editing = None;
+        v.st.sel_node = Some(m);
+        v.open_editor(Field::Value);
+        let o = run(&mut v, None, vec![]);
+        assert!(o > 2000.0 && o < 2900.0, "{o}");
     }
 
     #[test]

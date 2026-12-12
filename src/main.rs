@@ -11583,7 +11583,11 @@ impl Ctl<'_> {
         }
         if let Some(byte) = out.select {
             if d.shows_source() {
+                // ツリーの行を選んだだけ: ソースは自分でスクロールせず、ツリーに合わせて動かす
+                // (ソースを先に動かすと、連動でツリーのスクロールが動いてしまう)
                 self.move_source_cursor(ui.ctx(), byte);
+                self.w.scroll_req = None;
+                self.w.md_sync.follow_preview(doc_id);
             }
         }
         out.reveal
