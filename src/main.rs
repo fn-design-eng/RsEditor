@@ -1853,8 +1853,6 @@ struct WinUi {
     focus_editor: bool,
     last_title: String,
     find: FindState,
-    /// ヘルプの窓 (使い方・ライセンス・バージョン情報) の状態
-    help: help::HelpState,
     /// このフレームの検索の現在位置 (件数の表示と強調で共有する)
     find_pos: FindPos,
     /// 一致箇所を画面内にスクロールする要求 (文書id, 文字位置)。次の描画で処理する
@@ -2133,7 +2131,6 @@ impl WinUi {
             focus_editor: true,
             last_title: String::new(),
             find: FindState::default(),
-            help: help::HelpState::default(),
             find_pos: FindPos::default(),
             scroll_req: None,
             tab_shown: None,
@@ -2298,6 +2295,9 @@ struct Shared {
     peers: Vec<(WindowId, String)>,
     /// 「すべて終了」の進行 (なければ `None`)
     exit: Option<ExitAll>,
+    /// ヘルプのウィンドウ (アプリに 1 つ) の状態。ヘルプの描画 (別の deferred viewport) は
+    /// `Core` のロックを取らず、この状態だけをロックする (ロックの順は常に Core → help)
+    help: Arc<Mutex<help::HelpState>>,
     /// タブのドラッグ (ウィンドウの間) の状態。ドラッグしていなければ `None`
     drag: Option<tabdrag::DragSession>,
     /// ボタンを離した瞬間に、入力の反映待ちで移せなかった結合 (反映が済んだら実行する)
@@ -2849,6 +2849,7 @@ impl Core {
                 real_release: None,
                 revert_fix: None,
                 root_close_sent: false,
+                help: Arc::new(Mutex::new(help::HelpState::default())),
                 spare: None,
                 parked: None,
                 carrier_spare: None,
@@ -6911,8 +6912,8 @@ fn lock_core(core: &Mutex<Core>) -> MutexGuard<'_, Core> {
 
 /// `Host::raw_input_hook` の本体 (テストから、本番と同じ経路で呼べるように切り出してある)
 fn core_raw_input_hook(core: &Mutex<Core>, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-    if raw_input.viewport_id == egui::ViewportId::ROOT {
-        return; // ホストは入力を受けない
+    if raw_input.viewport_id == egui::ViewportId::ROOT || raw_input.viewport_id == help::viewport_id() {
+        return; // ホストとヘルプのウィンドウには、エディタ用の入力の処理を通さない
     }
     let mut core = lock_core(core);
     let Some(id) = core.window_of_viewport(raw_input.viewport_id) else {
@@ -7212,6 +7213,37 @@ fn host_frame(core: &mut Core, ctx: &egui::Context) -> bool {
     true
 }
 
+/// ヘルプのウィンドウ (アプリに 1 つ) を、開いているときだけ ROOT から宣言する。
+/// 宣言をやめれば eframe が閉じる。開き直し・ページの切り替えのときは、前に出す
+/// (最小化されていれば戻す)。描画は deferred viewport (`help::frame`) が行い、`Core` は触らない。
+/// エディタの描画と同じく deferred にしたのは、ヘルプの描画がホストの更新を止めないため
+/// (immediate だと ROOT の描画の中でヘルプを描くことになる)
+fn declare_help_window(core: &Core, ctx: &egui::Context) {
+    let focus = {
+        let mut st = core.sh.help.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.open {
+            return;
+        }
+        std::mem::take(&mut st.focus_request)
+    };
+    let mut vb = egui::ViewportBuilder::default()
+        .with_title("RsEditor ヘルプ")
+        .with_inner_size([820.0, 560.0])
+        .with_min_inner_size([480.0, 320.0])
+        // ヘルプにファイルを落としても何もしないので、ドロップを受け付けない
+        .with_drag_and_drop(false);
+    if let Some(icon) = &core.sh.icon {
+        vb = vb.with_icon(icon.clone());
+    }
+    let st = core.sh.help.clone();
+    ctx.show_viewport_deferred(help::viewport_id(), vb, move |ctx, _| help::frame(ctx, &st));
+    if focus {
+        let id = help::viewport_id();
+        ctx.send_viewport_cmd_to(id, ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd_to(id, ViewportCommand::Focus);
+    }
+}
+
 /// 閉じる途中でないエディタのウィンドウを、ROOT から宣言する (ホストの更新から)。
 ///
 /// 隠して作る指定 (`with_visible(false)`) は最初の宣言にだけ付ける。egui は宣言を
@@ -7223,6 +7255,7 @@ fn host_frame(core: &mut Core, ctx: &egui::Context) -> bool {
 /// 表示は、そのウィンドウの描画 (隠れたウィンドウは再描画されないことがある) ではなく、
 /// この宣言と同じ ROOT のフレームで行う
 fn declare_editor_windows(core: &mut Core, shared: &Arc<Mutex<Core>>, ctx: &egui::Context) {
+    declare_help_window(core, ctx);
     let icon = core.sh.icon.clone();
     let now = core.sh.clock();
     let mut reveal = Vec::new();
@@ -8738,7 +8771,11 @@ impl Ctl<'_> {
                 self.pop_modal();
                 self.open_path_checked(path, true, Some(enc));
             }
-            Action::ShowHelp(page) => self.w.help.open_page(page),
+            Action::ShowHelp(page) => {
+                self.sh.help.lock().unwrap_or_else(|e| e.into_inner()).open_page(page);
+                // ヘルプの viewport を宣言する (または前に出す) のはホスト
+                self.sh.ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
             Action::DismissModal => {
                 let popped = self.w.modals.pop_front();
                 // 通知を閉じるのを待っていた保存の続きを再開する
@@ -10656,13 +10693,6 @@ impl Ctl<'_> {
         // バックグラウンドの読み込みが終わっていれば取り込む。編集欄の処理の後に行う
         // (フレームの最初に行うと、このフレームの入力が、取り込みで切り替わった新しいタブへ届く)
         self.poll_loads(ctx);
-
-        // ヘルプの窓 (非モーダル)。確認の画面が出ている間は描かない (ヘルプをクリックして
-        // 前に出すと、確認の画面が隠れて操作できないように見えるため。状態は残すので、
-        // 確認が済めば同じページがまた出る)
-        if self.w.modals.is_empty() {
-            help::show(ctx, &mut self.w.help, ("help", self.w.id));
-        }
 
         // 確認の画面の答えは、文書の id を持っているので、取り込みの後でよい
         if let Some(m) = self.w.modals.front().cloned() {
@@ -16733,6 +16763,29 @@ x");
         frame(&mut core, key(Modifiers::COMMAND));
         assert!(core.sh.requests.is_empty());
         assert_eq!(win(&core, w1).tabs.len(), 2, "Ctrl+N は新しいタブ");
+    }
+
+    /// ヘルプはアプリに 1 つ: どのウィンドウからでも開け、開いていれば切り替えて前に出す。
+    /// エディタのウィンドウの viewport とは紛れない
+    #[test]
+    fn help_is_one_app_wide_window() {
+        let (mut core, _, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        assert!(!core.sh.help.lock().unwrap().open);
+        core.with_window(w1, |c| c.run(&ctx, Action::ShowHelp(help::HelpPage::Usage)));
+        {
+            let st = core.sh.help.lock().unwrap();
+            assert!(st.open && st.page == help::HelpPage::Usage && !st.focus_request);
+        }
+        core.with_window(w2, |c| c.run(&ctx, Action::ShowHelp(help::HelpPage::About)));
+        {
+            let st = core.sh.help.lock().unwrap();
+            assert!(st.open && st.page == help::HelpPage::About && st.focus_request);
+        }
+        assert_eq!(core.window_of_viewport(help::viewport_id()), None);
+        assert_ne!(help::viewport_id(), window_viewport_id(w1));
+        assert_ne!(help::viewport_id(), egui::ViewportId::ROOT);
     }
 
     /// 「すべて終了」: 未保存の文書があるウィンドウを 1 つずつ確認し、全員が「閉じてよい」と

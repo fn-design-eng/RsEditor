@@ -1,6 +1,7 @@
 //! アプリ内のヘルプ (使い方・ライセンス・バージョン情報) の窓。
 //!
-//! 窓は非モーダルで、ウィンドウごとに 1 つ (`HelpState`)。使い方の本文は `help/*.md` を
+//! 窓はアプリ全体で 1 つの、独立した OS のウィンドウ (egui の viewport。状態は `HelpState`)。
+//! 目次 (使い方の各ページ・ライセンス・バージョン情報) と本文を 1 つの窓に並べる。使い方の本文は `help/*.md` を
 //! 実行ファイルに埋め込み、ごく簡単な Markdown (`parse`) で描く。
 
 use eframe::egui;
@@ -21,6 +22,7 @@ pub const PAGES: &[(&str, &str)] = &[
     ("表示の設定", include_str!("../help/view.md")),
     ("自動退避と復元", include_str!("../help/recovery.md")),
     ("キー操作の一覧", include_str!("../help/keys.md")),
+    ("困ったときは", include_str!("../help/trouble.md")),
 ];
 
 // ---------------------------------------------------------------------------
@@ -46,6 +48,8 @@ pub enum Block {
     Numbered(usize, u32, Vec<Span>),
     /// 段落
     Para(Vec<Span>),
+    /// 表 (見出しの行と、本文の行。どの行も見出しと同じ列数にそろえてある)
+    Table { header: Vec<Vec<Span>>, rows: Vec<Vec<Vec<Span>>> },
 }
 
 fn plain(text: &str) -> Span {
@@ -114,6 +118,23 @@ fn joiner(prev: &str, next: &str) -> &'static str {
     }
 }
 
+/// `| a | b |` の形 (両端に `|`) の行を、セルに分ける (前後の空白は除く)
+fn table_cells(t: &str) -> Option<Vec<&str>> {
+    let inner = t.strip_prefix('|')?.strip_suffix('|')?;
+    Some(inner.split('|').map(str::trim).collect())
+}
+
+/// 表の区切りの行 (`|---|:---:|`) か
+fn is_table_sep(t: &str) -> bool {
+    table_cells(t).is_some_and(|cells| {
+        cells.iter().all(|c| {
+            let c = c.strip_prefix(':').unwrap_or(c);
+            let c = c.strip_suffix(':').unwrap_or(c);
+            !c.is_empty() && c.bytes().all(|b| b == b'-')
+        })
+    })
+}
+
 /// 簡単な Markdown を、ブロックの並びにする
 pub fn parse(md: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
@@ -124,12 +145,32 @@ pub fn parse(md: &str) -> Vec<Block> {
             para.clear();
         }
     }
-    for line in md.lines() {
-        let line = line.trim_end();
+    let lines: Vec<&str> = md.lines().map(str::trim_end).collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        i += 1;
         let t = line.trim_start();
         if t.is_empty() {
             end_para(&mut para, &mut blocks);
             continue;
+        }
+        // 表 (見出しの行の次が区切りの行のときだけ。無ければ普通の段落)
+        if let Some(head) = table_cells(t) {
+            if lines.get(i).is_some_and(|n| is_table_sep(n.trim())) {
+                end_para(&mut para, &mut blocks);
+                i += 1;
+                let n = head.len();
+                let mut rows = Vec::new();
+                while let Some(cells) = lines.get(i).and_then(|l| table_cells(l.trim())) {
+                    i += 1;
+                    let mut row: Vec<Vec<Span>> = cells.into_iter().take(n).map(parse_inline).collect();
+                    row.resize_with(n, Vec::new);
+                    rows.push(row);
+                }
+                blocks.push(Block::Table { header: head.into_iter().map(parse_inline).collect(), rows });
+                continue;
+            }
         }
         // 見出し (# の後に空白)
         let hashes = t.bytes().take_while(|&b| b == b'#').count();
@@ -168,7 +209,7 @@ fn render(ui: &mut egui::Ui, blocks: &[Block]) {
     let normal = ui.visuals().text_color();
     let strong = ui.visuals().strong_text_color();
     let code_bg = ui.visuals().code_bg_color;
-    let job = |spans: &[Span], prefix: &str, size: f32, heading: bool| {
+    let job = move |spans: &[Span], prefix: &str, size: f32, heading: bool| {
         let mut job = egui::text::LayoutJob::default();
         let color = if heading { strong } else { normal };
         if !prefix.is_empty() {
@@ -193,8 +234,14 @@ fn render(ui: &mut egui::Ui, blocks: &[Block]) {
         }
         job
     };
+    let mut table_no = 0usize;
     for b in blocks {
         match b {
+            Block::Table { header, rows } => {
+                render_table(ui, &job, header, rows, table_no, body);
+                table_no += 1;
+                ui.add_space(4.0);
+            }
             Block::Heading(level, spans) => {
                 let (size, above) = match level {
                     1 => (body * 1.6, 4.0),
@@ -224,6 +271,102 @@ fn render(ui: &mut egui::Ui, blocks: &[Block]) {
     }
 }
 
+/// 行内の区間から文字列の組み立てを作る関数 (区間, 先頭の印, 大きさ, 見出しか)
+type JobFn = dyn Fn(&[Span], &str, f32, bool) -> egui::text::LayoutJob;
+
+/// 表を描く。列の幅は、文字の自然な幅を基に、窓の幅に収まるよう決める
+/// (収まる列はそのまま、広すぎる列は残りの幅を分け合って折り返す)
+fn render_table(
+    ui: &mut egui::Ui,
+    job: &JobFn,
+    header: &[Vec<Span>],
+    rows: &[Vec<Vec<Span>>],
+    no: usize,
+    size: f32,
+) {
+    let n = header.len();
+    if n == 0 {
+        return;
+    }
+    let gap = ui.spacing().item_spacing.x.max(8.0);
+    // 折り返さないときの幅 (列ごとの最大)
+    let mut natural = vec![0.0f32; n];
+    for (r, cells) in std::iter::once(header).chain(rows.iter().map(|r| r.as_slice())).enumerate() {
+        for (c, spans) in cells.iter().enumerate() {
+            let mut j = job(spans, "", size, r == 0);
+            j.wrap.max_width = f32::INFINITY;
+            let w = ui.fonts(|f| f.layout_job(j)).size().x;
+            natural[c] = natural[c].max(w);
+        }
+    }
+    let avail = (ui.available_width() - gap * (n as f32 - 1.0) - 4.0).max(40.0 * n as f32);
+    let widths = fit_columns(&natural, avail);
+    egui::Grid::new(("help_table", no))
+        .striped(true)
+        // 列の幅は `fit_columns` で決める (Grid の既定の最小幅 40 で広げない)
+        .min_col_width(0.0)
+        .spacing([gap, 4.0])
+        .show(ui, |ui| {
+            for (r, cells) in std::iter::once(header).chain(rows.iter().map(|r| r.as_slice())).enumerate() {
+                for (c, spans) in cells.iter().enumerate() {
+                    ui.vertical(|ui| {
+                        ui.set_width(widths[c]);
+                        ui.add(egui::Label::new(job(spans, "", size, r == 0)).wrap());
+                    });
+                }
+                ui.end_row();
+            }
+        });
+}
+
+/// 列の自然な幅 `natural` を、合計 `avail` に収まるように割り振る。
+/// 収まるなら自然な幅のまま。足りなければ、均等割りの幅以下の列はそのまま、
+/// 残りの列は余った幅を自然な幅の比で分ける
+fn fit_columns(natural: &[f32], avail: f32) -> Vec<f32> {
+    let total: f32 = natural.iter().sum();
+    if total <= avail {
+        return natural.to_vec();
+    }
+    let mut fixed = vec![false; natural.len()];
+    let mut left = avail;
+    // 均等割りに収まる列を固定して、残りを分け直す (固定が増えなくなるまで)
+    loop {
+        let free: Vec<usize> = (0..natural.len()).filter(|&i| !fixed[i]).collect();
+        if free.is_empty() {
+            break;
+        }
+        let share = left / free.len() as f32;
+        let mut changed = false;
+        for &i in &free {
+            if natural[i] <= share {
+                fixed[i] = true;
+                left -= natural[i];
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // 残りの列には、まず最小の幅を確保し、余りを自然な幅の比で分ける (合計は `left` に収まる)
+    const MIN_COL: f32 = 24.0;
+    let free: Vec<usize> = (0..natural.len()).filter(|&i| !fixed[i]).collect();
+    let free_total: f32 = free.iter().map(|&i| natural[i]).sum();
+    let min_each = MIN_COL.min(left.max(0.0) / free.len().max(1) as f32);
+    let rest = (left - min_each * free.len() as f32).max(0.0);
+    natural
+        .iter()
+        .enumerate()
+        .map(|(i, &w)| {
+            if fixed[i] || free_total <= 0.0 {
+                w
+            } else {
+                min_each + rest * w / free_total
+            }
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // 窓
 // ---------------------------------------------------------------------------
@@ -244,22 +387,42 @@ pub enum LicenseTab {
     ThirdParty,
 }
 
-/// ウィンドウごとのヘルプの窓の状態
-#[derive(Debug, Default)]
+/// ヘルプのウィンドウの状態 (アプリに 1 つ。選んでいたページは、閉じても残す)
+#[derive(Debug)]
 pub struct HelpState {
-    /// 開いているページ (閉じていれば `None`)
-    pub page: Option<HelpPage>,
+    /// ウィンドウを開いているか
+    pub open: bool,
+    /// 選んでいるページ
+    pub page: HelpPage,
     /// 使い方で選んでいるページの番号 (`PAGES` の添字)
     pub usage_sel: usize,
     /// ライセンスで見せている文書
     pub license_tab: LicenseTab,
+    /// 前に出す (最小化を戻してフォーカスする) 要求。ホストが宣言のときに消費する
+    pub focus_request: bool,
+}
+
+impl Default for HelpState {
+    fn default() -> Self {
+        Self { open: false, page: HelpPage::Usage, usage_sel: 0, license_tab: LicenseTab::Own, focus_request: false }
+    }
 }
 
 impl HelpState {
-    /// ページを開く (すでに開いていれば切り替える)
+    /// ページを開く。開いていなければ開き、開いていればページを切り替えて前に出す
     pub fn open_page(&mut self, page: HelpPage) {
-        self.page = Some(page);
+        if page == HelpPage::Licenses && self.page != HelpPage::Licenses {
+            self.license_tab = LicenseTab::Own;
+        }
+        self.page = page;
+        self.focus_request = self.open;
+        self.open = true;
     }
+}
+
+/// ヘルプのウィンドウの viewport。エディタのウィンドウ (`window_viewport_id`) とは別の値
+pub fn viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("rs_editor_help_window")
 }
 
 /// 文字列の行 (改行コードは CRLF / LF のどちらでもよい)
@@ -285,67 +448,65 @@ fn copyright_line() -> &'static str {
         .unwrap_or("")
 }
 
-/// 開いていればヘルプの窓を出す。`id_salt` は窓ごとに一意な値 (ウィンドウの id など)
-pub fn show(ctx: &egui::Context, st: &mut HelpState, id_salt: impl std::hash::Hash) {
-    let Some(page) = st.page else {
-        return;
-    };
-    let title = match page {
-        HelpPage::Usage => "RsEditor のヘルプ",
-        HelpPage::Licenses => "ライセンス",
-        HelpPage::About => "バージョン情報",
-    };
-    let (default_size, resizable) = match page {
-        HelpPage::Usage => ([640.0, 460.0], true),
-        HelpPage::Licenses => ([680.0, 480.0], true),
-        HelpPage::About => ([320.0, 190.0], true),
-    };
-    let mut open = true;
-    egui::Window::new(title)
-        .id(egui::Id::new((&id_salt, page as u8)))
-        .open(&mut open)
-        .resizable(resizable)
-        .collapsible(false)
-        .default_size(default_size)
-        .show(ctx, |ui| match page {
-            HelpPage::Usage => show_usage(ui, st),
-            HelpPage::Licenses => show_licenses(ui, ctx, st),
-            HelpPage::About => show_about(ui, st),
-        });
-    // 窓の中でページを切り替えた (バージョン情報 → ライセンス) ときは閉じない
-    if !open && st.page == Some(page) {
-        st.page = None;
+/// ヘルプのウィンドウの 1 フレーム (deferred viewport の描画)。`Core` は触らない。
+/// 閉じるボタンでは、ヘルプだけを閉じる (宣言をやめるのはホスト)
+pub fn frame(ctx: &egui::Context, state: &std::sync::Mutex<HelpState>) {
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    if ctx.input(|i| i.viewport().close_requested()) {
+        st.open = false;
+        // ホストを起こして、宣言をやめさせる
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
+    egui::SidePanel::left("help_toc_panel")
+        .resizable(false)
+        .exact_width(180.0)
+        .show(ctx, |ui| show_toc(ui, &mut st));
+    egui::CentralPanel::default().show(ctx, |ui| match st.page {
+        HelpPage::Usage => show_usage(ui, &st),
+        HelpPage::Licenses => show_licenses(ui, ctx, &mut st),
+        HelpPage::About => show_about(ui, &mut st),
+    });
 }
 
-fn show_usage(ui: &mut egui::Ui, st: &mut HelpState) {
+fn show_toc(ui: &mut egui::Ui, st: &mut HelpState) {
     st.usage_sel = st.usage_sel.min(PAGES.len() - 1);
-    ui.horizontal_top(|ui| {
-        // 目次
-        // 窓が低くても下の項目を選べるよう、目次もスクロールできるようにする
-        egui::ScrollArea::vertical()
-            .id_salt("help_toc")
-            .auto_shrink([true, false])
-            .show(ui, |ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(170.0);
-                    for (i, (name, _)) in PAGES.iter().enumerate() {
-                        if ui.selectable_label(st.usage_sel == i, *name).clicked() {
-                            st.usage_sel = i;
-                        }
-                    }
-                });
-            });
-        ui.separator();
-        // 本文
-        egui::ScrollArea::vertical()
-            .id_salt(("help_body", st.usage_sel))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                // 親 (目次と横に並べる) の横向きを引き継がないよう、本文は縦に並べる
-                ui.vertical(|ui| render(ui, &parse(PAGES[st.usage_sel].1)));
-            });
+    // 窓が低くても下の項目を選べるよう、目次もスクロールできるようにする
+    egui::ScrollArea::vertical().id_salt("help_toc").auto_shrink([false, false]).show(ui, |ui| {
+        ui.vertical(|ui| {
+            for (i, (name, _)) in PAGES.iter().enumerate() {
+                if ui.selectable_label(st.page == HelpPage::Usage && st.usage_sel == i, *name).clicked() {
+                    st.page = HelpPage::Usage;
+                    st.usage_sel = i;
+                }
+            }
+            ui.separator();
+            if ui.selectable_label(st.page == HelpPage::Licenses, "ライセンス").clicked() {
+                st.page = HelpPage::Licenses;
+            }
+            if ui.selectable_label(st.page == HelpPage::About, "バージョン情報").clicked() {
+                st.page = HelpPage::About;
+            }
+        });
     });
+}
+
+/// 使い方のページを読んだ結果 (本文は埋め込みで変わらないので、最初の 1 回だけ読む)
+fn parsed_page(i: usize) -> &'static [Block] {
+    static PARSED: OnceLock<Vec<Vec<Block>>> = OnceLock::new();
+    &PARSED.get_or_init(|| PAGES.iter().map(|(_, body)| parse(body)).collect())[i]
+}
+
+fn show_usage(ui: &mut egui::Ui, st: &HelpState) {
+    let sel = st.usage_sel.min(PAGES.len() - 1);
+    egui::ScrollArea::vertical()
+        .id_salt(("help_body", sel))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            // 表の状態 (列の幅など) がページの間で混ざらないよう、ページごとに id を分ける
+            ui.push_id(("help_page", sel), |ui| {
+                ui.vertical(|ui| render(ui, &parsed_page(sel)));
+            });
+        });
 }
 
 fn show_licenses(ui: &mut egui::Ui, ctx: &egui::Context, st: &mut HelpState) {
@@ -408,7 +569,7 @@ fn show_about(ui: &mut egui::Ui, st: &mut HelpState) {
         ui.add_space(8.0);
         if ui.button("ライセンスを表示").clicked() {
             st.license_tab = LicenseTab::Own;
-            st.page = Some(HelpPage::Licenses);
+            st.page = HelpPage::Licenses;
         }
     });
 }
@@ -541,11 +702,108 @@ mod tests {
         }
     }
 
+    /// 埋め込んだページの表は、どの行も見出しと同じ列数 (セルの中の `|` で列がずれていない)
+    #[test]
+    fn page_tables_have_consistent_columns() {
+        for (name, body) in PAGES {
+            let mut cols: Option<usize> = None;
+            for (no, line) in body.lines().enumerate() {
+                let t = line.trim();
+                if t.starts_with('|') && t.ends_with('|') && t.len() > 1 {
+                    let n = t.matches('|').count() - 1;
+                    match cols {
+                        None => cols = Some(n),
+                        Some(c) => assert_eq!(c, n, "{name} の {} 行目: 表の列数が合いません", no + 1),
+                    }
+                } else {
+                    cols = None;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fit_columns_stays_within_width() {
+        let w = fit_columns(&[101.0, 2000.0], 200.0);
+        assert!(w.iter().sum::<f32>() <= 200.0 + 0.01, "{w:?}");
+        assert!(w.iter().all(|&x| x >= 24.0 - 0.01), "{w:?}");
+        // 収まるなら自然な幅のまま
+        assert_eq!(fit_columns(&[10.0, 20.0], 100.0), vec![10.0, 20.0]);
+    }
+
     #[test]
     fn keys_page_lists_shortcuts() {
         let body = PAGES.iter().find(|(n, _)| *n == "キー操作の一覧").unwrap().1;
-        assert!(parse(body).iter().any(|b| matches!(b, Block::Bullet(..))));
-        assert!(body.contains("- F1:"));
+        // キーの一覧は表で書く。主なキーが載っていること
+        assert!(parse(body).iter().any(|b| matches!(b, Block::Table { .. })));
+        for key in ["`Ctrl+N`", "`Ctrl+S`", "`Ctrl+F`", "`Ctrl+H`", "`F3`", "`F1`"] {
+            assert!(body.contains(key), "キー操作の一覧に {key} がありません");
+        }
+    }
+
+    #[test]
+    fn table_basic() {
+        let b = parse("前\n| 操作 | **キー** |\n|---|:---:|\n| 開く | `Ctrl+O` |\n| 保存 | Ctrl+S |\n後");
+        assert_eq!(b.len(), 3);
+        assert!(matches!(&b[0], Block::Para(s) if text(s) == "前"));
+        let Block::Table { header, rows } = &b[1] else { panic!("{:?}", b[1]) };
+        assert_eq!(header.len(), 2);
+        assert_eq!(text(&header[1]), "キー");
+        assert!(header[1][0].bold);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0][1][0].code && rows[0][1][0].text == "Ctrl+O");
+        assert_eq!(text(&rows[1][0]), "保存");
+        assert!(matches!(&b[2], Block::Para(s) if text(s) == "後"));
+    }
+
+    #[test]
+    fn table_without_separator_is_paragraph() {
+        let b = parse("| a | b |\n| c | d |");
+        assert_eq!(b.len(), 1);
+        assert!(matches!(&b[0], Block::Para(_)));
+    }
+
+    #[test]
+    fn table_short_rows_are_padded() {
+        let b = parse("| a | b | c |\n|---|---|---|\n| 1 |\n| 1 | 2 | 3 | 4 |");
+        let Block::Table { rows, .. } = &b[0] else { panic!() };
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.len() == 3));
+        assert!(rows[0][1].is_empty() && rows[0][2].is_empty());
+        assert_eq!(text(&rows[1][2]), "3");
+    }
+
+    #[test]
+    fn table_header_only_and_ends_at_other_line() {
+        let b = parse("| a |\n|---|\n本文");
+        assert!(matches!(&b[0], Block::Table { rows, .. } if rows.is_empty()));
+        assert!(matches!(&b[1], Block::Para(_)));
+    }
+
+    #[test]
+    fn fit_columns_shares_width() {
+        // 収まるなら自然な幅のまま
+        assert_eq!(fit_columns(&[50.0, 100.0], 200.0), vec![50.0, 100.0]);
+        // 長い列だけが縮む
+        let w = fit_columns(&[50.0, 1000.0], 300.0);
+        assert_eq!(w[0], 50.0);
+        assert!((w[1] - 250.0).abs() < 0.01);
+        assert!(w.iter().sum::<f32>() <= 300.01);
+    }
+
+    #[test]
+    fn open_page_opens_and_switches() {
+        let mut st = HelpState::default();
+        assert!(!st.open);
+        st.open_page(HelpPage::Usage);
+        assert!(st.open && st.page == HelpPage::Usage && !st.focus_request);
+        // 開いているときの要求は、ページを切り替えて前に出す
+        st.open_page(HelpPage::About);
+        assert!(st.open && st.page == HelpPage::About && st.focus_request);
+        st.open = false;
+        st.focus_request = false;
+        st.open_page(HelpPage::Licenses);
+        assert!(st.open && st.page == HelpPage::Licenses && !st.focus_request);
     }
 
     #[test]
