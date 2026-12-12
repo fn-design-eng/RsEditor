@@ -180,6 +180,29 @@ struct Editing {
     focus: bool,
     /// 確定できなかった理由
     err: Option<String>,
+    /// 入力欄の識別子。開くたびに新しくする (前の欄の取り消しの履歴・カーソルを引き継がない)
+    id: egui::Id,
+    /// 次に描くときに、その行が見えるようスクロールする (画面の外の要素を足したときなど)
+    scroll: bool,
+}
+
+impl Editing {
+    fn new(node: u32, rev: u64, field: Field, st: edit::Start) -> Self {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Editing {
+            node,
+            rev,
+            field,
+            buf: st.text.clone(),
+            orig: st.text,
+            raw: st.raw,
+            focus: true,
+            err: None,
+            id: egui::Id::new(("json_edit", seq)),
+            scroll: true,
+        }
+    }
 }
 
 /// 行の (原文のバイト範囲, 上端, 下端)
@@ -275,21 +298,44 @@ impl JsonView {
             return;
         }
         if let Some(st) = edit::start(&p.doc, &p.src, n, field) {
-            self.editing = Some(Editing {
-                node: n,
-                rev: p.rev,
-                field,
-                buf: st.text.clone(),
-                orig: st.text,
-                raw: st.raw,
-                focus: true,
-                err: None,
-            });
+            self.editing = Some(Editing::new(n, p.rev, field, st));
         }
     }
 
+    /// 入力欄に、まだ確定していない書き換えがあるか (閉じる・終了の前の確認に使う)
+    pub fn has_pending_edit(&self) -> bool {
+        self.editing.as_ref().is_some_and(|e| e.buf != e.orig)
+    }
+
+    /// 保存の前: 入力欄の書き換えを確定して、本文への置き換えを返す (`Ok(None)` は何もしなくてよい)。
+    /// 確定できなければ、入力欄を開いたまま理由を出し、その理由を返す
+    pub fn commit_pending(&mut self, text: &str, rev: u64) -> Result<Option<(u64, Splice)>, String> {
+        let Some(ed) = self.editing.as_mut() else { return Ok(None) };
+        let current = self.parsed.as_ref().filter(|p| p.rev == rev && p.rev == ed.rev && p.src == text && self.error.is_none());
+        let Some(p) = current.filter(|_| ed.buf != ed.orig) else {
+            self.editing = None;
+            return Ok(None);
+        };
+        match edit::rewrite(&p.doc, &p.src, ed.node, ed.field, &ed.buf, ed.raw) {
+            Ok(sp) => {
+                let rev = p.rev;
+                self.editing = None;
+                Ok(sp.map(|sp| (rev, sp)))
+            }
+            Err(m) => {
+                ed.err = Some(m.clone());
+                ed.focus = true;
+                Err(m)
+            }
+        }
+    }
+
+    /// 開いている入力欄の識別子
+    pub fn editor_id(&self) -> Option<egui::Id> {
+        self.editing.as_ref().map(|e| e.id)
+    }
+
     /// 行の中の入力欄を開いているか
-    #[cfg(test)]
     pub fn is_editing(&self) -> bool {
         self.editing.is_some()
     }
@@ -635,16 +681,7 @@ impl JsonView {
                     self.st.selected = Some((ids[n as usize], path_string(&segs_of(doc, src, n))));
                     self.st.sel_node = Some(n);
                 }
-                self.editing = Some(Editing {
-                    node: n,
-                    rev: p.rev,
-                    field,
-                    buf: st.text.clone(),
-                    orig: st.text,
-                    raw: st.raw,
-                    focus: true,
-                    err: None,
-                });
+                self.editing = Some(Editing::new(n, p.rev, field, st));
             }
             Act::Op(n, o) => {
                 if current {
@@ -675,7 +712,6 @@ impl JsonView {
     }
 }
 
-/// 開いているノードをたどって、行の一覧を作る (再帰を使わない)
 /// (中身のあるオブジェクト・配列がすべて開いているか, 根のほかはすべてたたんでいて根は開いているか)
 fn tree_shape(doc: &JsonDoc, ids: &[u64], st: &TreeState) -> (bool, bool) {
     let (mut all_open, mut all_shut) = (true, true);
@@ -693,6 +729,7 @@ fn tree_shape(doc: &JsonDoc, ids: &[u64], st: &TreeState) -> (bool, bool) {
     (all_open, all_shut)
 }
 
+/// 開いているノードをたどって、行の一覧を作る (再帰を使わない)
 fn build_rows(doc: &JsonDoc, ids: &[u64], st: &TreeState) -> Vec<Row> {
     struct Frame {
         parent: u32,
@@ -838,6 +875,20 @@ fn draw_tree(
     let mut area = egui::ScrollArea::both().id_salt(inp.salt).auto_shrink([false, false]);
     if let Some(y) = inp.set_scroll_y {
         area = area.vertical_scroll_offset(y);
+    } else if let Some(ed) = editing.as_mut().filter(|e| e.scroll) {
+        // 開いた入力欄の行が見えていなければ、見える所までスクロールする (描くのは見えている行だけなので)
+        ed.scroll = false;
+        if let Some(i) = rows.iter().position(|r| *r == Row::Node(ed.node)) {
+            let sid = ui.make_persistent_id(inp.salt);
+            let off = egui::scroll_area::State::load(ui.ctx(), sid).map_or(0.0, |s| s.offset.y);
+            let view_h = ui.available_height().max(row_h);
+            let (top, bottom) = (i as f32 * row_h, (i + 1) as f32 * row_h);
+            if top < off {
+                area = area.vertical_scroll_offset(top);
+            } else if bottom > off + view_h {
+                area = area.vertical_scroll_offset(bottom - view_h);
+            }
+        }
     }
     let shown = area
         .show_rows(ui, row_h, rows.len(), |ui, range| {
@@ -1044,7 +1095,12 @@ fn draw_editor(
             egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(w, rect.height()))
         }
     };
-    let id = inp.salt.with("json_edit");
+    let id = ed.id;
+    // フォーカスは描く前に移す (開いた最初のフレームの入力も、この欄が受ける)
+    if ed.focus {
+        ui.memory_mut(|m| m.request_focus(id));
+        ed.focus = false;
+    }
     if ed.field == Field::Key {
         let te = egui::TextEdit::singleline(&mut ed.buf)
             .id(id)
@@ -1056,14 +1112,20 @@ fn draw_editor(
     }
     // 値: 複数行の欄。Enter で確定、Shift+Enter で改行、Tab でタブ (フォーカスは移さない)。
     // 下の行に重ねて描くので、手前の層に置く
-    // (consume_key は Shift を区別しないので、Shift の無い Enter だけを自分で取り除く)
-    let enter = ui.memory(|m| m.has_focus(id))
-        && ui.input_mut(|i| {
+    // Shift の無い Enter は自分で取り除く (consume_key は Shift を区別しない)。その後ろの入力は、
+    // 確定した後のものなので、この欄には渡さない (欄を描いた後に戻す)
+    let tail = if ui.memory(|m| m.has_focus(id)) {
+        ui.input_mut(|i| {
             let at = i.events.iter().position(|e| {
                 matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } if modifiers.is_none())
-            });
-            at.map(|at| i.events.remove(at)).is_some()
-        });
+            })?;
+            let mut tail = i.events.split_off(at);
+            tail.remove(0);
+            Some(tail)
+        })
+    } else {
+        None
+    };
     let te = egui::TextEdit::multiline(&mut ed.buf)
         .id(id)
         .font(font.clone())
@@ -1074,7 +1136,11 @@ fn draw_editor(
         .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter));
     let layer = egui::LayerId::new(egui::Order::Foreground, id);
     let r = ui.with_layer_id(layer, |ui| ui.put(te_rect, te)).inner;
-    if enter {
+    if let Some(tail) = tail {
+        // 確定する。フォーカスはすぐ外す (直後の Ctrl+Z がツリーの取り消しになるように)。
+        // 確定できなければ、次に描くときに欄へ戻す
+        ui.memory_mut(|m| m.surrender_focus(id));
+        ui.input_mut(|i| i.events.extend(tail));
         return Some(Act::Commit { blur: false });
     }
     editor_result(ui, ed, &r, font)
@@ -1119,10 +1185,6 @@ fn editor_result(ui: &egui::Ui, ed: &mut Editing, r: &egui::Response, font: &Fon
             "Enter で確定、Esc で取りやめ"
         };
         r.clone().on_hover_text(tip);
-    }
-    if ed.focus {
-        r.request_focus();
-        ed.focus = false;
     }
     if r.lost_focus() {
         let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));

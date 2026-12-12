@@ -381,7 +381,8 @@ impl Doc {
     /// 閉じる・終了・保存の前に「未保存の内容がある」と扱うか。保存先を確かめられなかった
     /// 文書 (`disk_unverified`) も含める。確認の判定は、すべてこれで行う
     fn has_unsaved(&self) -> bool {
-        self.dirty || self.disk_unverified
+        // JSON のツリーの入力欄で打ったまま確定していない書き換えも、失わないよう未保存として扱う
+        self.dirty || self.disk_unverified || self.json.has_pending_edit()
     }
 
     /// いまの内容を「保存済み」として記録する
@@ -9024,6 +9025,34 @@ impl Ctl<'_> {
     /// 保存。成功 (または保存する変更がない) なら true。
     /// 確認の画面を出して中断したとき、保存に失敗したとき、キャンセルしたときは false
     fn try_save(&mut self, ctx: &egui::Context, idx: usize, save_as: bool, then: Then) -> bool {
+        // JSON のツリーの入力欄で打ったままの書き換えは、先に確定して本文に入れる
+        // (確定できなければ保存しない。入力欄は開いたまま理由を出す)
+        if self.docs[idx].json.has_pending_edit() {
+            if idx != self.w.active {
+                self.w.status = format!("「{}」のツリーの入力欄を確定してから保存してください", self.docs[idx].title());
+                return false;
+            }
+            let d = &mut self.docs[idx];
+            let eid = d.json.editor_id();
+            let res = d.json.commit_pending(&d.text, d.rev);
+            if res.is_ok() {
+                // 閉じた入力欄のフォーカスを外す (残っていると、続く F2・Ctrl+Z がツリーに届かない)
+                if let Some(eid) = eid {
+                    ctx.memory_mut(|m| m.surrender_focus(eid));
+                }
+            }
+            match res {
+                Ok(Some((rev, sp))) => {
+                    let now = ctx.input(|i| i.time);
+                    self.apply_json_edit(ctx, now, rev, sp);
+                }
+                Ok(None) => {}
+                Err(m) => {
+                    self.w.status = format!("保存しませんでした: ツリーの入力欄を確定できません ({m})");
+                    return false;
+                }
+            }
+        }
         let d = &self.docs[idx];
         // 変更のない文書の上書き保存では何も書かない (デコードできなかったバイトや、
         // 混在していた改行コードを、意図せず書き換えてしまわないように)
@@ -11420,8 +11449,9 @@ impl Ctl<'_> {
         let win = self.w.id;
         let font_size = self.sh.font_size;
         let doc_id = self.docs[self.w.active].id;
-        // ツリーでの Ctrl+Z / Ctrl+Y (どの欄にもフォーカスが無いとき): ソースの編集欄と同じ履歴で戻す・進める
-        if ui.ctx().memory(|m| m.focused().is_none()) {
+        // ツリーでの Ctrl+Z / Ctrl+Y (どの欄にもフォーカスが無く、行の入力欄も開いていないとき):
+        // ソースの編集欄と同じ履歴で戻す・進める (開いた最初のフレームの Ctrl+Z は、入力欄のもの)
+        if ui.ctx().memory(|m| m.focused().is_none()) && !self.docs[self.w.active].json.is_editing() {
             let req = ui.input_mut(|i| {
                 if i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Z)
                     || i.consume_key(egui::Modifiers::COMMAND, Key::Y)
@@ -15509,6 +15539,106 @@ body
 
     /// ツリーでの書き換え: 本文に当て、すぐ解析し直して同じ値を選ぶ。ツリーだけの表示でも
     /// Ctrl+Z / Ctrl+Y で戻す・進める。F2 で入力欄を開き、Enter で確定、Esc で取りやめる
+    #[test]
+    fn json_tree_editor_input_and_save() {
+        let t = Tmp::new();
+        let js = t.file("a.json", b"[\"first\", \"second\"]");
+        let mut app = app();
+        open(&mut app, &js);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        let ji = app.tabs_iter().position(|d| d.path.as_deref() == Some(js.as_path())).unwrap();
+        app.active = ji;
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        macro_rules! select {
+            ($app:expr, $needle:expr) => {
+                $app.ctl(|c| {
+                    let d = &mut c.docs[c.w.active];
+                    let (t, r, l) = (d.text.clone(), d.rev, json::is_lenient(d.path.as_deref()));
+                    d.json.after_edit(&t, r, l, t.find($needle).unwrap());
+                })
+            };
+        }
+        // 開いた最初のフレームの入力も入る。Enter の直後の Ctrl+Z はツリーの取り消しになる
+        select!(app, "\"first\"");
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::F2, Modifiers::NONE)], false);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::A, CTRL_MOD), egui::Event::Text("changed".into())], false);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Enter, Modifiers::NONE)], false);
+        assert_eq!(app[ji].text, "[\"changed\", \"second\"]");
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Z, CTRL_MOD)], false);
+        assert_eq!(app[ji].text, "[\"first\", \"second\"]");
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Y, CTRL_MOD)], false);
+        assert_eq!(app[ji].text, "[\"changed\", \"second\"]");
+        // 別の値の入力欄は、前の欄の取り消しの履歴を引き継がない
+        select!(app, "\"second\"");
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::F2, Modifiers::NONE)], false);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Z, CTRL_MOD)], false);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Enter, Modifiers::NONE)], false);
+        assert_eq!(app[ji].text, "[\"changed\", \"second\"]");
+        assert!(!app[ji].json.is_editing());
+        // Enter の後ろに届いた文字は、確定した値に入れない
+        select!(app, "\"second\"");
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::F2, Modifiers::NONE)], false);
+        let evs = vec![
+            key_ev(Key::A, CTRL_MOD),
+            egui::Event::Text("one".into()),
+            key_ev(Key::Enter, Modifiers::NONE),
+            egui::Event::Text("two".into()),
+        ];
+        frame(&ctx, &mut app, &mut time, evs, false);
+        assert_eq!(app[ji].text, "[\"changed\", \"one\"]");
+        // 確定していない入力は、保存の前に確定する。閉じる前は未保存として扱う
+        app.ctl(|c| c.save_then(&ctx, c.w.active, false, Then::None));
+        select!(app, "\"one\"");
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::F2, Modifiers::NONE)], false);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::A, CTRL_MOD), egui::Event::Text("23".into())], false);
+        assert!(!app[ji].dirty);
+        assert!(app[ji].has_unsaved(), "打ったままの入力は未保存");
+        app.run(&ctx, Action::Save);
+        assert_eq!(app[ji].text, "[\"changed\", 23]");
+        assert_eq!(std::fs::read_to_string(&js).unwrap(), "[\"changed\", 23]");
+        assert!(!app[ji].has_unsaved());
+        assert!(!app[ji].json.is_editing());
+        // 確定できない入力のままなら保存しない
+        select!(app, "23");
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::F2, Modifiers::NONE)], false);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::A, CTRL_MOD), egui::Event::Text("\"a\"b\"".into())], false);
+        app.run(&ctx, Action::Save);
+        assert_eq!(std::fs::read_to_string(&js).unwrap(), "[\"changed\", 23]");
+        assert!(app[ji].json.is_editing());
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Escape, Modifiers::NONE)], false);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert!(!app[ji].json.is_editing());
+    }
+
+    #[test]
+    fn json_tree_editor_scrolls_to_added_item() {
+        let t = Tmp::new();
+        let body = format!("[\n{}\n]", (0..80).map(|i| format!("  {i}")).collect::<Vec<_>>().join(",\n"));
+        let js = t.file("a.json", body.as_bytes());
+        let mut app = app();
+        open(&mut app, &js);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        let ji = app.tabs_iter().position(|d| d.path.as_deref() == Some(js.as_path())).unwrap();
+        app.active = ji;
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        // 根に子を足すと、画面の外の最後に足した要素の入力欄へスクロールして、すぐ打てる
+        let rev = app[ji].rev;
+        let doc = json::parse::parse(&body, Default::default()).unwrap();
+        let sp = json::edit::op(&doc, &body, 0, json::edit::Op::AddChild).unwrap();
+        app.ctl(|c| c.apply_json_edit(&ctx, 1.0, rev, sp));
+        assert!(app[ji].json.is_editing());
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::A, CTRL_MOD), egui::Event::Text("5".into())], false);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Enter, Modifiers::NONE)], false);
+        assert!(app[ji].text.ends_with("  79,\n  5\n]"), "{}", &app[ji].text[app[ji].text.len() - 20..]);
+    }
+
     #[test]
     fn json_tree_edit_and_undo() {
         let t = Tmp::new();
