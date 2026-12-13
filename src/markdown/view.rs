@@ -168,6 +168,8 @@ struct Cx<'a> {
     find_seq: usize,
     /// 同じブロックの中で、これまでに記録した塊の本文の長さの合計 (`PreviewHit::pos` の通算のずらし)
     find_body: usize,
+    /// 描き終えてから文字の上に重ねる一致の強調 (範囲, 背景色, 文字の塊, その左上, 描いたときの見える範囲)
+    find_over: Vec<(egui::Rect, egui::Color32, std::sync::Arc<Galley>, egui::Pos2, egui::Rect)>,
 }
 
 /// 組んだ塊の中の、検索語の一致 (組んだ文字列の文字位置の範囲, 本文だけの文字位置の範囲。昇順)。
@@ -318,7 +320,7 @@ impl Cx<'_> {
         &mut self,
         ui: &egui::Ui,
         slot: Option<egui::layers::ShapeIdx>,
-        galley: &Galley,
+        galley: &std::sync::Arc<Galley>,
         origin: egui::Pos2,
         marks: &[Mark],
     ) {
@@ -337,7 +339,7 @@ impl Cx<'_> {
             return;
         }
         let painter = ui.painter();
-        let (normal, current) = crate::match_colors(ui.visuals().dark_mode);
+        let (normal, current) = (crate::MATCH_BG, crate::MATCH_BG_CURRENT);
         let origin = snap_pos(origin, ui.ctx().pixels_per_point());
         let clip = ui.clip_rect();
         let rows = &galley.rows;
@@ -381,6 +383,7 @@ impl Cx<'_> {
                     #[cfg(test)]
                     FIND_SHAPES.with(|c| c.set(c.get() + 1));
                     shapes.push(egui::Shape::rect_filled(rc, 0.0, if is_cur { current } else { normal }));
+                    self.find_over.push((rc, if is_cur { current } else { normal }, galley.clone(), origin, clip));
                 }
             }
             self.out.find_hits.push(PreviewHit { key, range: r, pos, top: top - self.content_top, bottom: bottom - self.content_top });
@@ -1061,6 +1064,7 @@ pub fn show_edit(ui: &mut egui::Ui, doc: &MdDoc, opts: &ViewOpts, edit: &EditIn,
         find_start: None,
         find_seq: 0,
         find_body: 0,
+        find_over: Vec::new(),
     };
     // ドラッグは文字の選択に使うので、ドラッグでスクロールしない (ホイール・スクロールバーで動かす)
     let mut area = egui::ScrollArea::vertical().id_salt(id_salt).auto_shrink([false, false]).drag_to_scroll(false);
@@ -1074,6 +1078,10 @@ pub fn show_edit(ui: &mut egui::Ui, doc: &MdDoc, opts: &ViewOpts, edit: &EditIn,
                 ui.spacing_mut().item_spacing.y = 0.0;
                 set_footnote_numbers(&doc.blocks);
                 render_blocks(&mut cx, ui, &doc.blocks, id_salt, false);
+                // 一致の強調は、文字を描き終えてから上に重ねる (文字を先に描く所と後に描く所があるので、まとめて最後に)
+                for (r, bg, g, pos, clip) in std::mem::take(&mut cx.find_over) {
+                    crate::paint_match_over(&ui.painter().with_clip_rect(clip), r, bg, &g, pos);
+                }
             });
         });
     let target_y = cx.scroll_target_y.take();
@@ -3569,11 +3577,31 @@ $E = mc^2$ 見出しHx
         let ctx = egui::Context::default();
         let (out, shapes) = run_screen(&ctx, &doc, 3, &find_opts("abc", None, false), 800.0, 600.0);
         assert_eq!(out.find_hits.len(), 1);
-        let (normal, _) = crate::match_colors(true);
+        let normal = crate::MATCH_BG;
         let code_bg = egui::Visuals::dark().code_bg_color;
         let fill = |c: egui::Color32| shapes.iter().position(|s| matches!(s, egui::Shape::Rect(r) if r.fill == c));
         let (Some(ic), Some(if_)) = (fill(code_bg), fill(normal)) else { panic!("図形が無い") };
         assert!(ic < if_, "コード背景 {ic} が検索の背景 {if_} より先");
+    }
+
+    /// 検索の一致は、文字を描いた後に透けない背景と黒い文字を上から重ねる (段落・表のセル)
+    #[test]
+    fn find_repaints_match_text_black() {
+        let doc = crate::markdown::parse("x abc y\n\n| h |\n|---|\n| abc |\n");
+        let ctx = egui::Context::default();
+        let (out, shapes) = run_screen(&ctx, &doc, 3, &find_opts("abc", None, false), 800.0, 600.0);
+        assert_eq!(out.find_hits.len(), 2);
+        let black: Vec<usize> = shapes
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| matches!(s, egui::Shape::Text(t) if t.override_text_color == Some(crate::MATCH_TEXT)))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(black.len(), 2, "一致ごとに黒い文字");
+        let last_plain = shapes.iter().rposition(|s| matches!(s, egui::Shape::Text(t) if t.override_text_color.is_none())).unwrap();
+        assert!(black.iter().all(|&i| i > last_plain), "本文を描いた後に重ねる");
+        // 黒い文字の直前に、透けない背景
+        assert!(black.iter().all(|&i| matches!(&shapes[i - 1], egui::Shape::Rect(r) if r.fill == crate::MATCH_BG)));
     }
 
     /// 読み取りの表と編集できる表で、同じセルの HitKey が同じになる
