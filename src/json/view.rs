@@ -380,6 +380,104 @@ fn with_text(doc: &JsonDoc, src: &str, n: u32, field: u8, f: impl FnOnce(&str)) 
     }
 }
 
+/// ツリーの一致 `hits` (同じキー・値の中は昇順) を `repl` に置き換えた全文 (プレビューの置換)。
+/// - 文字列 (キー・値): 表示の文字 (エスケープを戻し、改行を ↵ などにした文字) の一致の所を替え、
+///   JSON の文字列の書き方に直して書き戻す (`\r` は表示に出ないので、直後の文字と一緒に扱う)
+/// - 数・true/false/null: 原文の文字を替え、JSON の値として正しいときだけ書き戻す
+fn replace_tree(doc: &JsonDoc, src: &str, hits: &[TreeHit], repl: &str) -> crate::markdown::view::Replaced {
+    let mut failed = 0usize;
+    let mut done = 0usize;
+    let mut splices: Vec<(Range<usize>, String)> = Vec::new();
+    let mut i = 0usize;
+    while i < hits.len() {
+        let (n, field) = (hits[i].node, hits[i].field);
+        let mut j = i;
+        while j < hits.len() && hits[j].node == n && hits[j].field == field {
+            j += 1;
+        }
+        let group = &hits[i..j];
+        i = j;
+        let node = &doc.nodes[n as usize];
+        let (span, is_str) = if field == 0 {
+            match node.key_span() {
+                Some(k) => (k, true),
+                None => {
+                    failed += group.len();
+                    continue;
+                }
+            }
+        } else {
+            match node.kind {
+                Kind::String => (node.span(), true),
+                Kind::Number | Kind::True | Kind::False | Kind::Null => (node.span(), false),
+                Kind::Object | Kind::Array => {
+                    failed += group.len();
+                    continue;
+                }
+            }
+        };
+        let raw = &src[span.clone()];
+        // 表示の文字 (one_line_max) の位置 → 元の文字の位置
+        let chars: Vec<char> = if is_str { parse::decode_str(raw).chars().collect() } else { raw.chars().collect() };
+        let shown: Vec<usize> = (0..chars.len()).filter(|&k| chars[k] != '\r' || !is_str).collect();
+        let mut out = String::new();
+        let mut last = 0usize;
+        let mut ok = true;
+        for h in group {
+            if h.pos.start >= h.pos.end || h.pos.end > shown.len() || h.pos.start < last_shown(&shown, last) {
+                ok = false;
+                break;
+            }
+            let a = if h.pos.start == 0 { 0 } else { shown[h.pos.start - 1] + 1 };
+            let b = shown[h.pos.end - 1] + 1;
+            out.extend(&chars[last..a]);
+            out.push_str(repl);
+            last = b;
+        }
+        if !ok {
+            failed += group.len();
+            continue;
+        }
+        out.extend(&chars[last..]);
+        let new_raw = if is_str {
+            edit::encode_str(&out)
+        } else {
+            // 値として正しいときだけ (数の中の数字を文字にした、などは置き換えない)
+            let valid = parse::parse(&out, Opts { lenient: false, max_nodes: Some(2) })
+                .is_ok_and(|d| d.nodes.len() == 1 && !d.nodes[0].kind.is_container());
+            if !valid {
+                failed += group.len();
+                continue;
+            }
+            out
+        };
+        done += group.len();
+        splices.push((span, new_raw));
+    }
+    splices.sort_by_key(|(r, _)| r.start);
+    let mut text = String::with_capacity(src.len());
+    let mut last = 0usize;
+    for (r, s) in &splices {
+        text.push_str(&src[last..r.start]);
+        text.push_str(s);
+        last = r.end;
+    }
+    text.push_str(&src[last..]);
+    let edit = match (splices.first(), splices.last()) {
+        (Some((f, _)), Some((l, _))) => {
+            let delta: isize = splices.iter().map(|(r, s)| s.len() as isize - r.len() as isize).sum();
+            Some((f.start..l.end, ((l.end - f.start) as isize + delta) as usize))
+        }
+        _ => None,
+    };
+    crate::markdown::view::Replaced { text, done, failed, edit }
+}
+
+/// 元の文字の位置 `last` までに出した表示の文字の数 (一致が前の一致と重ならないかを見る)
+fn last_shown(shown: &[usize], last: usize) -> usize {
+    shown.partition_point(|&k| k < last)
+}
+
 /// ツリーのキーと値から `query` を探す (ノードの順、同じノードではキー・値の順)。`cap` 件で打ち切る
 fn search_tree(doc: &JsonDoc, src: &str, query: &str, cs: bool, cap: usize) -> (Vec<TreeHit>, bool) {
     let mut hits = Vec::new();
@@ -618,6 +716,40 @@ impl JsonView {
     }
 
     /// ツリーにしてある本文の版 (まだ無ければ `None`)
+    /// プレビューの置換: 一致 `targets` (`None` ならすべての一致) を `repl` に置き換えた全文。
+    /// ツリーが版 `rev` の本文を解析したものでなければ `None`
+    pub fn replace_hits(
+        &self,
+        rev: u64,
+        targets: Option<&[(HitKey, Range<usize>)]>,
+        query: &str,
+        cs: bool,
+        repl: &str,
+    ) -> Option<crate::markdown::view::Replaced> {
+        let p = self.parsed.as_ref().filter(|p| p.rev == rev)?;
+        let (all, _) = search_tree(&p.doc, &p.src, query, cs, usize::MAX);
+        let mut failed = 0usize;
+        let hits: Vec<TreeHit> = match targets {
+            None => all,
+            Some(ts) => {
+                let mut v: Vec<TreeHit> = Vec::new();
+                for (k, r) in ts {
+                    // 今の文字の一致になっているものだけ (古い一覧の一致は置き換えない)
+                    match all.iter().find(|h| h.key(&p.doc) == *k && h.pos == *r) {
+                        Some(h) => v.push(TreeHit { node: h.node, field: h.field, pos: h.pos.clone() }),
+                        None => failed += 1,
+                    }
+                }
+                v.sort_by_key(|h| (h.node, h.field, h.pos.start));
+                v.dedup_by(|a, b| a.node == b.node && a.field == b.field && a.pos == b.pos);
+                v
+            }
+        };
+        let mut r = replace_tree(&p.doc, &p.src, &hits, repl);
+        r.failed += failed;
+        Some(r)
+    }
+
     pub fn tree_rev(&self) -> Option<u64> {
         self.parsed.as_ref().map(|p| p.rev)
     }
@@ -1949,6 +2081,40 @@ mod tests {
     }
 
     /// 検索: キーと値 (表示の文字) を探す。オブジェクト・配列の値・配列の番号は探さない
+    /// プレビューの置換: キー・文字列の値は表示の文字で替えて書き直す。数などは正しい値になるときだけ
+    #[test]
+    fn replace_keys_and_values() {
+        let all = |s: &str, q: &str, repl: &str| {
+            let mut v = JsonView::default();
+            v.refresh(s, 1, 1.0, false, false);
+            v.replace_hits(1, None, q, false, repl).unwrap()
+        };
+        let r = all(r#"{"abc": "x abc", "n": 12, "t": true, "e": "a\"abc\nabc"}"#, "abc", "q\"");
+        assert_eq!(r.text, r#"{"q\"": "x q\"", "n": 12, "t": true, "e": "a\"q\"\nq\""}"#);
+        assert_eq!((r.done, r.failed), (4, 0));
+        // 数: 正しい数になるときだけ
+        let r = all(r#"{"a": 12, "b": 312}"#, "1", "9");
+        assert_eq!(r.text, r#"{"a": 92, "b": 392}"#);
+        let r = all(r#"{"a": 12}"#, "1", "x");
+        assert_eq!((r.text.as_str(), r.done, r.failed), (r#"{"a": 12}"#, 0, 1));
+        let r = all(r#"[true]"#, "true", "false");
+        assert_eq!(r.text, "[false]");
+        // 改行 (表示は ↵) を含む一致・\r は直後の文字と一緒に
+        let r = all(r#"["a\r\nb"]"#, "a↵b", "c");
+        assert_eq!(r.text, r#"["c"]"#);
+        // 1 件だけ・古い一致は置き換えない
+        let mut v = JsonView::default();
+        let s = r#"{"k": "abc abc"}"#;
+        v.refresh(s, 1, 1.0, false, false);
+        let st = v.parsed.as_ref().unwrap().doc.nodes[1].start as usize;
+        let one = v.replace_hits(1, Some(&[(HitKey { start: st, idx: 1 }, 4..7)]), "abc", false, "Z").unwrap();
+        assert_eq!(one.text, r#"{"k": "abc Z"}"#);
+        assert_eq!(one.edit, Some((6..15, 7)));
+        let stale = v.replace_hits(1, Some(&[(HitKey { start: st, idx: 1 }, 1..4)]), "abc", false, "Z").unwrap();
+        assert_eq!((stale.done, stale.failed), (0, 1));
+        assert!(v.replace_hits(2, None, "abc", false, "Z").is_none(), "版が違えば置き換えない");
+    }
+
     #[test]
     fn search_finds_keys_and_values() {
         let s = r#"{"Abc": "xabc", "n": [1, "a\nabc", {"abc": true}], "k\"abc": 12.5, "t": "日本abc"}"#;

@@ -108,6 +108,32 @@ pub fn parse(text: &str) -> MdDoc {
     doc
 }
 
+/// 本文に見える文字のうち、原文にそのまま書いてある所 (原文のバイト範囲。昇順で、隣り合う所はつなぐ)。
+/// プレビューの置換で、原文の一致が見える文字かどうかを見分けるのに使う
+/// (リンクの行き先・記法の記号・エスケープ・文字参照・画像の代わりの文字・数式は入らない)
+pub fn literal_spans(text: &str) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    let mut img = 0usize;
+    for (ev, range) in Parser::new_ext(text, options()).into_offset_iter() {
+        match ev {
+            Event::Start(Tag::Image { .. }) => img += 1,
+            Event::End(TagEnd::Image) => img = img.saturating_sub(1),
+            Event::Text(s) | Event::Code(s) | Event::InlineHtml(s) | Event::Html(s) if img == 0 && !s.is_empty() => {
+                let Some(raw) = text.get(range.clone()) else { continue };
+                let Some(i) = raw.find(&*s) else { continue };
+                let r = range.start + i..range.start + i + s.len();
+                match out.last_mut() {
+                    Some(l) if l.end == r.start => l.end = r.end,
+                    Some(l) if l.end > r.start => {}
+                    _ => out.push(r),
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// tight なリストの項目の文字は、最初の行内要素の範囲から段落の範囲を作るので、
 /// 先頭が `\[` のようなエスケープだと `\` の後ろから始まってしまう。段落の始まりを `\` に戻す
 fn fix_escape_starts(blocks: &mut [Block], text: &str) {

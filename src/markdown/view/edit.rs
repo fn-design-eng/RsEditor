@@ -579,7 +579,7 @@ fn slice<'t>(text: &'t str, r: &Range<usize>) -> &'t str {
 }
 
 /// コードブロックの中身 (解析結果) を、編集欄の文字列にする (改行は LF、最後の改行は除く)
-fn code_buf(t: &str) -> String {
+pub(super) fn code_buf(t: &str) -> String {
     let t = t.replace("\r\n", "\n");
     t.strip_suffix('\n').unwrap_or(&t).to_string()
 }
@@ -786,7 +786,7 @@ fn snap_mid(buf: &str, idx: usize, right: bool) -> usize {
 }
 
 /// 書式つきテキストを、段落・見出しの原文にする
-fn body_of(level: Option<u8>, rich: &RichText, conv: &Conventions) -> String {
+pub(super) fn body_of(level: Option<u8>, rich: &RichText, conv: &Conventions) -> String {
     let md = rich.to_markdown(conv);
     match level {
         Some(l) => rich::heading_markdown(l, &md),
