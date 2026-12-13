@@ -11624,7 +11624,10 @@ impl Ctl<'_> {
             d.json.open_editor(f);
         }
         if d.shows_source() {
-            self.w.scroll_req = Some((d.id, caret));
+            // ソースは自分でスクロールせず、ツリーに合わせて動かす (ソースをカーソルの所へスクロールさせると、
+            // 連動の主がソースに替わり、ツリーがソースの位置へ引き戻される。行を選んだときと同じ)
+            let id = d.id;
+            self.w.md_sync.follow_preview(id);
         }
         self.w.status = "書き換えました (Ctrl+Z で元に戻せます)".into();
         true
@@ -15636,6 +15639,57 @@ body
         frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Escape, Modifiers::NONE)], false);
         frame(&ctx, &mut app, &mut time, vec![], false);
         assert!(!app[ji].json.is_editing());
+    }
+
+    /// 分割で、ツリーの入力欄で書き換えて確定しても、ツリーのスクロールは動かない
+    /// (ソースをカーソルの所へスクロールさせると、連動の主がソースに替わり、ツリーが引き戻される)
+    #[test]
+    fn json_tree_edit_keeps_tree_scroll() {
+        let t = Tmp::new();
+        let body = format!("[\n{}\n]", (0..400).map(|i| format!("  {i}")).collect::<Vec<_>>().join(",\n"));
+        let js = t.file("a.json", body.as_bytes());
+        let mut app = app();
+        open(&mut app, &js);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        let ji = app.tabs_iter().position(|d| d.path.as_deref() == Some(js.as_path())).unwrap();
+        app.active = ji;
+        app.run(&ctx, Action::SetView(ViewMode::Split));
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        // ソースを 200 の所へ動かし、ツリーをそれに合わせる
+        let at = |i: usize| body.find(&format!("  {i},")).unwrap() + 2;
+        app.ctl(|c| c.move_source_cursor(&ctx, at(200)));
+        // ソースのスクロールは何フレームかかけて動く: 止まるまで待つ
+        for _ in 0..40 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let before = app.md_sync.offsets().1.expect("ツリーを描いた");
+        assert!(before > 0.0, "ツリーもスクロールしている");
+        // 見えている少し上の値をツリーで選んで (クリックと同じく、ツリーを主にする)、書き換える
+        app.ctl(|c| {
+            let d = &mut c.docs[c.w.active];
+            let (t, r, l, id) = (d.text.clone(), d.rev, json::is_lenient(d.path.as_deref()), d.id);
+            d.json.after_edit(&t, r, l, at(195));
+            c.w.md_sync.follow_preview(id);
+        });
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let before = app.md_sync.offsets().1.unwrap();
+        assert!(app.md_sync.preview_leads());
+        app.ctl(|c| c.docs[c.w.active].json.open_editor(json::edit::Field::Value));
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert!(app[ji].json.is_editing());
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::A, CTRL_MOD), egui::Event::Text("9".into())], false);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Enter, Modifiers::NONE)], false);
+        assert!(app[ji].text.contains("\n  9,\n  196,"), "書き換えた");
+        for _ in 0..5 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        assert_eq!(app.md_sync.offsets().1.unwrap(), before, "ツリーは動かない");
+        assert!(app.md_sync.preview_leads(), "ツリーが主のまま");
     }
 
     /// ツリーを隠す前に入力欄を確定する。確定できなければ切り替えない。読み直しの途中に打った入力を守る。

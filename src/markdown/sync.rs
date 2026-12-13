@@ -210,6 +210,12 @@ impl MdSync {
         (self.last_src_off, self.last_prev_off)
     }
 
+    /// 主がプレビューか (テスト用)
+    #[cfg(test)]
+    pub fn preview_leads(&self) -> bool {
+        self.leader == Some(Side::Preview)
+    }
+
     /// ソースの欄が受け取るスクロール量の要求
     pub fn take_src_set(&mut self, doc_id: u64) -> Option<f32> {
         self.ensure_doc(doc_id);
