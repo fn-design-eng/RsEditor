@@ -1008,12 +1008,9 @@ pub mod test_hooks {
 /// なお、この最後の確認から置き換えの瞬間までの間に他のプログラムが書き込む競合は、
 /// 原理的には残る (Windows のファイル置き換えに「指紋が同じときだけ」という条件を付ける
 /// 方法が無いため)。その間隔は一瞬に絞ってある。
-pub fn atomic_write(path: &Path, bytes: &[u8], expect: &Expect) -> Result<Written, WriteError> {
-    atomic_write_digested(path, bytes, content_digest(bytes), expect)
-}
-
-/// `atomic_write` と同じ。`digest` は `bytes` の内容の要約 (`content_digest`)。
-/// 呼び出し側でも要約を使うときに、同じ内容を 2 回なめないためのもの
+///
+/// `digest` は `bytes` の内容の要約 (`content_digest`)。呼び出し側でも要約を使うときに、
+/// 同じ内容を 2 回なめないためのもの
 pub fn atomic_write_digested(
     path: &Path,
     bytes: &[u8],
@@ -1024,6 +1021,12 @@ pub fn atomic_write_digested(
     let temp = unused_sibling(path, "tmp");
     let backup = unused_sibling(path, "bak");
     atomic_write_at(path, bytes, digest, expect, &temp, &backup)
+}
+
+/// テスト用: `atomic_write_digested` を、要約をその場で求めて呼ぶ (本体の保存では使わない)
+#[cfg(test)]
+pub fn atomic_write(path: &Path, bytes: &[u8], expect: &Expect) -> Result<Written, WriteError> {
+    atomic_write_digested(path, bytes, content_digest(bytes), expect)
 }
 
 /// 書き込みが成功した後の、保存先の状態
@@ -1046,7 +1049,7 @@ pub enum Written {
     },
 }
 
-/// `atomic_write` の本体。一時ファイル・控えの名前を指定する。
+/// `atomic_write_digested` の本体。一時ファイル・控えの名前を指定する。
 ///
 /// 書いた後の確認: 置き換えの後で保存先の内容を読み直し、書いた内容の要約と比べる。
 /// 同じときだけ、そのとき取った指紋を「自分が書いたもの」として返す。属性 (更新日時・
