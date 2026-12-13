@@ -7056,15 +7056,25 @@ fn spare_size(g: InitGeom) -> egui::Vec2 {
     g.inner_size * g.ppp
 }
 
+/// 画面に出すアプリの名前と版 (タイトルバーと状態表示の右端)。
+/// 環境変数 `RSE_SCREENSHOT=1` で起動したときは版を出さない (ヘルプ・使い方ガイドの画面の写しを
+/// 撮るとき用。開発版の番号を写さず、版が上がっても撮り直さずに済むように。`tools/help_shots.ps1` が付ける)
+fn app_label() -> &'static str {
+    static LABEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    LABEL.get_or_init(|| app_label_for(std::env::var_os("RSE_SCREENSHOT").is_some_and(|v| v == "1")))
+}
+
+fn app_label_for(screenshot: bool) -> String {
+    if screenshot {
+        APP_NAME.to_string()
+    } else {
+        format!("{} v{}", APP_NAME, APP_VERSION)
+    }
+}
+
 /// ウィンドウのタイトルバーの文字列 (選択中の文書の名前。未保存なら先頭に `*`)
 fn window_title(d: &Doc) -> String {
-    format!(
-        "{}{} - {} v{}",
-        if d.has_unsaved() { "*" } else { "" },
-        d.title(),
-        APP_NAME,
-        APP_VERSION
-    )
+    format!("{}{} - {}", if d.has_unsaved() { "*" } else { "" }, d.title(), app_label())
 }
 
 /// ウィンドウ `id` を作るときのタイトル。ウィンドウごとに違う印で、`Sys::find_window_by_title` で
@@ -9847,7 +9857,7 @@ impl Ctl<'_> {
     fn status_bar(&self, ui: &mut egui::Ui) {
         let d = &self.docs[self.w.active];
         let chars = d.stats.as_ref().map_or(0, |s| s.chars);
-        let ver_text = format!("{} v{}", APP_NAME, APP_VERSION);
+        let ver_text = app_label().to_string();
         let enc_text = d.enc.label().to_string();
         let eol_text = d.eol.label().to_string();
         let mixed_text = format!("改行混在 → {} で保存", d.eol.label());
@@ -16763,6 +16773,13 @@ x");
         frame(&mut core, key(Modifiers::COMMAND));
         assert!(core.sh.requests.is_empty());
         assert_eq!(win(&core, w1).tabs.len(), 2, "Ctrl+N は新しいタブ");
+    }
+
+    /// 撮影用の指定 (`RSE_SCREENSHOT=1`) のときだけ、タイトルと状態表示に版を出さない
+    #[test]
+    fn app_label_hides_version_only_for_screenshots() {
+        assert_eq!(app_label_for(false), format!("RsEditor v{}", APP_VERSION));
+        assert_eq!(app_label_for(true), "RsEditor");
     }
 
     /// ヘルプはアプリに 1 つ: どのウィンドウからでも開け、開いていれば切り替えて前に出す。
