@@ -2064,7 +2064,7 @@ mod tests {
         assert!(y >= snap.off && y + rh <= snap.off + snap.view_h, "見える所へスクロールした ({y}, {})", snap.off);
         assert_eq!(out.find_hits[0].top, y, "一致の位置はその行");
         assert!(v.st.sel_node.is_none(), "選択は変えない");
-        // 一致の文字は、透けない背景の上に黒で描き直す
+        // 一致の文字は、透けない背景の上に描き直す
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
             ..Default::default()
@@ -2085,12 +2085,19 @@ mod tests {
                 v.show(ui, &inp);
             });
         });
-        let black = full
+        let over: Vec<&egui::epaint::TextShape> = full
             .shapes
             .iter()
-            .filter(|c| matches!(&c.shape, egui::Shape::Text(t) if t.override_text_color == Some(crate::MATCH_TEXT)))
-            .count();
-        assert_eq!(black, 1, "見えている一致の文字を黒で描く");
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.fallback_color == crate::MATCH_TEXT => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(over.len(), 1, "見えている一致の文字を描き直す");
+        // 色分けの色 (数の色) は、黒にせず、同じ色合いのまま暗くする
+        let colors: Vec<egui::Color32> = over[0].galley.rows.iter().flat_map(|r| r.visuals.mesh.vertices.iter().map(|v| v.color)).collect();
+        assert!(colors.iter().any(|c| *c != crate::MATCH_TEXT && c.a() == 255), "{colors:?}");
+        assert!(colors.contains(&crate::MATCH_TEXT), "「: 」などの色の無い文字は黒");
         // 検索しないとき (検索バーが閉じている) は一致を出さない
         assert!(run(&mut v, None).find_hits.is_empty());
         // 多すぎるときは打ち切る

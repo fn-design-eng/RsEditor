@@ -3584,7 +3584,7 @@ $E = mc^2$ 見出しHx
         assert!(ic < if_, "コード背景 {ic} が検索の背景 {if_} より先");
     }
 
-    /// 検索の一致は、文字を描いた後に透けない背景と黒い文字を上から重ねる (段落・表のセル)
+    /// 検索の一致は、文字を描いた後に透けない背景と、読める濃さの文字を上から重ねる (段落・表のセル)
     #[test]
     fn find_repaints_match_text_black() {
         let doc = crate::markdown::parse("x abc y\n\n| h |\n|---|\n| abc |\n");
@@ -3594,11 +3594,11 @@ $E = mc^2$ 見出しHx
         let black: Vec<usize> = shapes
             .iter()
             .enumerate()
-            .filter(|(_, s)| matches!(s, egui::Shape::Text(t) if t.override_text_color == Some(crate::MATCH_TEXT)))
+            .filter(|(_, s)| matches!(s, egui::Shape::Text(t) if t.fallback_color == crate::MATCH_TEXT))
             .map(|(i, _)| i)
             .collect();
         assert_eq!(black.len(), 2, "一致ごとに黒い文字");
-        let last_plain = shapes.iter().rposition(|s| matches!(s, egui::Shape::Text(t) if t.override_text_color.is_none())).unwrap();
+        let last_plain = shapes.iter().rposition(|s| matches!(s, egui::Shape::Text(t) if t.fallback_color != crate::MATCH_TEXT)).unwrap();
         assert!(black.iter().all(|&i| i > last_plain), "本文を描いた後に重ねる");
         // 黒い文字の直前に、透けない背景
         assert!(black.iter().all(|&i| matches!(&shapes[i - 1], egui::Shape::Rect(r) if r.fill == crate::MATCH_BG)));
