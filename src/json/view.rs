@@ -17,6 +17,7 @@ use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId};
 
 use super::edit::{self, Field, Op, Splice};
+use crate::markdown::view::{HitKey, PreviewFind, PreviewHit};
 use super::parse::{self, decode_str_limit, key_units, JsonDoc, Kind, Opts, NONE};
 use super::{path_string, segs_of};
 
@@ -225,6 +226,12 @@ pub struct JsonView {
     followed: Option<(u64, usize)>,
     /// ツリーが本文より古くなった時刻 (今の本文のものなら `None`)
     stale_since: Option<f64>,
+    /// 検索の一致 (解析の版・検索語・大文字小文字の区別が同じあいだ作り置く)
+    find_cache: Option<FindCache>,
+    /// 行の一覧のうちノードの行の (ノード, 行の番号)。ノードの順 (解析の版, 開閉の版, 表)
+    row_nodes: Option<RowNodes>,
+    /// 次に描くとき、この行が見えるようにスクロールする (検索の今の一致)
+    scroll_node: Option<u32>,
     /// 行ごとの位置の表 (解析の版, 開閉の版, 行の高さ, 表)。どれかが変わったときだけ作り直す
     blocks: Option<(u64, u64, u32, Arc<Vec<BlockPos>>)>,
     /// 行の中で書き換えている値・キー
@@ -321,6 +328,92 @@ impl Editing {
 /// 行の (原文のバイト範囲, 上端, 下端)
 pub type BlockPos = (Range<usize>, f32, f32);
 
+/// ツリーの検索の一致 1 件
+#[derive(Clone, Debug, PartialEq)]
+struct TreeHit {
+    node: u32,
+    /// 0 = キー, 1 = 値
+    field: u8,
+    /// 表示の文字 (`one_line_max` で 1 行にした、切り詰めない文字) の中の文字位置
+    pos: Range<usize>,
+}
+
+impl TreeHit {
+    fn key(&self, doc: &JsonDoc) -> HitKey {
+        HitKey { start: doc.nodes[self.node as usize].start as usize, idx: self.field as usize }
+    }
+}
+
+/// 行の一覧のうちノードの行の (ノード, 行の番号) を、(解析の版, 開閉の版) とともに
+type RowNodes = (u64, u64, Vec<(u32, u32)>);
+
+/// 作り置いた検索の一致
+struct FindCache {
+    rev: u64,
+    query: String,
+    case_sensitive: bool,
+    hits: Vec<TreeHit>,
+    capped: bool,
+}
+
+/// ノード `n` の、キー (`field` 0)・値 (1) の表示の文字を `f` に渡す (キー・値が無い、オブジェクト・配列の値は渡さない)。
+/// 逆斜線の無い文字列・数・true などは、原文をそのまま渡す (大きな文書でも、文字列を作り直さない)
+fn with_text(doc: &JsonDoc, src: &str, n: u32, field: u8, f: impl FnOnce(&str)) {
+    let node = &doc.nodes[n as usize];
+    let raw = if field == 0 {
+        match node.key_span() {
+            Some(k) => &src[k],
+            None => return,
+        }
+    } else {
+        match node.kind {
+            Kind::String => &src[node.span()],
+            Kind::Number | Kind::True | Kind::False | Kind::Null => return f(&src[node.span()]),
+            Kind::Object | Kind::Array => return,
+        }
+    };
+    let inner = &raw[1..raw.len() - 1];
+    if inner.bytes().any(|b| b == b'\\' || b < 0x20) {
+        f(&one_line_max(&parse::decode_str(raw), usize::MAX));
+    } else {
+        f(inner);
+    }
+}
+
+/// ツリーのキーと値から `query` を探す (ノードの順、同じノードではキー・値の順)。`cap` 件で打ち切る
+fn search_tree(doc: &JsonDoc, src: &str, query: &str, cs: bool, cap: usize) -> (Vec<TreeHit>, bool) {
+    let mut hits = Vec::new();
+    if query.is_empty() {
+        return (hits, false);
+    }
+    let mut capped = false;
+    // 検索語の畳み込みは 1 回だけ (値ごとに作り直さない)
+    let m = crate::search::Matcher::new(query, cs);
+    'all: for n in 0..doc.nodes.len() as u32 {
+        for field in 0..2u8 {
+            with_text(doc, src, n, field, |t| {
+                // 文字位置は、一致の手前だけ数える (一致の無い値は数えない)
+                let (mut b0, mut c0) = (0usize, 0usize);
+                m.for_each(t, |a, b| {
+                    if hits.len() >= cap {
+                        capped = true;
+                        return false;
+                    }
+                    let ca = c0 + t[b0..a].chars().count();
+                    let cb = ca + t[a..b].chars().count();
+                    (b0, c0) = (b, cb);
+                    hits.push(TreeHit { node: n, field, pos: ca..cb });
+                    true
+                });
+            });
+            if capped {
+                break 'all;
+            }
+        }
+    }
+    (hits, capped)
+}
+
 /// 描画に渡すもの
 pub struct Input<'a> {
     pub text: &'a str,
@@ -335,6 +428,9 @@ pub struct Input<'a> {
     pub caret: Option<usize>,
     /// このフレームで、ツリーのスクロール量をこの値にする (分割のときのスクロールの連動)
     pub set_scroll_y: Option<f32>,
+    /// 検索 (Ctrl+F) の一致の色付け・今の一致へのスクロール (Markdown のプレビューと同じ形)。
+    /// 一致はキー (`HitKey::idx` が 0) と値 (1) の、表示の文字 (改行などを記号にした 1 行) の文字位置
+    pub find: Option<PreviewFind>,
 }
 
 /// 描いたツリーの様子 (分割のときのスクロールの連動に使う)
@@ -363,6 +459,10 @@ pub struct Out {
     pub snap: Option<TreeSnap>,
     /// ツリーでの編集: 版 (`.0`) の本文への置き換え。Ctrl+Z で戻せるよう、呼ぶ側で本文に当てる
     pub edit: Option<(u64, Splice)>,
+    /// 検索の一致 (`Input::find` があるとき)。上から下の順。たたまれた所の一致は、見えている手前の行の位置
+    pub find_hits: Vec<PreviewHit>,
+    /// 一致が多すぎて、`find_hits` を打ち切った
+    pub find_capped: bool,
 }
 
 /// 行の操作 (描き終えてからまとめて行う)
@@ -399,6 +499,9 @@ impl JsonView {
         self.st.sel_node = None;
         self.blocks = None;
         self.editing = None;
+        self.find_cache = None;
+        self.row_nodes = None;
+        self.scroll_node = None;
     }
 
     /// 本文を書き換えた直後: すぐ解析し直し、カーソルを置いたバイト位置 `byte` の値を選ぶ
@@ -515,7 +618,6 @@ impl JsonView {
     }
 
     /// ツリーにしてある本文の版 (まだ無ければ `None`)
-    #[cfg(test)]
     pub fn tree_rev(&self) -> Option<u64> {
         self.parsed.as_ref().map(|p| p.rev)
     }
@@ -755,6 +857,11 @@ impl JsonView {
                 self.reveal_at(caret);
             }
         }
+        // 検索: 一致を (解析し直したか、検索語が変わったときだけ) 探し直す。今の一致へ移るときは、親を開く
+        let find = inp.find.as_ref().filter(|f| !f.query.is_empty());
+        if let Some(f) = find {
+            self.prepare_find(f);
+        }
         let Some(p) = &self.parsed else { return out };
         let fresh = self.st.rows.as_ref().is_some_and(|(r, v, _)| *r == p.rev && *v == self.st.ver);
         if !fresh {
@@ -775,7 +882,33 @@ impl JsonView {
             }
             left <= 0.0
         };
-        let (mut acts, drawn) = draw_tree(ui, p, rows, self.st.sel_node, inp, !current, fade, &mut self.editing);
+        let hits = find.and(self.find_cache.as_ref()).map_or(&[][..], |c| &c.hits[..]);
+        let scroll_node = self.scroll_node.take();
+        let (mut acts, drawn) =
+            draw_tree(ui, p, rows, self.st.sel_node, inp, !current, fade, &mut self.editing, hits, scroll_node);
+        if let Some(c) = find.and(self.find_cache.as_ref()) {
+            // 一致の上端・下端: その行 (たたまれた所なら、見えている手前の行) の位置
+            let key = (p.rev, self.st.ver);
+            if self.row_nodes.as_ref().is_none_or(|(r, v, _)| (*r, *v) != key) {
+                let v = rows.iter().enumerate().filter_map(|(i, r)| match r {
+                    Row::Node(n) => Some((*n, i as u32)),
+                    _ => None,
+                });
+                self.row_nodes = Some((key.0, key.1, v.collect()));
+            }
+            let rn = &self.row_nodes.as_ref().expect("作ったばかり").2;
+            out.find_hits = c
+                .hits
+                .iter()
+                .map(|h| {
+                    let i = rn.partition_point(|(n, _)| *n <= h.node);
+                    let row = if i == 0 { 0 } else { rn[i - 1].1 };
+                    let top = row as f32 * drawn.row_h;
+                    PreviewHit { key: h.key(&p.doc), range: h.pos.clone(), pos: h.pos.clone(), top, bottom: top + drawn.row_h }
+                })
+                .collect();
+            out.find_capped = c.capped;
+        }
         if let Some((n, o)) = bar_op.filter(|_| current) {
             acts.push(Act::Op(n, o));
         }
@@ -817,6 +950,27 @@ impl JsonView {
         out
     }
 
+    /// 検索の一致を用意する。今の一致へスクロールするなら、その値の親を開き、次に描くときにスクロールする
+    fn prepare_find(&mut self, f: &PreviewFind) {
+        let Some(p) = &self.parsed else { return };
+        let ok = self
+            .find_cache
+            .as_ref()
+            .is_some_and(|c| c.rev == p.rev && c.query == f.query && c.case_sensitive == f.case_sensitive);
+        if !ok {
+            let (hits, capped) = search_tree(&p.doc, &p.src, &f.query, f.case_sensitive, crate::search::MAX_STORED_MATCHES);
+            self.find_cache = Some(FindCache { rev: p.rev, query: f.query.clone(), case_sensitive: f.case_sensitive, hits, capped });
+        }
+        if !f.scroll_to_current {
+            return;
+        }
+        let Some((k, r)) = &f.current else { return };
+        let c = self.find_cache.as_ref().expect("上で作った");
+        let Some(n) = c.hits.iter().find(|h| h.key(&p.doc) == *k && h.pos == *r).map(|h| h.node) else { return };
+        self.open_to(n);
+        self.scroll_node = Some(n);
+    }
+
     /// バイト位置 `byte` にある値を選び、ツリーで見えるようにする (親を開き、子の続きの中なら件数を増やす)
     fn reveal_at(&mut self, byte: usize) {
         let Some(p) = &self.parsed else { return };
@@ -831,8 +985,14 @@ impl JsonView {
             self.st.selected = Some((ids[n as usize], path_string(&segs_of(doc, &p.src, n))));
             self.st.sel_node = Some(n);
         }
-        // 親をたどって開く (同じ値の中でカーソルが動いたときも、たたまれていれば開く)。
-        // 子の続き (CHILD_PAGE 件ごと) の先にあるなら、そこまで出す。変えたときだけ行の一覧を作り直す
+        self.open_to(n);
+    }
+
+    /// ノード `n` の親をたどって開く (同じ値の中でカーソルが動いたときも、たたまれていれば開く)。
+    /// 子の続き (CHILD_PAGE 件ごと) の先にあるなら、そこまで出す。変えたときだけ行の一覧を作り直す
+    fn open_to(&mut self, n: u32) {
+        let Some(p) = &self.parsed else { return };
+        let (doc, ids) = (&p.doc, &p.ids);
         let mut changed = false;
         let mut child = n;
         let mut cur = doc.nodes[n as usize].parent;
@@ -1033,9 +1193,14 @@ fn pal(ui: &egui::Ui) -> Pal {
 
 /// 1 行に出せる形にする (改行・タブを記号にし、長ければ切る)
 fn one_line(s: &str) -> String {
+    one_line_max(s, PREVIEW_CHARS)
+}
+
+/// `one_line` の、切り詰める長さ (文字数) を決められるもの
+fn one_line_max(s: &str, max: usize) -> String {
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i >= PREVIEW_CHARS {
+        if i >= max {
             out.push('…');
             break;
         }
@@ -1095,6 +1260,65 @@ fn push_value(job: &mut LayoutJob, doc: &JsonDoc, src: &str, n: u32, font: &Font
     }
 }
 
+/// 行 `n` を組んだ文字の中での、キーの見える長さ (キーは先頭から)・値の開始・値の見える長さ (文字数)。
+/// 切り詰めて足した「…」は、見える長さに入れない
+fn row_spans(doc: &JsonDoc, src: &str, n: u32) -> (usize, usize, usize) {
+    let node = &doc.nodes[n as usize];
+    // 文字列の (見える文字数, 「…」も含めた組んだ文字数)
+    let str_len = |raw: &str| {
+        let (d, cut) = decode_str_limit(raw, PREVIEW_CHARS);
+        let l = one_line(&d).chars().count();
+        (l, l + usize::from(cut))
+    };
+    let (key_len, val_start) = match node.key_span() {
+        Some(k) => {
+            let (l, all) = str_len(&src[k]);
+            (l, all + 2)
+        }
+        None if node.parent != NONE => (0, format!("{}: ", node.index).chars().count()),
+        None => (0, 0),
+    };
+    let (val_start, val_len) = match node.kind {
+        Kind::String => (val_start + 1, str_len(&src[node.span()]).0),
+        Kind::Number => (val_start, src[node.span()].chars().count().min(PREVIEW_CHARS)),
+        Kind::True | Kind::False | Kind::Null => (val_start, node.span().len()),
+        Kind::Object | Kind::Array => (val_start, 0),
+    };
+    (key_len, val_start, val_len)
+}
+
+/// 行 `n` の検索の一致に背景を描く (`origin` は組んだ行の左上。行の文字より先に描く)
+#[allow(clippy::too_many_arguments)]
+fn paint_hits(
+    ui: &egui::Ui,
+    doc: &JsonDoc,
+    src: &str,
+    n: u32,
+    hits: &[TreeHit],
+    f: &PreviewFind,
+    galley: &egui::Galley,
+    origin: egui::Pos2,
+    rect: egui::Rect,
+) {
+    let i = hits.partition_point(|h| h.node < n);
+    let mine = hits[i..].iter().take_while(|h| h.node == n);
+    let mut spans = None;
+    let (normal, current) = crate::match_colors(ui.visuals().dark_mode);
+    for h in mine {
+        let (kl, vs, vl) = *spans.get_or_insert_with(|| row_spans(doc, src, n));
+        let (base, len) = if h.field == 0 { (0, kl) } else { (vs, vl) };
+        // 切り詰めて見えていない所の一致は描かない
+        if h.pos.start >= len {
+            continue;
+        }
+        let (a, b) = (base + h.pos.start, base + h.pos.end.min(len));
+        let x = |c: usize| galley.pos_from_ccursor(egui::text::CCursor::new(c)).min.x;
+        let rc = egui::Rect::from_x_y_ranges(origin.x + x(a)..=origin.x + x(b), rect.y_range());
+        let is_cur = f.current.as_ref().is_some_and(|(k, r)| *k == h.key(doc) && *r == h.pos);
+        ui.painter().rect_filled(rc, 0.0, if is_cur { current } else { normal });
+    }
+}
+
 /// 描いたツリーの様子
 struct Drawn {
     row_h: f32,
@@ -1114,6 +1338,8 @@ fn draw_tree(
     dim: bool,
     fade: bool,
     editing: &mut Option<Editing>,
+    hits: &[TreeHit],
+    scroll_node: Option<u32>,
 ) -> (Vec<Act>, Drawn) {
     let mut acts = Vec::new();
     let (doc, src) = (&p.doc, p.src.as_str());
@@ -1128,16 +1354,24 @@ fn draw_tree(
     // 行の間を詰める (show_rows が見える範囲を決める行の高さと、実際に描く行の高さをそろえるため、呼ぶ前に)
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut area = egui::ScrollArea::both().id_salt(inp.salt).auto_shrink([false, false]);
-    if let Some(y) = inp.set_scroll_y {
+    // ScrollArea は `id_salt` をもう一度 `Id::new` に通してから、識別子にする
+    let sid = ui.make_persistent_id(egui::Id::new(inp.salt));
+    let view_h = ui.available_height().max(row_h);
+    let scroll_row = scroll_node.and_then(|n| rows.iter().position(|r| *r == Row::Node(n)));
+    if let Some(i) = scroll_row {
+        // 検索の今の一致の行: 見えていなければ、上から 3 割ほどの所に出す
+        let off = egui::scroll_area::State::load(ui.ctx(), sid).map_or(0.0, |s| s.offset.y);
+        let (top, bottom) = (i as f32 * row_h, (i + 1) as f32 * row_h);
+        if top < off || bottom > off + view_h {
+            area = area.vertical_scroll_offset((top - view_h * 0.3).max(0.0));
+        }
+    } else if let Some(y) = inp.set_scroll_y {
         area = area.vertical_scroll_offset(y);
     } else if let Some(ed) = editing.as_mut().filter(|e| e.scroll) {
         // 開いた入力欄の行が見えていなければ、見える所までスクロールする (描くのは見えている行だけなので)
         ed.scroll = false;
         if let Some(i) = rows.iter().position(|r| *r == Row::Node(ed.node)) {
-            // ScrollArea は `id_salt` をもう一度 `Id::new` に通してから、識別子にする
-            let sid = ui.make_persistent_id(egui::Id::new(inp.salt));
             let off = egui::scroll_area::State::load(ui.ctx(), sid).map_or(0.0, |s| s.offset.y);
-            let view_h = ui.available_height().max(row_h);
             let (top, bottom) = (i as f32 * row_h, (i + 1) as f32 * row_h);
             if top < off {
                 area = area.vertical_scroll_offset(top);
@@ -1190,7 +1424,11 @@ fn draw_tree(
                                 }
                             }
                             None => {
-                                ui.painter().galley(egui::pos2(tri.right(), gy), galley, pal.weak);
+                                let origin = egui::pos2(tri.right(), gy);
+                                if let Some(f) = inp.find.as_ref().filter(|f| f.paint) {
+                                    paint_hits(ui, doc, src, n, hits, f, &galley, origin, rect);
+                                }
+                                ui.painter().galley(origin, galley, pal.weak);
                             }
                         }
                         let on_tri = resp.interact_pointer_pos().is_some_and(|q| q.x < tri.right() && q.x >= tri.left() - 2.0);
@@ -1710,6 +1948,132 @@ mod tests {
         assert!(t0.elapsed().as_secs() < 20, "{:?}", t0.elapsed());
     }
 
+    /// 検索: キーと値 (表示の文字) を探す。オブジェクト・配列の値・配列の番号は探さない
+    #[test]
+    fn search_finds_keys_and_values() {
+        let s = r#"{"Abc": "xabc", "n": [1, "a\nabc", {"abc": true}], "k\"abc": 12.5, "t": "日本abc"}"#;
+        let mut v = JsonView::default();
+        v.refresh(s, 1, 1.0, false, false);
+        let p = v.parsed.as_ref().unwrap();
+        let text = |h: &TreeHit| {
+            let mut out = String::new();
+            with_text(&p.doc, &p.src, h.node, h.field, |t| out = t.chars().skip(h.pos.start).take(h.pos.len()).collect());
+            out
+        };
+        let (hits, capped) = search_tree(&p.doc, &p.src, "abc", false, 100);
+        assert!(!capped);
+        let got: Vec<(u8, String)> = hits.iter().map(|h| (h.field, text(h))).collect();
+        assert_eq!(
+            got,
+            [(0, "Abc"), (1, "abc"), (1, "abc"), (0, "abc"), (0, "abc"), (1, "abc")].map(|(f, t)| (f, t.to_owned())),
+            "{hits:?}"
+        );
+        // 文字位置は表示の文字のもの (逆斜線は戻し、改行は記号 1 文字)
+        assert_eq!(hits[2].pos, 2..5, "a↵abc");
+        assert_eq!(hits[3].pos, 0..3);
+        assert_eq!(hits[4].pos, 2..5, "k\"abc");
+        assert_eq!(hits[5].pos, 2..5, "日本abc");
+        // 大文字小文字を区別する
+        assert_eq!(search_tree(&p.doc, &p.src, "abc", true, 100).0.len(), 5);
+        // 数・true も探す。ノードの順
+        let (h, _) = search_tree(&p.doc, &p.src, "1", false, 100);
+        assert_eq!(h.iter().map(|h| (h.field, text(h))).collect::<Vec<_>>(), [(1, "1".to_owned()), (1, "1".to_owned())]);
+        assert_eq!(search_tree(&p.doc, &p.src, "true", false, 100).0.len(), 1);
+        // 打ち切り
+        let (h, capped) = search_tree(&p.doc, &p.src, "abc", false, 3);
+        assert_eq!((h.len(), capped), (3, true));
+        assert!(search_tree(&p.doc, &p.src, "", false, 100).0.is_empty());
+    }
+
+    /// 行を組んだ文字の中の、キー・値の位置 (色付けの位置)
+    #[test]
+    fn row_spans_match_the_row() {
+        let long = "y".repeat(PREVIEW_CHARS + 5);
+        let s = format!(r#"{{"ke\ny": "va", "a": [7, "{long}"], "{long}": null}}"#);
+        let mut v = JsonView::default();
+        v.refresh(&s, 1, 1.0, false, false);
+        let p = v.parsed.as_ref().unwrap();
+        let ctx = egui::Context::default();
+        let mut pal = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| pal = Some(super::pal(ui)));
+        });
+        let pal = pal.unwrap();
+        let font = FontId::monospace(14.0);
+        for n in 1..p.doc.nodes.len() as u32 {
+            let text = row_job(&p.doc, &p.src, n, &font, &pal).text;
+            let chars: Vec<char> = text.chars().collect();
+            let (kl, vs, vl) = row_spans(&p.doc, &p.src, n);
+            let mut key = String::new();
+            with_text(&p.doc, &p.src, n, 0, |t| key = t.chars().take(kl).collect());
+            assert_eq!(chars[..kl].iter().collect::<String>(), key, "{text}");
+            let mut val = String::new();
+            with_text(&p.doc, &p.src, n, 1, |t| val = t.chars().take(vl).collect());
+            assert_eq!(chars[vs..vs + vl].iter().collect::<String>(), val, "{text}");
+        }
+    }
+
+    /// 検索の今の一致へ移る: たたまれた所の値なら親を開き、その行へスクロールする。一致の位置は上から順
+    #[test]
+    fn find_reveals_current_hit() {
+        let items = (0..3000).map(|i| format!("{{\"i\": {i}}}")).collect::<Vec<_>>().join(",");
+        let s = format!("{{\"a\": {{\"b\": [{items}]}}}}");
+        let ctx = egui::Context::default();
+        let mut v = JsonView { st: TreeState { depth_default: 1, ..TreeState::default() }, ..JsonView::default() };
+        let run = |v: &mut JsonView, find: Option<PreviewFind>| {
+            let mut out = Out::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let inp = Input {
+                        text: &s,
+                        rev: 1,
+                        idle_secs: 1.0,
+                        lenient: false,
+                        font_size: 14.0,
+                        salt: egui::Id::new("t"),
+                        caret: None,
+                        set_scroll_y: None,
+                        find: find.clone(),
+                    };
+                    out = v.show(ui, &inp);
+                });
+            });
+            out
+        };
+        let f = PreviewFind { query: "2500".into(), case_sensitive: false, current: None, scroll_to_current: false, paint: true };
+        let out = run(&mut v, Some(f.clone()));
+        assert_eq!(out.find_hits.len(), 1, "たたまれた所の一致も数える");
+        assert!(!out.find_capped);
+        let h = out.find_hits[0].clone();
+        assert_eq!(h.key.idx, 1, "値の一致");
+        assert_eq!(&s[h.key.start..h.key.start + 4], "2500");
+        // 今の一致へ移る
+        let f2 = PreviewFind { current: Some((h.key, h.pos.clone())), scroll_to_current: true, ..f.clone() };
+        let out = run(&mut v, Some(f2));
+        let p = v.parsed.as_ref().unwrap();
+        let n = p.doc.node_at(h.key.start).unwrap();
+        let rows = &v.st.rows.as_ref().unwrap().2;
+        let i = rows.iter().position(|r| *r == Row::Node(n)).expect("開いて、行がある");
+        let rh = ctx.fonts(|f| f.row_height(&FontId::monospace(14.0))) + 4.0;
+        let snap = out.snap.unwrap();
+        let y = i as f32 * rh;
+        assert!(y >= snap.off && y + rh <= snap.off + snap.view_h, "見える所へスクロールした ({y}, {})", snap.off);
+        assert_eq!(out.find_hits[0].top, y, "一致の位置はその行");
+        assert!(v.st.sel_node.is_none(), "選択は変えない");
+        // 検索しないとき (検索バーが閉じている) は一致を出さない
+        assert!(run(&mut v, None).find_hits.is_empty());
+        // 多すぎるときは打ち切る
+        let many = PreviewFind { query: "i".into(), ..f };
+        let out = run(&mut v, Some(many));
+        assert_eq!(out.find_hits.len(), 3000);
+        let tops: Vec<f32> = out.find_hits.iter().map(|h| h.top).collect();
+        assert!(tops.windows(2).all(|w| w[0] <= w[1]), "上から順");
+    }
+
     /// ソースのカーソルの場所を選び、親を開き、子の続きの先なら件数を増やす
     #[test]
     fn caret_reveals_the_value() {
@@ -1751,7 +2115,7 @@ mod tests {
     fn stale_tree_fades_late() {
         let ctx = egui::Context::default();
         let mut v = JsonView::default();
-        let mut run = |v: &mut JsonView, text: &str, rev: u64, time: f64| {
+        let run = |v: &mut JsonView, text: &str, rev: u64, time: f64| {
             let raw = egui::RawInput {
                 time: Some(time),
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
@@ -1768,6 +2132,7 @@ mod tests {
                         salt: egui::Id::new("t"),
                         caret: None,
                         set_scroll_y: None,
+                        find: None,
                     };
                     v.show(ui, &inp);
                 });
@@ -1791,7 +2156,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut v = JsonView::default();
         let mut offs = Vec::new();
-        let mut run = |v: &mut JsonView, set: Option<f32>, evs: Vec<egui::Event>| {
+        let run = |v: &mut JsonView, set: Option<f32>, evs: Vec<egui::Event>| {
             let mut off = 0.0;
             let inp_ev = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
@@ -1809,6 +2174,7 @@ mod tests {
                         salt: egui::Id::new("t"),
                         caret: None,
                         set_scroll_y: set,
+                        find: None,
                     };
                     let out = v.show(ui, &inp);
                     off = out.snap.map_or(-1.0, |s| s.off);
@@ -1983,6 +2349,7 @@ mod tests {
                         salt: egui::Id::new("t"),
                         caret,
                         set_scroll_y: None,
+                        find: None,
                     };
                     out = v.show(ui, &inp);
                 });

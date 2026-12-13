@@ -57,15 +57,82 @@ struct Folded {
 ///
 /// 文書全体の畳み込み済み配列は作らず、検索語の長さ分だけの履歴を持ちながら
 /// 先頭から 1 文字ずつ流し込む (大きな文書でもメモリは増えない)。
-fn for_each_match_ci(text: &str, query: &str, mut f: impl FnMut(usize, usize) -> bool) {
-    let mut q: Vec<char> = Vec::new();
-    for c in query.chars() {
-        fold_char(c, |l, _| q.push(l));
+fn for_each_match_ci(text: &str, query: &str, f: impl FnMut(usize, usize) -> bool) {
+    Matcher::new(query, false).for_each(text, f);
+}
+
+/// 同じ検索語で、たくさんの短い文字列を探すためのもの (検索語の畳み込み・KMP の表を 1 回だけ作る)。
+/// 一致の決め方は `for_each_match` と同じ
+pub struct Matcher {
+    query: String,
+    case_sensitive: bool,
+    /// 畳み込んだ検索語と、その KMP の表 (大文字小文字を区別しないとき)
+    q: Vec<char>,
+    fail: Vec<usize>,
+    /// 検索語が ASCII だけなら、小文字にしたバイト列 (ASCII だけの文字列を速く探す)
+    ascii: Option<Vec<u8>>,
+}
+
+impl Matcher {
+    pub fn new(query: &str, case_sensitive: bool) -> Self {
+        let mut q: Vec<char> = Vec::new();
+        if !case_sensitive {
+            for c in query.chars() {
+                fold_char(c, |l, _| q.push(l));
+            }
+        }
+        let fail = kmp_table(&q);
+        let ascii = (!case_sensitive && query.is_ascii()).then(|| query.bytes().map(|b| b.to_ascii_lowercase()).collect());
+        Matcher { query: query.to_owned(), case_sensitive, q, fail, ascii }
     }
-    if q.is_empty() {
-        return;
+
+    /// `text` の中の一致を、左から順に重ならないように (開始, 終了) のバイト位置で `f` に渡す
+    /// (`f` が false を返したらそこで止める)
+    pub fn for_each(&self, text: &str, mut f: impl FnMut(usize, usize) -> bool) {
+        if self.query.is_empty() {
+            return;
+        }
+        if self.case_sensitive {
+            for (i, m) in text.match_indices(self.query.as_str()) {
+                if !f(i, i + m.len()) {
+                    return;
+                }
+            }
+            return;
+        }
+        if self.q.is_empty() {
+            return;
+        }
+        // ASCII だけの文字列と検索語: 1 文字は 1 バイト・畳み込みは ASCII の小文字化なので、バイトの KMP で同じ結果になる
+        if let Some(aq) = self.ascii.as_ref().filter(|_| text.is_ascii()) {
+            let (mut k, mut last_end) = (0usize, 0usize);
+            for (i, b) in text.bytes().enumerate() {
+                let l = b.to_ascii_lowercase();
+                while k > 0 && aq[k] != l {
+                    k = self.fail[k - 1];
+                }
+                if aq[k] == l {
+                    k += 1;
+                }
+                if k == aq.len() {
+                    let start = i + 1 - aq.len();
+                    if start >= last_end {
+                        last_end = i + 1;
+                        if !f(start, i + 1) {
+                            return;
+                        }
+                    }
+                    k = self.fail[k - 1];
+                }
+            }
+            return;
+        }
+        ci_core(text, &self.q, &self.fail, f);
     }
-    let fail = kmp_table(&q);
+}
+
+/// 大文字・小文字を区別しない検索の本体。`q` は畳み込んだ検索語 (空でない)、`fail` はその KMP の表
+fn ci_core(text: &str, q: &[char], fail: &[usize], mut f: impl FnMut(usize, usize) -> bool) {
     let mut window: VecDeque<Folded> = VecDeque::with_capacity(q.len().min(1 << 16) + 1);
     let mut last_end = 0;
     let mut k = 0;
@@ -422,6 +489,50 @@ pub fn current_index(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ASCII の速い道は、畳み込みの本体と同じ一致を返す (重なり・大文字小文字・止める)
+    #[test]
+    fn ascii_fast_path_matches_core() {
+        let cases = [
+            ("aaaa", "aa"),
+            ("aaa", "aa"),
+            ("AbcABCabc", "abc"),
+            ("xAbAbAby", "aba"),
+            ("abababab", "ABAB"),
+            ("no", "match"),
+            ("", "a"),
+            ("Q", "q"),
+        ];
+        for (text, q) in cases {
+            let m = Matcher::new(q, false);
+            assert!(m.ascii.is_some());
+            let mut fast = Vec::new();
+            m.for_each(text, |a, b| {
+                fast.push((a, b));
+                true
+            });
+            let mut core = Vec::new();
+            ci_core(text, &m.q, &m.fail, |a, b| {
+                core.push((a, b));
+                true
+            });
+            assert_eq!(fast, core, "{text} / {q}");
+            // 止める
+            let mut first = Vec::new();
+            m.for_each(text, |a, b| {
+                first.push((a, b));
+                false
+            });
+            assert_eq!(first, core.iter().take(1).copied().collect::<Vec<_>>());
+        }
+        // ASCII でない文字列は本体で探す (ケルビン記号は k と同じ)
+        let mut v = Vec::new();
+        Matcher::new("k", false).for_each("\u{212A}k", |a, b| {
+            v.push((a, b));
+            true
+        });
+        assert_eq!(v, [(0, 3), (3, 4)]);
+    }
 
     fn replaced(text: &str, q: &str, r: &str, cs: bool) -> (String, usize) {
         replace_all(text, q, r, cs).unwrap()
