@@ -39,21 +39,14 @@ const MIN_WINDOW_H: f32 = 300.0;
 /// 行番号の欄の右側の余白 (px)
 const GUTTER_PAD: f32 = 12.0;
 
-/// 検索一致の背景色 (通常の一致, 現在の一致)。半透明なので文字色の上でも読める
-fn match_colors(dark: bool) -> (egui::Color32, egui::Color32) {
-    let current = egui::Color32::from_rgba_unmultiplied(255, 140, 0, 200);
-    if dark {
-        (
-            egui::Color32::from_rgba_unmultiplied(200, 170, 0, 70),
-            current,
-        )
-    } else {
-        (
-            egui::Color32::from_rgba_unmultiplied(255, 230, 0, 120),
-            current,
-        )
-    }
-}
+/// 検索の一致の背景色 (透けない黄)。ブラウザの検索と同じく、ダーク・ライトのどちらでも
+/// 同じ色にし、一致の文字は `MATCH_TEXT` で描く (ヘルプの検索の強調と同じ色)
+const MATCH_BG: egui::Color32 = egui::Color32::from_rgb(0xFF, 0xE1, 0x4D);
+/// 現在の一致の背景色 (透けない橙)
+const MATCH_BG_CURRENT: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x96, 0x32);
+/// 一致の文字の色。ただし選択の色が上に塗られる所は、元の文字色のまま
+/// (ダークの選択の色は暗いので、黒では読めない)
+const MATCH_TEXT: egui::Color32 = egui::Color32::BLACK;
 
 /// これより大きい文書は、保存内容との完全な比較 (ハッシュ) をしない (入力のたびに全文を走査して
 /// 重くならないように)。その場合は、編集したら変更あり (dirty) のままにする
@@ -829,37 +822,131 @@ fn input_split(
     }
 }
 
-/// 一致箇所の背景を付けた LayoutJob 用のセクションを作る。全体を隙間なく覆うように並べる
+/// これより大きい文書では、選択・未確定文字列と重なる一致の見た目を変えない (透けない背景に
+/// 黒のまま)。選択との重なりのために、選択が変わるたびに全文のレイアウトをやり直して、
+/// 操作が重くならないように。なお、現在の一致 (橙) が変わったときのレイアウトのやり直しは、
+/// 文書の大きさによらず従来どおり起きる (選択が一致とちょうど同じになった・外れたとき)
+const SEL_RECOLOR_LIMIT: usize = 1024 * 1024;
+
+/// 一致の見た目を変える範囲 (文字位置)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MatchOverlay {
+    range: (usize, usize),
+    /// true: 変換中の未確定文字列。一致の背景を付けない (変換対象の文節の背景
+    /// (`paint_preedit`) が透けない背景に隠れないように)。
+    /// false: egui が選択の色を塗る範囲。背景は選択の色に隠れるので、そのままでよい
+    preedit: bool,
+}
+
+/// 一致の見た目を変える範囲。変換中は未確定文字列 (= 選択範囲)、そうでなければ、編集欄に
+/// フォーカスがあるときに egui が選択の色を塗る範囲 (変換中は `hide_selection_fill` で選択の
+/// 色を消している)。`len` (本文のバイト数) が `SEL_RECOLOR_LIMIT` を超えるときは None
+fn match_overlay(ctx: &egui::Context, id: egui::Id, composing: bool, len: usize) -> Option<MatchOverlay> {
+    if len > SEL_RECOLOR_LIMIT || !ctx.memory(|m| m.has_focus(id)) {
+        return None;
+    }
+    let range = editor_sel(ctx, id).filter(|&(s, e)| s < e)?;
+    Some(MatchOverlay { range, preedit: composing })
+}
+
+/// `overlay` のうち一致と重なる部分 (最初に重なる一致の番号と重なりの始まり、最後に重なる
+/// 一致の番号と重なりの終わり、未確定文字列か)。一致と重ならなければ None。
+/// `chars` (一致の文字位置) は昇順で重ならないので、二分探索で求める。
+/// 強調の見た目はこの値だけで決まるので、描画の後の比べ直しにも使う (一致と関係のない所で
+/// 選択を動かしても、描き直さない)
+fn overlay_key(
+    overlay: Option<MatchOverlay>,
+    chars: &[(usize, usize)],
+) -> Option<(usize, usize, usize, usize, bool)> {
+    let o = overlay?;
+    let (s, e) = o.range;
+    let first = chars.partition_point(|&(_, b)| b <= s);
+    let end = chars.partition_point(|&(a, _)| a < e);
+    if first >= end {
+        return None;
+    }
+    let last = end - 1;
+    Some((first, s.max(chars[first].0), last, e.min(chars[last].1), o.preedit))
+}
+
+/// 一致箇所の背景を付けた LayoutJob 用のセクションを作る。全体を隙間なく覆うように並べる。
+///
+/// `ranges` は一致のバイト位置、`chars` は同じ一致の文字位置 (同じ順・同じ数)。
+/// 一致の文字は `MATCH_TEXT` (黒) で描くが、`overlay` と重なる所だけは元の文字色 `color` の
+/// まま描く。選択の色が塗られる範囲では、egui は選択の色を一致の背景の上 (文字の下) に塗るので
+/// 背景が見えず、黒では暗い選択の色の上で読めないため。未確定文字列の範囲では、一致の背景も
+/// 付けない (変換対象の文節の背景を見せるため)
 fn highlight_sections(
     text: &str,
     font: &egui::FontId,
     color: egui::Color32,
     ranges: &[(usize, usize)],
+    chars: &[(usize, usize)],
     current: Option<usize>,
-    bg: (egui::Color32, egui::Color32),
+    overlay: Option<MatchOverlay>,
 ) -> Vec<egui::text::LayoutSection> {
-    let section = |range: std::ops::Range<usize>, back: egui::Color32| egui::text::LayoutSection {
-        leading_space: 0.0,
-        byte_range: range,
-        format: egui::TextFormat {
-            background: back,
-            ..egui::TextFormat::simple(font.clone(), color)
-        },
+    let section = |range: std::ops::Range<usize>, back: egui::Color32, fore: egui::Color32| {
+        egui::text::LayoutSection {
+            leading_space: 0.0,
+            byte_range: range,
+            format: egui::TextFormat {
+                background: back,
+                ..egui::TextFormat::simple(font.clone(), fore)
+            },
+        }
+    };
+    // 文字位置と一致の数が合わないとき (念のため) は、選択との重なりを見ない
+    let overlay = overlay.filter(|o| o.range.0 < o.range.1 && chars.len() == ranges.len());
+    let sel = overlay.map(|o| o.range);
+    // 重なる部分の背景 (未確定文字列なら付けない)
+    let overlap_bg = |back: egui::Color32| {
+        if overlay.is_some_and(|o| o.preedit) {
+            egui::Color32::TRANSPARENT
+        } else {
+            back
+        }
     };
     let mut out = Vec::new();
     let mut pos = 0;
     for (i, &(a, b)) in ranges.iter().enumerate() {
-        if a < pos || a >= b || b > text.len() {
+        if a < pos || a >= b || b > text.len() || !text.is_char_boundary(a) || !text.is_char_boundary(b) {
             continue;
         }
         if a > pos {
-            out.push(section(pos..a, egui::Color32::TRANSPARENT));
+            out.push(section(pos..a, egui::Color32::TRANSPARENT, color));
         }
-        out.push(section(a..b, if Some(i) == current { bg.1 } else { bg.0 }));
+        let back = if Some(i) == current { MATCH_BG_CURRENT } else { MATCH_BG };
+        // 選択と重なる部分 (一致の中のバイト位置 x..y)
+        let overlap = sel.and_then(|(s, e)| {
+            let (ca, cb) = chars[i];
+            let (os, oe) = (s.max(ca), e.min(cb));
+            if os >= oe {
+                return None;
+            }
+            let byte_at = |c: usize| {
+                text[a..b]
+                    .char_indices()
+                    .nth(c - ca)
+                    .map_or(b, |(o, _)| a + o)
+            };
+            Some((byte_at(os), byte_at(oe)))
+        });
+        match overlap {
+            Some((x, y)) if x < y => {
+                if a < x {
+                    out.push(section(a..x, back, MATCH_TEXT));
+                }
+                out.push(section(x..y, overlap_bg(back), color));
+                if y < b {
+                    out.push(section(y..b, back, MATCH_TEXT));
+                }
+            }
+            _ => out.push(section(a..b, back, MATCH_TEXT)),
+        }
         pos = b;
     }
     if !out.is_empty() && pos < text.len() {
-        out.push(section(pos..text.len(), egui::Color32::TRANSPARENT));
+        out.push(section(pos..text.len(), egui::Color32::TRANSPARENT, color));
     }
     out
 }
@@ -9937,7 +10024,6 @@ impl Ctl<'_> {
         // 検索バーが開いていて検索語があるときだけ一致を強調する
         let find_on = self.w.find.open && !self.w.find.query.is_empty();
         let cs = self.w.find.case_sensitive;
-        let dark = ui.visuals().dark_mode;
         let composing = self.w.ime_guard.composing;
         let segs = self.w.ime_guard.segs.clone();
         let auto_indent = self.sh.auto_indent;
@@ -9980,7 +10066,7 @@ impl Ctl<'_> {
         // 選択がちょうど一致箇所と同じなら、それを「現在の一致」として濃く表示する
         // (このフレームの最初に求めた値。件数の表示と共有する)
         let exact = if find_on { self.w.find_pos.exact } else { None };
-        let colors = match_colors(dark);
+        let match_chars: &[(usize, usize)] = find_cache.map_or(&[], |c| c.matches.as_slice());
 
         // 行番号の桁数 (行数は改行の数から求める)
         let digits = line_count.to_string().len();
@@ -10020,6 +10106,9 @@ impl Ctl<'_> {
                     // 古い galley の文字の位置情報が無効になる。egui 自身のキャッシュは
                     // それを考慮しているので、そちらに任せる
                     let calls = std::cell::Cell::new(0u32);
+                    // レイアウトのときに、選択と重なる一致の文字色を決めるのに使った選択範囲
+                    // (描画の後に、egui が実際に選択の色を塗った範囲と比べる)
+                    let used_sel = std::cell::Cell::new(None::<Option<(usize, usize, usize, usize, bool)>>);
                     let mut layouter = |ui: &egui::Ui, s: &str, wrap_width: f32| {
                         let first = calls.get() == 0;
                         calls.set(calls.get() + 1);
@@ -10031,8 +10120,12 @@ impl Ctl<'_> {
                             if wrap { wrap_width } else { f32::INFINITY },
                         );
                         if first && !byte_ranges.is_empty() {
+                            // 選択の色が塗られる範囲 (編集欄にフォーカスがあり、変換中でないとき。
+                            // 変換中は選択の色を消している (`hide_selection_fill`))
+                            let sel = match_overlay(ui.ctx(), id, composing, s.len());
+                            used_sel.set(Some(overlay_key(sel, match_chars)));
                             let sections = highlight_sections(
-                                s, &font, text_color, byte_ranges, exact, colors,
+                                s, &font, text_color, byte_ranges, match_chars, exact, sel,
                             );
                             if !sections.is_empty() {
                                 job.sections = sections;
@@ -10057,6 +10150,21 @@ impl Ctl<'_> {
                     ui.visuals_mut().selection.bg_fill = old_fill;
                     paint_preedit_for(ui, &out, composing, &segs, old_fill, fill_slot);
                     let changed = out.response.changed();
+                    // レイアウトは、このフレームの入力 (クリック・ドラッグ・Shift+矢印) で選択や
+                    // フォーカスが変わる前に行われる。実際に選択の色を塗った範囲と違っていたら、
+                    // このフレームを捨てて描き直す (選択と文字色が 1 フレームずれて見えないように)
+                    if let Some(used) = used_sel.get() {
+                        if !changed
+                            && used
+                                != overlay_key(
+                                    match_overlay(ui.ctx(), id, composing, text.len()),
+                                    match_chars,
+                                )
+                            && !ui.ctx().will_discard()
+                        {
+                            ui.ctx().request_discard("search highlight follows the selection");
+                        }
+                    }
                     if let Some(cr) = out.cursor_range {
                         let idx = cr.primary.ccursor.index;
                         if idx != *cursor_idx || changed {
@@ -12239,6 +12347,140 @@ mod undo_tests {
         let mut ev = vec![enter(), egui::Event::Text("a".into())];
         g.filter(1.0, &mut ev);
         assert_eq!(ev.len(), 2);
+    }
+
+    /// 検索の強調: 一致は透けない背景に黒い文字、現在の一致は橙。一致の外は元の文字色で背景なし
+    #[test]
+    fn highlight_sections_use_opaque_bg_and_black_text() {
+        let font = egui::FontId::monospace(14.0);
+        let white = egui::Color32::WHITE;
+        // "xあbxあb" の「あb」(バイト 1..5 / 6..10、文字 1..3 / 4..6) の 2 件、2 件目が現在の一致
+        let text = "xあbxあb";
+        let secs = highlight_sections(text, &font, white, &[(1, 5), (6, 10)], &[(1, 3), (4, 6)], Some(1), None);
+        let got: Vec<_> = secs
+            .iter()
+            .map(|s| (s.byte_range.clone(), s.format.background, s.format.color))
+            .collect();
+        let none = egui::Color32::TRANSPARENT;
+        assert_eq!(
+            got,
+            vec![
+                (0..1, none, white),
+                (1..5, MATCH_BG, MATCH_TEXT),
+                (5..6, none, white),
+                (6..10, MATCH_BG_CURRENT, MATCH_TEXT),
+            ]
+        );
+        // 背景は透けない
+        assert_eq!(MATCH_BG.a(), 255);
+        assert_eq!(MATCH_BG_CURRENT.a(), 255);
+    }
+
+    /// 選択の色が塗られる範囲と重なる一致の部分は、元の文字色のまま (背景は一致の色のまま)
+    #[test]
+    fn highlight_sections_keep_text_color_under_selection() {
+        let font = egui::FontId::monospace(14.0);
+        let white = egui::Color32::WHITE;
+        let text = "xあbxあb";
+        // 選択が 2 件目の一致そのもの (文字 4..6)
+        let secs = highlight_sections(text, &font, white, &[(1, 5), (6, 10)], &[(1, 3), (4, 6)], Some(1), Some(sel_ov(4, 6)));
+        let got: Vec<_> = secs.iter().map(|s| (s.byte_range.clone(), s.format.color)).collect();
+        assert_eq!(got, vec![(0..1, white), (1..5, MATCH_TEXT), (5..6, white), (6..10, white)]);
+        // 選択が 1 件目の途中 (文字 2..5): 1 件目の「b」と 2 件目の「あ」だけ元の色
+        let secs = highlight_sections(text, &font, white, &[(1, 5), (6, 10)], &[(1, 3), (4, 6)], None, Some(sel_ov(2, 5)));
+        let got: Vec<_> = secs
+            .iter()
+            .map(|s| (s.byte_range.clone(), s.format.background, s.format.color))
+            .collect();
+        let none = egui::Color32::TRANSPARENT;
+        assert_eq!(
+            got,
+            vec![
+                (0..1, none, white),
+                (1..4, MATCH_BG, MATCH_TEXT),
+                (4..5, MATCH_BG, white),
+                (5..6, none, white),
+                (6..9, MATCH_BG, white),
+                (9..10, MATCH_BG, MATCH_TEXT),
+            ]
+        );
+        // 選択が空、または文字位置の数が合わないときは、重なりを見ない
+        for (chars, sel) in [(&[(1, 3), (4, 6)][..], Some(sel_ov(4, 4))), (&[(1, 3)][..], Some(sel_ov(4, 6)))] {
+            let secs = highlight_sections(text, &font, white, &[(1, 5), (6, 10)], chars, None, sel);
+            assert!(secs.iter().filter(|s| s.format.background != none).all(|s| s.format.color == MATCH_TEXT));
+        }
+    }
+
+    fn sel_ov(a: usize, b: usize) -> MatchOverlay {
+        MatchOverlay { range: (a, b), preedit: false }
+    }
+
+    /// 変換中の未確定文字列と重なる一致の部分は、背景を付けず元の文字色 (文節の背景を見せる)
+    #[test]
+    fn highlight_sections_clear_bg_under_preedit() {
+        let font = egui::FontId::monospace(14.0);
+        let white = egui::Color32::WHITE;
+        let none = egui::Color32::TRANSPARENT;
+        let pre = MatchOverlay { range: (2, 5), preedit: true };
+        let secs = highlight_sections("xあbxあb", &font, white, &[(1, 5), (6, 10)], &[(1, 3), (4, 6)], None, Some(pre));
+        let got: Vec<_> = secs
+            .iter()
+            .map(|s| (s.byte_range.clone(), s.format.background, s.format.color))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (0..1, none, white),
+                (1..4, MATCH_BG, MATCH_TEXT),
+                (4..5, none, white),
+                (5..6, none, white),
+                (6..9, none, white),
+                (9..10, MATCH_BG, MATCH_TEXT),
+            ]
+        );
+    }
+
+    /// 一致と重なる部分: 一致と関係のない所の選択は None、一致の中だけの違いを区別する
+    #[test]
+    fn overlay_key_reflects_only_the_overlap_with_matches() {
+        let chars = [(2, 4), (10, 12), (20, 22)];
+        let key = |a, b| overlay_key(Some(sel_ov(a, b)), &chars);
+        assert_eq!(overlay_key(None, &chars), None);
+        // 一致に触れない (隣り合うだけも含む)
+        assert_eq!(key(4, 10), None);
+        assert_eq!(key(13, 19), None);
+        assert_eq!(key(0, 2), None);
+        // 一致の外で端を動かしても同じ
+        assert_eq!(key(5, 15), Some((1, 10, 1, 12, false)));
+        assert_eq!(key(6, 18), key(5, 15));
+        // 一致の途中にかかる
+        assert_eq!(key(3, 21), Some((0, 3, 2, 21, false)));
+        assert_eq!(
+            overlay_key(Some(MatchOverlay { range: (3, 21), preedit: true }), &chars),
+            Some((0, 3, 2, 21, true))
+        );
+        assert_eq!(overlay_key(Some(sel_ov(1, 5)), &[]), None);
+    }
+
+    /// 一致の見た目を変える範囲: フォーカスがあり、大きすぎない文書のときだけ。変換中は未確定文字列
+    #[test]
+    fn match_overlay_only_when_focused_and_small() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("match_overlay_test");
+        set_editor_sel(&ctx, id, 1, 3);
+        // フォーカスが無い
+        assert_eq!(match_overlay(&ctx, id, false, 10), None);
+        ctx.memory_mut(|m| m.request_focus(id));
+        assert_eq!(match_overlay(&ctx, id, false, 10), Some(sel_ov(1, 3)));
+        assert_eq!(
+            match_overlay(&ctx, id, true, 10),
+            Some(MatchOverlay { range: (1, 3), preedit: true })
+        );
+        // 大きな文書
+        assert_eq!(match_overlay(&ctx, id, false, SEL_RECOLOR_LIMIT + 1), None);
+        // 空の選択
+        set_editor_sel(&ctx, id, 2, 2);
+        assert_eq!(match_overlay(&ctx, id, false, 10), None);
     }
 
     /// 変換中の範囲: Preedit で未確定文字列の範囲になり、Commit / 空 Preedit / Disabled で消える
