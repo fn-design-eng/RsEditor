@@ -11,6 +11,8 @@ use eframe::egui::{
 use std::path::PathBuf;
 
 mod edit;
+mod replace;
+pub use replace::{find_all as find_all_hits, replace_hits, Replaced};
 pub use edit::{table_menu_items, table_size_picker, BlocksCopy, CommitKind, EditCommit, EditIn, EditInfo, FormatCmd, TableCopy, UndoReq};
 use egui::text_edit::TextEditState;
 

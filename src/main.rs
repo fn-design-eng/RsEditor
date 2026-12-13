@@ -9862,6 +9862,10 @@ impl Ctl<'_> {
             self.w.status = "検索語を入力してください".into();
             return;
         }
+        if self.find_in_preview() {
+            self.replace_in_preview(ctx, false);
+            return;
+        }
         let cs = self.w.find.case_sensitive;
         let query = self.w.find.query.clone();
         let repl = self.w.find.replacement.clone();
@@ -9920,6 +9924,136 @@ impl Ctl<'_> {
         ctx.request_repaint();
     }
 
+    /// プレビューの中での置換 (検索の対象がプレビューのとき)。プレビューに見えている文字の一致だけを置き換え、
+    /// ソースへ書き戻す (リンクの行き先・記法の記号などは、検索語を含んでいても変えない)。Ctrl+Z 1 回で戻せる。
+    /// - `all` が false: 今の一致 (選んでいる一致) を置き換えて、次の一致を選ぶ。今の一致が無ければ、
+    ///   置き換えずに次の一致へ移る (ソースの「置換」と同じ決まり)
+    /// - `all` が true: 文書のすべての一致を置き換える (一覧の上限で打ち切った分も)
+    ///
+    /// 書き戻せない一致 (書き戻すと見た目の文字が狙いどおりにならない・JSON の値として正しくなくなる) は
+    /// 置き換えずに残し、件数を出す
+    fn replace_in_preview(&mut self, ctx: &egui::Context, all: bool) {
+        let cs = self.w.find.case_sensitive;
+        let (query, repl) = (self.w.find.query.clone(), self.w.find.replacement.clone());
+        let doc_id = self.docs[self.w.active].id;
+        // ツリーの入力欄で打ったままの書き換えを先に確定する (置換がそれを上書きしないように)
+        if self.docs[self.w.active].is_json() && self.docs[self.w.active].json.has_pending_edit() {
+            if let Err(m) = self.commit_tree_edit(ctx) {
+                self.w.status = format!("置換しませんでした: ツリーの入力欄を確定できません ({m})");
+                return;
+            }
+        }
+        // 1 件の置換: 今の一致と、その次の一致 (前のフレームの一覧から。最後なら先頭へ回る)
+        let mut cur = None;
+        let mut next = None;
+        if !all {
+            let st = self.w.pv_find.get(&doc_id).filter(|s| s.query == query && s.case_sensitive == cs);
+            let found = st.and_then(|st| {
+                let c = st.current.clone()?;
+                let k = st.hits.iter().position(|h| h.key == c.0 && h.pos == c.1)?;
+                let n = st.hits.len();
+                let nx = (n > 1).then(|| {
+                    let h = &st.hits[(k + 1) % n];
+                    (h.key, h.pos.clone())
+                });
+                Some((c, nx))
+            });
+            let Some((c, nx)) = found else {
+                // 今の一致が無い: 置き換えずに次の一致へ
+                self.find_jump_preview(ctx, true);
+                return;
+            };
+            cur = Some(c);
+            next = nx;
+        }
+        let d = &mut self.docs[self.w.active];
+        let targets: Option<Vec<(view::HitKey, std::ops::Range<usize>)>> = cur.clone().map(|c| vec![c]);
+        let res = if d.is_json() {
+            d.json.replace_hits(d.rev, targets.as_deref(), &query, cs, &repl)
+        } else {
+            let fresh;
+            let doc = match &d.md {
+                Some(m) if m.rev == d.rev => &m.doc,
+                _ => {
+                    fresh = markdown::parse(&d.text);
+                    &fresh
+                }
+            };
+            let ts = targets.unwrap_or_else(|| view::find_all_hits(doc, &query, cs));
+            Some(view::replace_hits(&d.text, doc, &ts, &query, cs, &repl))
+        };
+        let Some(r) = res else {
+            self.w.status = "ツリーを解析し直しています。少し待ってから、もう一度押してください".into();
+            return;
+        };
+        if r.done == 0 {
+            if all {
+                self.w.status = if r.failed == 0 {
+                    "見つかりません".into()
+                } else {
+                    format!("{} 件の一致は、プレビューからは置換できませんでした (ソースで置換できます)", r.failed)
+                };
+            } else {
+                self.w.status = "この一致は、プレビューからは置換できませんでした (ソースで置換できます)".into();
+                self.find_jump_preview(ctx, true);
+            }
+            return;
+        }
+        if r.text.len() > search::MAX_REPLACE_RESULT {
+            self.push_modal(Modal::Info(replace_error_message(&search::ReplaceError::TooLarge)));
+            return;
+        }
+        // カーソル: 1 件なら置き換えた所の後ろ、すべてなら今の位置のまま
+        let caret = match (&r.edit, all) {
+            (Some((rg, nl)), false) => search::byte_to_char(&r.text, rg.start + nl),
+            _ => d.cursor_idx.min(r.text.chars().count()),
+        };
+        let id = editor_id(d.id);
+        if !replace_text_with_undo(ctx, id, &mut d.text, r.text, (caret, caret)) {
+            self.push_modal(Modal::Info(replace_error_message(&search::ReplaceError::OutOfMemory)));
+            return;
+        }
+        self.w.md_typing = None;
+        let now = ctx.input(|i| i.time);
+        self.after_preview_change(ctx, now, caret);
+        let d = &self.docs[self.w.active];
+        if d.shows_source() {
+            // ソースは自分でスクロールせず、プレビューに合わせて動かす (連動の主をプレビューのままにする)
+            self.w.md_sync.follow_preview(doc_id);
+        }
+        // 次の一致を今の一致にする (置き換えでずれた位置を直す。一覧は次のフレームで作り直される)
+        let repl_chars = repl.chars().filter(|&c| c != '\r').count();
+        let st = self.w.pv_find.entry(doc_id).or_default();
+        st.current = match (next, &cur, &r.edit) {
+            (Some((k, p)), Some((ck, cp)), Some((rg, nl))) => {
+                let delta = *nl as isize - rg.len() as isize;
+                let key = if k != *ck && k.start >= rg.end {
+                    view::HitKey { start: (k.start as isize + delta) as usize, ..k }
+                } else {
+                    k
+                };
+                let pos = if k == *ck && p.start >= cp.end {
+                    let d = repl_chars as isize - cp.len() as isize;
+                    (p.start as isize + d) as usize..(p.end as isize + d) as usize
+                } else {
+                    p
+                };
+                Some((key, pos))
+            }
+            _ => None,
+        };
+        st.scroll = st.current.is_some();
+        let failed = if r.failed > 0 { format!("。{} 件はプレビューからは置換できませんでした", r.failed) } else { String::new() };
+        self.w.status = if all {
+            format!("{} 件を置換しました (Ctrl+Z で元に戻せます){failed}", r.done)
+        } else if st.current.is_some() {
+            "1 件置換しました".into()
+        } else {
+            "1 件置換しました (これ以上の一致はありません)".into()
+        };
+        ctx.request_repaint();
+    }
+
     /// すべての一致を置換する。
     ///
     /// 一致の一覧は使わず、文書を 2 回走査する (1 回目は件数と置換後の大きさだけを数え、
@@ -9927,6 +10061,10 @@ impl Ctl<'_> {
     fn replace_all_matches(&mut self, ctx: &egui::Context) {
         if self.w.find.query.is_empty() {
             self.w.status = "検索語を入力してください".into();
+            return;
+        }
+        if self.find_in_preview() {
+            self.replace_in_preview(ctx, true);
             return;
         }
         let cs = self.w.find.case_sensitive;
@@ -16560,7 +16698,7 @@ body
         assert_eq!(app[0].text, "Alpha beta\n\nZ\n");
     }
 
-    /// プレビューだけのタブの検索は、分割にせずプレビューの中を探す (置換は今までどおり分割にする)。
+    /// プレビューだけのタブの検索は、分割にせずプレビューの中を探す (置換もプレビューの中で行い、分割にしない)。
     /// 描画しても本文は変わらない
     #[test]
     fn md_find_switches_preview_to_split_and_frames_run() {
@@ -16583,7 +16721,7 @@ body
         app.run(&ctx, Action::SetView(ViewMode::Preview));
         app.find.replacement = "z".into();
         app.run(&ctx, Action::ReplaceAll);
-        assert_eq!(app[0].view_mode, ViewMode::Split);
+        assert_eq!(app[0].view_mode, ViewMode::Preview);
         assert!(app[0].text.contains("z z"));
         // プレビューのダブルクリック: 原文の位置へカーソルを移して分割にする (全角は文字位置に直す)
         app.run(&ctx, Action::SetView(ViewMode::Preview));
@@ -16767,6 +16905,98 @@ body
         app.run(&ctx, Action::FindNext);
         frame(&ctx, &mut app, &mut time, vec![], false);
         assert_eq!(app.status, "見つかりません");
+    }
+
+    /// プレビューの中での置換 (Markdown): 見えている文字の一致だけを置き換え、1 件ずつなら次の一致を選ぶ。
+    /// 表示はプレビューのまま、Ctrl+Z 1 回で戻せる
+    #[test]
+    fn md_replace_in_preview() {
+        let t = Tmp::new();
+        let src = "# abc\n\nx **abc** [abc](http://abc.example) y\n\nlast abc\n";
+        let md = t.file("a.md", src.as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        app.find.open = true;
+        app.find.show_replace = true;
+        app.find.query = "abc".into();
+        app.find.replacement = "Z".into();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        // 今の一致が無い: 置き換えずに最初の一致へ
+        app.run(&ctx, Action::ReplaceOne);
+        assert_eq!(app.status, "4 件中 1 件目を選択しました");
+        assert_eq!(app[0].text, src);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        // 1 件目を置き換えて、次の一致を選ぶ
+        app.run(&ctx, Action::ReplaceOne);
+        assert_eq!(app.status, "1 件置換しました");
+        assert_eq!(app[0].text, "# Z\n\nx **abc** [abc](http://abc.example) y\n\nlast abc\n");
+        assert_eq!(app[0].view_mode, ViewMode::Preview, "分割表示にしない");
+        for _ in 0..2 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        app.run(&ctx, Action::ReplaceOne);
+        assert_eq!(app[0].text, "# Z\n\nx **Z** [abc](http://abc.example) y\n\nlast abc\n", "選んだのは 2 件目");
+        // すべて置換: リンクの行き先は変えない
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        app.run(&ctx, Action::ReplaceAll);
+        assert_eq!(app.status, "2 件を置換しました (Ctrl+Z で元に戻せます)");
+        assert_eq!(app[0].text, "# Z\n\nx **Z** [Z](http://abc.example) y\n\nlast Z\n");
+        // Ctrl+Z 1 回で、すべて置換の前に戻る
+        let id = editor_id(app[0].id);
+        let h = srcedit::history(&ctx, id);
+        assert!(h.lock().undo(&mut app[0].text).is_some());
+        assert_eq!(app[0].text, "# Z\n\nx **Z** [abc](http://abc.example) y\n\nlast abc\n");
+        // 分割表示でソースを最後に触っていれば、今までどおりソースで置き換える (URL も)
+        app.run(&ctx, Action::SetView(ViewMode::Split));
+        let did = app[0].id;
+        app.last_pane.insert(did, FindPane::Source);
+        app.run(&ctx, Action::ReplaceAll);
+        assert_eq!(app[0].text, "# Z\n\nx **Z** [Z](http://Z.example) y\n\nlast Z\n");
+    }
+
+    /// プレビューの中での置換 (JSON のツリー): キー・値を置き換え、数を壊す置き換えはしない
+    #[test]
+    fn json_replace_in_tree() {
+        let t = Tmp::new();
+        let js = t.file("a.json", br#"{"abc": "x abc", "n": 1}"#);
+        let mut app = app();
+        open(&mut app, &js);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        let ji = app.tabs_iter().position(|d| d.path.as_deref() == Some(js.as_path())).unwrap();
+        app.active = ji;
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        app.find.open = true;
+        app.find.show_replace = true;
+        app.find.query = "abc".into();
+        app.find.replacement = "q\"".into();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        app.run(&ctx, Action::ReplaceOne);
+        assert_eq!(app.status, "2 件中 1 件目を選択しました");
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        app.run(&ctx, Action::ReplaceOne);
+        assert_eq!(app[ji].text, r#"{"q\"": "x abc", "n": 1}"#);
+        assert_eq!(app.status, "1 件置換しました");
+        for _ in 0..2 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        app.run(&ctx, Action::ReplaceOne);
+        assert_eq!(app[ji].text, r#"{"q\"": "x q\"", "n": 1}"#, "キーの書き換えでずれた値の一致を選んでいた");
+        // 数を壊す置き換えはしない
+        app.find.query = "1".into();
+        app.find.replacement = "x".into();
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        app.run(&ctx, Action::ReplaceAll);
+        assert_eq!(app.status, "1 件の一致は、プレビューからは置換できませんでした (ソースで置換できます)");
+        assert_eq!(app[ji].text, r#"{"q\"": "x q\"", "n": 1}"#);
+        assert_eq!(app[ji].view_mode, ViewMode::Preview);
     }
 
     /// 編集直後 (プレビューの解析が古い間) に、バーを閉じた状態で F3 を押しても、古い解析結果で
