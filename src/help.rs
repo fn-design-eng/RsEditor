@@ -5,7 +5,11 @@
 //! 実行ファイルに埋め込み、ごく簡単な Markdown (`parse`) で描く。
 
 use eframe::egui;
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+// help/images/ の PNG の表 (build.rs が作る): ("images/名前.png", 中身)
+include!(concat!(env!("OUT_DIR"), "/help_images.rs"));
 
 /// RsEditor 本体のライセンス
 pub const LICENSE_TEXT: &str = include_str!("../LICENSE");
@@ -50,6 +54,18 @@ pub enum Block {
     Para(Vec<Span>),
     /// 表 (見出しの行と、本文の行。どの行も見出しと同じ列数にそろえてある)
     Table { header: Vec<Vec<Span>>, rows: Vec<Vec<Vec<Span>>> },
+    /// 画像 (1 行だけの `![説明](images/名前.png)`)。path は `HELP_IMAGES` の名前
+    Image { path: String, alt: String },
+}
+
+/// 1 行だけの `![説明](パス)` を (パス, 説明) にする
+fn image_line(t: &str) -> Option<(String, String)> {
+    let rest = t.strip_prefix("![")?.strip_suffix(')')?;
+    let (alt, path) = rest.split_once("](")?;
+    if alt.contains(['[', ']']) || path.is_empty() || path.contains(['(', ')', ' ']) {
+        return None;
+    }
+    Some((path.to_owned(), alt.trim().to_owned()))
 }
 
 fn plain(text: &str) -> Span {
@@ -172,6 +188,12 @@ pub fn parse(md: &str) -> Vec<Block> {
                 continue;
             }
         }
+        // 画像 (1 行だけ)
+        if let Some((path, alt)) = image_line(t) {
+            end_para(&mut para, &mut blocks);
+            blocks.push(Block::Image { path, alt });
+            continue;
+        }
         // 見出し (# の後に空白)
         let hashes = t.bytes().take_while(|&b| b == b'#').count();
         if (1..=3).contains(&hashes) {
@@ -242,6 +264,7 @@ fn render(ui: &mut egui::Ui, blocks: &[Block]) {
                 table_no += 1;
                 ui.add_space(4.0);
             }
+            Block::Image { path, alt } => render_image(ui, path, alt, body),
             Block::Heading(level, spans) => {
                 let (size, above) = match level {
                     1 => (body * 1.6, 4.0),
@@ -269,6 +292,55 @@ fn render(ui: &mut egui::Ui, blocks: &[Block]) {
             }
         }
     }
+}
+
+/// 埋め込みの画像 (名前から中身)
+fn embedded_image(path: &str) -> Option<&'static [u8]> {
+    HELP_IMAGES.iter().find(|(n, _)| *n == path).map(|(_, b)| *b)
+}
+
+/// 画像のテクスチャ (名前ごとに 1 回だけ作って持つ。キャッシュは egui の Context ごと)。無い・読めないときは None
+fn image_texture(ctx: &egui::Context, path: &str) -> Option<egui::TextureHandle> {
+    type Cache = Arc<Mutex<HashMap<String, Option<egui::TextureHandle>>>>;
+    let cache: Cache = ctx.data_mut(|d| d.get_temp_mut_or_insert_with(egui::Id::new("help_image_cache"), Cache::default).clone());
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .entry(path.to_owned())
+        .or_insert_with(|| {
+            let bytes = embedded_image(path)?;
+            let icon = eframe::icon_data::from_png_bytes(bytes).ok()?;
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [icon.width as usize, icon.height as usize],
+                &icon.rgba,
+            );
+            Some(ctx.load_texture(format!("help:{path}"), image, egui::TextureOptions::LINEAR))
+        })
+        .clone()
+}
+
+/// 画像を描く。本文の幅に合わせて縮小する (拡大はしない。元の大きさは実ピクセルを DPI で割った大きさ)
+fn render_image(ui: &mut egui::Ui, path: &str, alt: &str, body: f32) {
+    ui.add_space(4.0);
+    match image_texture(ui.ctx(), path) {
+        Some(tex) => {
+            let native = tex.size_vec2() / ui.ctx().pixels_per_point();
+            let scale = (ui.available_width() / native.x.max(1.0)).min(1.0);
+            let size = native * scale;
+            let resp = ui.add(egui::Image::new((tex.id(), size)));
+            ui.painter().rect_stroke(
+                resp.rect,
+                0.0,
+                egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+            );
+            if !alt.is_empty() {
+                ui.add(egui::Label::new(egui::RichText::new(alt).size(body * 0.85).weak()).wrap());
+            }
+        }
+        None => {
+            ui.label(egui::RichText::new(format!("（画像がありません: {path}）")).size(body * 0.85).weak());
+        }
+    }
+    ui.add_space(6.0);
 }
 
 /// 行内の区間から文字列の組み立てを作る関数 (区間, 先頭の印, 大きさ, 見出しか)
@@ -581,6 +653,75 @@ mod tests {
 
     fn text(spans: &[Span]) -> String {
         spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    #[test]
+    fn image_lines() {
+        let b = parse("前\n![設定の画面](images/a.png)\n後\n![](images/b.png)\n文 ![x](images/c.png) 途中");
+        assert_eq!(b.len(), 5);
+        assert!(matches!(&b[0], Block::Para(s) if text(s) == "前"));
+        assert_eq!(b[1], Block::Image { path: "images/a.png".into(), alt: "設定の画面".into() });
+        assert!(matches!(&b[2], Block::Para(s) if text(s) == "後"));
+        // 空の説明は空のまま。行の途中の画像は段落の文字のまま
+        let b2 = parse("![](images/b.png)\n\n文 ![x](images/c.png) 途中");
+        assert_eq!(b2[0], Block::Image { path: "images/b.png".into(), alt: String::new() });
+        assert!(matches!(&b2[1], Block::Para(s) if text(s).contains("![x]")));
+        assert!(matches!(&parse("![x]()")[0], Block::Para(_)));
+    }
+
+    fn images_in(blocks: &[Block], out: &mut Vec<String>) {
+        for b in blocks {
+            if let Block::Image { path, .. } = b {
+                out.push(path.clone());
+            }
+        }
+    }
+
+    #[test]
+    fn referenced_images_are_embedded() {
+        for (name, body) in PAGES {
+            let mut used = Vec::new();
+            images_in(&parse(body), &mut used);
+            for p in used {
+                assert!(embedded_image(&p).is_some(), "ページ「{name}」が参照する画像 {p} が help/images に無い");
+            }
+        }
+    }
+
+    #[test]
+    fn embedded_images_decode_and_are_small() {
+        for (name, bytes) in HELP_IMAGES {
+            // デコードする前に、ファイルの大きさと PNG の先頭 (IHDR) の縦横を確かめる
+            assert!(bytes.len() <= 400 * 1024, "{name} が大きすぎる ({} バイト)", bytes.len());
+            let (w, h) = png_size(bytes).unwrap_or_else(|| panic!("{name} は PNG ではない"));
+            assert!(w <= 2048 && h <= 2048, "{name} の縦横が大きすぎる ({w}x{h})");
+            assert!(w * h <= 2_000_000, "{name} の画素数が多すぎる ({w}x{h})");
+            let icon = eframe::icon_data::from_png_bytes(bytes)
+                .unwrap_or_else(|e| panic!("{name} をデコードできない: {e}"));
+            assert_eq!((icon.width as u64, icon.height as u64), (w, h), "{name} の縦横が先頭の情報と違う");
+        }
+    }
+
+    /// PNG の先頭 (シグネチャと IHDR) から縦横を読む。PNG でなければ None
+    fn png_size(b: &[u8]) -> Option<(u64, u64)> {
+        const SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
+        if b.len() < 24 || &b[..8] != SIG || &b[12..16] != b"IHDR" {
+            return None;
+        }
+        let w = u32::from_be_bytes(b[16..20].try_into().ok()?) as u64;
+        let h = u32::from_be_bytes(b[20..24].try_into().ok()?) as u64;
+        Some((w, h))
+    }
+
+    #[test]
+    fn embedded_images_are_referenced() {
+        let mut used = Vec::new();
+        for (_, body) in PAGES {
+            images_in(&parse(body), &mut used);
+        }
+        for (name, _) in HELP_IMAGES {
+            assert!(used.iter().any(|u| u == name), "画像 {name} をどのページも参照していない");
+        }
     }
 
     #[test]
