@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 mod edit;
 mod replace;
-pub use replace::{find_all as find_all_hits, replace_hits, Replaced};
+pub use replace::{count_all as count_all_hits, find_all as find_all_hits, replace_hits, Replaced, HIT_BYTES, LEAF_BYTES};
 pub use edit::{table_menu_items, table_size_picker, BlocksCopy, CommitKind, EditCommit, EditIn, EditInfo, FormatCmd, TableCopy, UndoReq};
 use egui::text_edit::TextEditState;
 
@@ -63,6 +63,77 @@ pub struct PreviewHit {
     pub bottom: f32,
 }
 
+/// 連続した F3 と文書の端での折り返し用に、先頭と末尾も保存する。
+/// 中央の保存範囲は、今の一致 (未選択なら表示位置) に追従する。
+#[derive(Clone, Debug, Default)]
+pub struct FindPage {
+    pub total: usize,
+    /// 一覧から外れる場合も、表示上端からの初回移動先は両方向とも残す。
+    pub view_top: f32,
+    next: Option<(usize, HitKey, std::ops::Range<usize>)>,
+    prev: Option<(usize, HitKey, std::ops::Range<usize>)>,
+    skipped: usize,
+    anchor: Option<usize>,
+}
+
+impl FindPage {
+    const EDGE: usize = 128;
+    const MID: usize = crate::search::MAX_STORED_MATCHES - 2 * Self::EDGE;
+
+    pub fn initial_hit(&self, forward: bool) -> Option<(usize, HitKey, std::ops::Range<usize>)> {
+        if forward { self.next.clone() } else { self.prev.clone() }
+    }
+
+    fn push(&mut self, hits: &mut Vec<PreviewHit>, hit: PreviewHit, anchor: bool) {
+        let i = self.total;
+        // 選択が編集で消えたかは全文を走査するまで分からない。選択中も候補を更新する。
+        if self.next.is_none() && hit.bottom > self.view_top {
+            self.next = Some((i, hit.key, hit.pos.clone()));
+        }
+        if hit.top < self.view_top {
+            self.prev = Some((i, hit.key, hit.pos.clone()));
+        }
+        self.total += 1;
+        if anchor && self.anchor.is_none() {
+            self.anchor = Some(i);
+        }
+        // 中央と末尾はそれぞれ循環バッファとして使い、最後に一度だけ表示順に戻す。
+        let cap = crate::search::MAX_STORED_MATCHES;
+        if i < cap {
+            hits.push(hit);
+            return;
+        }
+        let oldest = cap - Self::EDGE + (i - cap) % Self::EDGE;
+        let displaced = std::mem::replace(&mut hits[oldest], hit);
+        if self.anchor.is_none_or(|a| i - Self::EDGE < a + Self::MID / 2) {
+            hits[Self::EDGE + self.skipped % Self::MID] = displaced;
+            self.skipped += 1;
+        }
+    }
+
+    fn finish(&self, hits: &mut [PreviewHit]) {
+        let mid_end = Self::EDGE + Self::MID;
+        if self.skipped != 0 {
+            hits[Self::EDGE..mid_end].rotate_left(self.skipped % Self::MID);
+        }
+        if self.total > hits.len() {
+            let offset = (self.total - hits.len()) % Self::EDGE;
+            hits[mid_end..].rotate_left(offset);
+        }
+    }
+
+    /// 保存した一覧での番号を、全文での番号 (0 始まり) に戻す。
+    pub fn ordinal(&self, i: usize) -> usize {
+        if i < Self::EDGE {
+            i
+        } else if i < Self::EDGE + Self::MID {
+            i + self.skipped
+        } else {
+            i + self.total.saturating_sub(crate::search::MAX_STORED_MATCHES)
+        }
+    }
+}
+
 /// プレビューの検索の入力
 #[derive(Clone, Debug, Default)]
 pub struct PreviewFind {
@@ -110,6 +181,8 @@ pub struct PreviewOutput {
     pub blocks_copy: Option<BlocksCopy>,
     /// 検索の一致 (`ViewOpts::find` があるとき)。描いた順 (= 表示の上から下)
     pub find_hits: Vec<PreviewHit>,
+    /// 保存範囲と、保存しなかった一致を含む件数
+    pub find_page: FindPage,
     /// 描いた画像の範囲 (テスト用)
     #[cfg(test)]
     pub image_rects: Vec<egui::Rect>,
@@ -166,102 +239,97 @@ struct Cx<'a> {
     /// 検索の一致を記録するときの、いま描いているブロックの原文の開始位置 (`HitKey::start`)。
     /// 原文のないもの (まだ原文にない空の段落など) は `None`
     find_start: Option<usize>,
+    /// 検索語の畳み込みと KMP 表は段落やセルごとに作り直さない。
+    matcher: Option<crate::search::Matcher>,
     /// `HitKey::idx`: ふだんは 0。表のセルのブロックが無いときだけ、セルの番号
     find_seq: usize,
     /// 同じブロックの中で、これまでに記録した塊の本文の長さの合計 (`PreviewHit::pos` の通算のずらし)
     find_body: usize,
     /// 描き終えてから文字の上に重ねる一致の強調 (範囲, 背景色, 文字の塊, その左上, 描いたときの見える範囲)
     find_over: Vec<(egui::Rect, egui::Color32, std::sync::Arc<Galley>, egui::Pos2, egui::Rect)>,
+    /// 次の `find_galley` の塊で、強調から除く範囲 (選択の文字の位置) と、下の背景も除くか。
+    /// 選択の文字は上から重ねない (選択の色を残す)。編集欄の変換中・複数の段落の選択 (選択の色が強調の
+    /// 背景より下にある) は、下の背景も塗らない (ソースの編集欄と同じ)
+    find_cut: Option<((usize, usize), bool)>,
 }
+
+type GalleyHit = (std::ops::Range<usize>, std::ops::Range<usize>);
 
 /// 組んだ塊の中の、検索語の一致 (組んだ文字列の文字位置の範囲, 本文だけの文字位置の範囲。昇順)。
 /// 数式・画像・脚注の場所取りの文字 (透明) と `ATOM_CHAR`、`atoms` (読み取りの表示で、画像・脚注・数式の代わりに
 /// 文字で出している範囲。文字位置) は検索の対象にしない: そこで文字列を区切り、各区間の中で探す
 /// (区間をまたいで探すと、場所取りの文字と連なった本文の一致が、重ならない一致の列挙に食われる)。
 /// 本文だけの文字位置は、その区切った部分を 0 文字として数えた位置
-fn galley_matches(
+fn visit_galley_matches(
     galley: &Galley,
-    query: &str,
-    case_sensitive: bool,
-    atoms: &[(usize, usize)],
-) -> (Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>, usize) {
+    matcher: &crate::search::Matcher,
+    atoms: impl IntoIterator<Item = (usize, usize)>,
+    mut visit: impl FnMut(GalleyHit) -> bool,
+) -> usize {
     #[cfg(test)]
     FIND_SEARCHES.with(|c| c.set(c.get() + 1));
     let text = galley.job.text.as_str();
-    // 検索の対象にしない範囲 (文字位置。昇順・重ならない)
-    let ph_bytes: Vec<(usize, usize)> = galley
-        .job
-        .sections
-        .iter()
+    // 数式・画像などの位置はどれも昇順。重複を除きながら読み、一致の一覧だけを持つ。
+    let mut ph = galley.job.sections.iter()
         .filter(|s| is_math_ph(&s.format) && !s.byte_range.is_empty())
-        .map(|s| (s.byte_range.start, s.byte_range.end))
-        .collect();
-    let mut skips: Vec<(usize, usize)> = crate::search::bytes_to_chars(text, &ph_bytes);
-    skips.extend(atoms.iter().copied().filter(|&(a, b)| a < b));
-    // `ATOM_CHAR` も場所取りと同じ扱い (検索の対象にせず、本文の位置に数えない)
-    if text.contains(super::rich::ATOM_CHAR) {
-        skips.extend(text.chars().enumerate().filter(|&(_, c)| c == super::rich::ATOM_CHAR).map(|(i, _)| (i, i + 1)));
-    }
-    skips.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(skips.len());
-    for (a, b) in skips {
-        match merged.last_mut() {
-            Some(l) if a <= l.1 => l.1 = l.1.max(b),
-            _ => merged.push((a, b)),
-        }
-    }
-    // 検索の対象にする区間 (バイト範囲)
-    let mut segs: Vec<(usize, usize)> = Vec::new();
-    let mut from = 0usize;
-    for (ba, bb) in char_ranges_to_bytes(text, &merged) {
-        if from < ba {
-            segs.push((from, ba));
-        }
-        from = from.max(bb);
-    }
-    if from < text.len() {
-        segs.push((from, text.len()));
-    }
-    let mut bytes: Vec<(usize, usize)> = Vec::new();
-    for (s0, e0) in segs {
-        let seg = &text[s0..e0];
-        let mut base = 0usize;
-        for part in seg.split(super::rich::ATOM_CHAR) {
-            crate::search::for_each_match(part, query, case_sensitive, |s, e| {
-                bytes.push((s0 + base + s, s0 + base + e));
-                true
+        .map(|s| (s.byte_range.start, s.byte_range.end)).peekable();
+    let mut marks = char_ranges_to_bytes(text, atoms).peekable();
+    let mut special = text.match_indices(super::rich::ATOM_CHAR).map(|(i, c)| (i, i + c.len())).peekable();
+    let mut scanning = true;
+    let (mut from, mut skipped) = (0, 0);
+    let (mut prev_byte, mut prev_char) = (0, 0);
+    loop {
+        let &(to, next) = [ph.peek(), marks.peek(), special.peek()].into_iter().flatten().min()
+            .unwrap_or(&(text.len(), text.len()));
+        if scanning && from < to {
+            matcher.for_each(&text[from..to], |s, e| {
+                let (a, b) = (from + s, from + e);
+                let start = prev_char + text[prev_byte..a].chars().count();
+                let end = start + text[a..b].chars().count();
+                scanning = visit((start..end, start - skipped..end - skipped));
+                (prev_byte, prev_char) = (b, end);
+                scanning
             });
-            base += part.len() + super::rich::ATOM_CHAR.len_utf8();
         }
+        if to == text.len() {
+            break;
+        }
+        if next > from {
+            skipped += text[to.max(from)..next].chars().count();
+            from = next;
+        }
+        ph.next_if(|p| *p == (to, next));
+        marks.next_if(|p| *p == (to, next));
+        special.next_if(|p| *p == (to, next));
     }
-    // 位置の前にある、検索の対象にしない文字の数 (一致は昇順なので、前から順に進める)
-    let (mut j, mut acc) = (0usize, 0usize);
-    let mut before = |p: usize| -> usize {
-        while j < merged.len() && merged[j].1 <= p {
-            acc += merged[j].1 - merged[j].0;
-            j += 1;
+    text.chars().count() - skipped
+}
+
+#[cfg(test)]
+fn galley_matches(
+    galley: &Galley, matcher: &crate::search::Matcher,
+    atoms: impl IntoIterator<Item = (usize, usize)>, limit: usize,
+) -> (Vec<GalleyHit>, usize, bool) {
+    let mut hits = Vec::new();
+    let mut capped = false;
+    let body = visit_galley_matches(galley, matcher, atoms, |hit| {
+        capped = hits.len() >= limit;
+        if !capped {
+            hits.push(hit);
         }
-        acc + merged.get(j).map_or(0, |m| p.saturating_sub(m.0))
-    };
-    let hits = crate::search::bytes_to_chars(text, &bytes)
-        .into_iter()
-        .map(|(a, b)| {
-            let (pa, pb) = (a - before(a), b - before(b));
-            (a..b, pa..pb)
-        })
-        .collect();
-    // この塊の本文の長さ (検索の対象にしない文字を除く)。後ろの塊の `pos` をずらすのに使う
-    let skipped: usize = merged.iter().map(|m| m.1 - m.0).sum();
-    (hits, text.chars().count() - skipped)
+        !capped
+    });
+    (hits, body, capped)
 }
 
 /// 文字位置の範囲 (昇順・重ならない) をバイト位置の範囲に直す。文字列を 1 回だけ走査する
-fn char_ranges_to_bytes(text: &str, ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    let mut out = Vec::with_capacity(ranges.len());
+fn char_ranges_to_bytes<'a>(text: &'a str, ranges: impl IntoIterator<Item = (usize, usize)> + 'a)
+    -> impl Iterator<Item = (usize, usize)> + 'a
+{
     let mut it = text.char_indices().map(|(b, _)| b).chain(std::iter::once(text.len()));
-    let mut ci = 0usize; // `it` が次に返す文字の番号
-    let mut last = 0usize; // 直前に返したバイト位置
-    let mut at = |target: usize| -> usize {
+    let mut ci = 0usize;
+    let mut last = 0usize;
+    let mut at = move |target: usize| -> usize {
         while ci <= target {
             match it.next() {
                 Some(b) => last = b,
@@ -271,11 +339,7 @@ fn char_ranges_to_bytes(text: &str, ranges: &[(usize, usize)]) -> Vec<(usize, us
         }
         last
     };
-    for &(a, b) in ranges {
-        let (ba, bb) = (at(a), at(b));
-        out.push((ba, bb));
-    }
-    out
+    ranges.into_iter().map(move |(a, b)| (at(a), at(b)))
 }
 
 /// 塊の中を検索した回数 (テスト用)
@@ -290,6 +354,8 @@ thread_local! {
     static INK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// 検索の背景として作った図形の数 (テスト用。見えない行の図形を作らないことの確認)
     static FIND_SHAPES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// 一致の強調の、下の背景と上から重ねる強調の、文字の数 (テスト用。編集中の選択・変換中の文字を除くことの確認)
+    pub(super) static FIND_UNDER_OVER: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     /// 塊の中を検索した回数 (テスト用。検索バーが閉じている間は描画で検索しないことの確認)
     static FIND_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// 最後に求めた今の一致の矩形と、そのときの見えている範囲 (テスト用)
@@ -299,7 +365,7 @@ thread_local! {
 impl Cx<'_> {
     /// 検索の一致の一覧を作るか (検索語があるとき。バーが閉じていても作る: F3 で続けられるように)
     fn find_on(&self) -> bool {
-        self.opts.find.is_some()
+        self.matcher.is_some()
     }
 
     /// 検索の一致を記録するブロックを切り替える (`idx` は 0、本文の通算位置も 0 から)
@@ -327,69 +393,82 @@ impl Cx<'_> {
         marks: &[Mark],
     ) {
         let opts = self.opts;
+        let cut = self.find_cut.take();
         let Some(f) = opts.find.as_ref() else { return };
         let Some(start) = self.find_start else { return };
         let idx = self.find_seq;
         let key = HitKey { start, idx };
-        let atoms: Vec<(usize, usize)> = marks.iter().filter(|m| m.kind == MarkKind::Atom).map(|m| (m.start, m.end)).collect();
-        let (ranges, body_len) = galley_matches(galley, &f.query, f.case_sensitive, &atoms);
+        let atoms = marks.iter().filter(|m| m.kind == MarkKind::Atom).map(|m| (m.start, m.end));
+        let Some(matcher) = &self.matcher else { return };
         let body_off = self.find_body;
-        self.find_body += body_len;
-        // ブロックの中で通算した本文の位置にする
-        let ranges: Vec<_> = ranges.into_iter().map(|(r, p)| (r, p.start + body_off..p.end + body_off)).collect();
-        if ranges.is_empty() {
-            return;
-        }
         let painter = ui.painter();
         let (normal, current) = (crate::MATCH_BG, crate::MATCH_BG_CURRENT);
         let origin = snap_pos(origin, ui.ctx().pixels_per_point());
         let clip = ui.clip_rect();
         let rows = &galley.rows;
-        // 各行の先頭の文字位置
-        let mut offs: Vec<usize> = Vec::with_capacity(rows.len());
-        let mut o = 0usize;
-        for row in rows {
-            offs.push(o);
-            o += row.char_count_including_newline();
-        }
+        // 一致を順に読むので、行の先頭位置も前から一度だけ進める。
+        let mut row_start = 0;
         let mut shapes = Vec::new();
         let mut cur_rect: Option<egui::Rect> = None;
         let mut ri = 0usize;
-        for (r, pos) in ranges {
+        self.find_body += visit_galley_matches(galley, matcher, atoms, |(r, p)| {
+            let pos = p.start + body_off..p.end + body_off;
             let is_cur = f.current.as_ref().is_some_and(|(k, cr)| *k == key && *cr == pos);
-            while ri + 1 < rows.len() && offs[ri + 1] <= r.start {
+            while ri + 1 < rows.len() && row_start + rows[ri].char_count_including_newline() <= r.start {
+                row_start += rows[ri].char_count_including_newline();
                 ri += 1;
             }
+            let mut next_row = row_start;
             let (mut top, mut bottom) = (origin.y, origin.y);
             for (j, row) in rows.iter().enumerate().skip(ri) {
-                if offs[j] >= r.end && j > ri {
+                let off = next_row;
+                if off >= r.end && j > ri {
                     break;
                 }
                 if j == ri {
                     top = origin.y + row.rect.min.y;
                 }
                 bottom = origin.y + row.rect.max.y;
-                let (a, b) = (r.start.max(offs[j]), r.end.min(offs[j] + row.char_count_excluding_newline()));
-                if a >= b {
+                next_row += row.char_count_including_newline();
+                let (a, b) = (r.start.max(off), r.end.min(off + row.char_count_excluding_newline()));
+                if a >= b || (!is_cur && (!f.paint || bottom < clip.top() || origin.y + row.rect.min.y > clip.bottom())) {
                     continue;
                 }
                 // `x_offset` は galley の中の x (行をずらした分を含む)。行の左端は足さない
-                let rc = egui::Rect::from_min_max(
-                    egui::pos2(origin.x + row.x_offset(a - offs[j]), origin.y + row.rect.min.y),
-                    egui::pos2(origin.x + row.x_offset(b - offs[j]), origin.y + row.rect.max.y),
-                );
+                let rect_of = |a: usize, b: usize| {
+                    egui::Rect::from_min_max(
+                        egui::pos2(origin.x + row.x_offset(a - off), origin.y + row.rect.min.y),
+                        egui::pos2(origin.x + row.x_offset(b - off), origin.y + row.rect.max.y),
+                    )
+                };
+                let rc = rect_of(a, b);
                 if is_cur {
                     cur_rect = Some(cur_rect.map_or(rc, |c| c.union(rc)));
                 }
                 if f.paint && rc.intersects(clip) {
                     #[cfg(test)]
                     FIND_SHAPES.with(|c| c.set(c.get() + 1));
-                    shapes.push(egui::Shape::rect_filled(rc, 0.0, if is_cur { current } else { normal }));
-                    self.find_over.push((rc, if is_cur { current } else { normal }, galley.clone(), origin, clip));
+                    let bg = if is_cur { current } else { normal };
+                    let sel = cut.map(|(r, _)| r);
+                    // 下の背景 (変換中は、変換中の文字の所を除く)
+                    for (x, y) in crate::srcedit::minus((a, b), sel.filter(|_| cut.is_some_and(|(_, comp)| comp))) {
+                        #[cfg(test)]
+                        FIND_UNDER_OVER.with(|c| c.set((c.get().0 + y - x, c.get().1)));
+                        shapes.push(egui::Shape::rect_filled(rect_of(x, y), 0.0, bg));
+                    }
+                    // 上から重ねる強調 (選択の文字の所を除く)
+                    for (x, y) in crate::srcedit::minus((a, b), sel) {
+                        #[cfg(test)]
+                        FIND_UNDER_OVER.with(|c| c.set((c.get().0, c.get().1 + y - x)));
+                        self.find_over.push((rect_of(x, y), bg, galley.clone(), origin, clip));
+                    }
                 }
             }
-            self.out.find_hits.push(PreviewHit { key, range: r, pos, top: top - self.content_top, bottom: bottom - self.content_top });
-        }
+            let hit = PreviewHit { key, range: r, pos, top: top - self.content_top, bottom: bottom - self.content_top };
+            let anchor = is_cur || (f.current.is_none() && hit.bottom > self.out.find_page.view_top);
+            self.out.find_page.push(&mut self.out.find_hits, hit, anchor);
+            true
+        });
         match slot {
             Some(i) => painter.set(i, egui::Shape::Vec(shapes)),
             None => {
@@ -477,15 +556,18 @@ fn math_cache(ctx: &egui::Context) -> SharedMath {
 struct LinkSpan {
     start: usize,
     end: usize,
-    url: String,
+    url: std::sync::Arc<str>,
 }
 
 /// 行き先が空のリンク (`[D:\x\a.txt]()` など) は、リンクの文字を行き先にする
 /// (パスや URL をリンクの文字にだけ書いたときも開けるように)
 fn fill_empty_link_urls(text: &str, links: &mut [LinkSpan]) {
+    let mut chars = text.chars();
+    let mut pos = 0;
     for l in links.iter_mut().filter(|l| l.url.trim().is_empty()) {
-        let t: String = text.chars().skip(l.start).take(l.end.saturating_sub(l.start)).collect();
-        l.url = t.trim().to_string();
+        let t: String = chars.by_ref().skip(l.start - pos).take(l.end - l.start).collect();
+        l.url = t.trim().into();
+        pos = l.end;
     }
 }
 
@@ -569,7 +651,8 @@ fn galley_glyph_rows(g: &Galley) -> Vec<(usize, Vec<GlyphBox>)> {
 /// 文字の範囲 `start..end` を、行ごとの区間にする
 fn mark_segments(rows: &[(usize, Vec<GlyphBox>)], start: usize, end: usize) -> Vec<Seg> {
     let mut out = Vec::new();
-    for (first, boxes) in rows {
+    let row = rows.partition_point(|(first, boxes)| first + boxes.len() <= start);
+    for (first, boxes) in rows[row..].iter().take_while(|(first, _)| *first < end) {
         let lo = start.max(*first);
         let hi = end.min(first + boxes.len());
         if lo >= hi {
@@ -895,10 +978,12 @@ fn build_job_math(
     // 場所取りの区間 (`job.sections` の番号)
     let mut ph_sections: Vec<usize> = Vec::new();
     // リンクと装飾の範囲を、追加した文字の範囲で記録する
-    let mut add = |job: &mut LayoutJob, text: &str, fmt: TextFormat, link: Option<&String>, decos: &[(MarkKind, Color32)]| {
-        let start = job.text.chars().count();
+    let n = std::cell::Cell::new(0usize);
+    let mut add = |job: &mut LayoutJob, text: &str, fmt: TextFormat, link: Option<&std::sync::Arc<str>>, decos: &[(MarkKind, Color32)]| {
+        let start = n.get();
         job.append(text, 0.0, fmt);
-        let end = job.text.chars().count();
+        let end = start + text.chars().count();
+        n.set(end);
         if let Some(url) = link {
             match links.last_mut() {
                 Some(l) if l.end == start && &l.url == url => l.end = end,
@@ -974,7 +1059,7 @@ fn build_job_math(
                     valign: egui::Align::TOP,
                     ..Default::default()
                 };
-                add(&mut job, &footnote_number(label), fmt, Some(&footnote_url(label)), &[(MarkKind::Atom, Color32::TRANSPARENT)]);
+                add(&mut job, &footnote_number(label), fmt, Some(&footnote_url(label).into()), &[(MarkKind::Atom, Color32::TRANSPARENT)]);
             }
             Inline::Math { tex, display } => {
                 let mode = if *display { MathMode::Display } else { MathMode::Inline };
@@ -986,7 +1071,7 @@ fn build_job_math(
                     Some(Ok((ctx, m))) => {
                         let family = if base.bold && th.bold_font { bold_family.clone() } else { FontFamily::Proportional };
                         let (text, fmt) = math_placeholder(ctx, &m, FontId::new(base.size, family));
-                        let idx = job.text.chars().count();
+                        let idx = n.get();
                         ph_sections.push(job.sections.len());
                         add(&mut job, &text, fmt, None, &[]);
                         maths.push(MathPh { idx, count: MATH_PH_COUNT, tex: tex.clone(), display: *display, size: base.size, mbox: m });
@@ -1010,7 +1095,7 @@ fn build_job_math(
     // (行が広がっていないときは、置く位置は変わらない)
     if !ph_sections.is_empty() {
         for (i, sec) in job.sections.iter_mut().enumerate() {
-            if !ph_sections.contains(&i) {
+            if ph_sections.binary_search(&i).is_err() {
                 sec.format.valign = egui::Align::Center;
             }
         }
@@ -1064,8 +1149,10 @@ pub fn show_edit(ui: &mut egui::Ui, doc: &MdDoc, opts: &ViewOpts, edit: &EditIn,
         top_idx: 0,
         ed: edit.editable.then(|| edit::EdRt::begin(ui.ctx(), doc, opts, edit, id_salt)),
         find_start: None,
+        matcher: opts.find.as_ref().map(|f| crate::search::Matcher::new(&f.query, f.case_sensitive)),
         find_seq: 0,
         find_body: 0,
+        find_cut: None,
         find_over: Vec::new(),
     };
     // ドラッグは文字の選択に使うので、ドラッグでスクロールしない (ホイール・スクロールバーで動かす)
@@ -1073,19 +1160,31 @@ pub fn show_edit(ui: &mut egui::Ui, doc: &MdDoc, opts: &ViewOpts, edit: &EditIn,
     if let (Some(y), None) = (opts.set_scroll_y, opts.scroll_to.as_ref()) {
         area = area.vertical_scroll_offset(y.max(0.0));
     }
-    let mut shown = area.show(ui, |ui| {
+    let mut shown = area.show_viewport(ui, |ui, viewport| {
             cx.content_top = ui.cursor().top();
+            cx.out.find_page.view_top = viewport.top();
             egui::Frame::none().inner_margin(12.0).show(ui, |ui| {
                 // 間隔は自分で決める
                 ui.spacing_mut().item_spacing.y = 0.0;
                 set_footnote_numbers(&doc.blocks);
                 render_blocks(&mut cx, ui, &doc.blocks, id_salt, false);
                 // 一致の強調は、文字を描き終えてから上に重ねる (文字を先に描く所と後に描く所があるので、まとめて最後に)
-                for (r, bg, g, pos, clip) in std::mem::take(&mut cx.find_over) {
-                    crate::paint_match_over(&ui.painter().with_clip_rect(clip), r, bg, &g, pos);
+                // 同じ塊の一致はまとめて 1 回で描く
+                let over = std::mem::take(&mut cx.find_over);
+                let mut i = 0;
+                while i < over.len() {
+                    let (_, _, g, pos, clip) = &over[i];
+                    let mut j = i + 1;
+                    while j < over.len() && std::sync::Arc::ptr_eq(&over[j].2, g) && over[j].3 == *pos && over[j].4 == *clip {
+                        j += 1;
+                    }
+                    let rects: Vec<(egui::Rect, Color32)> = over[i..j].iter().map(|(r, bg, ..)| (*r, *bg)).collect();
+                    crate::paint_matches(&ui.painter().with_clip_rect(*clip), g, *pos, &rects);
+                    i = j;
                 }
             });
         });
+    cx.out.find_page.finish(&mut cx.out.find_hits);
     let target_y = cx.scroll_target_y.take();
     // 見出しへのスクロール。`scroll_to_rect` は入れ子の ScrollArea (表の横スクロールなど) に
     // 縦の目標を取られてしまうので、スクロール量を直接決める
@@ -2205,7 +2304,7 @@ mod tests {
         let doc = crate::markdown::parse::parse("見る [D:\\x\\folder]() と [a](b.txt) と [ D:\\y ]()");
         let BlockKind::Paragraph { inlines } = &doc.blocks[0].kind else { panic!() };
         let (_, links, _, _) = build_job_math(inlines, Base { size: 16.0, color: Color32::WHITE, bold: false }, &th, None);
-        let urls: Vec<&str> = links.iter().map(|l| l.url.as_str()).collect();
+        let urls: Vec<&str> = links.iter().map(|l| l.url.as_ref()).collect();
         assert_eq!(urls, vec!["D:\\x\\folder", "b.txt", "D:\\y"]);
     }
     use crate::markdown::Style;
@@ -3543,6 +3642,70 @@ $E = mc^2$ 見出しHx
         }
     }
 
+    /// 保存件数を超えても、現在位置の前後と両端は連続している。
+    #[test]
+    fn find_page_keeps_neighbors_and_wraps_at_both_ends() {
+        let cap = crate::search::MAX_STORED_MATCHES;
+        let total = 3 * cap + 17;
+        let anchor = 2 * cap + 9;
+        let mut page = FindPage::default();
+        let mut hits = Vec::new();
+        for i in 0..total {
+            let key = HitKey { start: i, idx: 0 };
+            page.push(&mut hits, PreviewHit { key, range: 0..1, pos: 0..1, top: 0.0, bottom: 1.0 }, i == anchor);
+        }
+        page.finish(&mut hits);
+        assert_eq!(hits.len(), cap);
+        for (i, h) in hits.iter().enumerate() {
+            assert_eq!(page.ordinal(i), h.key.start);
+        }
+        for i in [0, 1, anchor - 1, anchor, anchor + 1, total - 2, total - 1] {
+            assert!(hits.binary_search_by_key(&i, |h| h.key.start).is_ok());
+        }
+    }
+
+    #[test]
+    fn find_page_long_row_has_distinct_initial_jumps() {
+        let src = format!("~~~\n{}\n{}\n{}~~~\n", "a".repeat(120_000), "a".repeat(10_000), "x\n".repeat(40));
+        let doc = crate::markdown::parse(&src);
+        let ctx = egui::Context::default();
+        let mut opts = find_opts("a", None, false);
+        let (first, _) = run_screen(&ctx, &doc, 1, &opts, 480.0, 300.0);
+        let row = &first.find_hits[0];
+        opts.set_scroll_y = Some((row.top + row.bottom) * 0.5);
+        let (out, _) = run_screen(&ctx, &doc, 2, &opts, 480.0, 300.0);
+        let mut st = crate::PvFind { page: Some(out.find_page), hits: out.find_hits, scroll_y: out.scroll_y, ..Default::default() };
+        assert!(row.top < st.scroll_y && st.scroll_y < row.bottom);
+        assert!(!st.hits.iter().any(|h| h.pos.start == 119_999));
+        assert_eq!(st.step(false), Some((130_000, 119_999)));
+        assert_eq!(st.current.as_ref().unwrap().1, 119_999..120_000);
+        assert!(st.needs_page(false));
+        st.current = None;
+        assert_eq!(st.step(true), Some((130_000, 0)));
+    }
+
+    #[test]
+    fn find_page_follows_scroll_before_first_jump() {
+        let line = "a".repeat(100) + "\n";
+        let doc = crate::markdown::parse(&format!("~~~\n{}~~~\n", line.repeat(1300)));
+        let ctx = egui::Context::default();
+        let mut opts = find_opts("a", None, false);
+        let (first, _) = run_screen(&ctx, &doc, 1, &opts, 480.0, 300.0);
+        opts.set_scroll_y = Some(first.content_h * 0.85);
+        let (out, _) = run_screen(&ctx, &doc, 2, &opts, 480.0, 300.0);
+        let mut st = crate::PvFind { page: Some(out.find_page), hits: out.find_hits, scroll_y: out.scroll_y, ..Default::default() };
+        let (total, i) = st.step(true).unwrap();
+        assert_eq!(total, 130000);
+        assert!(i > crate::search::MAX_STORED_MATCHES && i < total - 1000);
+        assert_eq!(st.current.as_ref().unwrap().1.start, i + i / 100);
+        assert_eq!(st.step(false), Some((total, i - 1)));
+        let gap = st.hits.windows(2).position(|w| w[1].pos.start - w[0].pos.start > 2).unwrap();
+        let before = &st.hits[gap];
+        st.current = Some((before.key, before.pos.clone()));
+        assert!(st.needs_page(true));
+        assert!(!st.needs_page(false));
+    }
+
     /// 一致が何万件あっても、背景の図形は見えている範囲の行だけ作る (一覧は全件)
     #[test]
     fn find_makes_shapes_only_for_visible_rows() {
@@ -3604,6 +3767,25 @@ $E = mc^2$ 見出しHx
         assert!(black.iter().all(|&i| i > last_plain), "本文を描いた後に重ねる");
         // 黒い文字の直前に、透けない背景
         assert!(black.iter().all(|&i| matches!(&shapes[i - 1], egui::Shape::Rect(r) if r.fill == crate::MATCH_BG)));
+    }
+
+    /// 斜体の細い文字 (四角の上側が右へずれる) も、一致なら上から描き直す
+    #[test]
+    fn find_repaints_italic_thin_glyphs() {
+        let doc = crate::markdown::parse("*label* *l*\n");
+        let ctx = egui::Context::default();
+        let (out, shapes) = run_screen(&ctx, &doc, 3, &find_opts("l", None, false), 800.0, 600.0);
+        assert_eq!(out.find_hits.len(), 3);
+        let glyphs: usize = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Text(t) if t.fallback_color == crate::MATCH_TEXT => Some(t),
+                _ => None,
+            })
+            .flat_map(|t| t.galley.rows.iter())
+            .map(|r| r.visuals.mesh.vertices.len() / 4)
+            .sum();
+        assert_eq!(glyphs, 3);
     }
 
     /// 読み取りの表と編集できる表で、同じセルの HitKey が同じになる
@@ -3708,9 +3890,9 @@ $E = mc^2$ 見出しHx
         let ranges = vec![(0, 1), (1, 3), (3, 4), (5, 7), (7, n)];
         let want: Vec<(usize, usize)> =
             ranges.iter().map(|&(a, b)| (crate::search::char_to_byte(text, a), crate::search::char_to_byte(text, b))).collect();
-        assert_eq!(char_ranges_to_bytes(text, &ranges), want);
-        assert_eq!(char_ranges_to_bytes(text, &[(n, n)]), vec![(text.len(), text.len())]);
-        assert!(char_ranges_to_bytes(text, &[]).is_empty());
+        assert_eq!(char_ranges_to_bytes(text, ranges).collect::<Vec<_>>(), want);
+        assert_eq!(char_ranges_to_bytes(text, [(n, n)]).collect::<Vec<_>>(), vec![(text.len(), text.len())]);
+        assert!(char_ranges_to_bytes(text, []).next().is_none());
     }
 
     /// 数式と本文を交互に並べた長い段落でも一致を出せる
@@ -3778,8 +3960,42 @@ $E = mc^2$ 見出しHx
         let galley = ctx.fonts(|f| {
             f.layout("A\u{FFFC}B".into(), FontId::new(14.0, FontFamily::Proportional), Color32::WHITE, f32::INFINITY)
         });
-        let (hits, body) = galley_matches(&galley, "B", false, &[]);
+        let (hits, body, capped) = galley_matches(&galley, &crate::search::Matcher::new("B", false), [], 10);
         assert_eq!(body, 2);
+        assert!(!capped);
         assert_eq!(hits, vec![(2..3, 1..2)]);
+        let overlapping = galley_matches(&galley, &crate::search::Matcher::new("B", false), [(0, 2)], 10);
+        assert_eq!(overlapping, (vec![(2..3, 0..1)], 1, false));
+    }
+
+    /// `galley_matches` は上限を超える一致を保存せず、続きがあることを返す
+    #[test]
+    fn galley_matches_counts_skipped_multibyte_ranges() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let g = ctx.fonts(|f| f.layout("あxいxうx".into(), FontId::proportional(14.0), Color32::WHITE, f32::INFINITY));
+        let m = crate::search::Matcher::new("X", false);
+        let (hits, body, capped) = galley_matches(&g, &m, [(0, 1), (2, 3), (4, 5)], 2);
+        assert_eq!(hits, vec![(1..2, 0..1), (3..4, 1..2)]);
+        assert_eq!(body, 3);
+        assert!(capped);
+        assert!(galley_matches(&g, &m, [], 0).2);
+    }
+
+    #[test]
+    fn galley_matches_stops_at_limit() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let galley = ctx.fonts(|f| {
+            f.layout("aaaaaaaaaa".into(), FontId::new(14.0, FontFamily::Proportional), Color32::WHITE, f32::INFINITY)
+        });
+        let (hits, body, capped) = galley_matches(&galley, &crate::search::Matcher::new("a", false), [], 3);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>(), vec![0..1, 1..2, 2..3]);
+        assert_eq!(body, 10);
+        assert!(capped);
+        let (hits, _, capped) = galley_matches(&galley, &crate::search::Matcher::new("a", false), [], 10);
+        assert_eq!(hits.len(), 10);
+        assert!(!capped);
     }
 }

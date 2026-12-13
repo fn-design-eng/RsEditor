@@ -166,9 +166,9 @@ pub struct Style {
     pub strike: bool,
     pub code: bool,
     /// リンクの中なら、その行き先
-    pub link: Option<String>,
+    pub link: Option<std::sync::Arc<str>>,
     /// リンクの題 (`[a](url "title")`。なければ None)
-    pub link_title: Option<String>,
+    pub link_title: Option<std::sync::Arc<str>>,
 }
 
 #[cfg(test)]

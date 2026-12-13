@@ -973,7 +973,7 @@ struct JobAcc {
 }
 
 impl JobAcc {
-    fn add(&mut self, text: &str, fmt: TextFormat, link: Option<&String>, decos: &[(MarkKind, Color32)]) {
+    fn add(&mut self, text: &str, fmt: TextFormat, link: Option<&Arc<str>>, decos: &[(MarkKind, Color32)]) {
         let start = self.n;
         self.job.append(text, 0.0, fmt);
         self.n += text.chars().count();
@@ -996,6 +996,29 @@ impl JobAcc {
     }
 }
 
+/// 置換で長くなった段落でも、描画に使う書式を文字数ぶん複製しない。
+/// 範囲は文字単位、返す文字列は原文を借りる。画像・数式などの場所取りは 1 つずつ分ける。
+fn rich_segments(r: &RichText) -> impl Iterator<Item = (&str, Option<&RichStyle>)> {
+    let mut runs = r.runs.iter().peekable();
+    let mut it = r.text.char_indices().enumerate().peekable();
+    std::iter::from_fn(move || {
+        let (i, (a, ch)) = it.next()?;
+        while runs.peek().is_some_and(|run| run.range.end <= i) {
+            runs.next();
+        }
+        let (end, style) = match runs.peek() {
+            Some(run) if run.range.start <= i => (run.range.end, Some(&run.style)),
+            Some(run) => (run.range.start, None),
+            None => (usize::MAX, None),
+        };
+        if ch != ATOM_CHAR {
+            while it.next_if(|(j, (_, c))| *j < end && *c != ATOM_CHAR).is_some() {}
+        }
+        let b = it.peek().map_or(r.text.len(), |(_, (b, _))| *b);
+        Some((&r.text[a..b], style))
+    })
+}
+
 /// 書式つきテキストを 1 つの `LayoutJob` にする。`job` の文字数は `r.text` の文字数と同じ
 /// (数式・画像の 1 文字は、場所取りの 1 文字になる)。`cache` があれば数式を組む
 pub(super) fn rich_job(
@@ -1006,18 +1029,16 @@ pub(super) fn rich_job(
     th: &Theme,
     img: Option<&ImgEnv>,
 ) -> RichJob {
-    let chars: Vec<char> = r.text.chars().collect();
-    let styles = r.styles();
+    let default_style = RichStyle::default();
     let mut acc = JobAcc::default();
     let mut ph_sections: Vec<usize> = Vec::new();
     let mut maths: Vec<MathPh> = Vec::new();
     let mut labels: Vec<LabelPh> = Vec::new();
     let mut images: Vec<ImgPh> = Vec::new();
     let mut atom_k = 0;
-    let mut i = 0;
-    while i < chars.len() {
-        let st = &styles[i];
-        if chars[i] == ATOM_CHAR {
+    for (text, style) in rich_segments(r) {
+        let st = style.unwrap_or(&default_style);
+        if text.starts_with(ATOM_CHAR) {
             let atom = r.atoms.get(atom_k);
             atom_k += 1;
             let family = if base.bold && th.bold_font { FontFamily::Name(BOLD_FAMILY.into()) } else { FontFamily::Proportional };
@@ -1076,7 +1097,7 @@ pub(super) fn rich_job(
             if let Some((text, color)) = label {
                 // 脚注の番号は小さく、上に寄せる (Ctrl+クリックで脚注へ)
                 let (lsize, raise, url) = match &note {
-                    Some(l) => (base.size * 0.7, base.size * 0.35, Some(footnote_url(l))),
+                    Some(l) => (base.size * 0.7, base.size * 0.35, Some(Arc::<str>::from(footnote_url(l)))),
                     None => (base.size, 0.0, None),
                 };
                 let plain = FontId::new(lsize, FontFamily::Proportional);
@@ -1099,23 +1120,16 @@ pub(super) fn rich_job(
                 acc.add(&ph, fmt, url.as_ref().or(st.link.as_ref()), decos);
                 labels.push(LabelPh { idx, label: text, color, size: lsize, raise });
             }
-            i += 1;
             continue;
         }
-        let mut j = i + 1;
-        while j < chars.len() && chars[j] != ATOM_CHAR && styles[j] == *st {
-            j += 1;
-        }
-        let text: String = chars[i..j].iter().collect();
         if st.raw_html {
-            acc.add(&text, mono_format(base.size, th.weak, th), None, &[]);
+            acc.add(text, mono_format(base.size, th.weak, th), None, &[]);
         } else {
             let (fmt, decos) = inline_format(base, th, st.strong, st.emph, st.code, st.link.is_some(), st.strike);
-            acc.add(&text, fmt, st.link.as_ref(), &decos);
+            acc.add(text, fmt, st.link.as_ref(), &decos);
         }
-        i = j;
     }
-    if chars.is_empty() {
+    if r.text.is_empty() {
         // 空でも、行の高さが決まるよう、書式を持つ区間を 1 つ置く
         let (fmt, _) = inline_format(base, th, false, false, false, false, false);
         acc.add("", fmt, None, &[]);
@@ -1123,7 +1137,7 @@ pub(super) fn rich_job(
     // 数式の入った行を広げるため、場所取り以外の文字は行の上下の中央に置く
     if !ph_sections.is_empty() {
         for (i, sec) in acc.job.sections.iter_mut().enumerate() {
-            if !ph_sections.contains(&i) {
+            if ph_sections.binary_search(&i).is_err() {
                 sec.format.valign = egui::Align::Center;
             }
         }
@@ -2686,7 +2700,7 @@ fn apply_format(st: &mut Active, cmd: FormatCmd, ctl: &Ctl) -> bool {
                 link_run_at(&st.rich, ctl.caret)
             };
             if let Some((s, e)) = range {
-                let cur = st.rich.style_at(s..e).link.unwrap_or_default();
+                let cur = st.rich.style_at(s..e).link.as_deref().unwrap_or_default().to_string();
                 st.link_popup = Some(LinkPopup { url: cur.clone(), orig: cur, range: (s, e), first: true });
             }
             false
@@ -3016,6 +3030,11 @@ fn passive_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, idx: usize, base: Ba
     let width = ui.available_width();
     let find_slot = cx.find_slot(ui.painter());
     let label = ui.add(Label::new(galley.clone()).selectable(false));
+    // 複数の段落の選択の所は、検索の強調を塗らない (選択の色が見えるように)
+    if let Some((a, b, _)) = cx.ed.as_ref().and_then(|e| e.msel_span_len(idx, rich.text.chars().count())) {
+        let (a, b) = (rich_to_buf_idx(&rich.text, a), rich_to_buf_idx(&rich.text, b));
+        cx.find_cut = (a < b).then_some(((a, b), true));
+    }
     cx.find_galley(ui, find_slot, &galley, label.rect.min, &[]);
     capture_center(cx, ui, &galley, label.rect.min);
     // 文字のない右側のクリックも受け取る (行の末尾にカーソルを置く)
@@ -3595,6 +3614,7 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
         (out, bg_idx, find_slot)
     };
     let (out, bg_idx, find_slot) = out;
+    cx.find_cut = edit_cut(&out, composing);
     cx.find_galley(ui, find_slot, &out.galley, out.galley_pos, &[]);
     let rj = captured.into_inner();
     if let (At::Leaf { li, .. }, None) = (&at, st.cell) {
@@ -3622,7 +3642,7 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
                         if ctrl {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             if out.response.clicked() && cx.out.open_link.is_none() {
-                                cx.out.open_link = Some(l.url.clone());
+                                cx.out.open_link = Some(l.url.to_string());
                             }
                         }
                     }
@@ -4588,6 +4608,7 @@ fn active_code(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, li: usize, id: egui::I
             }
             // 検索の一致 (横スクロールの中で。枠の外へはみ出さず、はみ出した一致は枠を動かして見せる)
             cx.find_scope(Some(b.src.start));
+            cx.find_cut = edit_cut(&out, composing);
             cx.find_galley(ui, code_find_slot, &out.galley, out.galley_pos, &[]);
             galley_out = Some((out.galley.clone(), out.galley_pos, out.response.has_focus()));
             text_out = Some(out);
@@ -5453,6 +5474,17 @@ fn block_cmd(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, c
         _ => None,
     };
     apply_res(ed, st, range, res)
+}
+
+
+/// 編集中の欄の、検索の強調から除く範囲 (選択。フォーカスがあるときだけ) と、変換中か
+fn edit_cut(out: &egui::text_edit::TextEditOutput, composing: bool) -> Option<((usize, usize), bool)> {
+    if !out.response.has_focus() {
+        return None;
+    }
+    let [a, b] = out.cursor_range?.sorted_cursors();
+    let (a, b) = (a.ccursor.index, b.ccursor.index);
+    (a < b).then_some(((a, b), composing))
 }
 
 #[cfg(test)]
@@ -8026,7 +8058,7 @@ short
     fn first_link(text: &str, label: &str) -> Option<String> {
         parse(text).blocks.iter().find_map(|b| match &b.kind {
             BlockKind::Paragraph { inlines } => inlines.iter().find_map(|i| match i {
-                Inline::Text { text, style } if text == label => style.link.clone(),
+                Inline::Text { text, style } if text == label => style.link.as_deref().map(str::to_string),
                 _ => None,
             }),
             _ => None,
@@ -8309,7 +8341,7 @@ short
         let (cols, rows) = t.unwrap_or_else(|| panic!("{md:?}"));
         assert_eq!(cols, 1, "{md:?}");
         let link = rows[0][0].iter().find_map(|i| match i {
-            Inline::Text { text, style } if text == "M" => Some((style.link.clone(), style.link_title.clone())),
+            Inline::Text { text, style } if text == "M" => Some((style.link.as_deref().map(str::to_string), style.link_title.as_deref().map(str::to_string))),
             _ => None,
         });
         assert_eq!(link, Some((Some("/a|b".to_string()), Some("t|u".to_string()))), "{md:?}");
@@ -8515,6 +8547,28 @@ short
 
     /// 数式の場所取りの文字・画像の代わりの文字には一致しない
     #[test]
+    fn rich_segments_keep_unicode_and_atom_boundaries() {
+        let mut r = RichText { text: format!("あい{ATOM_CHAR}{ATOM_CHAR}うえ"), ..Default::default() };
+        r.runs.push(rich::Run { range: 1..5, style: RichStyle { strong: true, ..Default::default() } });
+        let v: Vec<_> = rich_segments(&r).map(|(t, s)| (t, s.is_some_and(|s| s.strong))).collect();
+        assert_eq!(v, [("あ", false), ("い", true), ("\u{fffc}", true), ("\u{fffc}", true), ("う", true), ("え", false)]);
+        let plain = RichText { text: "あ".repeat(1000), ..Default::default() };
+        assert_eq!(rich_segments(&plain).count(), 1);
+    }
+
+    #[test]
+    fn separated_link_spans_share_the_destination() {
+        let mut acc = JobAcc::default();
+        let url: Arc<str> = "/long".repeat(100).into();
+        for _ in 0..8 {
+            acc.add("字", TextFormat::default(), Some(&url), &[]);
+            acc.add(" ", TextFormat::default(), None, &[]);
+        }
+        assert_eq!(acc.links.len(), 8);
+        assert!(acc.links.iter().all(|l| Arc::ptr_eq(&url, &l.url)));
+    }
+
+    #[test]
     fn find_skips_math_placeholders() {
         let mut h = H::new("$i$ x i\n\n![a](none.png) i\n");
         h.find = find_of("i", false);
@@ -8541,6 +8595,49 @@ short
         // 表のセルを編集中にする
         h.click_block(2);
         assert_eq!(h.hits.len(), before.len(), "{:?}", h.hits);
+    }
+
+    /// 編集中の段落で選んだ一致は、上から重ねて描かない (選択の色が見える)。変換中は下の背景も塗らない
+    #[test]
+    fn find_skips_selection_in_active_paragraph() {
+        let mut h = H::new("Alpha abc abc\n");
+        h.find = find_of("abc", false);
+        h.settle();
+        h.click_block(0);
+        h.caret_at(6);
+        for _ in 0..3 {
+            h.key(Key::ArrowRight, Modifiers::SHIFT);
+        }
+        let count = |h: &mut H| {
+            super::super::FIND_UNDER_OVER.with(|c| c.set((0, 0)));
+            h.frame(vec![], None);
+            super::super::FIND_UNDER_OVER.with(|c| c.get())
+        };
+        assert_eq!(count(&mut h), (6, 3), "選んだ 3 文字は重ねない");
+        h.composing = true;
+        assert_eq!(count(&mut h), (3, 3), "変換中は下の背景も塗らない");
+        h.composing = false;
+        h.key(Key::ArrowRight, Modifiers::NONE);
+        assert_eq!(count(&mut h), (6, 6), "選択を外せば元どおり");
+    }
+
+    /// 複数の段落の選択の所も、検索の強調を塗らない
+    #[test]
+    fn find_skips_multi_paragraph_selection() {
+        let mut h = H::new("x abc\n\nabc y\n");
+        h.find = find_of("abc", false);
+        h.settle();
+        h.click_block(0);
+        h.key(Key::End, Modifiers::NONE);
+        // 1 つ目の段落の終わりから、2 つ目の段落の「abc」まで
+        for _ in 0..4 {
+            h.key(Key::ArrowRight, Modifiers::SHIFT);
+        }
+        assert!(h.info.is_none(), "複数の段落を選んでいる");
+        super::super::FIND_UNDER_OVER.with(|c| c.set((0, 0)));
+        h.frame(vec![], None);
+        // 1 つ目の段落の「abc」は塗り、選んだ 2 つ目の段落の「abc」は塗らない
+        assert_eq!(super::super::FIND_UNDER_OVER.with(|c| c.get()), (3, 3));
     }
 
     /// 今の一致にスクロールする
