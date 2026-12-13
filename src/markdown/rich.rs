@@ -31,9 +31,10 @@ pub struct RichStyle {
     pub emph: bool,
     pub strike: bool,
     pub code: bool,
-    pub link: Option<String>,
+    /// リンクの行き先 (文字ごとの書式に広げても複製しないよう、共有する)
+    pub link: Option<std::sync::Arc<str>>,
     /// リンクの題 (なければ None)
-    pub link_title: Option<String>,
+    pub link_title: Option<std::sync::Arc<str>>,
     /// 行内の HTML の文字。そのまま書き戻し、エスケープしない
     pub raw_html: bool,
 }
@@ -220,8 +221,20 @@ fn joint_style(prev: Option<&Inline>, next: Option<&Inline>) -> RichStyle {
     }
 }
 
+/// `runs` (いま `*n` 文字ぶん) の後ろに、書式 `s` の文字を `k` 個足す (直前と同じ書式ならまとめる)
+pub(crate) fn push_style(runs: &mut Vec<Run>, n: &mut usize, s: &RichStyle, k: usize) {
+    if k == 0 {
+        return;
+    }
+    match runs.last_mut() {
+        Some(r) if r.range.end == *n && r.style == *s => r.range.end += k,
+        _ => runs.push(Run { range: *n..*n + k, style: s.clone() }),
+    }
+    *n += k;
+}
+
 /// 文字ごとの書式から、まとめた `runs` を作る
-fn build_runs(styles: &[RichStyle]) -> Vec<Run> {
+pub(crate) fn build_runs(styles: &[RichStyle]) -> Vec<Run> {
     let mut runs: Vec<Run> = Vec::new();
     for (i, s) in styles.iter().enumerate() {
         match runs.last_mut() {
@@ -259,7 +272,9 @@ impl RichText {
     /// 行内要素から作る。改行 (SoftBreak) は、前後が日本語なら詰め、そうでなければ空白 1 つにする
     pub fn from_inlines(inlines: &[Inline]) -> RichText {
         let mut text = String::new();
-        let mut styles: Vec<RichStyle> = Vec::new();
+        // 書式は塊ごとに持つ (文字ごとに書式を複製しない。長いリンクの行き先の文字が多くても記憶は増えない)
+        let mut runs: Vec<Run> = Vec::new();
+        let mut n = 0usize;
         let mut atoms: Vec<Atom> = Vec::new();
         for (i, inl) in inlines.iter().enumerate() {
             let prev = i.checked_sub(1).and_then(|p| inlines.get(p));
@@ -267,47 +282,43 @@ impl RichText {
             match inl {
                 Inline::Text { text: t, style } => {
                     let rs = RichStyle::from(style);
-                    for c in t.chars() {
-                        text.push(c);
-                        styles.push(rs.clone());
-                    }
+                    text.push_str(t);
+                    push_style(&mut runs, &mut n, &rs, t.chars().count());
                 }
                 Inline::SoftBreak => {
                     let j = softbreak_joiner(edge_char(prev, true), edge_char(next, false));
                     if !j.is_empty() {
                         text.push_str(j);
-                        styles.push(joint_style(prev, next));
+                        push_style(&mut runs, &mut n, &joint_style(prev, next), 1);
                     }
                 }
                 Inline::HardBreak => {
                     text.push('\n');
-                    styles.push(joint_style(prev, next));
+                    push_style(&mut runs, &mut n, &joint_style(prev, next), 1);
                 }
                 Inline::Image { url, alt, title, style } => {
                     text.push(ATOM_CHAR);
-                    styles.push(RichStyle::from(style));
+                    push_style(&mut runs, &mut n, &RichStyle::from(style), 1);
                     atoms.push(Atom::Image { url: url.clone(), alt: alt.clone(), title: title.clone() });
                 }
                 Inline::Math { tex, display } => {
                     text.push(ATOM_CHAR);
-                    styles.push(RichStyle::default());
+                    push_style(&mut runs, &mut n, &RichStyle::default(), 1);
                     atoms.push(Atom::Math { tex: tex.clone(), display: *display });
                 }
                 Inline::FootnoteRef(label) => {
                     text.push(ATOM_CHAR);
-                    styles.push(RichStyle::default());
+                    push_style(&mut runs, &mut n, &RichStyle::default(), 1);
                     atoms.push(Atom::Footnote { label: label.clone() });
                 }
                 Inline::Html(s) => {
                     let rs = RichStyle { raw_html: true, ..Default::default() };
-                    for c in s.chars() {
-                        text.push(c);
-                        styles.push(rs.clone());
-                    }
+                    text.push_str(s);
+                    push_style(&mut runs, &mut n, &rs, s.chars().count());
                 }
             }
         }
-        RichText { text, runs: build_runs(&styles), atoms }
+        RichText { text, runs, atoms }
     }
 
     /// 文字数
@@ -444,6 +455,7 @@ impl RichText {
     /// 行き先を変えるだけなら、リンクの題はそのまま残す
     /// 書式が変わったら `true`
     pub fn set_link(&mut self, range: Range<usize>, link: Option<String>) -> bool {
+        let link: Option<std::sync::Arc<str>> = link.map(Into::into);
         let mut styles = self.styles();
         let (s, e) = (range.start.min(styles.len()), range.end.min(styles.len()));
         let mut changed = false;
@@ -789,18 +801,19 @@ pub(crate) fn dest(url: &str) -> String {
 
 /// コードの範囲を書く (中のバッククォートの列より長い囲みにする)
 fn write_code_span(content: &str, out: &mut String) {
-    let mut runs: Vec<usize> = Vec::new();
+    // 異なる長さが 1..k まで揃う場合も、囲みの候補ごとに全文の列を探し直さない。
+    let mut runs = std::collections::HashSet::new();
     let mut cur = 0;
     for c in content.chars() {
         if c == '`' {
             cur += 1;
         } else if cur > 0 {
-            runs.push(cur);
+            runs.insert(cur);
             cur = 0;
         }
     }
     if cur > 0 {
-        runs.push(cur);
+        runs.insert(cur);
     }
     let mut k = 1;
     while runs.contains(&k) {
@@ -1187,21 +1200,64 @@ fn reparse(md: &str) -> Option<RichText> {
     }
 }
 
-/// 比べるための形。空白の文字の強調・斜体・取り消し線は Markdown で表せないので無視する
-fn canon(r: &RichText) -> (Vec<char>, Vec<RichStyle>, Vec<Atom>) {
-    let chars: Vec<char> = r.text.chars().collect();
-    let mut styles = r.styles();
-    for (c, s) in chars.iter().zip(styles.iter_mut()) {
-        if c.is_whitespace() && !s.raw_html {
-            s.strong = false;
-            s.emph = false;
-            s.strike = false;
+/// 再解析したリンクの行き先は元と同じ文字列でも別の Arc になる。
+/// 文字ごとに長い URL 全体を比べないよう、リンクは範囲ごとに照合する。
+type LinkRange<'a> = (Range<usize>, &'a str, Option<&'a str>);
+
+#[derive(Debug, PartialEq)]
+struct Canon<'a> {
+    text: &'a str,
+    atoms: &'a [Atom],
+    links: Vec<LinkRange<'a>>,
+    flags: Vec<[bool; 5]>,
+}
+
+fn canon(r: &RichText) -> Canon<'_> {
+    let mut flags = Vec::with_capacity(r.char_len());
+    let mut runs = r.runs.iter().peekable();
+    for (i, c) in r.text.chars().enumerate() {
+        while runs.peek().is_some_and(|run| run.range.end <= i) {
+            runs.next();
         }
+        let Some(run) = runs.peek().filter(|run| run.range.start <= i) else {
+            flags.push([false; 5]);
+            continue;
+        };
+        let s = &run.style;
+        // 空白の強調・斜体・取り消し線は Markdown で表せないので無視する。
+        let keep = s.raw_html || !c.is_whitespace();
+        flags.push([keep && s.strong, keep && s.emph, keep && s.strike, s.code, s.raw_html]);
     }
-    (chars, styles, r.atoms.clone())
+    Canon { text: &r.text, atoms: &r.atoms, links: r.link_ranges().collect(), flags }
 }
 
 impl RichText {
+    fn link_ranges(&self) -> impl Iterator<Item = LinkRange<'_>> {
+        let mut runs = self.runs.iter().filter(|r| !r.range.is_empty() && r.style.link.is_some()).peekable();
+        std::iter::from_fn(move || {
+            let first = runs.next()?;
+            let mut range = first.range.clone();
+            while let Some(next) = runs.next_if(|r| {
+                r.range.start == range.end && r.style.link == first.style.link && r.style.link_title == first.style.link_title
+            }) {
+                range.end = next.range.end;
+            }
+            Some((range, first.style.link.as_deref()?, first.style.link_title.as_deref()))
+        })
+    }
+
+    /// 共有している行き先も、数式などで分かれたリンクごとに原文へ書き出される。
+    /// エスケープ (改行は最大 5 バイト) と書き出し・再解析中の写しを作る前に確かめる。
+    pub(crate) fn link_output_fits(&self, limit: usize) -> bool {
+        let mut left = limit;
+        for (_, url, title) in self.link_ranges() {
+            let bytes = url.len().saturating_add(title.map_or(0, str::len));
+            let Some(rest) = left.checked_sub(bytes.saturating_mul(5 * 4)) else { return false };
+            left = rest;
+        }
+        true
+    }
+
     /// Markdown に書き出す (`to_markdown_checked` の文字列)
     pub fn to_markdown(&self, conv: &Conventions) -> String {
         self.to_markdown_checked(conv).0
@@ -1475,6 +1531,25 @@ mod tests {
         roundtrip("[**a** b](http://example.com/x) c");
         roundtrip("**[a](http://example.com/x)**");
         roundtrip("**a** *b*");
+    }
+
+    #[test]
+    fn repeated_link_output_and_comparison_are_bounded() {
+        let joined = rt("[a**b**c](/url)");
+        assert_eq!(canon(&joined).links.len(), 1);
+        assert!(joined.link_output_fits(80));
+        let split = rt("[a](/url) [b](/url)");
+        assert!(!split.link_output_fits(80));
+        assert_eq!(canon(&split).links.len(), 2);
+        assert_ne!(canon(&split), canon(&rt("[a](/url) [b](/other)")));
+        assert_eq!(canon(&joined), canon(&rt("[a**b**c](/url)")));
+    }
+
+    #[test]
+    fn code_fence_uses_first_unused_run_length() {
+        let mut out = String::new();
+        write_code_span("a`b``c````d`e", &mut out);
+        assert_eq!(out, "```a`b``c````d`e```");
     }
 
     #[test]

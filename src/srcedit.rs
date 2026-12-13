@@ -655,7 +655,7 @@ fn shift_back(edits: &[(usize, usize, usize)], mut p: usize) -> usize {
 
 /// 行 (本文の `lb..lb + s.len()`) の文字の色の区切り。色の無い所は `text_color`
 /// 文字位置の範囲 `r` から `cut` (あれば) を除いた残り (0〜2 個、空のものは返さない)
-fn minus(r: (usize, usize), cut: Option<(usize, usize)>) -> Vec<(usize, usize)> {
+pub(crate) fn minus(r: (usize, usize), cut: Option<(usize, usize)>) -> Vec<(usize, usize)> {
     let Some((s, e)) = cut.filter(|&(s, e)| s < e && s < r.1 && e > r.0) else {
         return vec![r];
     };
@@ -1144,11 +1144,15 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
                             rs.extend(line_rects(&g, 0, 0, Some(space_w)));
                         }
                         for r in rs {
-                            painter.rect_filled(r.translate(at), 0.0, color);
+                            let r = r.translate(at);
+                            // 横に見えている範囲の外 (折り返さない長い行) は塗らない
+                            if r.intersects(clip) {
+                                painter.rect_filled(r, 0.0, color);
+                            }
                         }
                         // 文字の上から重ねる所: 選択・未確定の文字と重なる所は除く (選択の色の上は元の文字色のまま)
                         for (x, y) in minus((ca, cb), sel) {
-                            over.extend(rects(x, y).into_iter().map(|r| (r.translate(at), color)));
+                            over.extend(rects(x, y).into_iter().map(|r| (r.translate(at), color)).filter(|(r, _)| r.intersects(clip)));
                         }
                         k += 1;
                     }
@@ -1163,9 +1167,7 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
                 }
             }
             painter.galley(egui::pos2(origin.x, y), g.clone(), p.text_color);
-            for (r, color) in over {
-                crate::paint_match_over(&painter, r, color, &g, egui::pos2(origin.x, y));
-            }
+            crate::paint_matches(&painter, &g, egui::pos2(origin.x, y), &over);
             // 誤りの場所の赤い波線 (行の終わりの改行の位置も、その行のもの)
             if edits.is_empty() && !p.marks.is_empty() {
                 let k = p.marks.partition_point(|&c| c < lc);
@@ -2189,11 +2191,22 @@ mod tests {
             full.shapes.iter().for_each(|c| go(&c.shape, &mut out));
             out
         };
-        let black = |v: &[egui::Shape]| v.iter().filter(|s| matches!(s, egui::Shape::Text(t) if t.fallback_color == Color32::BLACK)).count();
+        // 重ねて描いた文字の数 (重ねる塊は一致の文字だけを持つ。文字ごとに頂点 4 つ)
+        let black = |v: &[egui::Shape]| -> usize {
+            let over: Vec<&egui::epaint::TextShape> = v
+                .iter()
+                .filter_map(|s| match s {
+                    egui::Shape::Text(t) if t.fallback_color == Color32::BLACK => Some(t),
+                    _ => None,
+                })
+                .collect();
+            assert!(over.len() <= 1, "1 行の一致はまとめて 1 回で描く");
+            over.iter().flat_map(|t| t.galley.rows.iter()).map(|r| r.visuals.mesh.vertices.len() / 4).sum()
+        };
         let fills = |v: &[egui::Shape], c: Color32| v.iter().filter(|s| matches!(s, egui::Shape::Rect(r) if r.fill == c)).count();
         // 選択なし: 2 件とも、下に背景 + 上に背景と黒い文字
         let v = run(None, false);
-        assert_eq!(black(&v), 2);
+        assert_eq!(black(&v), 6);
         assert_eq!((fills(&v, bg), fills(&v, cur)), (2, 2));
         // 黒い文字は、元の文字より後 (上) に描く
         let first_text = v.iter().position(|s| matches!(s, egui::Shape::Text(t) if t.fallback_color != Color32::BLACK)).unwrap();
@@ -2201,12 +2214,61 @@ mod tests {
         assert!(first_text < first_black);
         // 1 件目を選択で覆う: 1 件目は描き直さない (下の背景だけ)
         let v = run(Some((0, 3)), false);
-        assert_eq!(black(&v), 1);
+        assert_eq!(black(&v), 3);
         assert_eq!(fills(&v, bg), 1);
         // 変換中 (1 件目が未確定の文字): 1 件目は背景も付けない
         let v = run(Some((0, 3)), true);
-        assert_eq!(black(&v), 1);
+        assert_eq!(black(&v), 3);
         assert_eq!(fills(&v, bg), 0);
+    }
+
+    /// 折り返さない長い行に一致が多くても、重ねて描くのは見えている一致の文字だけ
+    #[test]
+    fn match_highlight_on_long_line_draws_only_visible() {
+        let ctx = egui::Context::default();
+        let mut text = "a".repeat(10000);
+        let mut index = LineIndex::build(&text);
+        let hl: Vec<(usize, usize)> = (0..10000).map(|i| (i, i + 1)).collect();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        let full = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let p = Params {
+                    id: Id::new("ed"),
+                    scroll_id: Id::new("sc"),
+                    font: FontId::monospace(14.0),
+                    text_color: Color32::WHITE,
+                    highlights: &hl,
+                    current: Some(0),
+                    colors: (Color32::YELLOW, Color32::RED),
+                    composing: false,
+                    segs: &[],
+                    wrap: false,
+                    markdown: false,
+                    fg: &[],
+                    marks: &[],
+                    scroll_to_char: None,
+                    set_offset_y: None,
+                };
+                show(ui, &mut text, &mut index, 0, &p);
+            });
+        });
+        let (mut glyphs, mut rects) = (0usize, 0usize);
+        fn go(s: &egui::Shape, g: &mut usize, r: &mut usize) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|x| go(x, g, r)),
+                egui::Shape::Text(t) if t.fallback_color == Color32::BLACK => {
+                    *g += t.galley.rows.iter().map(|r| r.visuals.mesh.vertices.len() / 4).sum::<usize>()
+                }
+                egui::Shape::Rect(x) if x.fill == Color32::YELLOW || x.fill == Color32::RED => *r += 1,
+                _ => {}
+            }
+        }
+        full.shapes.iter().for_each(|c| go(&c.shape, &mut glyphs, &mut rects));
+        assert!(glyphs > 0 && glyphs < 200, "重ねた文字 {glyphs}");
+        assert!(rects < 400, "背景 {rects}");
     }
 
     #[test]

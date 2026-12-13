@@ -98,14 +98,66 @@ fn options() -> Options {
 
 /// Markdown を解析する
 pub fn parse(text: &str) -> MdDoc {
+    parse_inner(text, None).expect("上限を設けない解析")
+}
+
+/// 置換候補は、検証するまで元の段落や表と同じ構造とは限らない。
+/// パーサの最初の走査で作る木と、その後に増える行内要素をそれぞれ作る前に見積もる。
+pub(crate) fn parse_for_replace(text: &str) -> Option<MdDoc> {
+    parse_with_budget(text, crate::search::MAX_REPLACE_RESULT)
+}
+
+fn parse_with_budget(text: &str, limit: usize) -> Option<MdDoc> {
+    let mut left = limit.checked_sub(text.len().checked_mul(3)?)?;
+    // pulldown-cmark は最初のイベントを返す前に本文全体の木を作る。
+    // 記号の多い候補（例: 短いコード範囲やセルが交互に数百万個並ぶ）もここで止める。
+    for b in text.bytes() {
+        if matches!(b, b'\n' | b'|' | b'`' | b'[' | b'<' | b'>' | b'*' | b'_' | b'~' | b'$' | b'\\' | b'&') {
+            left = left.checked_sub(64)?;
+        }
+    }
+    parse_inner(text, Some(left))
+}
+
+fn parse_inner(text: &str, mut remaining: Option<usize>) -> Option<MdDoc> {
     let mut b = Builder::new();
     for (ev, range) in Parser::new_ext(text, options()).into_offset_iter() {
+        if let Some(left) = &mut remaining {
+            // この後のブロックの整形・照合・破棄は入れ子の深さに応じてスタックを使う。
+            if b.stack.len() > 256 {
+                return None;
+            }
+            let cost = match &ev {
+                Event::Start(Tag::TableCell) => 2 * (std::mem::size_of::<Block>() + std::mem::size_of::<Inline>()),
+                Event::Start(Tag::Link { dest_url, title, .. } | Tag::Image { dest_url, title, .. }) => {
+                    std::mem::size_of::<Block>().checked_add(dest_url.len())?.checked_add(title.len())?
+                }
+                Event::Start(_) => std::mem::size_of::<Block>(),
+                Event::End(_) => 0,
+                Event::Text(_) if matches!(b.stack.last(), Some(Frame::Code { .. })) => 0,
+                Event::Text(s) => {
+                    // linkify は 1 イベントからも URL とその間の文字を多数作る。
+                    let mut cost = std::mem::size_of::<Inline>();
+                    for (i, _) in s.match_indices(['h', 'H', 'w', 'W']) {
+                        let t = &s[i..];
+                        if (starts_with_ci(t, "www.") || starts_with_ci(t, "http://") || starts_with_ci(t, "https://"))
+                            && prev_allows_url(s, i)
+                        {
+                            cost = cost.checked_add(2 * std::mem::size_of::<Inline>() + 64)?;
+                        }
+                    }
+                    cost
+                }
+                _ => std::mem::size_of::<Inline>(),
+            };
+            *left = left.checked_sub(cost)?;
+        }
         b.handle(ev, range);
     }
     let mut doc = b.finish();
     trim_cells(&mut doc.blocks, text);
     fix_escape_starts(&mut doc.blocks, text);
-    doc
+    Some(doc)
 }
 
 /// 本文に見える文字のうち、原文にそのまま書いてある所 (原文のバイト範囲。昇順で、隣り合う所はつなぐ)。
@@ -267,7 +319,8 @@ struct Builder {
     /// 閉じ忘れが次の段落へ漏れないように、段落・見出し・セルの終わりで 0 に戻す
     html_style: [usize; 3],
     /// 開いているリンクの (行き先, 題)
-    links: Vec<(String, String)>,
+    /// 開いているリンクの行き先と題 (行内の要素ごとに複製しないよう、共有する)
+    links: Vec<(std::sync::Arc<str>, std::sync::Arc<str>)>,
     /// 画像の中 (url, alt)。中の文字は alt に集める
     images: Vec<(String, String)>,
     /// `images` と同じ順の、画像の題
@@ -552,7 +605,7 @@ impl Builder {
             }
             Tag::Link { dest_url, title, .. } => {
                 self.touch(&range);
-                self.links.push((dest_url.into_string(), title.into_string()));
+                self.links.push((dest_url.into_string().into(), title.into_string().into()));
             }
             Tag::Image { dest_url, title, .. } => {
                 self.touch(&range);
@@ -751,7 +804,7 @@ fn split_urls(text: String, style: Style, out: &mut Vec<Inline>) {
             out.push(Inline::Text { text: text[last..start].to_string(), style: style.clone() });
         }
         let mut s = style.clone();
-        s.link = Some(url);
+        s.link = Some(url.into());
         s.link_title = None;
         out.push(Inline::Text { text: text[start..end].to_string(), style: s });
         last = end;
@@ -787,6 +840,10 @@ fn match_url(text: &str, i: usize) -> Option<(usize, String)> {
         return None;
     };
     // 空白・`<`・制御文字・全角 (日本語など) の手前まで
+    // 不成立の候補が連続するとき、残り全体を毎回読み直さない。
+    if !rest.as_bytes().get(scheme_len).is_some_and(u8::is_ascii_alphanumeric) {
+        return None;
+    }
     let mut end = rest.len();
     for (j, c) in rest.char_indices() {
         if c.is_whitespace() || c == '<' || c.is_control() || (c as u32) >= 0x2000 {
@@ -807,9 +864,6 @@ fn match_url(text: &str, i: usize) -> Option<(usize, String)> {
         } else {
             break;
         }
-    }
-    if url.len() <= scheme_len || !url[scheme_len..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
-        return None;
     }
     let link = if is_www { format!("http://{url}") } else { url.to_string() };
     Some((i + url.len(), link))
@@ -832,7 +886,7 @@ mod tests {
     }
 
     fn link_style(url: &str) -> Style {
-        Style { link: Some(url.to_string()), ..Style::default() }
+        Style { link: Some(url.into()), ..Style::default() }
     }
 
     fn para_inlines(b: &Block) -> &Vec<Inline> {
@@ -1128,6 +1182,23 @@ mod tests {
     }
 
     // ---- 裸の URL ----
+
+    #[test]
+    fn replacement_parse_limits_generated_links() {
+        let src = "www.x ".repeat(64);
+        assert!(parse_with_budget(&src, 4096).is_none());
+        assert_eq!(parse_with_budget(&src, 65536), Some(parse(&src)));
+        assert!(match_url(&"(http://".repeat(256), 1).is_none());
+    }
+
+    #[test]
+    fn replacement_parse_limits_markup_and_nesting() {
+        let s = "a|b\n---|---\nx|y\n";
+        assert_eq!(parse_with_budget(s, 16_384), Some(parse(s)));
+        assert!(parse_with_budget(s, 800).is_none());
+        assert!(parse_with_budget(&"`a` ".repeat(64), 4096).is_none());
+        assert!(parse_for_replace(&("> ".repeat(300) + "a")).is_none());
+    }
 
     #[test]
     fn bare_url_inside_text() {

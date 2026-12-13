@@ -86,10 +86,18 @@ impl Matcher {
         Matcher { query: query.to_owned(), case_sensitive, q, fail, ascii }
     }
 
+    /// 一致し得る入力の最小バイト数の下界。K は k 1 バイトにも一致する。
+    pub fn min_bytes(&self) -> usize {
+        if self.case_sensitive { self.query.len() } else { self.q.len() }
+    }
+
     /// `text` の中の一致を、左から順に重ならないように (開始, 終了) のバイト位置で `f` に渡す
     /// (`f` が false を返したらそこで止める)
     pub fn for_each(&self, text: &str, mut f: impl FnMut(usize, usize) -> bool) {
-        if self.query.is_empty() {
+        // プレビューでは同じ検索語で短いセルや値を多数調べる。畳み込み後の文字数は
+        // 入力の UTF-8 バイト数以下 (例えば İ は 2 バイトから 2 文字)。一致しない区間では
+        // 文字の履歴や部分文字列検索の表を用意しない。
+        if self.query.is_empty() || self.min_bytes() > text.len() {
             return;
         }
         if self.case_sensitive {
@@ -536,6 +544,21 @@ mod tests {
 
     fn replaced(text: &str, q: &str, r: &str, cs: bool) -> (String, usize) {
         replace_all(text, q, r, cs).unwrap()
+    }
+
+    #[test]
+    fn matcher_skips_short_fields_but_accepts_folded_expansion() {
+        assert_eq!(Matcher::new("KK", false).min_bytes(), 2);
+        let m = Matcher::new("i\u{307}", false);
+        let mut hits = Vec::new();
+        for t in ["", "i", "İ"] {
+            m.for_each(t, |a, b| {
+                hits.push((a, b));
+                true
+            });
+        }
+        assert_eq!(hits, [(0, 2)]);
+        Matcher::new(&"長".repeat(512), false).for_each("短い", |_, _| panic!("短い区間"));
     }
 
     #[test]

@@ -53,6 +53,8 @@ pub struct ErrInfo {
     pub chs: Vec<usize>,
     /// 誤りの数 (`chs` は多いときは上限まで)
     pub total: usize,
+    /// 書き方の誤りか (値が多すぎる・解析できなかった、なら `false`)
+    pub syntax: bool,
 }
 
 /// 解析できた結果。`src` は解析した本文 (ツリーの文字はここから取る。本文がその後に変わっても安全)
@@ -269,7 +271,7 @@ fn err_info(text: &str, r: parse::Report) -> ErrInfo {
     if e.too_many {
         // 書き方の誤りではないので、ソースに波線は引かない
         let msg = format!("値が {} 個を超えるため、ツリーにできません", MAX_TREE_NODES);
-        return ErrInfo { byte: e.byte, line, col, msg, chs: Vec::new(), total: 1 };
+        return ErrInfo { byte: e.byte, line, col, msg, chs: Vec::new(), total: 1, syntax: false };
     }
     // バイト位置を、前から順に 1 度だけ数えて文字位置にする
     let mut chs = Vec::with_capacity(r.at.len());
@@ -282,7 +284,7 @@ fn err_info(text: &str, r: parse::Report) -> ErrInfo {
         }
         chs.push(ch);
     }
-    ErrInfo { byte: e.byte, line, col, msg: e.msg, chs, total: r.total }
+    ErrInfo { byte: e.byte, line, col, msg: e.msg, chs, total: r.total, syntax: true }
 }
 
 /// 行の中の入力欄
@@ -358,6 +360,7 @@ struct FindCache {
 
 /// ノード `n` の、キー (`field` 0)・値 (1) の表示の文字を `f` に渡す (キー・値が無い、オブジェクト・配列の値は渡さない)。
 /// 逆斜線の無い文字列・数・true などは、原文をそのまま渡す (大きな文書でも、文字列を作り直さない)
+#[cfg(test)]
 fn with_text(doc: &JsonDoc, src: &str, n: u32, field: u8, f: impl FnOnce(&str)) {
     let node = &doc.nodes[n as usize];
     let raw = if field == 0 {
@@ -380,102 +383,477 @@ fn with_text(doc: &JsonDoc, src: &str, n: u32, field: u8, f: impl FnOnce(&str)) 
     }
 }
 
-/// ツリーの一致 `hits` (同じキー・値の中は昇順) を `repl` に置き換えた全文 (プレビューの置換)。
-/// - 文字列 (キー・値): 表示の文字 (エスケープを戻し、改行を ↵ などにした文字) の一致の所を替え、
-///   JSON の文字列の書き方に直して書き戻す (`\r` は表示に出ないので、直後の文字と一緒に扱う)
-/// - 数・true/false/null: 原文の文字を替え、JSON の値として正しいときだけ書き戻す
-fn replace_tree(doc: &JsonDoc, src: &str, hits: &[TreeHit], repl: &str) -> crate::markdown::view::Replaced {
-    let mut failed = 0usize;
-    let mut done = 0usize;
-    let mut splices: Vec<(Range<usize>, String)> = Vec::new();
-    let mut i = 0usize;
-    while i < hits.len() {
-        let (n, field) = (hits[i].node, hits[i].field);
-        let mut j = i;
-        while j < hits.len() && hits[j].node == n && hits[j].field == field {
-            j += 1;
-        }
-        let group = &hits[i..j];
-        i = j;
-        let node = &doc.nodes[n as usize];
-        let (span, is_str) = if field == 0 {
-            match node.key_span() {
-                Some(k) => (k, true),
-                None => {
-                    failed += group.len();
-                    continue;
-                }
-            }
+/// 一致の位置を表示文字の文字位置にして `f` に渡す。エスケープ文字列は固定長の窓で読む。
+/// `Matcher` を窓ごとに使うときも、前の一致の終わりから検索を再開して重複を抑える。
+fn each_text_match(raw: &str, is_str: bool, query: &str, m: &crate::search::Matcher, f: &mut dyn FnMut(Range<usize>) -> bool) -> bool {
+    // 例えば改行の表示「↵」は原文のエスケープより長い。長さは表示に戻した後に Matcher が判定する。
+    if query.is_empty() {
+        return true;
+    }
+    let t = if is_str {
+        let inner = &raw[1..raw.len() - 1];
+        if !inner.bytes().any(|b| b == b'\\' || b < 0x20) {
+            Some(inner)
         } else {
-            match node.kind {
-                Kind::String => (node.span(), true),
-                Kind::Number | Kind::True | Kind::False | Kind::Null => (node.span(), false),
-                Kind::Object | Kind::Array => {
-                    failed += group.len();
-                    continue;
-                }
-            }
-        };
-        let raw = &src[span.clone()];
-        // 表示の文字 (one_line_max) の位置 → 元の文字の位置
-        let chars: Vec<char> = if is_str { parse::decode_str(raw).chars().collect() } else { raw.chars().collect() };
-        let shown: Vec<usize> = (0..chars.len()).filter(|&k| chars[k] != '\r' || !is_str).collect();
-        let mut out = String::new();
-        let mut last = 0usize;
-        let mut ok = true;
-        for h in group {
-            if h.pos.start >= h.pos.end || h.pos.end > shown.len() || h.pos.start < last_shown(&shown, last) {
-                ok = false;
-                break;
-            }
-            let a = if h.pos.start == 0 { 0 } else { shown[h.pos.start - 1] + 1 };
-            let b = shown[h.pos.end - 1] + 1;
-            out.extend(&chars[last..a]);
-            out.push_str(repl);
-            last = b;
+            None
         }
-        if !ok {
-            failed += group.len();
+    } else {
+        Some(raw)
+    };
+    if let Some(t) = t {
+        let (mut b0, mut c0) = (0usize, 0usize);
+        let mut keep_going = true;
+        m.for_each(t, |a, b| {
+            let ca = c0 + t[b0..a].chars().count();
+            let cb = ca + t[a..b].chars().count();
+            (b0, c0) = (b, cb);
+            keep_going = f(ca..cb);
+            keep_going
+        });
+        return keep_going;
+    }
+
+    // Unicode の小文字化で検索語が複数文字に広がる場合もあるため、検索語のバイト数を
+    // 一致文字数の上限に使う。窓は重なり分を含めても検索語の約 1.25 倍を超えない。
+    let overlap = query.len();
+    let chunk = (64 * 1024).max(overlap / 4);
+    let threshold = chunk.saturating_add(overlap.saturating_sub(1));
+    let mut window = String::new();
+    let mut window_chars = 0usize;
+    let mut base = 0usize;
+    let mut last_end = 0usize;
+    for (c, _) in parse::str_pieces(raw) {
+        if let Some(c) = shown_char(c) {
+            window.push(c);
+            window_chars += 1;
+        }
+        if window_chars < threshold {
             continue;
         }
-        out.extend(&chars[last..]);
-        let new_raw = if is_str {
-            edit::encode_str(&out)
-        } else {
-            // 値として正しいときだけ (数の中の数字を文字にした、などは置き換えない)
-            let valid = parse::parse(&out, Opts { lenient: false, max_nodes: Some(2) })
-                .is_ok_and(|d| d.nodes.len() == 1 && !d.nodes[0].kind.is_container());
-            if !valid {
-                failed += group.len();
-                continue;
-            }
-            out
-        };
-        done += group.len();
-        splices.push((span, new_raw));
-    }
-    splices.sort_by_key(|(r, _)| r.start);
-    let mut text = String::with_capacity(src.len());
-    let mut last = 0usize;
-    for (r, s) in &splices {
-        text.push_str(&src[last..r.start]);
-        text.push_str(s);
-        last = r.end;
-    }
-    text.push_str(&src[last..]);
-    let edit = match (splices.first(), splices.last()) {
-        (Some((f, _)), Some((l, _))) => {
-            let delta: isize = splices.iter().map(|(r, s)| s.len() as isize - r.len() as isize).sum();
-            Some((f.start..l.end, ((l.end - f.start) as isize + delta) as usize))
+        let safe = window_chars - overlap.saturating_sub(1);
+        if !match_window(&window, base, safe, m, &mut last_end, f) {
+            return false;
         }
-        _ => None,
-    };
-    crate::markdown::view::Replaced { text, done, failed, edit }
+        let cut = window.char_indices().nth(safe).map_or(window.len(), |(b, _)| b);
+        window.drain(..cut);
+        window_chars -= safe;
+        base += safe;
+    }
+    match_window(&window, base, window_chars, m, &mut last_end, f)
 }
 
-/// 元の文字の位置 `last` までに出した表示の文字の数 (一致が前の一致と重ならないかを見る)
-fn last_shown(shown: &[usize], last: usize) -> usize {
-    shown.partition_point(|&k| k < last)
+/// `upto` より前から始まる一致を出す。前の窓までに確定した範囲 (`last_end`) から検索する。
+fn match_window(
+    window: &str,
+    base: usize,
+    upto: usize,
+    m: &crate::search::Matcher,
+    last_end: &mut usize,
+    f: &mut dyn FnMut(Range<usize>) -> bool,
+) -> bool {
+    let scan_char = last_end.saturating_sub(base).min(upto);
+    let scan_byte = window.char_indices().nth(scan_char).map_or(window.len(), |(b, _)| b);
+    let text = &window[scan_byte..];
+    let (mut b0, mut c0) = (0usize, 0usize);
+    let mut keep_going = true;
+    m.for_each(text, |a, b| {
+        let ca = c0 + text[b0..a].chars().count();
+        let cb = ca + text[a..b].chars().count();
+        (b0, c0) = (b, cb);
+        let start = scan_char + ca;
+        if start >= upto {
+            return false;
+        }
+        let end = scan_char + cb;
+        keep_going = f(base + start..base + end);
+        if keep_going {
+            *last_end = base + end;
+        }
+        keep_going
+    });
+    keep_going
+}
+
+/// キー (`field` 0)・値 (1) の、置き換えに使う原文の範囲と、文字列か。置き換えられない値なら `None`
+fn field_span(doc: &JsonDoc, n: u32, field: u8) -> Option<(Range<usize>, bool)> {
+    let node = &doc.nodes[n as usize];
+    if field == 0 {
+        return node.key_span().map(|k| (k, true));
+    }
+    match node.kind {
+        Kind::String => Some((node.span(), true)),
+        Kind::Number | Kind::True | Kind::False | Kind::Null => Some((node.span(), false)),
+        Kind::Object | Kind::Array => None,
+    }
+}
+
+/// 数・true/false/null の原文 `s` が、それだけで正しい 1 つの値か (先頭の BOM などを読み飛ばしたものは違う)
+fn is_scalar_raw(s: &str) -> bool {
+    !s.is_empty()
+        && parse::parse(s, Opts { lenient: false, max_nodes: Some(2) }).is_ok_and(|d| {
+            d.nodes.len() == 1 && !d.nodes[0].kind.is_container() && d.nodes[0].start == 0 && d.nodes[0].end as usize == s.len()
+        })
+}
+
+/// キー・値の 1 つの書き換えの結果
+struct FieldOut {
+    /// 出力先に新しい原文を足したか
+    changed: bool,
+    done: usize,
+    failed: usize,
+}
+
+/// `encode_str` でできる JSON 文字列の長さ。上限を超えたらエンコード前に `None` を返す
+fn encoded_str_len(s: &str, limit: usize) -> Option<usize> {
+    let mut len = 2usize;
+    for c in s.chars() {
+        let n = match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        };
+        len = len.checked_add(n)?;
+        if len > limit {
+            return None;
+        }
+    }
+    Some(len)
+}
+
+/// 必要な長さを先に確保し、容量の倍増で上限を超えないように置換語を JSON 文字列にする
+fn encode_replacement(s: &str, len: usize) -> Option<String> {
+    let mut out = String::new();
+    out.try_reserve_exact(len).ok()?;
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                out.push_str("\\u");
+                for shift in [12, 8, 4, 0] {
+                    let digit = ((c as u32 >> shift) & 0xf) as u8;
+                    out.push(char::from(if digit < 10 { b'0' + digit } else { b'a' + digit - 10 }));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    Some(out)
+}
+
+/// キー・値の 1 つの原文 `raw` の中の一致 (表示の文字の位置。`each` が昇順・重ならずに渡す) を `repl` にする。
+/// - 文字列: 一致した表示の文字に当たる原文 (エスケープ) だけを差し替え、ほかの文字の書き方 (対になって
+///   いないサロゲートなど) はそのまま残す。表示に出ない `\r` は、改行 (`\n`) の前のもの (CRLF) なら改行と
+///   一緒に扱い、それ以外が一致の途中にあればその一致は置き換えない (消してしまうので)
+/// - 数・true/false/null: 原文の文字を替え、正しい 1 つの値になるときだけ
+/// - 一致した文字が `repl` と同じなら書き換えない (置き換えたものとして数える)
+fn field_replaced_into(
+    raw: &str,
+    is_str: bool,
+    repl_esc: &str,
+    repl: &str,
+    out: &mut String,
+    each: impl FnOnce(&mut dyn FnMut(Range<usize>)),
+) -> FieldOut {
+    let mark = out.len();
+    let (mut last, mut done, mut failed, mut changed) = (0usize, 0usize, 0usize, 0usize);
+    if is_str {
+        let mut it = parse::str_pieces(raw);
+        // 次に読む文字の表示の位置
+        let mut shown = 0usize;
+        let mut push = |r: Range<usize>| {
+            if r.start >= r.end || r.start < shown {
+                failed += 1;
+                return;
+            }
+            // 一致の最初の文字 (その直前の、表示に出ない \r の続きの始まりも覚えておく)
+            let mut cr: Option<usize> = None;
+            let first = loop {
+                let Some((c, rg)) = it.next() else { break None };
+                if c == '\r' {
+                    // 改行の直前の \r だけを改行と一緒に扱う (その前の \r は残す)
+                    cr = Some(rg.start);
+                    continue;
+                }
+                if shown == r.start {
+                    break Some((c, rg));
+                }
+                shown += 1;
+                cr = None;
+            };
+            let Some((c, rg)) = first else {
+                failed += 1;
+                return;
+            };
+            // 改行の前の \r (CRLF) は、改行と一緒に替える
+            let a = if c == '\n' { cr.unwrap_or(rg.start) } else { rg.start };
+            let mut b = rg.end;
+            // 一致した文字と置換語を、その場で比べる (一致ごとの一時 String を作らない)
+            let (mut raw_same, mut shown_same) = (true, true);
+            let (mut raw_repl, mut shown_repl) = (repl.chars(), repl.chars());
+            raw_same &= raw_repl.next() == Some(c);
+            if let Some(shown) = shown_char(c) {
+                shown_same &= shown_repl.next() == Some(shown);
+            }
+            let (mut n, mut pend_cr, mut lone_cr) = (1usize, false, false);
+            while n < r.len() {
+                let Some((c, rg)) = it.next() else { break };
+                b = rg.end;
+                if c == '\r' {
+                    // \r が続けば、前の \r は改行の前のものではない
+                    lone_cr |= pend_cr;
+                    pend_cr = true;
+                    continue;
+                }
+                raw_same &= raw_repl.next() == Some(c);
+                if let Some(shown) = shown_char(c) {
+                    shown_same &= shown_repl.next() == Some(shown);
+                }
+                lone_cr |= pend_cr && c != '\n';
+                pend_cr = false;
+                n += 1;
+            }
+            shown = r.start + n;
+            // 同じ文字かは、表示に出る文字で比べる (表示に出ない \r は数えない)
+            if n < r.len() {
+                failed += 1;
+            } else if (raw_same && raw_repl.next().is_none()) || (shown_same && shown_repl.next().is_none()) {
+                done += 1;
+            } else if lone_cr {
+                // 一致の途中の、表示に出ない \r を消すことになる
+                failed += 1;
+            } else {
+                out.push_str(&raw[last..a]);
+                out.push_str(repl_esc);
+                last = b;
+                done += 1;
+                changed += 1;
+            }
+        };
+        each(&mut push);
+    } else {
+        // 数などの原文は ASCII だけなので、表示の文字の位置がそのままバイトの位置
+        let ascii = raw.is_ascii();
+        let mut push = |r: Range<usize>| {
+            if !ascii || r.start >= r.end || r.start < last || r.end > raw.len() {
+                failed += 1;
+            } else if &raw[r.clone()] == repl {
+                done += 1;
+            } else {
+                out.push_str(&raw[last..r.start]);
+                out.push_str(repl);
+                last = r.end;
+                changed += 1;
+            }
+        };
+        each(&mut push);
+    }
+    if changed == 0 {
+        out.truncate(mark);
+        return FieldOut { changed: false, done, failed };
+    }
+    out.push_str(&raw[last..]);
+    if !is_str && !is_scalar_raw(&out[mark..]) {
+        out.truncate(mark);
+        return FieldOut { changed: false, done, failed: failed + changed };
+    }
+    FieldOut { changed: true, done: done + if is_str { 0 } else { changed }, failed }
+}
+
+/// キー・値の 1 つの表示の文字の中の、`m` の一致 (表示の文字の位置) を前から順に `f` へ渡す
+fn each_match(
+    doc: &JsonDoc,
+    src: &str,
+    n: u32,
+    field: u8,
+    query: &str,
+    m: &crate::search::Matcher,
+    f: &mut dyn FnMut(Range<usize>) -> bool,
+) -> bool {
+    let Some((span, is_str)) = field_span(doc, n, field) else { return true };
+    each_text_match(&src[span], is_str, query, m, f)
+}
+
+fn key_work_fits(len: usize, keys: usize, limit: usize) -> bool {
+    // 本文と再解析用の写し、コード単位の Vec の容量と重複キーの判定用の写し。
+    len.saturating_mul(2).saturating_add(keys.saturating_mul(6)) <= limit
+}
+
+/// ツリーの一致を `repl` に置き換えた全文 (プレビューの置換)。`one` があればその 1 件 (キー・値の識別と
+/// 表示の文字の位置) だけ、なければすべての一致。一致の一覧は作らない (キー・値ごとに探して、その場で書く)。
+/// 置き換えた結果が `limit` バイトを超えるときは、全文を作らずに `too_large` を返す
+fn replace_tree(
+    doc: &JsonDoc,
+    src: &str,
+    one: Option<(HitKey, Range<usize>)>,
+    query: &str,
+    cs: bool,
+    repl: &str,
+    limit: usize,
+) -> crate::markdown::view::Replaced {
+    use crate::markdown::view::Replaced;
+    let unchanged = |failed: usize, too_large: bool| {
+        let too_large = too_large || src.len() > limit;
+        let text = if too_large { String::new() } else { src.to_string() };
+        Replaced { text, done: 0, failed, edit: None, too_large }
+    };
+    if query.is_empty() {
+        return unchanged(0, src.len() > limit);
+    }
+    if crate::preview_query_bytes(query.len(), cs) > crate::search::MAX_REPLACE_RESULT {
+        return unchanged(0, true);
+    }
+    let m = crate::search::Matcher::new(query, cs);
+    // 一致数と型だけ数え、フィールド一覧や一致一覧は作らない。
+    let (mut count, mut string_count, mut scalar_count) = (0usize, 0usize, 0usize);
+    let mut selected = None;
+    match &one {
+        Some((k, r)) => {
+            let n = doc.node_at(k.start).filter(|&n| doc.nodes[n as usize].start as usize == k.start && k.idx <= 1);
+            let Some(n) = n else { return unchanged(1, false) };
+            let field = k.idx as u8;
+            let Some((_, is_str)) = field_span(doc, n, field) else { return unchanged(1, false) };
+            // 今の文字の一致になっているか (見つけたら、そこで探すのをやめる)
+            let mut hit = false;
+            each_match(doc, src, n, field, query, &m, &mut |x| {
+                hit = x == *r;
+                x.start < r.start
+            });
+            if !hit {
+                // 今の文字の一致になっていない (古い一覧の一致) は置き換えない
+                return unchanged(1, false);
+            }
+            selected = Some((n, field));
+            count = 1;
+            if is_str { string_count = 1 } else { scalar_count = 1 }
+        }
+        None => {
+            // 先に件数だけ数え、置き換えた後の大きさが上限を超えないかを確かめる
+            for n in 0..doc.nodes.len() as u32 {
+                for field in 0..2u8 {
+                    let Some((_, is_str)) = field_span(doc, n, field) else { continue };
+                    let mut k = 0usize;
+                    each_match(doc, src, n, field, query, &m, &mut |_| {
+                        k += 1;
+                        true
+                    });
+                    if k > 0 {
+                        let Some(total) = count.checked_add(k) else { return unchanged(0, true) };
+                        count = total;
+                        let typed = if is_str { &mut string_count } else { &mut scalar_count };
+                        let Some(total) = typed.checked_add(k) else { return unchanged(0, true) };
+                        *typed = total;
+                    }
+                }
+            }
+        }
+    }
+    if count == 0 {
+        return unchanged(0, false);
+    }
+    let encoded_len = if string_count > 0 { encoded_str_len(repl, limit) } else { None };
+    if string_count > 0 && encoded_len.is_none() {
+        return unchanged(0, true);
+    }
+    let string_grow = encoded_len.unwrap_or(2).saturating_sub(2);
+    let growth = string_count
+        .checked_mul(string_grow)
+        .and_then(|n| scalar_count.checked_mul(repl.len()).and_then(|s| n.checked_add(s)))
+        .and_then(|n| src.len().checked_add(n));
+    let Some(upper) = growth.filter(|&n| n <= limit) else { return unchanged(0, true) };
+    let query_work = crate::preview_query_bytes(query.len(), cs);
+    if upper.checked_add(encoded_len.unwrap_or(0)).is_none_or(|n| query_work.saturating_add(n) > crate::search::MAX_REPLACE_RESULT) {
+        return unchanged(0, true);
+    }
+    let esc = match encoded_len {
+        Some(len) => match encode_replacement(repl, len) {
+            Some(esc) => Some(esc),
+            None => return unchanged(0, true),
+        },
+        None => None,
+    };
+    let repl_esc = esc.as_ref().map_or("", |s| &s[1..s.len() - 1]);
+    let (mut done, mut failed) = (0usize, 0usize);
+    let mut text = String::new();
+    if text.try_reserve_exact(upper).is_err() {
+        return unchanged(0, true);
+    }
+    let mut last = 0usize;
+    let (mut first, mut end, mut delta) = (None, 0usize, 0isize);
+    let mut key_bytes = 0usize;
+    let mut output_too_large = false;
+    let mut process_field = |n: u32, field: u8| -> bool {
+        let Some((span, is_str)) = field_span(doc, n, field) else {
+            failed += usize::from(one.is_some());
+            return true;
+        };
+        let raw = &src[span.clone()];
+        text.push_str(&src[last..span.start]);
+        let field_start = text.len();
+        let fo = match &one {
+            Some((_, r)) => field_replaced_into(raw, is_str, repl_esc, repl, &mut text, |f| f(r.clone())),
+            None => field_replaced_into(raw, is_str, repl_esc, repl, &mut text, |f| {
+                each_match(doc, src, n, field, query, &m, &mut |x| {
+                    f(x);
+                    true
+                });
+            }),
+        };
+        done += fo.done;
+        failed += fo.failed;
+        if fo.changed {
+            if text.len() > limit {
+                return false;
+            }
+            last = span.end;
+            first.get_or_insert(span.start);
+            end = span.end;
+            delta += text.len() as isize - field_start as isize - span.len() as isize;
+        } else {
+            // 一致が無くても原文を進め、同じ接頭部を繰り返しコピーしない。
+            text.push_str(raw);
+            last = span.end;
+        }
+        if field == 0 {
+            key_bytes += text.len() - field_start;
+        }
+        true
+    };
+    if let Some((n, field)) = selected {
+        output_too_large = !process_field(n, field);
+    } else {
+        for n in 0..doc.nodes.len() as u32 {
+            for field in 0..2u8 {
+                if !process_field(n, field) {
+                    output_too_large = true;
+                    break;
+                }
+            }
+            if output_too_large {
+                break;
+            }
+        }
+    }
+    if output_too_large {
+        return unchanged(0, true);
+    }
+    if text.len().checked_add(src.len() - last).is_none_or(|n| n > limit) {
+        return unchanged(0, true);
+    }
+    text.push_str(&src[last..]);
+    // 変更後のキーはツリーの再構築で UTF-16 の配列とその写しになる。
+    if first.is_some() && !key_work_fits(text.len(), key_bytes, crate::search::MAX_REPLACE_RESULT) {
+        return unchanged(0, true);
+    }
+    let edit = first.map(|f| (f..end, ((end - f) as isize + delta) as usize));
+    Replaced { text, done, failed, edit, too_large: false }
 }
 
 /// ツリーのキーと値から `query` を探す (ノードの順、同じノードではキー・値の順)。`cap` 件で打ち切る
@@ -484,25 +862,21 @@ fn search_tree(doc: &JsonDoc, src: &str, query: &str, cs: bool, cap: usize) -> (
     if query.is_empty() {
         return (hits, false);
     }
+    if crate::preview_query_bytes(query.len(), cs) > crate::search::MAX_REPLACE_RESULT {
+        return (hits, true);
+    }
     let mut capped = false;
     // 検索語の畳み込みは 1 回だけ (値ごとに作り直さない)
     let m = crate::search::Matcher::new(query, cs);
     'all: for n in 0..doc.nodes.len() as u32 {
         for field in 0..2u8 {
-            with_text(doc, src, n, field, |t| {
-                // 文字位置は、一致の手前だけ数える (一致の無い値は数えない)
-                let (mut b0, mut c0) = (0usize, 0usize);
-                m.for_each(t, |a, b| {
-                    if hits.len() >= cap {
-                        capped = true;
-                        return false;
-                    }
-                    let ca = c0 + t[b0..a].chars().count();
-                    let cb = ca + t[a..b].chars().count();
-                    (b0, c0) = (b, cb);
-                    hits.push(TreeHit { node: n, field, pos: ca..cb });
-                    true
-                });
+            each_match(doc, src, n, field, query, &m, &mut |pos| {
+                if hits.len() >= cap {
+                    capped = true;
+                    return false;
+                }
+                hits.push(TreeHit { node: n, field, pos });
+                true
             });
             if capped {
                 break 'all;
@@ -715,43 +1089,51 @@ impl JsonView {
         self.error.as_ref()
     }
 
-    /// ツリーにしてある本文の版 (まだ無ければ `None`)
-    /// プレビューの置換: 一致 `targets` (`None` ならすべての一致) を `repl` に置き換えた全文。
-    /// ツリーが版 `rev` の本文を解析したものでなければ `None`
+    /// プレビューの置換: 一致 `one` (`None` ならすべての一致) を `repl` に置き換えた全文。
+    /// ツリーが版 `rev` の本文を解析したものでなければ `None`。結果が `limit` バイトを超えるなら `too_large`
+    #[allow(clippy::too_many_arguments)]
     pub fn replace_hits(
         &self,
         rev: u64,
-        targets: Option<&[(HitKey, Range<usize>)]>,
+        lenient: bool,
+        one: Option<(HitKey, Range<usize>)>,
         query: &str,
         cs: bool,
         repl: &str,
+        limit: usize,
     ) -> Option<crate::markdown::view::Replaced> {
-        let p = self.parsed.as_ref().filter(|p| p.rev == rev)?;
-        let (all, _) = search_tree(&p.doc, &p.src, query, cs, usize::MAX);
-        let mut failed = 0usize;
-        let hits: Vec<TreeHit> = match targets {
-            None => all,
-            Some(ts) => {
-                let mut v: Vec<TreeHit> = Vec::new();
-                for (k, r) in ts {
-                    // 今の文字の一致になっているものだけ (古い一覧の一致は置き換えない)
-                    match all.iter().find(|h| h.key(&p.doc) == *k && h.pos == *r) {
-                        Some(h) => v.push(TreeHit { node: h.node, field: h.field, pos: h.pos.clone() }),
-                        None => failed += 1,
-                    }
-                }
-                v.sort_by_key(|h| (h.node, h.field, h.pos.start));
-                v.dedup_by(|a, b| a.node == b.node && a.field == b.field && a.pos == b.pos);
-                v
-            }
-        };
-        let mut r = replace_tree(&p.doc, &p.src, &hits, repl);
-        r.failed += failed;
-        Some(r)
+        if !self.tree_current(rev, lenient) {
+            return None;
+        }
+        let p = self.parsed.as_ref()?;
+        Some(replace_tree(&p.doc, &p.src, one, query, cs, repl, limit))
     }
 
+    /// ツリーにしてある本文の版 (まだ無ければ `None`)
     pub fn tree_rev(&self) -> Option<u64> {
         self.parsed.as_ref().map(|p| p.rev)
+    }
+
+    /// ツリーが、版 `rev` の本文を今の読み方 (`lenient`: コメントなどを許すか) で解析したものか。
+    /// 同じ本文でも、読み方が変わって (.jsonc から .json へ名前を付けて保存など) 誤りになったなら `false`
+    /// (前のツリーは表示のために残るが、検索・置換には使わない)
+    pub fn tree_current(&self, rev: u64, lenient: bool) -> bool {
+        self.tree_rev() == Some(rev) && self.tried == Some((rev, lenient)) && self.error.is_none()
+    }
+
+    /// 版 `rev` の本文を今の読み方で解析したときの誤り (まだ解析していない・古い本文の誤りなら `None`)
+    pub fn error_at(&self, rev: u64, lenient: bool) -> Option<&ErrInfo> {
+        self.error.as_ref().filter(|_| self.tried == Some((rev, lenient)))
+    }
+
+    /// 版 `rev` (長さ `len` バイト) の本文のツリーを、これから作るところか (解析の途中・入力の後の待ち)。
+    /// 解析したが誤りでツリーにできなかった・大きすぎて手で更新するまで解析しない、なら `false`
+    pub fn tree_coming(&self, rev: u64, lenient: bool, len: usize) -> bool {
+        if self.tree_current(rev, lenient) {
+            return false;
+        }
+        // ソースだけの表示で、誤りを見るためだけに解析した (ツリーは作っていない) なら、これから作る
+        self.job.is_some() || ((self.tried != Some((rev, lenient)) || !self.tried_tree) && len <= AUTO_MAX_BYTES)
     }
 
     /// 必要なら解析し直す。入力の途中なら、あと何秒待つかを返す。
@@ -823,6 +1205,7 @@ impl JsonView {
                 msg: "解析できませんでした (メモリが足りない可能性があります)".into(),
                 chs: Vec::new(),
                 total: 1,
+                syntax: false,
             }),
         };
         let j = self.job.take().expect("上で確かめた");
@@ -1329,6 +1712,17 @@ fn one_line(s: &str) -> String {
 }
 
 /// `one_line` の、切り詰める長さ (文字数) を決められるもの
+/// 戻した文字 1 つの、ツリーでの表示の文字 (`one_line_max` と同じ。\r は出さない)
+fn shown_char(c: char) -> Option<char> {
+    match c {
+        '\n' => Some('↵'),
+        '\r' => None,
+        '\t' => Some('⇥'),
+        c if c.is_control() => Some('·'),
+        c => Some(c),
+    }
+}
+
 fn one_line_max(s: &str, max: usize) -> String {
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
@@ -1436,6 +1830,7 @@ fn paint_hits(
     let mine = hits[i..].iter().take_while(|h| h.node == n);
     let mut spans = None;
     let (normal, current) = (crate::MATCH_BG, crate::MATCH_BG_CURRENT);
+    let mut rects: Vec<(egui::Rect, Color32)> = Vec::new();
     for h in mine {
         let (kl, vs, vl) = *spans.get_or_insert_with(|| row_spans(doc, src, n));
         let (base, len) = if h.field == 0 { (0, kl) } else { (vs, vl) };
@@ -1447,8 +1842,9 @@ fn paint_hits(
         let x = |c: usize| galley.pos_from_ccursor(egui::text::CCursor::new(c)).min.x;
         let rc = egui::Rect::from_x_y_ranges(origin.x + x(a)..=origin.x + x(b), rect.y_range());
         let is_cur = f.current.as_ref().is_some_and(|(k, r)| *k == h.key(doc) && *r == h.pos);
-        crate::paint_match_over(ui.painter(), rc, if is_cur { current } else { normal }, galley, origin);
+        rects.push((rc, if is_cur { current } else { normal }));
     }
+    crate::paint_matches(ui.painter(), galley, origin, &rects);
 }
 
 /// 描いたツリーの様子
@@ -2087,7 +2483,7 @@ mod tests {
         let all = |s: &str, q: &str, repl: &str| {
             let mut v = JsonView::default();
             v.refresh(s, 1, 1.0, false, false);
-            v.replace_hits(1, None, q, false, repl).unwrap()
+            v.replace_hits(1, false, None, q, false, repl, usize::MAX).unwrap()
         };
         let r = all(r#"{"abc": "x abc", "n": 12, "t": true, "e": "a\"abc\nabc"}"#, "abc", "q\"");
         assert_eq!(r.text, r#"{"q\"": "x q\"", "n": 12, "t": true, "e": "a\"q\"\nq\""}"#);
@@ -2107,12 +2503,82 @@ mod tests {
         let s = r#"{"k": "abc abc"}"#;
         v.refresh(s, 1, 1.0, false, false);
         let st = v.parsed.as_ref().unwrap().doc.nodes[1].start as usize;
-        let one = v.replace_hits(1, Some(&[(HitKey { start: st, idx: 1 }, 4..7)]), "abc", false, "Z").unwrap();
+        let one = v.replace_hits(1, false, Some((HitKey { start: st, idx: 1 }, 4..7)), "abc", false, "Z", usize::MAX).unwrap();
         assert_eq!(one.text, r#"{"k": "abc Z"}"#);
         assert_eq!(one.edit, Some((6..15, 7)));
-        let stale = v.replace_hits(1, Some(&[(HitKey { start: st, idx: 1 }, 1..4)]), "abc", false, "Z").unwrap();
+        let stale = v.replace_hits(1, false, Some((HitKey { start: st, idx: 1 }, 1..4)), "abc", false, "Z", usize::MAX).unwrap();
         assert_eq!((stale.done, stale.failed), (0, 1));
-        assert!(v.replace_hits(2, None, "abc", false, "Z").is_none(), "版が違えば置き換えない");
+        assert!(v.replace_hits(2, false, None, "abc", false, "Z", usize::MAX).is_none(), "版が違えば置き換えない");
+        // 一致していない文字の書き方は変えない: 対になっていないサロゲート・表示に出ない \r・ほかのエスケープ
+        let r = all(r#"{"\uD800a":"\uD801a"}"#, "a", "b");
+        assert_eq!(r.text, r#"{"\uD800b":"\uD801b"}"#);
+        let r = all(r#"["x\ry", "\u0041y"]"#, "y", "z");
+        assert_eq!(r.text, r#"["x\rz", "\u0041z"]"#);
+        // \r が続くときは、改行の直前のものだけを改行と一緒に替える
+        let r = all(r#"["x\r\r\ny"]"#, "\u{21b5}", "Z");
+        assert_eq!(r.text, r#"["x\rZy"]"#);
+        let r = all(r#"["x\r\r\ny"]"#, "x\u{21b5}", "Z");
+        assert_eq!((r.text.as_str(), r.failed), (r#"["x\r\r\ny"]"#, 1));
+        // 表示が同じ文字への置換 (↵・⇥) は、原文を変えない
+        let r = all(r#"["a\r\nb", "a\tb"]"#, "\u{21b5}", "\u{21b5}");
+        assert_eq!(r.text, r#"["a\r\nb", "a\tb"]"#);
+        let r = all(r#"["a\tb"]"#, "\u{21e5}", "\u{21e5}");
+        assert_eq!(r.text, r#"["a\tb"]"#);
+        // 一致の途中の \r は消さない (その一致は置き換えない)。CRLF は改行と一緒に替える
+        let r = all(r#"["x\ry"]"#, "xy", "xy");
+        assert_eq!((r.text.as_str(), r.done), (r#"["x\ry"]"#, 1));
+        let r = all(r#"["x\ry"]"#, "xy", "Q");
+        assert_eq!((r.text.as_str(), r.failed), (r#"["x\ry"]"#, 1));
+        let r = all(r#"["a\r\nb"]"#, "\u{21b5}", "");
+        assert_eq!(r.text, r#"["ab"]"#);
+        // 同じ文字への置換は、書き方 (エスケープ) を変えない
+        let r = all(r#"["\u0061"]"#, "a", "a");
+        assert_eq!((r.text.as_str(), r.done), (r#"["\u0061"]"#, 1));
+        // 長い数のすべて置換も速い
+        let big = format!("[{}]", "1".repeat(40000));
+        let t0 = std::time::Instant::now();
+        let r = all(&big, "1", "2");
+        assert_eq!(r.done, 40000);
+        assert!(t0.elapsed().as_secs_f64() < 1.0, "{:?}", t0.elapsed());
+        // 1 件の置換でも、後ろの部分まで含めて大きさの上限を確かめる
+        let mut v2 = JsonView::default();
+        v2.refresh(r#"["a","tail"]"#, 1, 1.0, false, false);
+        let st2 = v2.parsed.as_ref().unwrap().doc.nodes[1].start as usize;
+        let r = v2.replace_hits(1, false, Some((HitKey { start: st2, idx: 1 }, 0..1)), "a", false, "1234567", 13).unwrap();
+        assert!(r.too_large);
+        // 読み方が変わって誤りになった本文 (.jsonc を .json にした) では、前のツリーで置き換えない
+        let mut v3 = JsonView::default();
+        let jc = "{\n  // c\n  \"name\": \"abc\",\n}";
+        v3.refresh(jc, 1, 1.0, true, false);
+        assert!(v3.tree_current(1, true));
+        assert!(v3.replace_hits(1, true, None, "abc", false, "x", usize::MAX).is_some());
+        v3.refresh(jc, 1, 1.0, false, false);
+        assert!(!v3.tree_current(1, false));
+        assert!(v3.replace_hits(1, false, None, "abc", false, "x", usize::MAX).is_none());
+        assert!(v3.error_at(1, false).is_some_and(|e| e.syntax));
+        assert!(!v3.tree_coming(1, false, jc.len()), "ツリーは来ない (F3 を待たない)");
+        // ソースだけの表示で誤りを見るためだけに解析した後は、ツリーはこれから作る (F3 を待つ)
+        let mut v4 = JsonView::default();
+        v4.check("[1]", 1, 1.0, false);
+        assert!(v4.tree_coming(1, false, 3));
+        // 数を、先頭に BOM の付いた文字にする置き換えはしない
+        let r = all("[1]", "1", "\u{feff}2");
+        assert_eq!((r.text.as_str(), r.done, r.failed), ("[1]", 0, 1));
+        // 大きさの上限: 全文を作らずに断る
+        let mut v = JsonView::default();
+        v.refresh(r#"["aaaa"]"#, 1, 1.0, false, false);
+        let r = v.replace_hits(1, false, None, "a", false, "0123456789", 30).unwrap();
+        assert!(r.too_large);
+        assert!(r.text.is_empty(), "上限超過では入力文書の複製も返さない");
+        // 一致が無ければ、巨大な置換語を JSON 文字列にエンコードしない
+        let large_repl = "\0".repeat(100_000);
+        let r = v.replace_hits(1, false, None, "absent", false, &large_repl, 128 * 1024).unwrap();
+        assert!(!r.too_large);
+        assert_eq!(r.text, r#"["aaaa"]"#);
+        // エンコード後の置換語だけで上限を超えるときは、エンコード文字列を作らない
+        let r = v.replace_hits(1, false, None, "a", false, &large_repl, 128 * 1024).unwrap();
+        assert!(r.too_large);
+        assert!(r.text.is_empty());
     }
 
     #[test]
@@ -2149,6 +2615,52 @@ mod tests {
         let (h, capped) = search_tree(&p.doc, &p.src, "abc", false, 3);
         assert_eq!((h.len(), capped), (3, true));
         assert!(search_tree(&p.doc, &p.src, "", false, 100).0.is_empty());
+    }
+
+    #[test]
+    fn replace_budget_and_nonmatching_fields() {
+        assert!(key_work_fits(100, 5, 300));
+        assert!(!key_work_fits(100, 80, 300));
+        let breaks = r#"["\n\n\n\n"]"#;
+        let (doc, _, _) = parsed(breaks);
+        assert_eq!(replace_tree(&doc, breaks, None, "↵↵↵↵", true, "b", 64).text, r#"["b"]"#);
+        let repl: String = (0u8..32).map(char::from).collect::<String>() + "あ\\\"";
+        let expected = edit::encode_str(&repl);
+        assert_eq!(encoded_str_len(&repl, expected.len() - 1), None);
+        assert_eq!(encoded_str_len(&repl, expected.len()), Some(expected.len()));
+        assert_eq!(encode_replacement(&repl, expected.len()).unwrap(), expected);
+        let src = format!(r#"[{}{{"kk":"kk"}},8]"#, "7,".repeat(300));
+        let (doc, _, _) = parsed(&src);
+        let result = replace_tree(&doc, &src, None, "KK", false, "x", src.len() + 2);
+        assert_eq!(result.text, src.replace("kk", "x"));
+        assert_eq!(result.done, 2);
+        assert!(replace_tree(&doc, &src, None, "kk", true, &repl, src.len() + 20).too_large);
+    }
+
+    #[test]
+    fn escaped_search_and_replace_cross_windows_without_match_lists() {
+        let count = 70_000;
+        let source = format!(r#"["{}"]"#, r"\u0061".repeat(count));
+        let mut view = JsonView::default();
+        view.refresh(&source, 1, 1.0, false, false);
+        let p = view.parsed.as_ref().unwrap();
+        let (hits, capped) = search_tree(&p.doc, &p.src, "aaa", true, count);
+        assert!(!capped);
+        assert_eq!(hits.len(), count / 3);
+        assert_eq!(hits[0].pos, 0..3);
+        assert_eq!(hits[1].pos, 3..6, "窓の重なりで既出一致を再出力しない");
+        assert_eq!(hits.last().unwrap().pos, 69_996..69_999);
+
+        let unicode_src = format!(r#"["{}i\u0307"]"#, "x".repeat(65_535));
+        let (unicode, _, _) = parsed(&unicode_src);
+        let (unicode_hits, capped) = search_tree(&unicode, &unicode_src, "İ", false, 10);
+        assert!(!capped);
+        assert_eq!(unicode_hits.len(), 1);
+        assert_eq!(unicode_hits[0].pos, 65_535..65_537, "畳み込みで 1 文字が 2 文字になる一致も境界をまたぐ");
+
+        let replaced = view.replace_hits(1, false, None, "a", true, "b", source.len() + count).unwrap();
+        assert_eq!(replaced.done, count);
+        assert_eq!(replaced.text, format!(r#"["{}"]"#, "b".repeat(count)));
     }
 
     /// 行を組んだ文字の中の、キー・値の位置 (色付けの位置)
@@ -2260,10 +2772,9 @@ mod tests {
             })
             .collect();
         assert_eq!(over.len(), 1, "見えている一致の文字を描き直す");
-        // 色分けの色 (数の色) は、黒にせず、同じ色合いのまま暗くする
-        let colors: Vec<egui::Color32> = over[0].galley.rows.iter().flat_map(|r| r.visuals.mesh.vertices.iter().map(|v| v.color)).collect();
-        assert!(colors.iter().any(|c| *c != crate::MATCH_TEXT && c.a() == 255), "{colors:?}");
-        assert!(colors.contains(&crate::MATCH_TEXT), "「: 」などの色の無い文字は黒");
+        // 重ねる塊は、一致の文字 (「2500」の 4 文字) だけを持つ (行全体を描き直さない)
+        let n: usize = over[0].galley.rows.iter().map(|r| r.visuals.mesh.vertices.len()).sum();
+        assert_eq!(n, 4 * 4);
         // 検索しないとき (検索バーが閉じている) は一致を出さない
         assert!(run(&mut v, None).find_hits.is_empty());
         // 多すぎるときは打ち切る

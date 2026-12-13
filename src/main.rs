@@ -56,13 +56,102 @@ const MATCH_TEXT: egui::Color32 = egui::Color32::BLACK;
 /// 一致の文字と背景の、明るさの差の比 (WCAG のコントラスト比) の下限。色分けの色は、これを満たすまで暗くする
 const MATCH_CONTRAST: f32 = 4.5;
 
-/// 検索の一致の強調を、描いた文字の上から重ねる: 透けない背景で元の文字を隠し、その上に一致の文字を
-/// `match_text_color` の色で描き直す (`galley` は `pos` に描いた文字の塊、`rect` は一致の範囲。文字の配置は変えない)。
-/// ソースの編集欄・Markdown のプレビュー・JSON のツリーで共通
-fn paint_match_over(painter: &egui::Painter, rect: egui::Rect, bg: egui::Color32, galley: &Arc<egui::Galley>, pos: egui::Pos2) {
-    let p = painter.with_clip_rect(painter.clip_rect().intersect(rect));
-    p.rect_filled(rect, 0.0, bg);
-    p.galley(pos, match_galley(galley, bg), MATCH_TEXT);
+/// 検索の一致の強調を、描いた文字の上から重ねる (ソースの編集欄・Markdown のプレビュー・JSON のツリーで共通)。
+/// `galley` は `pos` に描いた文字の塊、`rects` は一致の範囲 (画面の座標) と背景の色。
+/// 透けない背景をすべて塗ってから、一致の範囲にある文字だけを集めた塊を 1 回描く
+/// (文字の色は `match_text_color`。文字の配置は変えない)。一致ごとに塊全体を描き直さないので、
+/// 長い行に一致が多くても、描く量は一致の文字の数に比例する。見えている範囲の外の一致は描かない
+fn paint_matches(painter: &egui::Painter, galley: &Arc<egui::Galley>, pos: egui::Pos2, rects: &[(egui::Rect, egui::Color32)]) {
+    let clip = painter.clip_rect();
+    let rects: Vec<(egui::Rect, egui::Color32)> = rects.iter().filter(|(r, _)| r.intersects(clip)).copied().collect();
+    if rects.is_empty() {
+        return;
+    }
+    for (r, c) in &rects {
+        painter.rect_filled(*r, 0.0, *c);
+    }
+    // 塊の中の座標にする
+    let local: Vec<(egui::Rect, egui::Color32)> = rects.iter().map(|(r, c)| (r.translate(-pos.to_vec2()), *c)).collect();
+    let bounds = local.iter().fold(egui::Rect::NOTHING, |b, (r, _)| b.union(*r));
+    let visible = clip.translate(-pos.to_vec2());
+    let (mut nv, mut ni) = (0usize, 0usize);
+    let mut rows = Vec::new();
+    for row in &galley.rows {
+        let vis = &row.visuals;
+        if !bounds.intersects(vis.mesh_bounds) || !visible.intersects(vis.mesh_bounds) {
+            continue;
+        }
+        let mut mesh = egui::epaint::Mesh::with_texture(vis.mesh.texture_id);
+        let vs = &vis.mesh.vertices;
+        // 行の中央を含む一致は通常 x 順。長い行で文字ごとに全一致を調べ直さない。
+        let cy = row.rect.center().y;
+        let here: Vec<_> = local.iter().filter(|(r, _)| r.y_range().contains(cy)).copied().collect();
+        if here.is_empty() {
+            continue;
+        }
+        let ordered = here.windows(2).all(|w| w[0].0.max.x <= w[1].0.min.x);
+        // 文字の頂点は、形のある文字 (空白などを除く) ごとに 4 つ (四角) ずつ並ぶ。どの文字かは、四角の位置
+        // (斜体では上側がずれる) ではなく、文字の送り幅の中央で決める
+        let mut inked = row.glyphs.iter().filter(|g| !g.uv_rect.is_nothing());
+        let gr = vis.glyph_vertex_range.clone();
+        let mut i = gr.start;
+        while i + 4 <= gr.end.min(vs.len()) {
+            let q = &vs[i..i + 4];
+            let c = match inked.next() {
+                Some(g) => egui::pos2(g.pos.x + g.advance_width / 2.0, cy),
+                None => ((q[0].pos.to_vec2() + q[1].pos.to_vec2() + q[2].pos.to_vec2() + q[3].pos.to_vec2()) / 4.0).to_pos2(),
+            };
+            // 一致そのものが画面より長い場合も、画面外の頂点は複製しない。
+            // 斜体の上辺が左右にずれるので、四隅すべてで判定する。
+            if q.iter().all(|v| v.pos.x < visible.min.x) || q.iter().all(|v| v.pos.x > visible.max.x) {
+                i += 4;
+                continue;
+            }
+            let bg = if ordered {
+                here.get(here.partition_point(|(r, _)| r.max.x < c.x)).filter(|(r, _)| r.contains(c))
+            } else {
+                here.iter().find(|(r, _)| r.contains(c))
+            };
+            if let Some((_, bg)) = bg {
+                let base = mesh.vertices.len() as u32;
+                mesh.vertices.extend(q.iter().map(|v| egui::epaint::Vertex { color: match_text_color(v.color, *bg), ..*v }));
+                mesh.indices.extend([0, 1, 2, 2, 1, 3].map(|k| base + k));
+            }
+            i += 4;
+        }
+        if mesh.vertices.is_empty() {
+            continue;
+        }
+        nv += mesh.vertices.len();
+        ni += mesh.indices.len();
+        let n = mesh.vertices.len();
+        rows.push(egui::epaint::text::Row {
+            section_index_at_start: row.section_index_at_start,
+            glyphs: Vec::new(),
+            rect: row.rect,
+            visuals: egui::epaint::text::RowVisuals {
+                mesh,
+                mesh_bounds: vis.mesh_bounds,
+                glyph_index_start: 0,
+                glyph_vertex_range: 0..n,
+            },
+            ends_with_newline: row.ends_with_newline,
+        });
+    }
+    if rows.is_empty() {
+        return;
+    }
+    let g = egui::Galley {
+        job: galley.job.clone(),
+        rows,
+        elided: galley.elided,
+        rect: galley.rect,
+        mesh_bounds: galley.mesh_bounds,
+        num_vertices: nv,
+        num_indices: ni,
+        pixels_per_point: galley.pixels_per_point,
+    };
+    painter.galley(pos, Arc::new(g), MATCH_TEXT);
 }
 
 /// 背景 `bg` の上の一致の文字の色。色の付いていない文字 (白・灰・黒など) は `MATCH_TEXT` (黒)。
@@ -89,37 +178,17 @@ fn match_text_color(c: egui::Color32, bg: egui::Color32) -> egui::Color32 {
     if lc <= target {
         return egui::Color32::from_rgb(r, g, b);
     }
-    // 線形の RGB をそろえて縮める (色合いと彩りの比は変わらない)
-    let k = target / lc;
-    egui::Color32::from(egui::Rgba::from_rgb(lin.r() * k, lin.g() * k, lin.b() * k))
-}
-
-/// 文字の塊の色を `match_text_color` にしたもの (配置はそのまま)。同じ塊の一致は続けて描くので、
-/// 直前に作ったものを使い回す (一致の多い段落で、一致ごとに複製しない)
-fn match_galley(g: &Arc<egui::Galley>, bg: egui::Color32) -> Arc<egui::Galley> {
-    type Made = Vec<(Arc<egui::Galley>, egui::Color32, Arc<egui::Galley>)>;
-    thread_local! {
-        static MADE: std::cell::RefCell<Made> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    if let Some(m) = MADE.with(|m| m.borrow().iter().find(|(src, b, _)| Arc::ptr_eq(src, g) && *b == bg).map(|x| x.2.clone())) {
-        return m;
-    }
-    let mut ng = (**g).clone();
-    for row in &mut ng.rows {
-        for v in &mut row.visuals.mesh.vertices {
-            v.color = match_text_color(v.color, bg);
+    // 線形の RGB をそろえて縮める (色合いと彩りの比は変わらない)。8 ビットに丸めると比がわずかに
+    // 下回ることがあるので、丸めた後の比を確かめ、足りなければ少しずつ暗くする
+    let mut k = target / lc;
+    for _ in 0..16 {
+        let out = egui::Color32::from(egui::Rgba::from_rgb(lin.r() * k, lin.g() * k, lin.b() * k));
+        if (lb + 0.05) / (lum(egui::Rgba::from(out)) + 0.05) >= MATCH_CONTRAST || k <= 0.0 {
+            return out;
         }
+        k *= 0.97;
     }
-    let ng = Arc::new(ng);
-    MADE.with(|m| {
-        let mut m = m.borrow_mut();
-        // 黄・橙の 2 色 × 直前の数個だけ持つ
-        if m.len() >= 4 {
-            m.remove(0);
-        }
-        m.push((g.clone(), bg, ng.clone()));
-    });
-    ng
+    MATCH_TEXT
 }
 
 /// これより大きい文書は、保存内容との完全な比較 (ハッシュ) をしない (入力のたびに全文を走査して
@@ -368,6 +437,30 @@ impl Doc {
     }
 
     /// JSON として扱う文書か (保存先の拡張子が .json・.jsonc・.geojson)
+    /// JSON のツリーを、今の本文の検索・置換に使えないとき: (解析を待てば使えるか, 理由)。
+    /// 使えるとき・JSON でないときは `None`
+    fn json_tree_unusable(&self) -> Option<(bool, String)> {
+        if !self.is_json() {
+            return None;
+        }
+        let lenient = json::is_lenient(self.path.as_deref());
+        if self.json.tree_current(self.rev, lenient) {
+            return None;
+        }
+        if self.json.tree_coming(self.rev, lenient, self.text.len()) {
+            return Some((true, "ツリーを解析し直しています。少し待ってから、もう一度押してください".into()));
+        }
+        Some((
+            false,
+            match self.json.error_at(self.rev, lenient) {
+                Some(e) if e.syntax => "JSON の書き方に誤りがあるため、ツリーでは検索・置換できません".into(),
+                // 値が多すぎる・解析できなかった: その理由
+                Some(e) => e.msg.clone(),
+                None => "ツリーを更新してから検索・置換してください".into(),
+            },
+        ))
+    }
+
     fn is_json(&self) -> bool {
         json::is_json(self.path.as_deref())
     }
@@ -522,6 +615,24 @@ struct FindState {
     focus_query: bool,
 }
 
+const PREVIEW_QUERY_TOO_LARGE: &str = "検索語が長すぎるため、プレビューでは検索・置換できません";
+
+impl FindState {
+    /// 大文字小文字を畳むときの KMP 表・文字の履歴と、検索語の写し。履歴の容量の倍増も見込む。
+    fn preview_query_too_large(&self) -> bool {
+        preview_query_bytes(self.query.len(), self.case_sensitive) > search::MAX_REPLACE_RESULT
+    }
+}
+
+fn preview_query_bytes(len: usize, case_sensitive: bool) -> usize {
+    // JSON はデコード用の窓も使う (検索語の長さに応じた重なりと固定の読み取り分)。
+    matcher_bytes(len, case_sensitive).saturating_add(len.saturating_mul(5)).saturating_add(256 * 1024)
+}
+
+fn matcher_bytes(len: usize, case_sensitive: bool) -> usize {
+    len.saturating_mul(if case_sensitive { 8 } else { 80 })
+}
+
 /// 検索・置換が対象にするペイン (Markdown の分割表示で、最後に触った側)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FindPane {
@@ -537,8 +648,9 @@ struct PvFind {
     case_sensitive: bool,
     /// 前のフレームの一致 (表示の上から下の順)
     hits: Vec<view::PreviewHit>,
-    /// 一致が多すぎて `hits` を打ち切った (JSON のツリー)
+    /// JSON で一覧を打ち切ったか。Markdown は保存範囲の外も数える。
     capped: bool,
+    page: Option<view::FindPage>,
     /// 今選んでいる一致 (塊の識別と、塊の中の文字位置)
     current: Option<(view::HitKey, std::ops::Range<usize>)>,
     /// 次のフレームで、今の一致が見えるようにスクロールする
@@ -547,12 +659,48 @@ struct PvFind {
     scroll_y: f32,
     /// 検索バーが閉じている間に F3 が押された: 次のフレームで 1 回だけ検索して一覧を作り直し、
     /// その結果で次 (true)・前 (false) へ移る
-    pending: Vec<(bool, String, bool)>,
+    pending: Vec<(bool, Arc<str>, bool)>,
     /// 次のフレームで、バーが閉じていても 1 回だけ検索する (一覧の作り直し・選んだ一致へのスクロール)
     refresh: bool,
 }
 
 impl PvFind {
+    /// 連続した F3 は同じ検索語を共有する。別の検索語の要求は適用時に捨てる。
+    fn queue_jump(&mut self, forward: bool, query: &str, cs: bool) {
+        if self.pending.last().is_some_and(|(_, q, c)| *c != cs || q.as_ref() != query) {
+            self.pending.clear();
+        }
+        if self.pending.len() < 64 {
+            let q = self.pending.last().map_or_else(|| Arc::from(query), |(_, q, _)| Arc::clone(q));
+            self.pending.push((forward, q, cs));
+        }
+        self.refresh = true;
+    }
+
+    fn total(&self) -> usize {
+        self.page.as_ref().map_or(self.hits.len(), |p| p.total)
+    }
+
+    fn ordinal(&self, i: usize) -> usize {
+        self.page.as_ref().map_or(i, |p| p.ordinal(i))
+    }
+
+    /// 1 フレームで多数のキー入力が届き、保存範囲を越えて進むときは、
+    /// 次の描画で現在位置を中心に取り直してから残りの移動を処理する。
+    fn needs_page(&self, forward: bool) -> bool {
+        if self.total() <= self.hits.len() {
+            return false;
+        }
+        let Some((key, pos)) = &self.current else {
+            // 描画の後でスクロールした場合、候補は移動前の表示位置のもの。
+            return self.page.as_ref().is_some_and(|p| p.view_top != self.scroll_y);
+        };
+        let Some(i) = self.hits.iter().position(|h| h.key == *key && h.pos == *pos) else { return true };
+        let n = self.hits.len();
+        let (a, b) = if forward { (i, (i + 1) % n) } else { ((i + n - 1) % n, i) };
+        (self.ordinal(a) + 1) % self.total() != self.ordinal(b)
+    }
+
     /// 今の一致の次・前を選ぶ (最後まで行ったら先頭へ回る。今の一致が無いときは、見えている範囲の上端の
     /// 次・前から)。選んだら次のフレームでスクロールする。(件数, 選んだ番号) を返す。一致が無ければ `None`
     fn step(&mut self, forward: bool) -> Option<(usize, usize)> {
@@ -564,6 +712,13 @@ impl PvFind {
             .current
             .as_ref()
             .and_then(|(k, r)| self.hits.iter().position(|h| h.key == *k && h.pos == *r));
+        if cur.is_none() && self.total() > n {
+            if let Some((i, key, pos)) = self.page.as_ref().and_then(|p| p.initial_hit(forward)) {
+                self.current = Some((key, pos));
+                self.scroll = true;
+                return Some((self.total(), i));
+            }
+        }
         let next = match cur {
             Some(i) if forward => (i + 1) % n,
             Some(i) => (i + n - 1) % n,
@@ -573,7 +728,16 @@ impl PvFind {
         let h = &self.hits[next];
         self.current = Some((h.key, h.pos.clone()));
         self.scroll = true;
-        Some((n, next))
+        Some((self.total(), self.ordinal(next)))
+    }
+}
+
+/// プレビューの一致を選んだときの知らせ (一覧を打ち切ったときは「○ 件以上」)
+fn nth_status(n: usize, i: usize, capped: bool) -> String {
+    if capped {
+        format!("{} 件目を選択しました ({} 件以上)", i + 1, with_commas(n))
+    } else {
+        format!("{} 件中 {} 件目を選択しました", n, i + 1)
     }
 }
 
@@ -9751,26 +9915,51 @@ impl Ctl<'_> {
     fn find_jump_preview(&mut self, ctx: &egui::Context, forward: bool) {
         let doc_id = self.docs[self.w.active].id;
         let cs = self.w.find.case_sensitive;
+        if self.w.find.preview_query_too_large() {
+            self.w.status = PREVIEW_QUERY_TOO_LARGE.into();
+            return;
+        }
         if !self.w.find.open {
             // バーが閉じている間は描画で検索していない: 次のフレームで 1 回だけ検索して一覧を作り直し、
             // その結果で移る (文書・レイアウトが変わっていても、新しい一覧から選べる)
             let st = self.w.pv_find.entry(doc_id).or_default();
             // 解析を待つ間に押した順に持つ (上限を超えた分は捨てる)
             // 要求を受けたときの検索語・大文字小文字の設定を結び付ける (変わっていたら適用時に捨てる)
-            if st.pending.len() < 64 {
-                st.pending.push((forward, self.w.find.query.clone(), self.w.find.case_sensitive));
-            }
-            st.refresh = true;
+            st.queue_jump(forward, &self.w.find.query, cs);
             ctx.request_repaint();
             return;
         }
-        let st = self.w.pv_find.get_mut(&doc_id).filter(|s| s.query == self.w.find.query && s.case_sensitive == cs);
-        let Some((n, next)) = st.and_then(|s| s.step(forward)) else {
+        // JSON のツリーが今の本文のものでなければ、古い一覧では移らない
+        if let Some((_, why)) = self.docs[self.w.active].json_tree_unusable() {
+            self.w.status = why;
+            ctx.request_repaint();
+            return;
+        }
+        let mut st = self.w.pv_find.get_mut(&doc_id).filter(|s| s.query == self.w.find.query && s.case_sensitive == cs);
+        if let Some(s) = st.as_mut() {
+            if s.page.is_some() && (!s.pending.is_empty() || s.needs_page(forward)) {
+                s.queue_jump(forward, &self.w.find.query, cs);
+                ctx.request_repaint();
+                return;
+            }
+        }
+        let Some((n, next, capped)) = st.and_then(|s| s.step(forward).map(|(n, i)| (n, i, s.capped))) else {
             self.w.status = "見つかりません".into();
             return;
         };
-        self.w.status = format!("{} 件中 {} 件目を選択しました", n, next + 1);
+        self.w.status = nth_status(n, next, capped);
         ctx.request_repaint();
+    }
+
+    /// プレビューの次の一致へ移り、今の状態の欄の知らせ (置換できなかった理由など) に、移った件を添える
+    /// (移った件の知らせで消さない)
+    fn jump_keeping_status(&mut self, ctx: &egui::Context) {
+        let why = std::mem::take(&mut self.w.status);
+        self.find_jump_preview(ctx, true);
+        let moved = std::mem::replace(&mut self.w.status, why);
+        if !moved.is_empty() {
+            self.w.status = format!("{} ({})", self.w.status, moved);
+        }
     }
 
     /// 検索バーを開く。1行の選択範囲があれば検索語に入れる
@@ -9934,8 +10123,19 @@ impl Ctl<'_> {
     /// 置き換えずに残し、件数を出す
     fn replace_in_preview(&mut self, ctx: &egui::Context, all: bool) {
         let cs = self.w.find.case_sensitive;
-        let (query, repl) = (self.w.find.query.clone(), self.w.find.replacement.clone());
+        let limit = search::MAX_REPLACE_RESULT;
         let doc_id = self.docs[self.w.active].id;
+        if self.w.find.preview_query_too_large() {
+            self.w.status = PREVIEW_QUERY_TOO_LARGE.into();
+            return;
+        }
+        // 検索・置換の文字列を複製したり、古いプレビューを再解析したりする前に確認する。
+        let overhead = preview_query_bytes(self.w.find.query.len(), cs)
+            .saturating_add(self.w.find.replacement.len().saturating_mul(2));
+        if overhead.saturating_add(self.docs[self.w.active].text.len()) > limit {
+            self.push_modal(Modal::Info(replace_error_message(&search::ReplaceError::TooLarge)));
+            return;
+        }
         // ツリーの入力欄で打ったままの書き換えを先に確定する (置換がそれを上書きしないように)
         if self.docs[self.w.active].is_json() && self.docs[self.w.active].json.has_pending_edit() {
             if let Err(m) = self.commit_tree_edit(ctx) {
@@ -9943,6 +10143,7 @@ impl Ctl<'_> {
                 return;
             }
         }
+        let (query, repl) = (self.w.find.query.as_str(), self.w.find.replacement.as_str());
         // 1 件の置換: 今の一致と、その次の一致 (前のフレームの一覧から。最後なら先頭へ回る)
         let mut cur = None;
         let mut next = None;
@@ -9966,26 +10167,53 @@ impl Ctl<'_> {
             cur = Some(c);
             next = nx;
         }
-        let d = &mut self.docs[self.w.active];
-        let targets: Option<Vec<(view::HitKey, std::ops::Range<usize>)>> = cur.clone().map(|c| vec![c]);
+        let d = &self.docs[self.w.active];
         let res = if d.is_json() {
-            d.json.replace_hits(d.rev, targets.as_deref(), &query, cs, &repl)
+            d.json.replace_hits(d.rev, json::is_lenient(d.path.as_deref()), cur.clone(), query, cs, repl, limit)
         } else {
             let fresh;
             let doc = match &d.md {
                 Some(m) if m.rev == d.rev => &m.doc,
                 _ => {
-                    fresh = markdown::parse(&d.text);
+                    let Some(parsed) = markdown::parse::parse_for_replace(&d.text) else {
+                        self.push_modal(Modal::Info(replace_error_message(&search::ReplaceError::TooLarge)));
+                        return;
+                    };
+                    fresh = parsed;
                     &fresh
                 }
             };
-            let ts = targets.unwrap_or_else(|| view::find_all_hits(doc, &query, cs));
-            Some(view::replace_hits(&d.text, doc, &ts, &query, cs, &repl))
+            let Some(r) = md_preview_replace(&d.text, doc, cur.clone(), query, cs, repl, limit) else {
+                self.push_modal(Modal::Info(replace_error_message(&search::ReplaceError::TooLarge)));
+                return;
+            };
+            Some(r)
         };
         let Some(r) = res else {
-            self.w.status = "ツリーを解析し直しています。少し待ってから、もう一度押してください".into();
+            self.w.status = self.docs[self.w.active]
+                .json_tree_unusable()
+                .map_or_else(|| "ツリーを解析し直しています。少し待ってから、もう一度押してください".into(), |(_, why)| why);
             return;
         };
+        if r.too_large || r.text.len() > limit
+            || (r.done > 0 && r.text != d.text && !preview_commit_fits(&r, d.text.len(), d.is_json(), limit))
+        {
+            self.push_modal(Modal::Info(replace_error_message(&search::ReplaceError::TooLarge)));
+            return;
+        }
+        if r.done > 0 && r.text == d.text {
+            // 置き換えても本文が変わらない (同じ文字への置換): 本文・履歴を変えない
+            // (変えたことにすると、続く Ctrl+Z がその前の編集を戻してしまう)
+            self.w.status = if r.failed > 0 {
+                format!("置換しても本文は変わりませんでした。{} 件はプレビューからは置換できませんでした (ソースで置換できます)", r.failed)
+            } else {
+                "置換しても本文は変わりませんでした".into()
+            };
+            if !all {
+                self.jump_keeping_status(ctx);
+            }
+            return;
+        }
         if r.done == 0 {
             if all {
                 self.w.status = if r.failed == 0 {
@@ -9995,14 +10223,11 @@ impl Ctl<'_> {
                 };
             } else {
                 self.w.status = "この一致は、プレビューからは置換できませんでした (ソースで置換できます)".into();
-                self.find_jump_preview(ctx, true);
+                self.jump_keeping_status(ctx);
             }
             return;
         }
-        if r.text.len() > search::MAX_REPLACE_RESULT {
-            self.push_modal(Modal::Info(replace_error_message(&search::ReplaceError::TooLarge)));
-            return;
-        }
+        let d = &mut self.docs[self.w.active];
         // カーソル: 1 件なら置き換えた所の後ろ、すべてなら今の位置のまま
         let caret = match (&r.edit, all) {
             (Some((rg, nl)), false) => search::byte_to_char(&r.text, rg.start + nl),
@@ -10029,12 +10254,14 @@ impl Ctl<'_> {
             self.w.md_sync.follow_preview(doc_id);
         }
         // 次の一致を今の一致にする (置き換えでずれた位置を直す。一覧は次のフレームで作り直される)
-        let repl_chars = repl.chars().filter(|&c| c != '\r').count();
+        let repl_chars = self.w.find.replacement.chars().filter(|&c| c != '\r').count();
         let st = self.w.pv_find.entry(doc_id).or_default();
         st.current = match (next, &cur, &r.edit) {
             (Some((k, p)), Some((ck, cp)), Some((rg, nl))) => {
                 let delta = *nl as isize - rg.len() as isize;
-                let key = if k != *ck && k.start >= rg.end {
+                // 書き換えた所より後ろから始まる塊は、ずれの分だけ動く (JSON のキーの一致の識別は値の開始位置なので、
+                // 同じキーの次の一致も動く)
+                let key = if k.start >= rg.end {
                     view::HitKey { start: (k.start as isize + delta) as usize, ..k }
                 } else {
                     k
@@ -11576,14 +11803,21 @@ impl Ctl<'_> {
         let pv_label = (has_query && self.find_in_preview()).then(|| {
             let d = &self.docs[self.w.active];
             let cs = self.w.find.case_sensitive;
+            if self.w.find.preview_query_too_large() {
+                return PREVIEW_QUERY_TOO_LARGE.to_owned();
+            }
+            // JSON のツリーが今の本文のものでなければ、古い一覧の件数は出さない
+            if let Some((coming, _)) = d.json_tree_unusable() {
+                return if coming { "解析を待っています".to_owned() } else { "ツリーでは検索できません".to_owned() };
+            }
             let st = self.w.pv_find.get(&d.id).filter(|s| s.query == self.w.find.query && s.case_sensitive == cs);
             match st {
                 Some(s) if !s.hits.is_empty() => {
                     // 打ち切ったときは「○ 件以上」
-                    let total = if s.capped { format!("{} 件以上", with_commas(s.hits.len())) } else { format!("{} 件", s.hits.len()) };
+                    let total = if s.capped { format!("{} 件以上", with_commas(s.hits.len())) } else { format!("{} 件", s.total()) };
                     match s.current.as_ref().and_then(|(k, r)| s.hits.iter().position(|h| h.key == *k && h.pos == *r)) {
                         Some(i) if s.capped => format!("{} 件目 ({total})", i + 1),
-                        Some(i) => format!("{} 件中 {} 件目", s.hits.len(), i + 1),
+                        Some(i) => format!("{} 件中 {} 件目", s.total(), s.ordinal(i) + 1),
                         None => total,
                     }
                 }
@@ -11830,7 +12064,21 @@ impl Ctl<'_> {
         }
         // 分割のときのスクロールの連動 (Markdown のプレビューと同じ仕組み)
         let set_scroll_y = self.w.md_sync.take_prev_set(doc_id);
-        let stale = self.docs[self.w.active].json.tree_rev() != Some(self.docs[self.w.active].rev);
+        let stale = {
+            let d = &self.docs[self.w.active];
+            !d.json.tree_current(d.rev, json::is_lenient(d.path.as_deref()))
+        };
+        if stale {
+            // ツリーにできない (書き方の誤り・大きすぎて手で更新するまで解析しない) なら、F3 の待ちをやめる
+            // (待ち続けて描き直しを繰り返さない)
+            if let Some((false, why)) = self.docs[self.w.active].json_tree_unusable() {
+                if let Some(st) = self.w.pv_find.get_mut(&doc_id).filter(|st| !st.pending.is_empty()) {
+                    st.pending.clear();
+                    st.refresh = false;
+                    self.w.status = why;
+                }
+            }
+        }
         let find = self.pv_find_input(ui.ctx(), doc_id, stale);
         let d = &mut self.docs[self.w.active];
         let inp = json::view::Input {
@@ -11853,11 +12101,11 @@ impl Ctl<'_> {
         };
         let mut out = d.json.show(ui, &inp);
         if let Some(f) = &inp.find {
-            let stale = d.json.tree_rev() != Some(d.rev);
+            let stale = !d.json.tree_current(d.rev, json::is_lenient(d.path.as_deref()));
             let (hits, capped) = (std::mem::take(&mut out.find_hits), out.find_capped);
             let scroll_y = out.snap.as_ref().map_or(0.0, |s| s.off);
             let f = f.clone();
-            Self::pv_find_output(self.w, ui.ctx(), doc_id, &f, hits, capped, scroll_y, stale);
+            Self::pv_find_output(self.w, ui.ctx(), doc_id, &f, hits, capped, None, scroll_y, stale);
         }
         if let Some((rev, sp)) = out.edit.take() {
             self.apply_json_edit(ui.ctx(), now, rev, sp);
@@ -11899,11 +12147,10 @@ impl Ctl<'_> {
     /// 閉じている間は、最後の一覧と今の一致を持ったまま、描画では検索しない。
     /// `stale`: 解析が本文に追いついていない
     fn pv_find_input(&mut self, ctx: &egui::Context, doc_id: u64, stale: bool) -> Option<view::PreviewFind> {
-        if self.w.find.query.is_empty() {
+        if self.w.find.query.is_empty() || self.w.find.preview_query_too_large() {
             self.w.pv_find.remove(&doc_id);
             None
         } else {
-            let (q, cs) = (self.w.find.query.clone(), self.w.find.case_sensitive);
             let open = self.w.find.open;
             let st = self.w.pv_find.entry(doc_id).or_default();
             if !open && !st.pending.is_empty() && stale {
@@ -11915,6 +12162,7 @@ impl Ctl<'_> {
             } else if !open && !std::mem::take(&mut st.refresh) {
                 None
             } else {
+                let (q, cs) = (self.w.find.query.clone(), self.w.find.case_sensitive);
                 if st.query != q || st.case_sensitive != cs {
                     // 検索語が変わった: 古い一覧・今の一致は使わない (閉じている間の F3 の移動は新しい一覧から)
                     st.current = None;
@@ -11924,7 +12172,9 @@ impl Ctl<'_> {
                     query: q,
                     case_sensitive: cs,
                     current: st.current.clone(),
-                    scroll_to_current: std::mem::take(&mut st.scroll),
+                    // 解析が本文に追いついていない間は、スクロールの要求を取っておく (置換の後の次の一致へは、
+                    // 新しい解析の一覧で移る)
+                    scroll_to_current: if stale { false } else { std::mem::take(&mut st.scroll) },
                     paint: open,
                 })
             }
@@ -11941,17 +12191,22 @@ impl Ctl<'_> {
         f: &view::PreviewFind,
         hits: Vec<view::PreviewHit>,
         capped: bool,
+        page: Option<view::FindPage>,
         scroll_y: f32,
         stale: bool,
     ) {
         let st = w.pv_find.entry(doc_id).or_default();
-        st.query = f.query.clone();
+        if st.query != f.query {
+            st.query.clone_from(&f.query);
+        }
         st.capped = capped;
+        st.page = page;
         st.case_sensitive = f.case_sensitive;
         st.hits = hits;
         st.scroll_y = scroll_y;
-        // 今の一致は、塊の識別と範囲で引き直す (文書が変わって無くなっていたら消す)
-        if let Some((k, r)) = &st.current {
+        // 今の一致は、塊の識別と範囲で引き直す (文書が変わって無くなっていたら消す)。
+        // 解析が本文に追いついていない間の一覧 (古い本文のもの) では消さない
+        if let Some((k, r)) = st.current.as_ref().filter(|_| !stale) {
             if !st.hits.iter().any(|h| h.key == *k && h.pos == *r) {
                 st.current = None;
             }
@@ -11969,7 +12224,13 @@ impl Ctl<'_> {
             let mut last = None;
             let mut applied = false;
             for (forward, q, cs) in std::mem::take(&mut st.pending) {
-                if q == w.find.query && cs == w.find.case_sensitive {
+                if q.as_ref() == w.find.query && cs == w.find.case_sensitive {
+                    // 最初の移動先が保存範囲の外なら、残りはその位置を中心に取り直してから行う。
+                    if !st.pending.is_empty() || st.needs_page(forward) {
+                        st.pending.push((forward, q, cs));
+                        st.refresh = true;
+                        continue;
+                    }
                     applied = true;
                     last = st.step(forward);
                 }
@@ -11977,7 +12238,7 @@ impl Ctl<'_> {
             if applied {
                 match last {
                     Some((n, next)) => {
-                        w.status = format!("{} 件中 {} 件目を選択しました", n, next + 1);
+                        w.status = nth_status(n, next, st.capped);
                         st.refresh = true;
                     }
                     None => w.status = "見つかりません".into(),
@@ -12166,11 +12427,11 @@ impl Ctl<'_> {
             autoformat: self.sh.markdown_autoformat,
             focus,
         };
-        let out = view::show_edit(ui, &md.doc, &opts, &edit_in, salt);
+        let mut out = view::show_edit(ui, &md.doc, &opts, &edit_in, salt);
         if let Some(f) = &opts.find {
             let stale = md.rev != d.rev;
-            let (hits, scroll_y) = (out.find_hits.clone(), out.scroll_y);
-            Self::pv_find_output(self.w, ui.ctx(), d.id, f, hits, false, scroll_y, stale);
+            let hits = std::mem::take(&mut out.find_hits);
+            Self::pv_find_output(self.w, ui.ctx(), d.id, f, hits, false, Some(out.find_page), out.scroll_y, stale);
         }
         // 段落のコピー: 文字・HTML・RsEditor の段落の 3 つの形で (入れられなければ文字だけ)
         if let Some(c) = &out.blocks_copy {
@@ -12187,7 +12448,7 @@ impl Ctl<'_> {
         self.w.md_sync.note_prev(
             d.id,
             markdown::sync::PrevSnap {
-                blocks: out.block_pos.clone().into(),
+                blocks: std::mem::take(&mut out.block_pos).into(),
                 off: out.scroll_y,
                 view_h: out.view_h,
                 content_h: out.content_h,
@@ -12573,7 +12834,8 @@ impl Ctl<'_> {
         let show_ln = self.sh.show_line_numbers;
         let scroll_req = self.w.scroll_req.take();
         // 検索バーが開いていて検索語があるときだけ一致を強調する
-        let find_on = self.w.find.open && !self.w.find.query.is_empty();
+        let find_on = self.w.find.open && !self.w.find.query.is_empty()
+            && !(self.find_in_preview() && self.w.find.preview_query_too_large());
         let cs = self.w.find.case_sensitive;
         let composing = self.w.ime_guard.composing;
         let auto_indent = self.sh.auto_indent;
@@ -12823,11 +13085,63 @@ fn with_commas(n: usize) -> String {
     out
 }
 
+/// 出力に加え、履歴は変更範囲の新旧両方を保持する。JSON は更新用にもう一度本文を写す。
+fn preview_commit_fits(r: &view::Replaced, old_len: usize, json: bool, limit: usize) -> bool {
+    let (removed, inserted) = r.edit.as_ref().map_or((old_len, r.text.len()), |(rg, n)| (rg.len(), *n));
+    r.text.capacity().saturating_add(removed).saturating_add(inserted)
+        .saturating_add(if json { r.text.len() } else { 0 }) <= limit
+}
+
+/// 一致しないブロックも再解析され、前後の葉の表に載る。表のセルの中身は表示用にも保持する。
+/// 残りの予算を減らしながらたどり、葉の一覧を作る前に止める。
+fn md_structure_budget(blocks: &[markdown::Block], mut left: usize) -> Option<usize> {
+    use markdown::BlockKind::*;
+    for block in blocks {
+        left = left.checked_sub(384)?;
+        match &block.kind {
+            Heading { inlines, .. } | Paragraph { inlines } => {
+                left = left.checked_sub(inlines.len().checked_mul(2 * std::mem::size_of::<markdown::Inline>())?)?;
+            }
+            Quote { blocks } | Footnote { blocks, .. } => left = md_structure_budget(blocks, left)?,
+            List { items, .. } => {
+                for item in items {
+                    left = md_structure_budget(&item.blocks, left.checked_sub(std::mem::size_of::<markdown::Item>())?)?;
+                }
+            }
+            Table { cells, .. } => {
+                for row in cells {
+                    left = md_structure_budget(row, left)?;
+                }
+            }
+            Code { .. } | Rule | Math { .. } | Html { .. } => {}
+        }
+    }
+    Some(left)
+}
+
+/// 一致の一覧を作る前に、本文・文書全体の表・一致と書き換える葉の分をまとめて確かめる。
+fn md_preview_replace(
+    text: &str, doc: &MdDoc, one: Option<(view::HitKey, std::ops::Range<usize>)>,
+    query: &str, cs: bool, repl: &str, limit: usize,
+) -> Option<view::Replaced> {
+    let left = limit.checked_sub(text.len().checked_mul(3)?)?.checked_sub(matcher_bytes(query.len(), cs))?;
+    let left = md_structure_budget(&doc.blocks, left)?;
+    let (hits, leaves) = if one.is_some() { (1, 1) } else { view::count_all_hits(doc, query, cs) };
+    let per = view::HIT_BYTES.checked_add(repl.len().checked_mul(2)?)?;
+    // 一致する葉の分は、上で引いたブロックと行内要素の分を含む。
+    left.checked_sub(hits.checked_mul(per)?)?.checked_sub(leaves.checked_mul(view::LEAF_BYTES / 2)?)?;
+    let targets = match one {
+        Some(hit) => vec![hit],
+        None => view::find_all_hits(doc, query, cs),
+    };
+    Some(view::replace_hits(text, doc, &targets, query, cs, repl, limit))
+}
+
 /// 置換できなかった理由の説明
 fn replace_error_message(e: &search::ReplaceError) -> String {
     match e {
         search::ReplaceError::TooLarge => format!(
-            "置換後のサイズが上限 ({} MiB) を超えるため、置換できません。
+            "置換後のサイズ、または置換に必要なメモリが上限 ({} MiB) を超えるため、置換できません。
 (文書は変更されていません)",
             search::MAX_REPLACE_RESULT / (1024 * 1024)
         ),
@@ -13290,7 +13604,10 @@ impl Ctl<'_> {
             self.w.last_pane.retain(|id, _| order.contains(id));
         }
         self.w.find_pos = FindPos::default();
-        if !self.w.find.open || self.w.find.query.is_empty() {
+        if !self.w.find.open || self.w.find.query.is_empty()
+            || !self.docs[self.w.active].shows_source()
+            || (self.find_in_preview() && self.w.find.preview_query_too_large())
+        {
             return;
         }
         let cs = self.w.find.case_sensitive;
@@ -15344,6 +15661,10 @@ mod undo_tests {
             }
             // 色分けの色: 読める濃さで、色合い (線形の RGB の比) は同じ
             for c in [
+                // JSON の色分けの色 (丸めで比が 4.5 をわずかに下回っていた色)
+                egui::Color32::from_rgb(0x9C, 0xDC, 0xFE),
+                egui::Color32::from_rgb(0x56, 0x9C, 0xD6),
+                egui::Color32::from_rgb(0x6A, 0x99, 0x55),
                 egui::Color32::from_rgb(110, 170, 255),
                 egui::Color32::from_rgb(150, 220, 120),
                 egui::Color32::from_rgb(230, 150, 90),
@@ -15351,7 +15672,7 @@ mod undo_tests {
             ] {
                 let d = match_text_color(c, bg);
                 assert_eq!(d.a(), 255);
-                assert!(ratio(d, bg) >= MATCH_CONTRAST - 0.05, "{c:?} → {d:?} の比 {}", ratio(d, bg));
+                assert!(ratio(d, bg) >= MATCH_CONTRAST, "{c:?} → {d:?} の比 {}", ratio(d, bg));
                 assert_ne!(d, MATCH_TEXT, "黒にしない");
                 let [r, g, b, _] = c.to_srgba_unmultiplied();
                 let (a, z) = (egui::Rgba::from(egui::Color32::from_rgb(r, g, b)), egui::Rgba::from(d));
@@ -15438,6 +15759,62 @@ mod undo_tests {
 mod app_tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn preview_find_shares_queued_queries() {
+        let mut st = PvFind::default();
+        for i in 0..70 {
+            st.queue_jump(i % 2 == 0, "検索語", true);
+        }
+        assert_eq!(st.pending.len(), 64);
+        assert!(st.pending.iter().all(|(_, q, _)| Arc::ptr_eq(q, &st.pending[0].1)));
+        st.queue_jump(false, "new", true);
+        assert_eq!(st.pending.len(), 1);
+        assert_eq!(st.pending[0].1.as_ref(), "new");
+        assert!(preview_query_bytes(usize::MAX, false) > search::MAX_REPLACE_RESULT);
+        assert!(preview_query_bytes(1024, false) < search::MAX_REPLACE_RESULT);
+    }
+
+    #[test]
+    fn preview_commit_accounts_for_history_and_tree_copy() {
+        let mut r = view::Replaced { text: "a".repeat(100), edit: Some((0..90, 100)), done: 1, failed: 0, too_large: false };
+        assert!(preview_commit_fits(&r, 90, false, 300));
+        assert!(!preview_commit_fits(&r, 90, true, 300));
+        r.edit = Some((10..11, 1));
+        assert!(preview_commit_fits(&r, 100, true, 300));
+    }
+
+    #[test]
+    fn preview_replace_accounts_for_unmatched_blocks_and_hits() {
+        let text = "x\n\n".repeat(60) + "z\n";
+        let doc = markdown::parse(&text);
+        let hit = view::find_all_hits(&doc, "z", true).pop().unwrap();
+        for target in [None, Some(hit)] {
+            assert!(md_preview_replace(&text, &doc, target.clone(), "z", true, "y", 4096).is_none());
+            let r = md_preview_replace(&text, &doc, target, "z", true, "y", 100_000).unwrap();
+            assert_eq!(r.done, 1);
+        }
+        let text = "x".repeat(100);
+        let doc = markdown::parse(&text);
+        assert!(md_preview_replace(&text, &doc, None, "x", true, "y", 4096).is_none());
+        assert!(md_preview_replace(&text, &doc, None, "x", true, "y", 100_000).is_some());
+    }
+
+    #[test]
+    fn match_overlay_clips_a_single_long_hit() {
+        let ctx = egui::Context::default();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            let g = ctx.fonts(|f| f.layout_no_wrap("X".repeat(100), egui::FontId::monospace(14.0), egui::Color32::WHITE));
+            let clip = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(30.0, 60.0));
+            let p = ctx.layer_painter(egui::LayerId::background()).with_clip_rect(clip);
+            paint_matches(&p, &g, egui::Pos2::ZERO, &[(g.rect, MATCH_BG)]);
+        });
+        let n = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.num_vertices),
+            _ => None,
+        }).unwrap();
+        assert!(n > 0 && n < 40, "{n}");
+    }
 
     #[test]
     fn status_items_hide_in_priority_order() {
@@ -16757,6 +17134,148 @@ body
         assert!(app.focus_editor);
     }
 
+    #[test]
+    fn md_find_crosses_unsaved_middle_in_both_directions() {
+        let t = Tmp::new();
+        let total = search::MAX_STORED_MATCHES + 30_000;
+        let src = format!("~~~\n{}\n~~~\n", "a".repeat(total));
+        let md = t.file("middle.md", src.as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        app.find.open = true;
+        app.find.query = "a".into();
+        let id = app[0].id;
+        for back in [false, true] {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+            let st = app.pv_find.get_mut(&id).unwrap();
+            let gap = st.hits.windows(2).find(|w| w[0].pos.end < w[1].pos.start).unwrap();
+            let edge = &gap[usize::from(back)];
+            let i = if back { edge.pos.start - 1 } else { edge.pos.end };
+            let key = edge.key;
+            assert!(!st.hits.iter().any(|h| h.pos.start == i));
+            st.current = Some((key, edge.pos.clone()));
+            let event = egui::Event::Key {
+                key: egui::Key::F3, physical_key: None, pressed: true, repeat: false,
+                modifiers: if back { Modifiers::SHIFT } else { Modifiers::NONE },
+            };
+            frame(&ctx, &mut app, &mut time, vec![event], false);
+            frame(&ctx, &mut app, &mut time, vec![], false);
+            assert_eq!(app.pv_find[&id].current, Some((key, i..i + 1)));
+            assert_eq!(app.status, nth_status(total, i, false));
+            app.pv_find.get_mut(&id).unwrap().current = None;
+        }
+    }
+
+    #[test]
+    fn md_find_after_selected_hit_disappears() {
+        let t = Tmp::new();
+        let src = format!("~~~\n{}~~~\n", ("a".repeat(100) + "\n").repeat(2000));
+        let md = t.file("edited.md", src.as_bytes());
+        for (forward, repeat) in [(true, false), (false, false), (true, true)] {
+            let mut app = app();
+            open(&mut app, &md);
+            let ctx = app.core.sh.ctx.clone();
+            let mut time = 0.0;
+            app.run(&ctx, Action::SetView(ViewMode::Preview));
+            app.find.open = true;
+            app.find.query = "a".into();
+            let id = app[0].id;
+            frame(&ctx, &mut app, &mut time, vec![], false);
+            let st = app.pv_find.get_mut(&id).unwrap();
+            let hit = &st.hits[50_000];
+            let pos = hit.pos.clone();
+            st.current = Some((hit.key, pos.clone()));
+            st.scroll = true;
+            for _ in 0..2 {
+                frame(&ctx, &mut app, &mut time, vec![], false);
+            }
+            app.run(&ctx, Action::CloseFind);
+            let start = "~~~\n".len() + pos.start;
+            app[0].text.replace_range(start..start + 1, "x");
+            app[0].edited();
+            app[0].last_edit_at = None;
+            let action = if forward { Action::FindNext } else { Action::FindPrev };
+            app.run(&ctx, action);
+            if repeat {
+                app.run(&ctx, Action::FindNext);
+            }
+            for _ in 0..4 {
+                frame(&ctx, &mut app, &mut time, vec![], false);
+                if app.pv_find[&id].total() == 199_999 && app.pv_find[&id].current.is_some() {
+                    break;
+                }
+            }
+            let st = &app.pv_find[&id];
+            assert_eq!(st.pending.len(), usize::from(repeat));
+            assert_eq!(st.total(), 199_999);
+            let chosen = st.current.as_ref().unwrap().1.start;
+            assert!((44_000..51_000).contains(&chosen), "{chosen}");
+            assert!(!st.hits.iter().any(|h| h.pos.start == chosen));
+            let y = st.scroll_y;
+            frame(&ctx, &mut app, &mut time, vec![], false);
+            let st = &app.pv_find[&id];
+            let expected = if forward { st.hits.iter().find(|h| h.bottom > y) } else { st.hits.iter().rfind(|h| h.top < y) };
+            assert_eq!(chosen, expected.unwrap().pos.start);
+            assert!(st.pending.is_empty());
+            if repeat {
+                assert_eq!(st.current.as_ref().unwrap().1.start, chosen + 1);
+            }
+        }
+    }
+
+    /// 10 万件目を越える F3 と逆向き、両端の折り返し、置換後の次の選択を確認する。
+    #[test]
+    fn md_find_beyond_saved_hits() {
+        let t = Tmp::new();
+        let cap = search::MAX_STORED_MATCHES;
+        let source = format!("~~~\n{}\n~~~\n", "a".repeat(cap + 1));
+        let md = t.file("many.md", source.as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        app.find.open = true;
+        app.find.show_replace = true;
+        app.find.query = "a".into();
+        app.find.replacement = "x".into();
+        let id = app[0].id;
+        for _ in 0..2 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let st = app.pv_find.get_mut(&id).unwrap();
+        assert_eq!(st.total(), cap + 1);
+        assert_eq!(st.hits.len(), cap);
+        let key = st.hits[0].key;
+        st.current = Some((key, cap - 1..cap));
+        let f3 = |shift| egui::Event::Key {
+            key: egui::Key::F3, physical_key: None, pressed: true, repeat: false,
+            modifiers: if shift { Modifiers::SHIFT } else { Modifiers::NONE },
+        };
+        for (shift, i) in [(false, cap), (false, 0), (true, cap), (true, cap - 1)] {
+            frame(&ctx, &mut app, &mut time, vec![f3(shift)], false);
+            let st = &app.pv_find[&id];
+            assert_eq!(st.current, Some((key, i..i + 1)));
+            assert_eq!(st.hits.len(), cap);
+            assert_eq!(app.status, nth_status(cap + 1, i, false));
+        }
+        app.run(&ctx, Action::CloseFind);
+        app.run(&ctx, Action::FindNext);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert_eq!(app.pv_find[&id].current, Some((key, cap..cap + 1)));
+        app.find.open = true;
+        app.find.show_replace = true;
+        frame(&ctx, &mut app, &mut time, vec![f3(true)], false);
+        app.run(&ctx, Action::ReplaceOne);
+        assert_eq!(app.pv_find[&id].current, Some((key, cap..cap + 1)));
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        app.run(&ctx, Action::ReplaceOne);
+        assert!(app[0].text.ends_with("xx\n~~~\n"));
+    }
+
     /// プレビューだけの表示の検索: 分割にならず、次・前が (回って) 進む。件数の表示は「N 件中 M 件目」
     #[test]
     fn md_find_in_preview_only_cycles_without_split() {
@@ -16931,6 +17450,28 @@ body
         assert_eq!(app.status, "見つかりません");
     }
 
+    /// 同じ内容の 5000 段落を約 3 MB に展開し、更新後のプレビューまで通す。
+    #[test]
+    fn md_preview_replace_repeated_paragraphs() {
+        let t = Tmp::new();
+        let src = "TOKEN\n\n".repeat(5000);
+        let md = t.file("paragraphs.md", src.as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        app.find.open = true;
+        app.find.show_replace = true;
+        app.find.query = "TOKEN".into();
+        app.find.replacement = "x".repeat(600);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        app.run(&ctx, Action::ReplaceAll);
+        assert_eq!(app[0].text.len(), 602 * 5000, "{}", app.status);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert!(app.pv_find[&app[0].id].hits.is_empty());
+    }
+
     /// プレビューの中での置換 (Markdown): 見えている文字の一致だけを置き換え、1 件ずつなら次の一致を選ぶ。
     /// 表示はプレビューのまま、Ctrl+Z 1 回で戻せる
     #[test]
@@ -16965,6 +17506,14 @@ body
         }
         app.run(&ctx, Action::ReplaceOne);
         assert_eq!(app[0].text, "# Z\n\nx **Z** [abc](http://abc.example) y\n\nlast abc\n", "選んだのは 2 件目");
+        // 同じ文字への置換は、本文も履歴も変えない (続く Ctrl+Z がその前の置換を戻すように)
+        app.find.replacement = "abc".into();
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        let rev = app[0].rev;
+        app.run(&ctx, Action::ReplaceAll);
+        assert_eq!(app.status, "置換しても本文は変わりませんでした");
+        assert_eq!(app[0].rev, rev);
+        app.find.replacement = "Z".into();
         // すべて置換: リンクの行き先は変えない
         frame(&ctx, &mut app, &mut time, vec![], false);
         app.run(&ctx, Action::ReplaceAll);
@@ -16981,6 +17530,39 @@ body
         app.last_pane.insert(did, FindPane::Source);
         app.run(&ctx, Action::ReplaceAll);
         assert_eq!(app[0].text, "# Z\n\nx **Z** [Z](http://Z.example) y\n\nlast Z\n");
+    }
+
+    /// JSON のキーの中の 2 つの一致: 1 件目を置き換えた後、同じキーの次の一致を選ぶ
+    /// (キーの一致の識別は値の開始位置なので、キーの長さが変わるとずれる)
+    #[test]
+    fn json_replace_next_hit_in_same_key() {
+        let t = Tmp::new();
+        let js = t.file("a.json", br#"{"q q": 1}"#);
+        let mut app = app();
+        open(&mut app, &js);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        let ji = app.tabs_iter().position(|d| d.path.as_deref() == Some(js.as_path())).unwrap();
+        app.active = ji;
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        app.find.open = true;
+        app.find.show_replace = true;
+        app.find.query = "q".into();
+        app.find.replacement = "long".into();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        app.run(&ctx, Action::ReplaceOne);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        app.run(&ctx, Action::ReplaceOne);
+        assert_eq!(app[ji].text, r#"{"long q": 1}"#);
+        for _ in 0..2 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let did = app[ji].id;
+        assert!(app.pv_find.get(&did).is_some_and(|s| s.current.is_some()), "次の一致を選んだまま");
+        app.run(&ctx, Action::ReplaceOne);
+        assert_eq!(app[ji].text, r#"{"long long": 1}"#);
     }
 
     /// プレビューの中で置換した後の Ctrl+Z は、置換欄の文字ではなく置換を戻す (Markdown・JSON)
@@ -17048,6 +17630,18 @@ body
         }
         app.run(&ctx, Action::ReplaceOne);
         assert_eq!(app[ji].text, r#"{"q\"": "x q\"", "n": 1}"#, "キーの書き換えでずれた値の一致を選んでいた");
+        // 同じ文字への 1 件の置換: 次の一致へ移っても、本文が変わらなかったことが分かる
+        app.find.replacement = "q\"".into();
+        app.find.query = "q\"".into();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        app.run(&ctx, Action::ReplaceOne);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        let before = app[ji].text.clone();
+        app.run(&ctx, Action::ReplaceOne);
+        assert_eq!(app[ji].text, before);
+        assert!(app.status.starts_with("置換しても本文は変わりませんでした ("), "{}", app.status);
         // 数を壊す置き換えはしない
         app.find.query = "1".into();
         app.find.replacement = "x".into();
@@ -17272,6 +17866,35 @@ body
         }
         assert_eq!(app.status, "x", "古い要求は新しい検索語に適用しない: {}", app.status);
         assert!(app.pv_find.get(&id).is_none_or(|s| s.pending.is_empty()));
+    }
+
+    /// JSON の書き方に誤りがあるとき、検索バーを閉じた F3 は待ち続けずに、理由を出してやめる
+    #[test]
+    fn json_find_f3_gives_up_on_parse_error() {
+        let t = Tmp::new();
+        let js = t.file("a.json", br#"{"abc": 1, "x": "abc"}"#);
+        let mut app = app();
+        open(&mut app, &js);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        app.run(&ctx, Action::SetView(ViewMode::Split));
+        app.find.open = true;
+        app.find.query = "abc".into();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        app.find.open = false;
+        let id = app[0].id;
+        app.last_pane.insert(id, FindPane::Preview);
+        app[0].text.pop();
+        app[0].edited();
+        app[0].last_edit_at = Some(time);
+        app.run(&ctx, Action::FindNext);
+        for _ in 0..40 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        assert_eq!(app.status, "JSON の書き方に誤りがあるため、ツリーでは検索・置換できません");
+        assert!(app.pv_find.get(&id).is_none_or(|s| s.pending.is_empty() && !s.refresh));
     }
 
     /// 閉じた文書の検索・ペインの記録は消える

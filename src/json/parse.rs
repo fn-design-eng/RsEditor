@@ -625,6 +625,11 @@ enum Piece {
 /// 文字列の中身 (両端の `"` を除いたもの) のエスケープを戻しながら、1 文字ずつ `f` に渡す。
 /// `f` が `false` を返したら止める
 fn walk(inner: &str, mut f: impl FnMut(Piece) -> bool) {
+    walk_at(inner, |p, _| f(p));
+}
+
+/// `walk` の、1 文字ずつの原文の範囲 (`inner` の中のバイト範囲) も渡す版
+fn walk_at(inner: &str, mut f: impl FnMut(Piece, Range<usize>) -> bool) {
     let hex4 = |it: &mut std::str::Chars| -> Option<u32> {
         let mut v = 0u32;
         for _ in 0..4 {
@@ -633,7 +638,9 @@ fn walk(inner: &str, mut f: impl FnMut(Piece) -> bool) {
         Some(v)
     };
     let mut it = inner.chars();
-    while let Some(c) = it.next() {
+    loop {
+        let from = inner.len() - it.as_str().len();
+        let Some(c) = it.next() else { break };
         let p = if c != '\\' {
             Piece::Ch(c)
         } else {
@@ -669,11 +676,46 @@ fn walk(inner: &str, mut f: impl FnMut(Piece) -> bool) {
                 None => break,
             }
         };
-        if !f(p) {
+        let to = inner.len() - it.as_str().len();
+        if !f(p, from..to) {
             return;
         }
     }
 }
+
+/// 文字列の原文 (両端の `"` を含む) の文字を、前から 1 つずつ読む: 戻した文字と、原文の範囲
+/// (`raw` の中のバイト範囲)。対になっていないサロゲートは U+FFFD (`decode_str` と同じ文字)。
+/// 一覧を作らないので、長い文字列でも使う記憶は増えない
+pub struct StrPieces<'a> {
+    inner: &'a str,
+    pos: usize,
+    off: usize,
+}
+
+pub fn str_pieces(raw: &str) -> StrPieces<'_> {
+    StrPieces { inner: inner_of(raw), pos: 0, off: usize::from(raw.starts_with('"')) }
+}
+
+impl Iterator for StrPieces<'_> {
+    type Item = (char, Range<usize>);
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut got = None;
+        // 文字の切れ目から読めば、そこからの 1 文字は全体を読んだときと同じ
+        walk_at(&self.inner[self.pos..], |p, r| {
+            got = Some((p, r));
+            false
+        });
+        let (p, r) = got?;
+        let c = match p {
+            Piece::Ch(c) => c,
+            Piece::Lone(_) => '\u{FFFD}',
+        };
+        let (a, b) = (self.pos + r.start, self.pos + r.end);
+        self.pos = b;
+        Some((c, a + self.off..b + self.off))
+    }
+}
+
 
 /// 文字列の原文から、両端の `"` を除く
 fn inner_of(raw: &str) -> &str {
