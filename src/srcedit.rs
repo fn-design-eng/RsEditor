@@ -2142,7 +2142,7 @@ mod tests {
         assert_eq!(minus((2, 8), Some((5, 5))), [(2, 8)], "空の範囲");
     }
 
-    /// 検索の一致の強調: 透けない背景の上に、一致の文字を黒で描き直す。選択と重なる所は描き直さない
+    /// 検索の一致の強調: 透けない背景の上に、一致の文字を描き直す (色の無い文字は黒)。選択と重なる所は描き直さない
     /// (選択の色の上は元の文字色)。変換中の文字と重なる所は、背景も付けない
     #[test]
     fn match_highlight_repaints_text_black() {
@@ -2189,15 +2189,15 @@ mod tests {
             full.shapes.iter().for_each(|c| go(&c.shape, &mut out));
             out
         };
-        let black = |v: &[egui::Shape]| v.iter().filter(|s| matches!(s, egui::Shape::Text(t) if t.override_text_color == Some(Color32::BLACK))).count();
+        let black = |v: &[egui::Shape]| v.iter().filter(|s| matches!(s, egui::Shape::Text(t) if t.fallback_color == Color32::BLACK)).count();
         let fills = |v: &[egui::Shape], c: Color32| v.iter().filter(|s| matches!(s, egui::Shape::Rect(r) if r.fill == c)).count();
         // 選択なし: 2 件とも、下に背景 + 上に背景と黒い文字
         let v = run(None, false);
         assert_eq!(black(&v), 2);
         assert_eq!((fills(&v, bg), fills(&v, cur)), (2, 2));
         // 黒い文字は、元の文字より後 (上) に描く
-        let first_text = v.iter().position(|s| matches!(s, egui::Shape::Text(t) if t.override_text_color.is_none())).unwrap();
-        let first_black = v.iter().position(|s| matches!(s, egui::Shape::Text(t) if t.override_text_color == Some(Color32::BLACK))).unwrap();
+        let first_text = v.iter().position(|s| matches!(s, egui::Shape::Text(t) if t.fallback_color != Color32::BLACK)).unwrap();
+        let first_black = v.iter().position(|s| matches!(s, egui::Shape::Text(t) if t.fallback_color == Color32::BLACK)).unwrap();
         assert!(first_text < first_black);
         // 1 件目を選択で覆う: 1 件目は描き直さない (下の背景だけ)
         let v = run(Some((0, 3)), false);

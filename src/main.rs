@@ -53,13 +53,73 @@ const MATCH_BG_CURRENT: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x96, 0x32
 /// (ダークの選択の色は暗いので、黒では読めない)
 const MATCH_TEXT: egui::Color32 = egui::Color32::BLACK;
 
+/// 一致の文字と背景の、明るさの差の比 (WCAG のコントラスト比) の下限。色分けの色は、これを満たすまで暗くする
+const MATCH_CONTRAST: f32 = 4.5;
+
 /// 検索の一致の強調を、描いた文字の上から重ねる: 透けない背景で元の文字を隠し、その上に一致の文字を
-/// `MATCH_TEXT` で描き直す (`galley` は `pos` に描いた文字の塊、`rect` は一致の範囲。文字の配置は変えない)。
+/// `match_text_color` の色で描き直す (`galley` は `pos` に描いた文字の塊、`rect` は一致の範囲。文字の配置は変えない)。
 /// ソースの編集欄・Markdown のプレビュー・JSON のツリーで共通
 fn paint_match_over(painter: &egui::Painter, rect: egui::Rect, bg: egui::Color32, galley: &Arc<egui::Galley>, pos: egui::Pos2) {
     let p = painter.with_clip_rect(painter.clip_rect().intersect(rect));
     p.rect_filled(rect, 0.0, bg);
-    p.galley_with_override_text_color(pos, galley.clone(), MATCH_TEXT);
+    p.galley(pos, match_galley(galley, bg), MATCH_TEXT);
+}
+
+/// 背景 `bg` の上の一致の文字の色。色の付いていない文字 (白・灰・黒など) は `MATCH_TEXT` (黒)。
+/// 色分けの色は、同じ色合いのまま、背景との明るさの差の比が `MATCH_CONTRAST` 以上になるまで暗くする
+/// (すでに十分暗ければそのまま)。透明な所 (数式の場所取りの文字など) は透明のまま
+fn match_text_color(c: egui::Color32, bg: egui::Color32) -> egui::Color32 {
+    if c == egui::Color32::PLACEHOLDER {
+        return MATCH_TEXT;
+    }
+    if c.a() == 0 {
+        return c;
+    }
+    let [r, g, b, _] = c.to_srgba_unmultiplied();
+    let (mx, mn) = (r.max(g).max(b), r.min(g).min(b));
+    // 色味の少ない色は、色分けの色ではなく普通の文字の色
+    if mx - mn < 48 {
+        return MATCH_TEXT;
+    }
+    let lin = egui::Rgba::from(egui::Color32::from_rgb(r, g, b));
+    let lum = |c: egui::Rgba| 0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b();
+    let (lc, lb) = (lum(lin), lum(egui::Rgba::from(bg)));
+    // (lb + 0.05) / (l + 0.05) >= MATCH_CONTRAST になる明るさ l の上限
+    let target = ((lb + 0.05) / MATCH_CONTRAST - 0.05).max(0.0);
+    if lc <= target {
+        return egui::Color32::from_rgb(r, g, b);
+    }
+    // 線形の RGB をそろえて縮める (色合いと彩りの比は変わらない)
+    let k = target / lc;
+    egui::Color32::from(egui::Rgba::from_rgb(lin.r() * k, lin.g() * k, lin.b() * k))
+}
+
+/// 文字の塊の色を `match_text_color` にしたもの (配置はそのまま)。同じ塊の一致は続けて描くので、
+/// 直前に作ったものを使い回す (一致の多い段落で、一致ごとに複製しない)
+fn match_galley(g: &Arc<egui::Galley>, bg: egui::Color32) -> Arc<egui::Galley> {
+    type Made = Vec<(Arc<egui::Galley>, egui::Color32, Arc<egui::Galley>)>;
+    thread_local! {
+        static MADE: std::cell::RefCell<Made> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if let Some(m) = MADE.with(|m| m.borrow().iter().find(|(src, b, _)| Arc::ptr_eq(src, g) && *b == bg).map(|x| x.2.clone())) {
+        return m;
+    }
+    let mut ng = (**g).clone();
+    for row in &mut ng.rows {
+        for v in &mut row.visuals.mesh.vertices {
+            v.color = match_text_color(v.color, bg);
+        }
+    }
+    let ng = Arc::new(ng);
+    MADE.with(|m| {
+        let mut m = m.borrow_mut();
+        // 黄・橙の 2 色 × 直前の数個だけ持つ
+        if m.len() >= 4 {
+            m.remove(0);
+        }
+        m.push((g.clone(), bg, ng.clone()));
+    });
+    ng
 }
 
 /// これより大きい文書は、保存内容との完全な比較 (ハッシュ) をしない (入力のたびに全文を走査して
@@ -15102,6 +15162,45 @@ mod undo_tests {
         };
         h.frame(0.05, vec![ev]);
         assert!(!h.text.ends_with("\n  "));
+    }
+
+    /// 一致の文字の色: 色の無い文字は黒、色分けの色は同じ色合いのまま、黄・橙の背景の上で読める濃さまで暗くする
+    #[test]
+    fn match_text_color_keeps_hue_and_contrast() {
+        let lum = |c: egui::Color32| {
+            let l = egui::Rgba::from(c);
+            0.2126 * l.r() + 0.7152 * l.g() + 0.0722 * l.b()
+        };
+        let ratio = |a: egui::Color32, b: egui::Color32| {
+            let (x, y) = (lum(a), lum(b));
+            (x.max(y) + 0.05) / (x.min(y) + 0.05)
+        };
+        for bg in [MATCH_BG, MATCH_BG_CURRENT] {
+            // 色の無い文字 (ダーク・ライトの文字色、灰色、仮の色) は黒
+            for c in [egui::Color32::WHITE, egui::Color32::from_gray(140), egui::Color32::from_gray(60), egui::Color32::PLACEHOLDER] {
+                assert_eq!(match_text_color(c, bg), MATCH_TEXT);
+            }
+            // 色分けの色: 読める濃さで、色合い (線形の RGB の比) は同じ
+            for c in [
+                egui::Color32::from_rgb(110, 170, 255),
+                egui::Color32::from_rgb(150, 220, 120),
+                egui::Color32::from_rgb(230, 150, 90),
+                egui::Color32::from_rgba_unmultiplied(200, 120, 220, 160),
+            ] {
+                let d = match_text_color(c, bg);
+                assert_eq!(d.a(), 255);
+                assert!(ratio(d, bg) >= MATCH_CONTRAST - 0.05, "{c:?} → {d:?} の比 {}", ratio(d, bg));
+                assert_ne!(d, MATCH_TEXT, "黒にしない");
+                let [r, g, b, _] = c.to_srgba_unmultiplied();
+                let (a, z) = (egui::Rgba::from(egui::Color32::from_rgb(r, g, b)), egui::Rgba::from(d));
+                let k = z.g() / a.g();
+                assert!((z.r() - a.r() * k).abs() < 0.01 && (z.b() - a.b() * k).abs() < 0.01, "色合いがそのまま {c:?} → {d:?}");
+            }
+            // すでに十分暗い色はそのまま、透明はそのまま
+            let dark = egui::Color32::from_rgb(0, 60, 0);
+            assert_eq!(match_text_color(dark, bg), dark);
+            assert_eq!(match_text_color(egui::Color32::TRANSPARENT, bg), egui::Color32::TRANSPARENT);
+        }
     }
 
     /// Shift+Enter など Enter 以外・修飾付きの扱いは変えない (変換中でなければ素通し)
