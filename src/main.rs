@@ -7145,7 +7145,7 @@ fn spare_size(g: InitGeom) -> egui::Vec2 {
 
 /// 画面に出すアプリの名前と版 (タイトルバーと状態表示の右端)。
 /// 環境変数 `RSE_SCREENSHOT=1` で起動したときは版を出さない (ヘルプ・使い方ガイドの画面の写しを
-/// 撮るとき用。開発版の番号を写さず、版が上がっても撮り直さずに済むように。`tools/help_shots.ps1` が付ける)
+/// 撮るとき用。開発版の番号を写さず、版が上がっても撮り直さずに済むように。撮影の手順で付ける)
 fn app_label() -> &'static str {
     static LABEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     LABEL.get_or_init(|| app_label_for(std::env::var_os("RSE_SCREENSHOT").is_some_and(|v| v == "1")))

@@ -7,3 +7,6 @@
 # Claude 用 (公開リポジトリに含めない)
 /CLAUDE.md
 /.claude/
+
+# 手元だけで使うスクリプト (公開リポジトリに含めない)
+/tools/help_shots.ps1
