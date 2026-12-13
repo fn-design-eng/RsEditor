@@ -474,6 +474,8 @@ struct PvFind {
     case_sensitive: bool,
     /// 前のフレームの一致 (表示の上から下の順)
     hits: Vec<view::PreviewHit>,
+    /// 一致が多すぎて `hits` を打ち切った (JSON のツリー)
+    capped: bool,
     /// 今選んでいる一致 (塊の識別と、塊の中の文字位置)
     current: Option<(view::HitKey, std::ops::Range<usize>)>,
     /// 次のフレームで、今の一致が見えるようにスクロールする
@@ -11293,9 +11295,12 @@ impl Ctl<'_> {
             let st = self.w.pv_find.get(&d.id).filter(|s| s.query == self.w.find.query && s.case_sensitive == cs);
             match st {
                 Some(s) if !s.hits.is_empty() => {
+                    // 打ち切ったときは「○ 件以上」
+                    let total = if s.capped { format!("{} 件以上", with_commas(s.hits.len())) } else { format!("{} 件", s.hits.len()) };
                     match s.current.as_ref().and_then(|(k, r)| s.hits.iter().position(|h| h.key == *k && h.pos == *r)) {
+                        Some(i) if s.capped => format!("{} 件目 ({total})", i + 1),
                         Some(i) => format!("{} 件中 {} 件目", s.hits.len(), i + 1),
-                        None => format!("{} 件", s.hits.len()),
+                        None => total,
                     }
                 }
                 _ => "見つかりません".to_owned(),
@@ -11541,6 +11546,8 @@ impl Ctl<'_> {
         }
         // 分割のときのスクロールの連動 (Markdown のプレビューと同じ仕組み)
         let set_scroll_y = self.w.md_sync.take_prev_set(doc_id);
+        let stale = self.docs[self.w.active].json.tree_rev() != Some(self.docs[self.w.active].rev);
+        let find = self.pv_find_input(ui.ctx(), doc_id, stale);
         let d = &mut self.docs[self.w.active];
         let inp = json::view::Input {
             text: &d.text,
@@ -11558,8 +11565,16 @@ impl Ctl<'_> {
                 }
             }),
             set_scroll_y,
+            find,
         };
         let mut out = d.json.show(ui, &inp);
+        if let Some(f) = &inp.find {
+            let stale = d.json.tree_rev() != Some(d.rev);
+            let (hits, capped) = (std::mem::take(&mut out.find_hits), out.find_capped);
+            let scroll_y = out.snap.as_ref().map_or(0.0, |s| s.off);
+            let f = f.clone();
+            Self::pv_find_output(self.w, ui.ctx(), doc_id, &f, hits, capped, scroll_y, stale);
+        }
         if let Some((rev, sp)) = out.edit.take() {
             self.apply_json_edit(ui.ctx(), now, rev, sp);
         }
@@ -11591,6 +11606,101 @@ impl Ctl<'_> {
             }
         }
         out.reveal
+    }
+
+    /// プレビュー (Markdown のプレビュー・JSON のツリー) の検索の入力を作る。検索語が空なら状態を捨てる。
+    /// 検索の一致の一覧・今の一致へのスクロール (検索語があるとき。バーが閉じていても一覧は作り、
+    /// F3 で続けられるようにする。色を付けるのはバーが開いているときだけ)。
+    /// 検索するのは、バーが開いているとき・閉じた後に F3 が押された次のフレーム (1 回だけ) だけ。
+    /// 閉じている間は、最後の一覧と今の一致を持ったまま、描画では検索しない。
+    /// `stale`: 解析が本文に追いついていない
+    fn pv_find_input(&mut self, ctx: &egui::Context, doc_id: u64, stale: bool) -> Option<view::PreviewFind> {
+        if self.w.find.query.is_empty() {
+            self.w.pv_find.remove(&doc_id);
+            None
+        } else {
+            let (q, cs) = (self.w.find.query.clone(), self.w.find.case_sensitive);
+            let open = self.w.find.open;
+            let st = self.w.pv_find.entry(doc_id).or_default();
+            if !open && !st.pending.is_empty() && stale {
+                // バーが閉じていて F3 を待っている間、解析が本文に追いついていないフレームは、検索も一覧の更新も
+                // 今の一致の照合もしない (古い一覧で今の一致を消さないため)。追いついてから 1 回だけ検索する
+                st.refresh = true;
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                None
+            } else if !open && !std::mem::take(&mut st.refresh) {
+                None
+            } else {
+                if st.query != q || st.case_sensitive != cs {
+                    // 検索語が変わった: 古い一覧・今の一致は使わない (閉じている間の F3 の移動は新しい一覧から)
+                    st.current = None;
+                    st.scroll = false;
+                }
+                Some(view::PreviewFind {
+                    query: q,
+                    case_sensitive: cs,
+                    current: st.current.clone(),
+                    scroll_to_current: std::mem::take(&mut st.scroll),
+                    paint: open,
+                })
+            }
+        }
+    }
+
+    /// プレビューを描いた後: 一致の一覧を記し、バーが閉じている間に押された F3 を、作り直した一覧で行う。
+    /// `capped`: 一致が多すぎて一覧を打ち切った
+    #[allow(clippy::too_many_arguments)]
+    fn pv_find_output(
+        w: &mut WinUi,
+        ctx: &egui::Context,
+        doc_id: u64,
+        f: &view::PreviewFind,
+        hits: Vec<view::PreviewHit>,
+        capped: bool,
+        scroll_y: f32,
+        stale: bool,
+    ) {
+        let st = w.pv_find.entry(doc_id).or_default();
+        st.query = f.query.clone();
+        st.capped = capped;
+        st.case_sensitive = f.case_sensitive;
+        st.hits = hits;
+        st.scroll_y = scroll_y;
+        // 今の一致は、塊の識別と範囲で引き直す (文書が変わって無くなっていたら消す)
+        if let Some((k, r)) = &st.current {
+            if !st.hits.iter().any(|h| h.key == *k && h.pos == *r) {
+                st.current = None;
+            }
+        }
+        // バーが閉じている間に押された F3: 作り直した一覧で移る。選んだ一致へは、次のフレームで 1 回だけ検索して
+        // スクロールする
+        // 解析が本文に追いついていない間 (入力の直後) は、古い解析結果で「見つかりません」を確定しないよう、
+        // 要求を持ったまま次のフレームでもう一度検索する
+        if !st.pending.is_empty() && stale {
+            st.refresh = true;
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        } else if !st.pending.is_empty() {
+            // 待っていた向きを、押した順に新しい一覧へ適用する (スクロールは最後に選んだ一致へ 1 回だけ)
+            // 検索の条件が変わった後の要求は捨てる (押していない「次」を新しい検索語に実行しない)
+            let mut last = None;
+            let mut applied = false;
+            for (forward, q, cs) in std::mem::take(&mut st.pending) {
+                if q == w.find.query && cs == w.find.case_sensitive {
+                    applied = true;
+                    last = st.step(forward);
+                }
+            }
+            if applied {
+                match last {
+                    Some((n, next)) => {
+                        w.status = format!("{} 件中 {} 件目を選択しました", n, next + 1);
+                        st.refresh = true;
+                    }
+                    None => w.status = "見つかりません".into(),
+                }
+            }
+            ctx.request_repaint();
+        }
     }
 
     /// ツリーでの編集を本文に当てる (版 `rev` の本文に対するもののときだけ)。Ctrl+Z 1 回で元に戻せる
@@ -11741,42 +11851,10 @@ impl Ctl<'_> {
         let clip = if pasting { clipboard_table() } else { None };
         // RsEditor でコピーした段落の貼り付け
         let blocks_clip = if pasting { clipboard_private(BLOCKS_CLIP_FORMAT) } else { None };
+        let doc_id = self.docs[self.w.active].id;
+        let stale = self.docs[self.w.active].md.as_ref().is_some_and(|m| m.rev != self.docs[self.w.active].rev);
+        let find = self.pv_find_input(ui.ctx(), doc_id, stale);
         let d = &mut self.docs[self.w.active];
-        // 検索の一致の一覧・今の一致へのスクロール (検索語があるとき。バーが閉じていても一覧は作り、
-        // F3 で続けられるようにする。色を付けるのはバーが開いているときだけ)
-        // 検索するのは、バーが開いているとき・閉じた後に F3 が押された次のフレーム (1 回だけ) だけ。
-        // 閉じている間は、最後の一覧と今の一致を持ったまま、描画では検索しない
-        let find = if self.w.find.query.is_empty() {
-            self.w.pv_find.remove(&d.id);
-            None
-        } else {
-            let (q, cs) = (self.w.find.query.clone(), self.w.find.case_sensitive);
-            let open = self.w.find.open;
-            let st = self.w.pv_find.entry(d.id).or_default();
-            let stale = d.md.as_ref().is_some_and(|m| m.rev != d.rev);
-            if !open && !st.pending.is_empty() && stale {
-                // バーが閉じていて F3 を待っている間、解析が本文に追いついていないフレームは、検索も一覧の更新も
-                // 今の一致の照合もしない (古い一覧で今の一致を消さないため)。追いついてから 1 回だけ検索する
-                st.refresh = true;
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-                None
-            } else if !open && !std::mem::take(&mut st.refresh) {
-                None
-            } else {
-                if st.query != q || st.case_sensitive != cs {
-                    // 検索語が変わった: 古い一覧・今の一致は使わない (閉じている間の F3 の移動は新しい一覧から)
-                    st.current = None;
-                    st.scroll = false;
-                }
-                Some(view::PreviewFind {
-                    query: q,
-                    case_sensitive: cs,
-                    current: st.current.clone(),
-                    scroll_to_current: std::mem::take(&mut st.scroll),
-                    paint: open,
-                })
-            }
-        };
         let opts = view::ViewOpts {
             font_size: self.sh.font_size,
             base_dir: md_base_dir(d.path.as_deref()),
@@ -11806,46 +11884,9 @@ impl Ctl<'_> {
         };
         let out = view::show_edit(ui, &md.doc, &opts, &edit_in, salt);
         if let Some(f) = &opts.find {
-            let st = self.w.pv_find.entry(d.id).or_default();
-            st.query = f.query.clone();
-            st.case_sensitive = f.case_sensitive;
-            st.hits = out.find_hits.clone();
-            st.scroll_y = out.scroll_y;
-            // 今の一致は、塊の識別と範囲で引き直す (文書が変わって無くなっていたら消す)
-            if let Some((k, r)) = &st.current {
-                if !st.hits.iter().any(|h| h.key == *k && h.pos == *r) {
-                    st.current = None;
-                }
-            }
-            // バーが閉じている間に押された F3: 作り直した一覧で移る。選んだ一致へは、次のフレームで 1 回だけ検索して
-            // スクロールする
-            // 解析が本文に追いついていない間 (入力の直後) は、古い解析結果で「見つかりません」を確定しないよう、
-            // 要求を持ったまま次のフレームでもう一度検索する
-            if !st.pending.is_empty() && md.rev != d.rev {
-                st.refresh = true;
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-            } else if !st.pending.is_empty() {
-                // 待っていた向きを、押した順に新しい一覧へ適用する (スクロールは最後に選んだ一致へ 1 回だけ)
-                // 検索の条件が変わった後の要求は捨てる (押していない「次」を新しい検索語に実行しない)
-                let mut last = None;
-                let mut applied = false;
-                for (forward, q, cs) in std::mem::take(&mut st.pending) {
-                    if q == self.w.find.query && cs == self.w.find.case_sensitive {
-                        applied = true;
-                        last = st.step(forward);
-                    }
-                }
-                if applied {
-                    match last {
-                        Some((n, next)) => {
-                            self.w.status = format!("{} 件中 {} 件目を選択しました", n, next + 1);
-                            st.refresh = true;
-                        }
-                        None => self.w.status = "見つかりません".into(),
-                    }
-                }
-                ui.ctx().request_repaint();
-            }
+            let stale = md.rev != d.rev;
+            let (hits, scroll_y) = (out.find_hits.clone(), out.scroll_y);
+            Self::pv_find_output(self.w, ui.ctx(), d.id, f, hits, false, scroll_y, stale);
         }
         // 段落のコピー: 文字・HTML・RsEditor の段落の 3 つの形で (入れられなければ文字だけ)
         if let Some(c) = &out.blocks_copy {
@@ -16500,6 +16541,53 @@ body
             frame(&ctx, &mut app, &mut time, vec![], false);
         }
         assert!(app.status.starts_with("3 件中"), "{}", app.status);
+    }
+
+    /// JSON のツリーだけの表示でも検索できる: キーと値を探し、F3 で移る (たたまれた所の値も)。
+    /// バーを閉じた後の F3 も、次のフレームで移る
+    #[test]
+    fn json_tree_find() {
+        let t = Tmp::new();
+        let js = t.file("a.json", br#"{"a": {"b": {"abc": 1, "x": "zabc"}}, "c": "ABC"}"#);
+        let mut app = app();
+        open(&mut app, &js);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        let ji = app.tabs_iter().position(|d| d.path.as_deref() == Some(js.as_path())).unwrap();
+        app.active = ji;
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        app.find.open = true;
+        app.find.query = "abc".into();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        app.run(&ctx, Action::FindNext);
+        assert_eq!(app.status, "3 件中 1 件目を選択しました");
+        app.run(&ctx, Action::FindNext);
+        assert_eq!(app.status, "3 件中 2 件目を選択しました");
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        // 本文もカーソルも変えない
+        assert_eq!(app[ji].view_mode, ViewMode::Preview);
+        // 大文字小文字を区別する
+        app.find.case_sensitive = true;
+        for _ in 0..2 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        app.run(&ctx, Action::FindNext);
+        assert_eq!(app.status, "2 件中 1 件目を選択しました");
+        // バーを閉じた後の F3
+        app.run(&ctx, Action::CloseFind);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        app.run(&ctx, Action::FindNext);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert_eq!(app.status, "2 件中 2 件目を選択しました", "{}", app.status);
+        // 無いもの
+        app.find.query = "nothing".into();
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        app.run(&ctx, Action::FindNext);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert_eq!(app.status, "見つかりません");
     }
 
     /// 編集直後 (プレビューの解析が古い間) に、バーを閉じた状態で F3 を押しても、古い解析結果で
