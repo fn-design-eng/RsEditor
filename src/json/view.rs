@@ -29,6 +29,9 @@ pub const DEBOUNCE_SECS: f64 = 0.2;
 pub const BG_MIN_BYTES: usize = 512 * 1024;
 /// 別のスレッドの解析が終わったかを見に来る間隔 (秒)
 const POLL_SECS: f64 = 0.05;
+/// ツリーが本文より古いままこの秒数を過ぎたら、薄く描く (ツリーでの書き換えの後の、大きな本文の
+/// 短い解析の間は薄くしない。全体がちらつくので)
+const FADE_AFTER_SECS: f64 = 0.5;
 /// ツリーにする値の数の上限 (整形と同じ。超えたらツリーを作らずに理由を出す)
 const MAX_TREE_NODES: usize = super::format::MAX_VALUES;
 /// 子をいくつずつ出すか
@@ -220,6 +223,8 @@ pub struct JsonView {
     st: TreeState,
     /// 最後にツリーで追ったソースのカーソル (本文の版, 文字位置)
     followed: Option<(u64, usize)>,
+    /// ツリーが本文より古くなった時刻 (今の本文のものなら `None`)
+    stale_since: Option<f64>,
     /// 行ごとの位置の表 (解析の版, 開閉の版, 行の高さ, 表)。どれかが変わったときだけ作り直す
     blocks: Option<(u64, u64, u32, Arc<Vec<BlockPos>>)>,
     /// 行の中で書き換えている値・キー
@@ -757,7 +762,20 @@ impl JsonView {
             self.st.rows = Some((p.rev, self.st.ver, rows));
         }
         let rows = &self.st.rows.as_ref().expect("作ったばかり").2;
-        let (mut acts, drawn) = draw_tree(ui, p, rows, self.st.sel_node, inp, !current, &mut self.editing);
+        // 古いツリーは、しばらく古いままのときだけ薄く描く (操作は、古くなったときから止める)
+        let now = ui.input(|i| i.time);
+        let fade = if current {
+            self.stale_since = None;
+            false
+        } else {
+            let since = *self.stale_since.get_or_insert(now);
+            let left = FADE_AFTER_SECS - (now - since);
+            if left > 0.0 {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left + 0.01));
+            }
+            left <= 0.0
+        };
+        let (mut acts, drawn) = draw_tree(ui, p, rows, self.st.sel_node, inp, !current, fade, &mut self.editing);
         if let Some((n, o)) = bar_op.filter(|_| current) {
             acts.push(Act::Op(n, o));
         }
@@ -1085,7 +1103,7 @@ struct Drawn {
     content_h: f32,
 }
 
-/// ツリーを描き、行の操作を返す。`dim` は古い・誤りのある間 (薄く描く)
+/// ツリーを描き、行の操作を返す。`dim` は古い・誤りのある間 (操作を止める)。`fade` なら薄く描く
 #[allow(clippy::too_many_arguments)]
 fn draw_tree(
     ui: &mut egui::Ui,
@@ -1094,6 +1112,7 @@ fn draw_tree(
     sel: Option<u32>,
     inp: &Input,
     dim: bool,
+    fade: bool,
     editing: &mut Option<Editing>,
 ) -> (Vec<Act>, Drawn) {
     let mut acts = Vec::new();
@@ -1103,7 +1122,7 @@ fn draw_tree(
     let indent_w = inp.font_size * 1.2;
     let tri_w = inp.font_size * 1.1;
     let pal = pal(ui);
-    if dim {
+    if fade {
         ui.multiply_opacity(0.5);
     }
     // 行の間を詰める (show_rows が見える範囲を決める行の高さと、実際に描く行の高さをそろえるため、呼ぶ前に)
@@ -1725,6 +1744,45 @@ mod tests {
         // 離れているので、前の 2,000 件は並べずに省く
         assert_eq!(v.st.skip(p.ids[arr as usize]), 2000);
         assert!(rows.iter().any(|r| matches!(r, Row::Skipped { skipped: 2000, .. })));
+    }
+
+    /// 本文より古いツリーは、しばらく古いままのときだけ薄く描く (短い解析の間はちらつかない)
+    #[test]
+    fn stale_tree_fades_late() {
+        let ctx = egui::Context::default();
+        let mut v = JsonView::default();
+        let mut run = |v: &mut JsonView, text: &str, rev: u64, time: f64| {
+            let raw = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let inp = Input {
+                        text,
+                        rev,
+                        idle_secs: 0.0,
+                        lenient: false,
+                        font_size: 14.0,
+                        salt: egui::Id::new("t"),
+                        caret: None,
+                        set_scroll_y: None,
+                    };
+                    v.show(ui, &inp);
+                });
+            });
+        };
+        run(&mut v, "[1]", 1, 0.0);
+        assert_eq!(v.stale_since, None);
+        // 打っている間 (解析を待っている): 古くなった時刻を覚える
+        run(&mut v, "[12]", 2, 1.0);
+        run(&mut v, "[123]", 3, 1.3);
+        assert_eq!(v.stale_since, Some(1.0), "古くなったのは最初の 1 回目");
+        // 追いついたら忘れる
+        v.refresh("[123]", 3, f64::INFINITY, false, true);
+        run(&mut v, "[123]", 3, 2.0);
+        assert_eq!(v.stale_since, None);
     }
 
     #[test]
