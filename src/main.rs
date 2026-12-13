@@ -10016,6 +10016,13 @@ impl Ctl<'_> {
         self.w.md_typing = None;
         let now = ctx.input(|i| i.time);
         self.after_preview_change(ctx, now, caret);
+        // 検索バーの欄からフォーカスを外す: 続く Ctrl+Z が欄の文字ではなく、この置換を戻すように
+        // (ソースでの置換が編集欄にフォーカスを戻すのと同じ)
+        ctx.memory_mut(|m| {
+            if let Some(f) = m.focused() {
+                m.surrender_focus(f);
+            }
+        });
         let d = &self.docs[self.w.active];
         if d.shows_source() {
             // ソースは自分でスクロールせず、プレビューに合わせて動かす (連動の主をプレビューのままにする)
@@ -12202,6 +12209,23 @@ impl Ctl<'_> {
         }
         if let Some(req) = out.undo_req {
             self.apply_preview_undo(ui.ctx(), now, req);
+        } else if ui.ctx().memory(|m| m.focused().is_none()) {
+            // どの欄にもフォーカスが無いとき (段落を編集していない・プレビューの中で置換した後など) の
+            // Ctrl+Z / Ctrl+Y: ソースの編集欄と同じ履歴で戻す・進める (JSON のツリーと同じ)
+            let req = ui.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Z)
+                    || i.consume_key(egui::Modifiers::COMMAND, Key::Y)
+                {
+                    Some(view::UndoReq::Redo)
+                } else if i.consume_key(egui::Modifiers::COMMAND, Key::Z) {
+                    Some(view::UndoReq::Undo)
+                } else {
+                    None
+                }
+            });
+            if let Some(req) = req {
+                self.apply_preview_undo(ui.ctx(), now, req);
+            }
         }
         if scroll_to.is_some() && !out.scrolled {
             self.w.status = "リンク先の見出しが見つかりません".into();
@@ -16957,6 +16981,41 @@ body
         app.last_pane.insert(did, FindPane::Source);
         app.run(&ctx, Action::ReplaceAll);
         assert_eq!(app[0].text, "# Z\n\nx **Z** [Z](http://Z.example) y\n\nlast Z\n");
+    }
+
+    /// プレビューの中で置換した後の Ctrl+Z は、置換欄の文字ではなく置換を戻す (Markdown・JSON)
+    #[test]
+    fn ctrl_z_after_replace_in_preview() {
+        let t = Tmp::new();
+        let md = t.file("a.md", "x abc\n".as_bytes());
+        let js = t.file("b.json", br#"{"k": "abc"}"#);
+        for (path, after) in [(&md, "x Z\n"), (&js, r#"{"k": "Z"}"#)] {
+            let mut app = app();
+            open(&mut app, path);
+            let ctx = app.core.sh.ctx.clone();
+            let mut time = 0.0;
+            let i = app.tabs_iter().position(|d| d.path.as_deref() == Some(path.as_path())).unwrap();
+            app.active = i;
+            let before = app[i].text.clone();
+            app.run(&ctx, Action::SetView(ViewMode::Preview));
+            app.find.open = true;
+            app.find.show_replace = true;
+            app.find.query = "abc".into();
+            app.find.replacement = "Z".into();
+            for _ in 0..3 {
+                frame(&ctx, &mut app, &mut time, vec![], false);
+            }
+            // 置換欄にフォーカスがあるまま「すべて置換」
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new("some_find_field")));
+            app.run(&ctx, Action::ReplaceAll);
+            assert_eq!(app[i].text, after);
+            assert!(ctx.memory(|m| m.focused().is_none()), "欄のフォーカスを外す");
+            frame(&ctx, &mut app, &mut time, vec![], false);
+            frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Z, CTRL_MOD)], false);
+            assert_eq!(app[i].text, before, "Ctrl+Z で置換の前に戻る");
+            frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Y, CTRL_MOD)], false);
+            assert_eq!(app[i].text, after, "Ctrl+Y でやり直す");
+        }
     }
 
     /// プレビューの中での置換 (JSON のツリー): キー・値を置き換え、数を壊す置き換えはしない
