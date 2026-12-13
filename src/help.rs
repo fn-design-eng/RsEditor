@@ -226,7 +226,7 @@ pub fn parse(md: &str) -> Vec<Block> {
 }
 
 /// ブロックの並びを描く (折り返しは窓の幅に合わせる)
-fn render(ui: &mut egui::Ui, blocks: &[Block], hl: &Highlight, scroll_to: &mut Option<usize>) {
+fn render(ui: &mut egui::Ui, blocks: &[Block], hl: &Highlight<'_>, scroll_to: &mut Option<usize>) {
     let body = egui::TextStyle::Body.resolve(ui.style()).size;
     let normal = ui.visuals().text_color();
     let strong = ui.visuals().strong_text_color();
@@ -261,11 +261,11 @@ fn render(ui: &mut egui::Ui, blocks: &[Block], hl: &Highlight, scroll_to: &mut O
         let top = ui.cursor().top();
         match b {
             Block::Table { header, rows } => {
-                render_table(ui, &job, hl, bi, header, rows, table_no, body);
+                render_table(ui, &job, hl, bi, header, rows, table_no, body, scroll_to);
                 table_no += 1;
                 ui.add_space(4.0);
             }
-            Block::Image { path, alt } => render_image(ui, path, alt, body, hl, bi),
+            Block::Image { path, alt } => render_image(ui, path, alt, body, hl, bi, scroll_to),
             Block::Heading(level, spans) => {
                 let (size, above) = match level {
                     1 => (body * 1.6, 4.0),
@@ -273,11 +273,11 @@ fn render(ui: &mut egui::Ui, blocks: &[Block], hl: &Highlight, scroll_to: &mut O
                     _ => (body * 1.1, 6.0),
                 };
                 ui.add_space(above);
-                ui.add(egui::Label::new(hl.apply(job(spans, "", size, true), spans, "", bi, 0)).wrap());
+                add_hl_label(ui, job(spans, "", size, true), spans, "", hl, bi, 0, scroll_to);
                 ui.add_space(2.0);
             }
             Block::Para(spans) => {
-                ui.add(egui::Label::new(hl.apply(job(spans, "", body, false), spans, "", bi, 0)).wrap());
+                add_hl_label(ui, job(spans, "", body, false), spans, "", hl, bi, 0, scroll_to);
                 ui.add_space(4.0);
             }
             Block::Bullet(depth, spans) | Block::Numbered(depth, _, spans) => {
@@ -288,17 +288,51 @@ fn render(ui: &mut egui::Ui, blocks: &[Block], hl: &Highlight, scroll_to: &mut O
                 egui::Frame::none()
                     .inner_margin(egui::Margin { left: 12.0 + 18.0 * *depth as f32, ..Default::default() })
                     .show(ui, |ui| {
-                        ui.add(egui::Label::new(hl.apply(job(spans, &marker, body, false), spans, &marker, bi, 0)).wrap());
+                        add_hl_label(ui, job(spans, &marker, body, false), spans, &marker, hl, bi, 0, scroll_to);
                     });
             }
         }
-        // 検索の一覧から選んだ一致があるブロックまで、描画の中で 1 回だけスクロールする
+        // 一致した文字の位置へ動かせなかったとき (選んだ一致の印が無いなど) は、ブロック全体を中央へ
         if *scroll_to == Some(bi) {
             *scroll_to = None;
             let bottom = ui.cursor().top().max(top);
-            let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=bottom.min(top + 40.0));
+            let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=bottom);
             ui.scroll_to_rect(rect, Some(egui::Align::Center));
             ui.ctx().request_repaint();
+        }
+    }
+}
+
+/// 強調を付けた文字列を描く。検索の一覧から選んだ一致がこの文字列にあり、スクロールの要求
+/// (`scroll`) がそのブロックなら、一致した文字の位置が中央に来るようスクロールして、要求を消す
+#[allow(clippy::too_many_arguments)]
+fn add_hl_label(
+    ui: &mut egui::Ui,
+    base: egui::text::LayoutJob,
+    spans: &[Span],
+    prefix: &str,
+    hl: &Highlight<'_>,
+    block: usize,
+    unit: usize,
+    scroll: &mut Option<usize>,
+) {
+    let mut job = hl.apply(base, spans, prefix, block, unit);
+    // 表示と位置の計算で同じ組版 (Galley) を使う (Label と同じく、使える幅で折り返す)
+    job.wrap.max_width = ui.available_width();
+    let galley = ui.fonts(|f| f.layout_job(job));
+    let resp = ui.add(egui::Label::new(galley.clone()).wrap());
+    if *scroll != Some(block) {
+        return;
+    }
+    if let Some((b, u, start)) = hl.selected {
+        if b == block && u == unit {
+            let idx = start + prefix.chars().count();
+            // 折り返しの直後から始まる一致が、前の行の末尾になるのを避ける
+            let r = galley.pos_from_ccursor(egui::text::CCursor { index: idx, prefer_next_row: true });
+            let rect = r.translate(resp.rect.min.to_vec2());
+            ui.scroll_to_rect(rect, Some(egui::Align::Center));
+            ui.ctx().request_repaint();
+            *scroll = None;
         }
     }
 }
@@ -328,7 +362,15 @@ fn image_texture(ctx: &egui::Context, path: &str) -> Option<egui::TextureHandle>
 }
 
 /// 画像を描く。本文の幅に合わせて縮小する (拡大はしない。元の大きさは実ピクセルを DPI で割った大きさ)
-fn render_image(ui: &mut egui::Ui, path: &str, alt: &str, body: f32, hl: &Highlight, block: usize) {
+fn render_image(
+    ui: &mut egui::Ui,
+    path: &str,
+    alt: &str,
+    body: f32,
+    hl: &Highlight<'_>,
+    block: usize,
+    scroll: &mut Option<usize>,
+) {
     ui.add_space(4.0);
     match image_texture(ui.ctx(), path) {
         Some(tex) => {
@@ -348,7 +390,7 @@ fn render_image(ui: &mut egui::Ui, path: &str, alt: &str, body: f32, hl: &Highli
                     0.0,
                     egui::TextFormat::simple(egui::FontId::proportional(body * 0.85), ui.visuals().weak_text_color()),
                 );
-                ui.add(egui::Label::new(hl.apply(j, &[plain(alt)], "", block, 0)).wrap());
+                add_hl_label(ui, j, &[plain(alt)], "", hl, block, 0, scroll);
             }
         }
         None => {
@@ -367,12 +409,13 @@ type JobFn = dyn Fn(&[Span], &str, f32, bool) -> egui::text::LayoutJob;
 fn render_table(
     ui: &mut egui::Ui,
     job: &JobFn,
-    hl: &Highlight,
+    hl: &Highlight<'_>,
     block: usize,
     header: &[Vec<Span>],
     rows: &[Vec<Vec<Span>>],
     no: usize,
     size: f32,
+    scroll: &mut Option<usize>,
 ) {
     let n = header.len();
     if n == 0 {
@@ -402,7 +445,7 @@ fn render_table(
                 for (c, spans) in cells.iter().enumerate() {
                     ui.vertical(|ui| {
                         ui.set_width(widths[c]);
-                        ui.add(egui::Label::new(hl.apply(job(spans, "", size, r == 0), spans, "", block, r * n + c)).wrap());
+                        add_hl_label(ui, job(spans, "", size, r == 0), spans, "", hl, block, r * n + c, scroll);
                     });
                 }
                 ui.end_row();
@@ -608,18 +651,15 @@ fn search_in(index: &[SearchUnit], query: &str, limit: usize) -> (Vec<Hit>, bool
 }
 
 /// 本文の強調 (一致した文字の背景)。`query` が空なら何もしない
-struct Highlight {
-    query: Vec<char>,
+struct Highlight<'a> {
+    query: &'a [char],
     /// 選んでいる一致 (ブロック, ブロックの中の番号, 始まり)
     selected: Option<(usize, usize, usize)>,
-    bg: egui::Color32,
-    bg_sel: egui::Color32,
 }
 
-impl Highlight {
-    fn new(ui: &egui::Ui, query: Vec<char>, selected: Option<(usize, usize, usize)>) -> Self {
-        let (bg, bg_sel) = highlight_colors(ui.visuals().dark_mode);
-        Self { query, selected, bg, bg_sel }
+impl<'a> Highlight<'a> {
+    fn new(query: &'a [char], selected: Option<(usize, usize, usize)>) -> Self {
+        Self { query, selected }
     }
 
     /// 文字列の組み立て `job` の、一致した文字に背景を付ける。`spans` はその文字の元の区間、
@@ -636,7 +676,7 @@ impl Highlight {
             return job;
         }
         let norm = normalize(&spans_text(spans));
-        let found = find_all(&norm, &self.query);
+        let found = find_all(&norm, self.query);
         if found.is_empty() {
             return job;
         }
@@ -645,18 +685,18 @@ impl Highlight {
             .into_iter()
             .map(|(s, e)| (s + off, e + off, self.selected == Some((block, unit, s))))
             .collect();
-        highlight_job(job, &ranges, self.bg, self.bg_sel)
+        highlight_job(job, &ranges, HIGHLIGHT_BG, HIGHLIGHT_BG_SEL)
     }
 }
 
-/// 強調の背景色 (通常, 選んでいる一致)。暗い・明るいどちらの背景でも文字が読める半透明の黄・橙
-fn highlight_colors(dark: bool) -> (egui::Color32, egui::Color32) {
-    if dark {
-        (egui::Color32::from_rgba_unmultiplied(230, 190, 0, 85), egui::Color32::from_rgba_unmultiplied(255, 140, 0, 170))
-    } else {
-        (egui::Color32::from_rgba_unmultiplied(255, 215, 0, 120), egui::Color32::from_rgba_unmultiplied(255, 150, 0, 170))
-    }
-}
+/// 強調の背景色 (通常)。透けない黄・橙にし、強調した所の文字は黒 (`HIGHLIGHT_TEXT`) で描く。
+/// ダークテーマの明るい文字の上に半透明の色を重ねると読みにくいので、どちらのテーマでも同じ色にする
+const HIGHLIGHT_BG: egui::Color32 = egui::Color32::from_rgb(0xFF, 0xE1, 0x4D);
+/// 選んでいる一致の背景色
+const HIGHLIGHT_BG_SEL: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x96, 0x32);
+
+/// 強調した所の文字の色
+const HIGHLIGHT_TEXT: egui::Color32 = egui::Color32::BLACK;
 
 /// `job` の `char` の範囲 (始まり, 終わり, 選んでいるか) に背景を付けた、新しい組み立てを返す
 fn highlight_job(
@@ -689,6 +729,7 @@ fn highlight_job(
             let mut format = sec.format.clone();
             if let Some(&(_, _, sel)) = br.iter().find(|&&(s, e, _)| s <= cur && next <= e) {
                 format.background = if sel { bg_sel } else { bg };
+                format.color = HIGHLIGHT_TEXT;
             }
             out.sections.push(egui::text::LayoutSection {
                 leading_space: if cur == start { sec.leading_space } else { 0.0 },
@@ -753,6 +794,14 @@ pub struct HelpState {
     scroll_to: Option<usize>,
     /// 検索の欄へフォーカスを移す要求 (Ctrl+F)
     focus_search: bool,
+    /// 検索の欄で IME の変換中か (変換中の Esc は変換の取り消しなので、検索の解除に使わない)
+    ime_composing: bool,
+    /// 一覧のスクロール位置を先頭へ戻す要求 (検索の語が変わった直後の 1 回だけ)
+    reset_hits_scroll: bool,
+    /// 一覧の各行の高さ (前に描いたときのもの。0 は未測定。画面外の行は描かずに、この高さだけ空ける)
+    hit_heights: Vec<f32>,
+    /// `hit_heights` を測ったときの (幅, 文字の大きさ)
+    hit_metrics: (f32, f32),
 }
 
 impl Default for HelpState {
@@ -771,15 +820,61 @@ impl Default for HelpState {
             sel_hit: None,
             scroll_to: None,
             focus_search: false,
+            ime_composing: false,
+            reset_hits_scroll: false,
+            hit_heights: Vec::new(),
+            hit_metrics: (0.0, 0.0),
         }
     }
 }
 
 impl HelpState {
+    /// このフレームの出来事で IME の状態を更新し、Esc で検索を解除してよいかを返す。
+    /// 検索中で、フレームの始まりも終わりも変換中でなく、このフレームに IME の出来事が無いときだけ true
+    /// (変換を取り消す Esc と同じフレームに空の Preedit・Disabled・Commit が届いても、検索を消さない)
+    fn esc_allowed(&mut self, events: &[egui::Event]) -> bool {
+        let before = self.ime_composing;
+        let had_ime = events.iter().any(|e| matches!(e, egui::Event::Ime(_)));
+        for e in events {
+            if let egui::Event::Ime(ime) = e {
+                self.ime_composing = match ime {
+                    egui::ImeEvent::Preedit(t) => !t.is_empty(),
+                    egui::ImeEvent::Enabled => self.ime_composing,
+                    egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled => false,
+                };
+            }
+        }
+        !before && !had_ime && self.can_clear_on_esc()
+    }
+
+    /// 検索を解除する (欄・結果・選択・強調・スクロールの要求を消す)
+    fn clear_search(&mut self) {
+        self.search.clear();
+        self.search_done.clear();
+        self.hits.clear();
+        self.hits_truncated = false;
+        self.query_norm.clear();
+        self.sel_hit = None;
+        self.scroll_to = None;
+        self.reset_hits_scroll = false;
+        self.hit_heights.clear();
+        self.ime_composing = false;
+    }
+
+    /// Esc で検索を解除してよいか (検索中で、IME の変換中でないとき)
+    fn can_clear_on_esc(&self) -> bool {
+        !self.search.is_empty() && !self.ime_composing
+    }
+
     /// ページを開く。開いていなければ開き、開いていればページを切り替えて前に出す
     pub fn open_page(&mut self, page: HelpPage) {
         if page == HelpPage::Licenses && self.page != HelpPage::Licenses {
             self.license_tab = LicenseTab::Own;
+        }
+        // 外からライセンス・バージョン情報を開くときは、左欄が前の検索結果のままにならないよう検索を解除する
+        // (F1 の使い方は、開き直しても検索を残す)
+        if page != HelpPage::Usage {
+            self.clear_search();
         }
         self.page = page;
         self.focus_request = self.open;
@@ -819,10 +914,15 @@ fn copyright_line() -> &'static str {
 /// 閉じるボタンでは、ヘルプだけを閉じる (宣言をやめるのはホスト)
 pub fn frame(ctx: &egui::Context, state: &std::sync::Mutex<HelpState>) {
     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-    if ctx.input(|i| i.viewport().close_requested()) {
+    let closing = ctx.input(|i| i.viewport().close_requested());
+    if closing {
         st.open = false;
         // ホストを起こして、宣言をやめさせる
         ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+    // Esc: 検索中なら、欄のフォーカスに関係なく検索を解除して目次へ戻る (IME の変換中は除く)
+    if ctx.input(|i| st.esc_allowed(&i.events)) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        st.search.clear();
     }
     // Ctrl+F: 検索の欄へ (このヘルプの窓の入力だけを見る。エディタの窓の Ctrl+F とは別の viewport)
     if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F)) {
@@ -837,6 +937,11 @@ pub fn frame(ctx: &egui::Context, state: &std::sync::Mutex<HelpState>) {
         HelpPage::Licenses => show_licenses(ui, ctx, &mut st),
         HelpPage::About => show_about(ui, &mut st),
     });
+    if closing {
+        // 閉じるフレームもふつうに描く (空のフレームでちらつかないように)。変換中の印は、このフレームの
+        // IME のイベントを処理し終えた後で消す。変換中のまま閉じても、開き直したときに残らないように
+        st.ime_composing = false;
+    }
 }
 
 /// 検索の欄の文字が変わっていたら、検索し直す
@@ -848,9 +953,12 @@ fn refresh_search(st: &mut HelpState) {
     let (hits, truncated) = search_in(search_index(), &st.search, MAX_HITS);
     st.hits = hits;
     st.hits_truncated = truncated;
-    st.query_norm = normalize(st.search.trim());
+    // 結果が無いときは強調する語も持たない (本文を毎フレーム探さない)
+    st.query_norm = if st.hits.is_empty() { Vec::new() } else { normalize(st.search.trim()) };
+    st.hit_heights = vec![0.0; st.hits.len()];
     st.sel_hit = None;
     st.scroll_to = None;
+    st.reset_hits_scroll = true;
 }
 
 /// 左の欄: 検索の欄と、目次 (欄が空のとき) または見つかった所の一覧
@@ -863,10 +971,6 @@ fn show_side(ui: &mut egui::Ui, st: &mut HelpState) {
     if st.focus_search {
         st.focus_search = false;
         edit.request_focus();
-    }
-    // Esc で、欄を空にして目次へ戻る (egui が Esc でフォーカスを手放した直後も含める)
-    if (edit.has_focus() || edit.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        st.search.clear();
     }
     refresh_search(st);
     ui.add_space(2.0);
@@ -888,22 +992,41 @@ fn show_hits(ui: &mut egui::Ui, st: &mut HelpState) {
     } else {
         ui.label(format!("{} 件", st.hits.len()));
     }
-    let (hl_bg, _) = highlight_colors(ui.visuals().dark_mode);
+    let hl_bg = HIGHLIGHT_BG;
     let size = egui::TextStyle::Body.resolve(ui.style()).size;
     let normal = ui.visuals().text_color();
-    let strong = ui.visuals().strong_text_color();
     let weak = ui.visuals().weak_text_color();
     let sel_fill = ui.visuals().selection.bg_fill.gamma_multiply(0.5);
     let mut clicked = None;
-    egui::ScrollArea::vertical().id_salt("help_hits").auto_shrink([false, false]).show(ui, |ui| {
+    // 幅や文字の大きさが変わると行の高さも変わるので、測り直す
+    let metrics = (ui.available_width(), size);
+    if st.hit_metrics != metrics || st.hit_heights.len() != st.hits.len() {
+        st.hit_metrics = metrics;
+        st.hit_heights = vec![0.0; st.hits.len()];
+    }
+    let mut area = egui::ScrollArea::vertical().id_salt("help_hits").auto_shrink([false, false]);
+    // 検索の語が変わった直後の 1 回だけ、前の検索の位置を引き継がず先頭から見せる
+    if std::mem::take(&mut st.reset_hits_scroll) {
+        area = area.vertical_scroll_offset(0.0);
+    }
+    area.show(ui, |ui| {
         for (i, h) in st.hits.iter().enumerate() {
+            // 画面の外の行は、測ってある高さだけ空けて描かない
+            let known = st.hit_heights[i];
+            if known > 0.0 {
+                let rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(metrics.0, known));
+                if !ui.is_rect_visible(rect) {
+                    ui.allocate_space(egui::vec2(metrics.0, known + 2.0));
+                    continue;
+                }
+            }
             let mut job = egui::text::LayoutJob::default();
             let f = |c| egui::TextFormat::simple(egui::FontId::proportional(size), c);
             job.append(&h.pre, 0.0, f(normal));
             job.append(
                 &h.mid,
                 0.0,
-                egui::TextFormat { background: hl_bg, ..f(strong) },
+                egui::TextFormat { background: hl_bg, ..f(HIGHLIGHT_TEXT) },
             );
             job.append(&h.post, 0.0, f(normal));
             let fill = if st.sel_hit == Some(i) { sel_fill } else { egui::Color32::TRANSPARENT };
@@ -912,6 +1035,7 @@ fn show_hits(ui: &mut egui::Ui, st: &mut HelpState) {
                 ui.add(egui::Label::new(egui::RichText::new(PAGES[h.page].0).size(size * 0.8).color(weak)).selectable(false));
                 ui.add(egui::Label::new(job).wrap().selectable(false));
             });
+            st.hit_heights[i] = r.response.rect.height();
             let resp = ui.interact(r.response.rect, ui.id().with(("help_hit", i)), egui::Sense::click());
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -967,8 +1091,8 @@ fn show_usage(ui: &mut egui::Ui, st: &mut HelpState) {
         .and_then(|i| st.hits.get(i))
         .filter(|h| h.page == sel)
         .map(|h| (h.block, h.unit, h.start));
-    let hl = Highlight::new(ui, st.query_norm.clone(), selected);
     let mut scroll_to = st.scroll_to.take();
+    let hl = Highlight::new(&st.query_norm, selected);
     egui::ScrollArea::vertical()
         .id_salt(("help_body", sel))
         .auto_shrink([false, false])
@@ -1516,6 +1640,44 @@ mod tests {
         assert_eq!(marked, ["b", "c"]);
         let total: usize = out.sections.iter().map(|s| s.byte_range.len()).sum();
         assert_eq!(total, 6);
+        // 強調した所だけ文字が黒になり、ほかは元の色のまま
+        for sec in &out.sections {
+            if sec.format.background == bg {
+                assert_eq!(sec.format.color, HIGHLIGHT_TEXT);
+            } else {
+                assert_ne!(sec.format.color, HIGHLIGHT_TEXT);
+            }
+        }
+    }
+
+    /// 強調の背景は透けない色 (明るい文字の上に重ねて読みにくくならないよう、文字を黒にして描く)
+    #[test]
+    fn highlight_colors_are_opaque() {
+        let (bg, sel) = (HIGHLIGHT_BG, HIGHLIGHT_BG_SEL);
+        assert_eq!(bg.a(), 255);
+        assert_eq!(sel.a(), 255);
+        assert_ne!(bg, sel);
+    }
+
+    #[test]
+    fn open_page_clears_search_except_for_usage() {
+        let mut st = HelpState { search: "検索".into(), ..Default::default() };
+        refresh_search(&mut st);
+        assert!(!st.hits.is_empty() && !st.query_norm.is_empty());
+        st.open_page(HelpPage::Usage);
+        assert!(!st.search.is_empty() && !st.hits.is_empty());
+        st.sel_hit = Some(0);
+        st.open_page(HelpPage::Licenses);
+        assert!(st.search.is_empty() && st.hits.is_empty() && st.query_norm.is_empty() && st.sel_hit.is_none());
+        refresh_search(&mut st); // 欄が空なので結果は空のまま
+        assert!(st.hits.is_empty());
+    }
+
+    #[test]
+    fn no_hits_means_no_highlight_query() {
+        let mut st = HelpState { search: "zzzzqqqq存在しない".into(), ..Default::default() };
+        refresh_search(&mut st);
+        assert!(st.hits.is_empty() && st.query_norm.is_empty());
     }
 
     #[test]
@@ -1523,5 +1685,87 @@ mod tests {
         let (h, _) = search_in(search_index(), "検索", MAX_HITS);
         assert!(!h.is_empty());
         assert!(h.iter().all(|x| x.page < PAGES.len()));
+    }
+
+    #[test]
+    fn esc_is_ignored_in_frames_with_ime_events() {
+        let ime = egui::Event::Ime;
+        let mut st = HelpState { search: "abc".into(), ..Default::default() };
+        assert!(st.esc_allowed(&[]));
+        // 変換中のフレーム
+        st.esc_allowed(&[ime(egui::ImeEvent::Preedit("か".into()))]);
+        assert!(!st.esc_allowed(&[]));
+        // 変換中に Esc + 空の Preedit / Disabled (終わった後の状態で判定しない)
+        assert!(!st.esc_allowed(&[ime(egui::ImeEvent::Preedit(String::new()))]));
+        assert!(st.esc_allowed(&[]));
+        st.esc_allowed(&[ime(egui::ImeEvent::Preedit("か".into()))]);
+        assert!(!st.esc_allowed(&[ime(egui::ImeEvent::Disabled)]));
+        assert!(!st.esc_allowed(&[ime(egui::ImeEvent::Commit("か".into()))]));
+        assert!(st.esc_allowed(&[]));
+    }
+
+    #[test]
+    fn closing_or_clearing_resets_ime_state() {
+        let mut st = HelpState { search: "abc".into(), ime_composing: true, ..Default::default() };
+        st.clear_search();
+        assert!(!st.ime_composing);
+        let mut st = HelpState { search: "abc".into(), ime_composing: true, ..Default::default() };
+        st.open_page(HelpPage::About);
+        assert!(!st.ime_composing);
+    }
+
+    #[test]
+    fn esc_clears_only_while_searching_and_not_composing() {
+        let mut st = HelpState::default();
+        assert!(!st.can_clear_on_esc());
+        st.search = "abc".into();
+        assert!(st.can_clear_on_esc());
+        st.esc_allowed(&[egui::Event::Ime(egui::ImeEvent::Preedit("か".into()))]);
+        assert!(st.ime_composing && !st.can_clear_on_esc());
+        st.esc_allowed(&[egui::Event::Ime(egui::ImeEvent::Commit("か".into()))]);
+        assert!(!st.ime_composing && st.can_clear_on_esc());
+        st.esc_allowed(&[egui::Event::Ime(egui::ImeEvent::Preedit("か".into())), egui::Event::Ime(egui::ImeEvent::Preedit(String::new()))]);
+        assert!(!st.ime_composing);
+    }
+
+    #[test]
+    fn refresh_search_resets_selection_and_hit_scroll_once() {
+        let mut st = HelpState {
+            search: "検索".into(),
+            sel_hit: Some(0),
+            scroll_to: Some(3),
+            ..Default::default()
+        };
+        refresh_search(&mut st);
+        assert!(st.reset_hits_scroll);
+        assert_eq!(st.sel_hit, None);
+        assert_eq!(st.scroll_to, None);
+        st.reset_hits_scroll = false;
+        refresh_search(&mut st); // 語が同じなら何もしない
+        assert!(!st.reset_hits_scroll);
+    }
+
+    /// 表のセル・説明・段落のどこに一致があっても、スクロールの要求は描画の中で 1 回で消費される
+    #[test]
+    fn scroll_request_is_consumed_in_one_frame() {
+        let md = "段落\n\n| a | b |\n|---|---|\n| x | 目的語 |\n\n![目的語の説明](images/none.png)\n\n・目的語の項目";
+        let blocks = parse(md);
+        let ix = build_index(&[&blocks]);
+        let (hits, _) = search_in(&ix, "目的語", 50);
+        assert!(hits.len() >= 3);
+        for h in &hits {
+            let ctx = egui::Context::default();
+            let mut scroll = Some(h.block);
+            let query = normalize("目的語");
+            for _ in 0..2 {
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let hl = Highlight::new(&query, Some((h.block, h.unit, h.start)));
+                        render(ui, &blocks, &hl, &mut scroll);
+                    });
+                });
+            }
+            assert_eq!(scroll, None, "{h:?}");
+        }
     }
 }
