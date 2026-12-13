@@ -4,6 +4,7 @@
 mod dataclasys;
 mod encoding;
 mod fileio;
+mod help;
 mod ime;
 mod json;
 mod markdown;
@@ -43,20 +44,22 @@ const MIN_WINDOW_H: f32 = 300.0;
 /// 行番号の欄の右側の余白 (px)
 const GUTTER_PAD: f32 = 12.0;
 
-/// 検索一致の背景色 (通常の一致, 現在の一致)。半透明なので文字色の上でも読める
-fn match_colors(dark: bool) -> (egui::Color32, egui::Color32) {
-    let current = egui::Color32::from_rgba_unmultiplied(255, 140, 0, 200);
-    if dark {
-        (
-            egui::Color32::from_rgba_unmultiplied(200, 170, 0, 70),
-            current,
-        )
-    } else {
-        (
-            egui::Color32::from_rgba_unmultiplied(255, 230, 0, 120),
-            current,
-        )
-    }
+/// 検索の一致の背景色 (透けない黄)。ブラウザの検索と同じく、ダーク・ライトのどちらでも
+/// 同じ色にし、一致の文字は `MATCH_TEXT` で描く (ヘルプの検索の強調と同じ色)
+const MATCH_BG: egui::Color32 = egui::Color32::from_rgb(0xFF, 0xE1, 0x4D);
+/// 現在の一致の背景色 (透けない橙)
+const MATCH_BG_CURRENT: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x96, 0x32);
+/// 一致の文字の色。ただし選択の色が上に塗られる所は、元の文字色のまま
+/// (ダークの選択の色は暗いので、黒では読めない)
+const MATCH_TEXT: egui::Color32 = egui::Color32::BLACK;
+
+/// 検索の一致の強調を、描いた文字の上から重ねる: 透けない背景で元の文字を隠し、その上に一致の文字を
+/// `MATCH_TEXT` で描き直す (`galley` は `pos` に描いた文字の塊、`rect` は一致の範囲。文字の配置は変えない)。
+/// ソースの編集欄・Markdown のプレビュー・JSON のツリーで共通
+fn paint_match_over(painter: &egui::Painter, rect: egui::Rect, bg: egui::Color32, galley: &Arc<egui::Galley>, pos: egui::Pos2) {
+    let p = painter.with_clip_rect(painter.clip_rect().intersect(rect));
+    p.rect_filled(rect, 0.0, bg);
+    p.galley_with_override_text_color(pos, galley.clone(), MATCH_TEXT);
 }
 
 /// これより大きい文書は、保存内容との完全な比較 (ハッシュ) をしない (入力のたびに全文を走査して
@@ -2318,6 +2321,8 @@ enum Action {
     /// 文書 (id) のタブを選択する (タブのドラッグを離したとき。同じフレームの他の操作で
     /// 並びが変わっても取り違えない)
     SelectDoc(u64),
+    /// ヘルプ (使い方・ライセンス・バージョン情報) の窓を開く
+    ShowHelp(help::HelpPage),
 }
 
 /// タブの題名の左の空き。選択中のタブの題名を、選択の背景 (青) の左端からこの幅だけ離して書く。
@@ -3484,6 +3489,9 @@ struct Shared {
     peers: Vec<(WindowId, String)>,
     /// 「すべて終了」の進行 (なければ `None`)
     exit: Option<ExitAll>,
+    /// ヘルプのウィンドウ (アプリに 1 つ) の状態。ヘルプの描画 (別の deferred viewport) は
+    /// `Core` のロックを取らず、この状態だけをロックする (ロックの順は常に Core → help)
+    help: Arc<Mutex<help::HelpState>>,
     /// タブのドラッグ (ウィンドウの間) の状態。ドラッグしていなければ `None`
     drag: Option<tabdrag::DragSession>,
     /// ボタンを離した瞬間に、入力の反映待ちで移せなかった結合 (反映が済んだら実行する)
@@ -4058,6 +4066,7 @@ impl Core {
                 real_release: None,
                 revert_fix: None,
                 root_close_sent: false,
+                help: Arc::new(Mutex::new(help::HelpState::default())),
                 spare: None,
                 parked: None,
                 carrier_spare: None,
@@ -8139,8 +8148,8 @@ fn lock_core(core: &Mutex<Core>) -> MutexGuard<'_, Core> {
 
 /// `Host::raw_input_hook` の本体 (テストから、本番と同じ経路で呼べるように切り出してある)
 fn core_raw_input_hook(core: &Mutex<Core>, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-    if raw_input.viewport_id == egui::ViewportId::ROOT {
-        return; // ホストは入力を受けない
+    if raw_input.viewport_id == egui::ViewportId::ROOT || raw_input.viewport_id == help::viewport_id() {
+        return; // ホストとヘルプのウィンドウには、エディタ用の入力の処理を通さない
     }
     let mut core = lock_core(core);
     let Some(id) = core.window_of_viewport(raw_input.viewport_id) else {
@@ -8283,15 +8292,25 @@ fn spare_size(g: InitGeom) -> egui::Vec2 {
     g.inner_size * g.ppp
 }
 
+/// 画面に出すアプリの名前と版 (タイトルバーと状態表示の右端)。
+/// 環境変数 `RSE_SCREENSHOT=1` で起動したときは版を出さない (ヘルプ・使い方ガイドの画面の写しを
+/// 撮るとき用。開発版の番号を写さず、版が上がっても撮り直さずに済むように。撮影の手順で付ける)
+fn app_label() -> &'static str {
+    static LABEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    LABEL.get_or_init(|| app_label_for(std::env::var_os("RSE_SCREENSHOT").is_some_and(|v| v == "1")))
+}
+
+fn app_label_for(screenshot: bool) -> String {
+    if screenshot {
+        APP_NAME.to_string()
+    } else {
+        format!("{} v{}", APP_NAME, APP_VERSION)
+    }
+}
+
 /// ウィンドウのタイトルバーの文字列 (選択中の文書の名前。未保存なら先頭に `*`)
 fn window_title(d: &Doc) -> String {
-    format!(
-        "{}{} - {} v{}",
-        if d.has_unsaved() { "*" } else { "" },
-        d.title(),
-        APP_NAME,
-        APP_VERSION
-    )
+    format!("{}{} - {}", if d.has_unsaved() { "*" } else { "" }, d.title(), app_label())
 }
 
 /// ウィンドウ `id` を作るときのタイトル。ウィンドウごとに違う印で、`Sys::find_window_by_title` で
@@ -8440,6 +8459,37 @@ fn host_frame(core: &mut Core, ctx: &egui::Context) -> bool {
     true
 }
 
+/// ヘルプのウィンドウ (アプリに 1 つ) を、開いているときだけ ROOT から宣言する。
+/// 宣言をやめれば eframe が閉じる。開き直し・ページの切り替えのときは、前に出す
+/// (最小化されていれば戻す)。描画は deferred viewport (`help::frame`) が行い、`Core` は触らない。
+/// エディタの描画と同じく deferred にしたのは、ヘルプの描画がホストの更新を止めないため
+/// (immediate だと ROOT の描画の中でヘルプを描くことになる)
+fn declare_help_window(core: &Core, ctx: &egui::Context) {
+    let focus = {
+        let mut st = core.sh.help.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.open {
+            return;
+        }
+        std::mem::take(&mut st.focus_request)
+    };
+    let mut vb = egui::ViewportBuilder::default()
+        .with_title("RsEditor ヘルプ")
+        .with_inner_size([820.0, 560.0])
+        .with_min_inner_size([480.0, 320.0])
+        // ヘルプにファイルを落としても何もしないので、ドロップを受け付けない
+        .with_drag_and_drop(false);
+    if let Some(icon) = &core.sh.icon {
+        vb = vb.with_icon(icon.clone());
+    }
+    let st = core.sh.help.clone();
+    ctx.show_viewport_deferred(help::viewport_id(), vb, move |ctx, _| help::frame(ctx, &st));
+    if focus {
+        let id = help::viewport_id();
+        ctx.send_viewport_cmd_to(id, ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd_to(id, ViewportCommand::Focus);
+    }
+}
+
 /// 閉じる途中でないエディタのウィンドウを、ROOT から宣言する (ホストの更新から)。
 ///
 /// 隠して作る指定 (`with_visible(false)`) は最初の宣言にだけ付ける。egui は宣言を
@@ -8451,6 +8501,7 @@ fn host_frame(core: &mut Core, ctx: &egui::Context) -> bool {
 /// 表示は、そのウィンドウの描画 (隠れたウィンドウは再描画されないことがある) ではなく、
 /// この宣言と同じ ROOT のフレームで行う
 fn declare_editor_windows(core: &mut Core, shared: &Arc<Mutex<Core>>, ctx: &egui::Context) {
+    declare_help_window(core, ctx);
     let icon = core.sh.icon.clone();
     let now = core.sh.clock();
     let mut reveal = Vec::new();
@@ -9149,7 +9200,7 @@ impl Ctl<'_> {
         // 確認の画面 (文字コードの警告など) の後でも、この状態を取り直さずに持ち回る。
         // 取り直すと、確認を待っている間に他のプログラムが作った・変えたファイルを、
         // 気づかずに承知したことにして上書きしてしまう。
-        // 違っていれば確認し直す。実際に置き換える直前にも `atomic_write` が確かめる
+        // 違っていれば確認し直す。実際に置き換える直前にも `atomic_write_digested` が確かめる
         let mut current = fileio::fingerprint(&path);
         // 内容を最後まで読む指紋は、この保存の間に 1 回だけ取る (大きなファイルで UI を止めない)
         let mut fresh: Option<Option<Fingerprint>> = None;
@@ -9191,7 +9242,7 @@ impl Ctl<'_> {
         // DataClasys: 保存先が変わっていても、最後に知っていた内容 (平文) を暗号化し直しただけ
         // (サーバーの自動暗号化) なら、他のプログラムによる変更とはみなさず、確認せずに上書きする。
         // ディスクの内容は 1 回だけ読み、その内容から指紋も作る (調べた版と、上書きしてよいと認める
-        // 版を同じにする)。復号の間にまた変わっていれば、書く直前の確認 (`atomic_write`) で
+        // 版を同じにする)。復号の間にまた変わっていれば、書く直前の確認 (`atomic_write_digested`) で
         // 衝突として扱われる。この復号は UI のスレッドで待つので、待ち時間は短くしてある
         // (復号できなければ、通常の「外部で変更された」確認へ進む)
         if (unverified || current != expected) && same_file && current.is_some() {
@@ -10164,6 +10215,11 @@ impl Ctl<'_> {
                 self.pop_modal();
                 self.shell_open_link(&target);
             }
+            Action::ShowHelp(page) => {
+                self.sh.help.lock().unwrap_or_else(|e| e.into_inner()).open_page(page);
+                // ヘルプの viewport を宣言する (または前に出す) のはホスト
+                self.sh.ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
             Action::DismissModal => {
                 let popped = self.w.modals.pop_front();
                 // 通知を閉じるのを待っていた保存の続きを再開する
@@ -10213,6 +10269,9 @@ impl Ctl<'_> {
             // Markdown の表示モードの切り替え (編集欄に渡る前に取り除く)
             if i.consume_shortcut(&sc(c, Key::E)) {
                 acts.push(Action::CycleView);
+            }
+            if i.consume_shortcut(&sc(Modifiers::NONE, Key::F1)) {
+                acts.push(Action::ShowHelp(help::HelpPage::Usage));
             }
             // F3 も Shift 付きを先に判定する
             // 同じフレームに届いた F3 は、1 回ごとに 1 つの操作にして、届いた順に足す
@@ -10366,6 +10425,26 @@ impl Ctl<'_> {
                     .on_hover_text("新規タブ (Ctrl+N) を、最初から Markdown の文書として開く\n(保存の画面では、名前が .md になる。開いてあるタブは変わらない)");
             });
             self.format_menu(ui, acts);
+
+            ui.menu_button("ヘルプ", |ui| {
+                let items: [(&str, &str, help::HelpPage); 3] = [
+                    ("使い方", "F1", help::HelpPage::Usage),
+                    ("ライセンス", "", help::HelpPage::Licenses),
+                    ("バージョン情報", "", help::HelpPage::About),
+                ];
+                for (i, (label, key, page)) in items.into_iter().enumerate() {
+                    if i == 2 {
+                        ui.separator();
+                    }
+                    if ui
+                        .add(egui::Button::new(label).shortcut_text(key))
+                        .clicked()
+                    {
+                        acts.push(Action::ShowHelp(page));
+                        ui.close_menu();
+                    }
+                }
+            });
         });
     }
 
@@ -11367,7 +11446,7 @@ impl Ctl<'_> {
     fn status_bar(&self, ui: &mut egui::Ui) {
         let d = &self.docs[self.w.active];
         let chars = d.stats.as_ref().map_or(0, |s| s.chars);
-        let ver_text = format!("{} v{}", APP_NAME, APP_VERSION);
+        let ver_text = app_label().to_string();
         let enc_text = d.enc.label().to_string();
         let eol_text = d.eol.label().to_string();
         let mixed_text = format!("改行混在 → {} で保存", d.eol.label());
@@ -12319,7 +12398,7 @@ impl Ctl<'_> {
         composing: bool,
         line_count: usize,
     ) {
-        let colors = match_colors(ui.visuals().dark_mode);
+        let colors = (MATCH_BG, MATCH_BG_CURRENT);
         let exact = if find_on { self.w.find_pos.exact } else { None };
         let segs = self.w.ime_guard.segs.clone();
         let wrap = self.sh.wrap;
@@ -16147,8 +16226,9 @@ body
                 let _ = ctx.run(raw, |ctx| app.update_ui(ctx, 0));
                 last = ctx.used_rect().max.x;
             }
-            // 画面の幅が約 263 より狭いときは、他の部品 (タブの列など) の最小幅で決まる
-            assert!(last <= w.max(264.0) + 1.0, "幅 {w} の画面で {last} まで使っている");
+            // 画面の幅が約 314 より狭いときは、他の部品 (メニューの列・タブの列など) の最小幅で決まる
+            // (「ヘルプ」のメニューを足して、メニューの列が約 263 から伸びた)
+            assert!(last <= w.max(315.0) + 1.0, "幅 {w} の画面で {last} まで使っている");
         }
     }
 
@@ -21322,6 +21402,36 @@ x");
         frame(&mut core, key(Modifiers::COMMAND));
         assert!(core.sh.requests.is_empty());
         assert_eq!(win(&core, w1).tabs.len(), 2, "Ctrl+N は新しいタブ");
+    }
+
+    /// 撮影用の指定 (`RSE_SCREENSHOT=1`) のときだけ、タイトルと状態表示に版を出さない
+    #[test]
+    fn app_label_hides_version_only_for_screenshots() {
+        assert_eq!(app_label_for(false), format!("RsEditor v{}", APP_VERSION));
+        assert_eq!(app_label_for(true), "RsEditor");
+    }
+
+    /// ヘルプはアプリに 1 つ: どのウィンドウからでも開け、開いていれば切り替えて前に出す。
+    /// エディタのウィンドウの viewport とは紛れない
+    #[test]
+    fn help_is_one_app_wide_window() {
+        let (mut core, _, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        assert!(!core.sh.help.lock().unwrap().open);
+        core.with_window(w1, |c| c.run(&ctx, Action::ShowHelp(help::HelpPage::Usage)));
+        {
+            let st = core.sh.help.lock().unwrap();
+            assert!(st.open && st.page == help::HelpPage::Usage && !st.focus_request);
+        }
+        core.with_window(w2, |c| c.run(&ctx, Action::ShowHelp(help::HelpPage::About)));
+        {
+            let st = core.sh.help.lock().unwrap();
+            assert!(st.open && st.page == help::HelpPage::About && st.focus_request);
+        }
+        assert_eq!(core.window_of_viewport(help::viewport_id()), None);
+        assert_ne!(help::viewport_id(), window_viewport_id(w1));
+        assert_ne!(help::viewport_id(), egui::ViewportId::ROOT);
     }
 
     /// 「すべて終了」: 未保存の文書があるウィンドウを 1 つずつ確認し、全員が「閉じてよい」と

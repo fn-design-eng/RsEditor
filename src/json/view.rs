@@ -1287,7 +1287,7 @@ fn row_spans(doc: &JsonDoc, src: &str, n: u32) -> (usize, usize, usize) {
     (key_len, val_start, val_len)
 }
 
-/// 行 `n` の検索の一致に背景を描く (`origin` は組んだ行の左上。行の文字より先に描く)
+/// 行 `n` の検索の一致を強調する (`origin` は組んだ行の左上。行の文字を描いた後に、上から重ねる)
 #[allow(clippy::too_many_arguments)]
 fn paint_hits(
     ui: &egui::Ui,
@@ -1296,14 +1296,14 @@ fn paint_hits(
     n: u32,
     hits: &[TreeHit],
     f: &PreviewFind,
-    galley: &egui::Galley,
+    galley: &Arc<egui::Galley>,
     origin: egui::Pos2,
     rect: egui::Rect,
 ) {
     let i = hits.partition_point(|h| h.node < n);
     let mine = hits[i..].iter().take_while(|h| h.node == n);
     let mut spans = None;
-    let (normal, current) = crate::match_colors(ui.visuals().dark_mode);
+    let (normal, current) = (crate::MATCH_BG, crate::MATCH_BG_CURRENT);
     for h in mine {
         let (kl, vs, vl) = *spans.get_or_insert_with(|| row_spans(doc, src, n));
         let (base, len) = if h.field == 0 { (0, kl) } else { (vs, vl) };
@@ -1315,7 +1315,7 @@ fn paint_hits(
         let x = |c: usize| galley.pos_from_ccursor(egui::text::CCursor::new(c)).min.x;
         let rc = egui::Rect::from_x_y_ranges(origin.x + x(a)..=origin.x + x(b), rect.y_range());
         let is_cur = f.current.as_ref().is_some_and(|(k, r)| *k == h.key(doc) && *r == h.pos);
-        ui.painter().rect_filled(rc, 0.0, if is_cur { current } else { normal });
+        crate::paint_match_over(ui.painter(), rc, if is_cur { current } else { normal }, galley, origin);
     }
 }
 
@@ -1425,10 +1425,10 @@ fn draw_tree(
                             }
                             None => {
                                 let origin = egui::pos2(tri.right(), gy);
+                                ui.painter().galley(origin, galley.clone(), pal.weak);
                                 if let Some(f) = inp.find.as_ref().filter(|f| f.paint) {
                                     paint_hits(ui, doc, src, n, hits, f, &galley, origin, rect);
                                 }
-                                ui.painter().galley(origin, galley, pal.weak);
                             }
                         }
                         let on_tri = resp.interact_pointer_pos().is_some_and(|q| q.x < tri.right() && q.x >= tri.left() - 2.0);
@@ -2064,6 +2064,33 @@ mod tests {
         assert!(y >= snap.off && y + rh <= snap.off + snap.view_h, "見える所へスクロールした ({y}, {})", snap.off);
         assert_eq!(out.find_hits[0].top, y, "一致の位置はその行");
         assert!(v.st.sel_node.is_none(), "選択は変えない");
+        // 一致の文字は、透けない背景の上に黒で描き直す
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        let full = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let inp = Input {
+                    text: &s,
+                    rev: 1,
+                    idle_secs: 1.0,
+                    lenient: false,
+                    font_size: 14.0,
+                    salt: egui::Id::new("t"),
+                    caret: None,
+                    set_scroll_y: None,
+                    find: Some(f.clone()),
+                };
+                v.show(ui, &inp);
+            });
+        });
+        let black = full
+            .shapes
+            .iter()
+            .filter(|c| matches!(&c.shape, egui::Shape::Text(t) if t.override_text_color == Some(crate::MATCH_TEXT)))
+            .count();
+        assert_eq!(black, 1, "見えている一致の文字を黒で描く");
         // 検索しないとき (検索バーが閉じている) は一致を出さない
         assert!(run(&mut v, None).find_hits.is_empty());
         // 多すぎるときは打ち切る

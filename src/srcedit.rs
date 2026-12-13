@@ -592,7 +592,8 @@ pub struct Params<'a> {
     pub highlights: &'a [(usize, usize)],
     /// 濃く強調する範囲の番号 (今の一致)
     pub current: Option<usize>,
-    /// (一致, 今の一致) の背景色
+    /// (一致, 今の一致) の背景色。透けない色にして、一致の文字は黒で描き直す
+    /// (選択と重なる所は元の文字色、変換中の文字と重なる所は背景も付けない)
     pub colors: (Color32, Color32),
     /// IME の変換中 (選択範囲の背景を描かず、未確定の文字に下線などを描く)
     pub composing: bool,
@@ -653,6 +654,14 @@ fn shift_back(edits: &[(usize, usize, usize)], mut p: usize) -> usize {
 }
 
 /// 行 (本文の `lb..lb + s.len()`) の文字の色の区切り。色の無い所は `text_color`
+/// 文字位置の範囲 `r` から `cut` (あれば) を除いた残り (0〜2 個、空のものは返さない)
+fn minus(r: (usize, usize), cut: Option<(usize, usize)>) -> Vec<(usize, usize)> {
+    let Some((s, e)) = cut.filter(|&(s, e)| s < e && s < r.1 && e > r.0) else {
+        return vec![r];
+    };
+    [(r.0, s.min(r.1)), (e.max(r.0), r.1)].into_iter().filter(|&(a, b)| a < b).collect()
+}
+
 fn color_sections(s: &str, lb: usize, fg: &[(std::ops::Range<usize>, Color32)], font: &FontId, text_color: Color32) -> Vec<egui::text::LayoutSection> {
     let le = lb + s.len();
     let sec = |a: usize, b: usize, color: Color32| egui::text::LayoutSection {
@@ -1076,6 +1085,8 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
             // (長い行に一致が多くても重くならないよう、見えている表示の行の範囲の一致だけを扱う)
             // (この描画で書き換えたときは、一致の位置を書き換えた分だけずらす)
             let hl = |k: usize| p.highlights.get(k).map(|&(a, b)| (shift_fwd(&edits, a), shift_fwd_end(&edits, b)));
+            // 文字を描いた後に上から重ねる一致の強調 (画面上の範囲, 背景色)
+            let mut over: Vec<(Rect, Color32)> = Vec::new();
             if !p.highlights.is_empty() && p.highlights.partition_point(|&(_, e)| e <= shift_back(&edits, lb)) < p.highlights.len() {
                 let clip = ui.clip_rect();
                 // 見えている表示の行 (行の中の番号, 先頭の文字位置)
@@ -1124,12 +1135,20 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
                         }
                         let (ca, cb) = (char_of(a), char_of(b));
                         let color = if Some(k) == p.current { p.colors.1 } else { p.colors.0 };
-                        let mut rs = rects(ca, cb);
+                        // 選択 (変換中なら未確定の文字) の行の中の文字位置
+                        let sel = (s0 < s1).then(|| (s0.saturating_sub(lc), s1.saturating_sub(lc)));
+                        // 文字の下の背景: 変換中の文字と重なる所には付けない (変換の文節の背景を見せる)
+                        let under = if p.composing { minus((ca, cb), sel) } else { vec![(ca, cb)] };
+                        let mut rs: Vec<Rect> = under.iter().flat_map(|&(x, y)| rects(x, y)).collect();
                         if b > le && vis.last().is_some_and(|&(ri, _)| ri + 1 == g.rows.len()) {
                             rs.extend(line_rects(&g, 0, 0, Some(space_w)));
                         }
                         for r in rs {
                             painter.rect_filled(r.translate(at), 0.0, color);
+                        }
+                        // 文字の上から重ねる所: 選択・未確定の文字と重なる所は除く (選択の色の上は元の文字色のまま)
+                        for (x, y) in minus((ca, cb), sel) {
+                            over.extend(rects(x, y).into_iter().map(|r| (r.translate(at), color)));
                         }
                         k += 1;
                     }
@@ -1144,6 +1163,9 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
                 }
             }
             painter.galley(egui::pos2(origin.x, y), g.clone(), p.text_color);
+            for (r, color) in over {
+                crate::paint_match_over(&painter, r, color, &g, egui::pos2(origin.x, y));
+            }
             // 誤りの場所の赤い波線 (行の終わりの改行の位置も、その行のもの)
             if edits.is_empty() && !p.marks.is_empty() {
                 let k = p.marks.partition_point(|&c| c < lc);
@@ -2109,6 +2131,84 @@ mod tests {
     }
 
     /// 行の色の区切り: 行の外の範囲は切り詰め、色の無い所は文字の色で埋め、行全体を覆う
+    #[test]
+    fn minus_cuts_out_the_range() {
+        assert_eq!(minus((2, 8), None), [(2, 8)]);
+        assert_eq!(minus((2, 8), Some((4, 6))), [(2, 4), (6, 8)]);
+        assert_eq!(minus((2, 8), Some((0, 5))), [(5, 8)]);
+        assert_eq!(minus((2, 8), Some((5, 9))), [(2, 5)]);
+        assert!(minus((2, 8), Some((1, 9))).is_empty());
+        assert_eq!(minus((2, 8), Some((8, 9))), [(2, 8)], "重ならない");
+        assert_eq!(minus((2, 8), Some((5, 5))), [(2, 8)], "空の範囲");
+    }
+
+    /// 検索の一致の強調: 透けない背景の上に、一致の文字を黒で描き直す。選択と重なる所は描き直さない
+    /// (選択の色の上は元の文字色)。変換中の文字と重なる所は、背景も付けない
+    #[test]
+    fn match_highlight_repaints_text_black() {
+        let ctx = egui::Context::default();
+        let (bg, cur) = (Color32::from_rgb(0xFF, 0xE1, 0x4D), Color32::from_rgb(0xFF, 0x96, 0x32));
+        let run = |sel: Option<(usize, usize)>, composing: bool| -> Vec<egui::Shape> {
+            let id = Id::new("ed");
+            if let Some((a, b)) = sel {
+                let mut st = egui::text_edit::TextEditState::default();
+                st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
+                st.store(&ctx, id);
+            }
+            let mut text = "abc xyz abc".to_owned();
+            let mut index = LineIndex::build(&text);
+            let full = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let p = Params {
+                        id,
+                        scroll_id: Id::new("sc"),
+                        font: FontId::monospace(14.0),
+                        text_color: Color32::WHITE,
+                        highlights: &[(0, 3), (8, 11)],
+                        current: Some(1),
+                        colors: (bg, cur),
+                        composing,
+                        segs: &[],
+                        wrap: false,
+                        markdown: false,
+                        fg: &[],
+                        marks: &[],
+                        scroll_to_char: None,
+                        set_offset_y: None,
+                    };
+                    show(ui, &mut text, &mut index, 0, &p);
+                });
+            });
+            fn go(s: &egui::Shape, out: &mut Vec<egui::Shape>) {
+                match s {
+                    egui::Shape::Vec(v) => v.iter().for_each(|x| go(x, out)),
+                    other => out.push(other.clone()),
+                }
+            }
+            let mut out = Vec::new();
+            full.shapes.iter().for_each(|c| go(&c.shape, &mut out));
+            out
+        };
+        let black = |v: &[egui::Shape]| v.iter().filter(|s| matches!(s, egui::Shape::Text(t) if t.override_text_color == Some(Color32::BLACK))).count();
+        let fills = |v: &[egui::Shape], c: Color32| v.iter().filter(|s| matches!(s, egui::Shape::Rect(r) if r.fill == c)).count();
+        // 選択なし: 2 件とも、下に背景 + 上に背景と黒い文字
+        let v = run(None, false);
+        assert_eq!(black(&v), 2);
+        assert_eq!((fills(&v, bg), fills(&v, cur)), (2, 2));
+        // 黒い文字は、元の文字より後 (上) に描く
+        let first_text = v.iter().position(|s| matches!(s, egui::Shape::Text(t) if t.override_text_color.is_none())).unwrap();
+        let first_black = v.iter().position(|s| matches!(s, egui::Shape::Text(t) if t.override_text_color == Some(Color32::BLACK))).unwrap();
+        assert!(first_text < first_black);
+        // 1 件目を選択で覆う: 1 件目は描き直さない (下の背景だけ)
+        let v = run(Some((0, 3)), false);
+        assert_eq!(black(&v), 1);
+        assert_eq!(fills(&v, bg), 1);
+        // 変換中 (1 件目が未確定の文字): 1 件目は背景も付けない
+        let v = run(Some((0, 3)), true);
+        assert_eq!(black(&v), 1);
+        assert_eq!(fills(&v, bg), 0);
+    }
+
     #[test]
     fn color_sections_cover_line() {
         let font = FontId::monospace(12.0);
