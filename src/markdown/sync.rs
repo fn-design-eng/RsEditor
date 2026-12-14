@@ -160,6 +160,8 @@ impl SrcMap<'_> {
 pub struct PrevSnap {
     /// 描いたブロック (JSON のツリーは毎フレーム作り直さず、共有して渡す)
     pub blocks: Arc<Vec<BlockPos>>,
+    /// 末尾に番号順で描いた脚注。本文の補間には混ぜない
+    pub footnotes: Vec<BlockPos>,
     pub off: f32,
     pub view_h: f32,
     pub content_h: f32,
@@ -315,13 +317,20 @@ impl MdSync {
             Side::Source => {
                 let top = map.char_at(src.off);
                 let byte = char_to_byte(text, rev, index, top);
-                let t = y_at(pts, byte);
-                let mut tt = follower_target(src.off, src_max, t, prev_max);
-                // ソースで見えているカーソルは、プレビューでも見えるようにする
-                // (ソースが先頭・末尾にある (スクロールできない場合も) ときも、先頭・末尾に合わせるより優先する)
+                let footnote_y = |b: usize| {
+                    prev.footnotes.iter().find(|(r, _, _)| r.contains(&b)).map(|(r, y0, y1)| {
+                        y0 + (y1 - y0) * ((b - r.start) as f32 / r.len() as f32)
+                    })
+                };
+                let mut tt = follower_target(src.off, src_max, y_at(pts, byte), prev_max);
+                // 先頭行が脚注なら、末尾合わせや別の行のカーソルよりも優先する
                 let cy = map.y_of(src.caret);
-                if cy >= src.off && cy <= src.off + src.view_h {
-                    let cp = y_at(pts, char_to_byte(text, rev, index, src.caret));
+                if let Some(y) = footnote_y(byte) {
+                    tt = y.clamp(0.0, prev_max);
+                } else if cy >= src.off && cy <= src.off + src.view_h {
+                    // ソースで見えているカーソルは、プレビューでも見えるようにする
+                    let cb = char_to_byte(text, rev, index, src.caret);
+                    let cp = footnote_y(cb).unwrap_or_else(|| y_at(pts, cb));
                     if cp < tt || cp > tt + prev.view_h * 0.9 {
                         tt = (cp - prev.view_h * 0.3).clamp(0.0, prev_max);
                     }
@@ -332,10 +341,23 @@ impl MdSync {
                 }
             }
             Side::Preview => {
-                let byte = byte_at(pts, prev.off);
-                let ch = byte_to_char(text, rev, index, byte);
-                let y = map.y_of(ch);
-                let tt = follower_target(prev.off, prev_max, y, src_max);
+                // 短い脚注は末尾まで送っても画面の上端に届かない。そこで見える最初の脚注を使う
+                let at_end = prev_max > 0.0 && prev.off >= prev_max - USER_SCROLL_EPS;
+                let footnote = prev.footnotes.iter().find(|(_, top, bottom)| {
+                    prev.off < *bottom && (*top <= prev.off || (at_end && *top < prev.off + prev.view_h))
+                });
+                let byte = if let Some((r, top, bottom)) = footnote {
+                    let frac = (prev.off - top).max(0.0) / (bottom - top).max(1.0);
+                    r.start + (r.len() as f32 * frac) as usize
+                } else {
+                    byte_at(pts, prev.off)
+                };
+                let y = map.y_of(byte_to_char(text, rev, index, byte));
+                let tt = if footnote.is_some() {
+                    y.clamp(0.0, src_max)
+                } else {
+                    follower_target(prev.off, prev_max, y, src_max)
+                };
                 if should_apply(src.off, tt) {
                     self.src_set = Some(tt);
                     return true;
@@ -478,6 +500,40 @@ mod tests {
     const RH: f32 = 17.0;
 
     #[test]
+    fn source_definition_follows_short_footnote() {
+        let text = "x\n".repeat(60);
+        let ix = LineIndex::build(&text);
+        let src = |off| SrcSnap { off, view_h: 100.0, content_h: 61.0 * RH, caret: 0, row_h: RH, top: 0.0 };
+        let prev = |off| PrevSnap {
+            blocks: vec![(0..20, 0.0, 100.0), (24..120, 100.0, 950.0)].into(),
+            footnotes: vec![(20..24, 980.0, 1000.0)],
+            off, view_h: 200.0, content_h: 1000.0, rev: 7,
+        };
+        let mut s = MdSync::default();
+        s.note_src(1, src(10.0 * RH), false, false);
+        s.note_prev(1, prev(0.0), false);
+        assert!(s.step(&text, 7, true, &ix));
+        assert_eq!(s.take_prev_set(1), Some(800.0));
+    }
+
+    #[test]
+    fn preview_bottom_follows_short_footnote_definition() {
+        let text = "x\n".repeat(60);
+        let ix = LineIndex::build(&text);
+        let mut s = MdSync::default();
+        s.note_src(1, SrcSnap { off: 0.0, view_h: 100.0, content_h: 61.0 * RH, caret: 0, row_h: RH, top: 0.0 }, false, false);
+        let prev = |off| PrevSnap {
+            blocks: vec![(0..20, 0.0, 100.0), (24..120, 100.0, 950.0)].into(),
+            footnotes: vec![(20..24, 980.0, 1000.0)],
+            off, view_h: 200.0, content_h: 1000.0, rev: 7,
+        };
+        s.note_prev(1, prev(0.0), false);
+        s.note_prev(1, prev(800.0), false);
+        assert!(s.step(&text, 7, true, &ix));
+        assert_eq!(s.take_src_set(1), Some(10.0 * RH));
+    }
+
+    #[test]
     fn driver_follows_leader_without_feedback() {
         let text: String = (0..60).map(|i| format!("line {i}
 ")).collect();
@@ -488,7 +544,7 @@ mod tests {
         let blocks: Vec<BlockPos> = (0..60).map(|i| (starts[i]..starts[i + 1] - 1, 24.0 * i as f32 + 2.0, 24.0 * i as f32 + 2.0 + 20.0)).collect();
         let (prev_h, prev_view) = (60.0 * 24.0, 200.0);
         let src = |off: f32| SrcSnap { off, view_h: 100.0, content_h: gh, caret: 0, row_h: RH, top: 0.0 };
-        let prev = |off: f32| PrevSnap { blocks: blocks.clone().into(), off, view_h: prev_view, content_h: prev_h, rev: 7 };
+        let prev = |off: f32| PrevSnap { footnotes: Vec::new(), blocks: blocks.clone().into(), off, view_h: prev_view, content_h: prev_h, rev: 7 };
         let mut s = MdSync::default();
         s.note_src(1, src(0.0), false, false);
         s.note_prev(1, prev(0.0), false);
@@ -541,7 +597,7 @@ mod tests {
         let (prev_h, prev_view) = (60.0 * 24.0, 200.0);
         let caret = text.find("line 50").unwrap(); // ASCII なので文字位置 = バイト位置
         let src = SrcSnap { off: 0.0, view_h: gh + 10.0, content_h: gh, caret, row_h: RH, top: 0.0 };
-        let prev = PrevSnap { blocks: blocks.into(), off: 0.0, view_h: prev_view, content_h: prev_h, rev: 7 };
+        let prev = PrevSnap { footnotes: Vec::new(), blocks: blocks.into(), off: 0.0, view_h: prev_view, content_h: prev_h, rev: 7 };
         let mut s = MdSync::default();
         s.note_src(1, src, false, true);
         s.note_prev(1, prev, false);
@@ -553,7 +609,7 @@ mod tests {
         let mut s = MdSync::default();
         let src = SrcSnap { off: 0.0, view_h: gh + 10.0, content_h: gh, caret: 3, row_h: RH, top: 0.0 };
         s.note_src(1, src, false, true);
-        s.note_prev(1, PrevSnap { blocks: vec![(0..6, 2.0, 22.0)].into(), off: 0.0, view_h: prev_view, content_h: prev_h, rev: 7 }, false);
+        s.note_prev(1, PrevSnap { footnotes: Vec::new(), blocks: vec![(0..6, 2.0, 22.0)].into(), off: 0.0, view_h: prev_view, content_h: prev_h, rev: 7 }, false);
         assert!(!s.step(&text, 7, true, &ix));
     }
 
@@ -575,7 +631,7 @@ mod tests {
         let gh = ix.lines() as f32 * RH;
         let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
         let blocks: Vec<BlockPos> = (0..60).map(|i| (starts[i]..starts[i + 1] - 1, 24.0 * i as f32 + 2.0, 24.0 * i as f32 + 2.0 + 20.0)).collect();
-        let prev = |off: f32, content_h: f32| PrevSnap { blocks: blocks.clone().into(), off, view_h: 200.0, content_h, rev: 7 };
+        let prev = |off: f32, content_h: f32| PrevSnap { footnotes: Vec::new(), blocks: blocks.clone().into(), off, view_h: 200.0, content_h, rev: 7 };
         let mut s = MdSync::default();
         s.note_src(1, SrcSnap { off: gh - 100.0, view_h: 100.0, content_h: gh, caret: 0, row_h: RH, top: 0.0 }, false, true);
         s.note_prev(1, prev(1270.0, 1470.0), true);
