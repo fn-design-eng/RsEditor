@@ -295,19 +295,14 @@ impl Walk<'_> {
                     let id = self.next_container;
                     let mut k = 0;
                     for (row, line) in cells.iter().enumerate() {
-                        // 列が足りない行の補完のセルは、行の末尾の同じ位置に重なる。編集できるのは最初の 1 つだけ
-                        // (書き込むと原文にセルができ、次の補完のセルが最初になる)
-                        let mut last_empty: Option<usize> = None;
                         for (col, c) in line.iter().enumerate() {
-                            let dup = c.src.is_empty() && last_empty == Some(c.src.start);
-                            last_empty = c.src.is_empty().then_some(c.src.start);
                             self.out.push(Leaf {
                                 src: c.src.clone(),
                                 kind: LeafKind::Cell { table: b.src.start, row, col },
                                 top: top_idx,
                                 container: id,
                                 blk_idx: k,
-                                editable: !dup && (self.eligible)(c),
+                                editable: (self.eligible)(c),
                                 item: None,
                                 quote: None,
                                 footnote: self.footnote.0.clone(),
@@ -1015,13 +1010,14 @@ pub fn code_shape(text: &str, src: &Range<usize>) -> CodeShape {
     let mut region_end = end;
     let mut close = end..end;
     if last_ls > start && last_ls >= content_start {
-        let last = text[last_ls..end].trim_matches(|c: char| c == '>' || c.is_whitespace());
-        let n = last.chars().take_while(|&c| c == fc).count();
-        if n >= run && last.chars().all(|c| c == fc) {
+        // 引用符と半角の字下げだけを除き、判定した部分をそのまま置換範囲にする。
+        let line = text[last_ls..end].trim_start_matches(['>', ' ', '\t']);
+        let last = line.trim_end_matches([' ', '\t', '\r']);
+        if last.len() >= run && last.bytes().all(|b| b == fc as u8) {
             closed = true;
             region_end = last_ls;
-            let lead = text[last_ls..end].bytes().take_while(|&b| b == b'>' || b.is_ascii_whitespace()).count();
-            close = (last_ls + lead)..(last_ls + lead + n);
+            let at = end - line.len();
+            close = at..at + last.len();
         }
     }
     CodeShape { fenced: true, region: content_start.min(region_end)..region_end, first_at_line_start: true, info, closed, fence_char: fc, open_run: run, close }
@@ -1064,7 +1060,7 @@ pub fn write_code(text: &str, src: &Range<usize>, prefix: &str, buf: &str, info:
     ed.replace(shape.region.start, shape.region.len(), region);
     // 中身にフェンスと同じ文字の並びがあるときは、衝突しない長さまでフェンスを延ばす (開きも閉じも)
     if shape.fenced {
-        let longest = buf.lines().map(|l| l.trim_start().chars().take_while(|&c| c == shape.fence_char).count()).max().unwrap_or(0);
+        let longest = buf.lines().map(|l| l.trim_start_matches([' ', '\t']).chars().take_while(|&c| c == shape.fence_char).count()).max().unwrap_or(0);
         if longest >= shape.open_run {
             let fence = shape.fence_char.to_string().repeat(longest + 1);
             ed.replace(src.start.min(text.len()), shape.open_run, fence.clone());
@@ -1636,6 +1632,16 @@ mod tests {
         let src = code_src(t);
         let (out, _) = write_code(t, &src, "", "a", None);
         assert_eq!(out, "```\na\n");
+    }
+
+    #[test]
+    fn regression_unclosed_fence_with_wide_spaces() {
+        let src = "~~~markdown\nサンプル\n　　~~~~";
+        let (new, _) = write_code(src, &(0..src.len()), "", "変更\n　　~~~~", None);
+        assert!(new.ends_with("変更\n　　~~~~\n"));
+        assert!(!code_shape(src, &(0..src.len())).closed);
+        let src = "~~~\n本文";
+        assert_eq!(write_code(src, &(0..src.len()), "", "~~~", None).0, "~~~~\n~~~\n");
     }
 
     #[test]

@@ -310,10 +310,7 @@ pub fn write_cells(text: &str, table_start: usize, items: &[((usize, usize), Str
     let need: Vec<(usize, usize)> = items.iter().filter(|(_, b)| !b.is_empty()).map(|(rc, _)| *rc).collect();
     let padded = pad_rows(text, t, &need)?;
     let (text, doc) = match padded {
-        Some(p) => {
-            let d = super::parse(&p);
-            (p, d)
-        }
+        Some(pair) => pair,
         None => (text.to_string(), doc),
     };
     let t = find_table(&doc.blocks, table_start)?;
@@ -336,7 +333,7 @@ fn cell_written(text: &str, ls: &[Line], row: usize, col: usize) -> bool {
 
 /// `need` の (行, 列) のセルが原文に書いてない行 (列が足りない行) の末尾に、そのセルまでの区切りを足す。
 /// 足すものがなければ `Some(None)`、表が読めなければ `None`
-fn pad_rows(text: &str, table: &Block, need: &[(usize, usize)]) -> Option<Option<String>> {
+fn pad_rows(text: &str, table: &Block, need: &[(usize, usize)]) -> Option<Option<(String, super::MdDoc)>> {
     let ls = lines(text, &table.src);
     let mut want: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
     for &(row, col) in need {
@@ -350,14 +347,36 @@ fn pad_rows(text: &str, table: &Block, need: &[(usize, usize)]) -> Option<Option
         return Some(None);
     }
     let mut edits = Vec::new();
-    for (row, col) in want {
+    for (&row, &col) in &want {
         let l = ls.get(line_of(row))?;
         let n = split(text, l).len();
-        let tail = text[l.start..l.end].trim_end();
-        let lead = if tail.ends_with('|') && !tail.ends_with("\\|") { "" } else { "|" };
+        let line = &text[l.start..l.end];
+        // pulldown-cmark は偶数本のバックスラッシュの直後でも縦線を本文に含める。
+        let slashes = |s: &str| s.bytes().rev().take_while(|&b| b == b'\\').count();
+        let closed = line.trim_end_matches([' ', '\t']).strip_suffix('|').is_some_and(|s| slashes(s) == 0);
+        let lead = if closed { "" } else if slashes(line) > 0 { " |" } else { "|" };
         edits.push((l.end..l.end, format!("{lead}{}", "   |".repeat(col + 1 - n))));
     }
-    Some(Some(splice(text, edits)))
+    // 区切りを補っただけで既存の内容が変わったり、対象が補完セルのままなら書かない。
+    let padded = splice(text, edits);
+    let doc = super::parse(&padded);
+    let after = find_table(&doc.blocks, table.src.start)?;
+    let BlockKind::Table { head, rows, .. } = &table.kind else { return None };
+    let BlockKind::Table { head: new_head, rows: new_rows, .. } = &after.kind else { return None };
+    if head != new_head || rows != new_rows {
+        return None;
+    }
+    let ls = lines(&padded, &after.src);
+    for (row, col) in want {
+        let cell = cell_block(after, row, col)?;
+        let line = ls.get(line_of(row))?;
+        let spans = split(&padded, line);
+        let span = spans.get(col)?;
+        if !cell.src.is_empty() || !span.contains(&cell.src.start) {
+            return None;
+        }
+    }
+    Some(Some((padded, doc)))
 }
 
 /// 表のセル (`row`, `col`) の中身を `body` にする書き換え (範囲, 入れる文字列, 文字列の中の `body` の開始位置)。
@@ -384,10 +403,7 @@ pub fn write_cell_at(text: &str, table_start: usize, row: usize, col: usize, bod
         return Some((text.to_string(), cb.src.clone()));
     }
     let (text, doc) = match pad_rows(text, t, &[(row, col)])? {
-        Some(p) => {
-            let d = super::parse(&p);
-            (p, d)
-        }
+        Some(pair) => pair,
         None => (text.to_string(), doc),
     };
     let t = find_table(&doc.blocks, table_start)?;
@@ -844,6 +860,20 @@ mod tests {
         let BlockKind::Table { cells, .. } = &tb.kind else { unreachable!() };
         let e = t.find("| x |").unwrap() + 5;
         assert_eq!(cells[1][1].src, e..e);
+    }
+
+    #[test]
+    fn regression_padding_after_backslashes() {
+        for n in 1..=4 {
+            let path = format!("C:\\work{}", "\\".repeat(n));
+            let src = format!("名前 | パス | 備考\n---|---|---\nA | {path}\nB | D:\\data | 使用中\n");
+            let (new, _) = write_cell_at(&src, 0, 1, 2, "確認済").unwrap_or_else(|| panic!("末尾の連続数 {n}"));
+            let doc = super::super::parse(&new);
+            let t = &doc.blocks[0];
+            for (row, col, expected) in [(1, 0, "A"), (1, 1, path.as_str()), (1, 2, "確認済"), (2, 2, "使用中")] {
+                assert_eq!(&new[cell_block(t, row, col).unwrap().src.clone()], expected, "{new}");
+            }
+        }
     }
 
     #[test]
