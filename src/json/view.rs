@@ -18,7 +18,7 @@ use egui::{Color32, FontId};
 
 use super::edit::{self, Field, Op, Splice};
 use crate::markdown::view::{HitKey, PreviewFind, PreviewHit};
-use super::parse::{self, decode_str_limit, key_units, JsonDoc, Kind, Opts, NONE};
+use super::parse::{self, key_units, JsonDoc, Kind, Opts, NONE};
 use super::{path_string, segs_of};
 
 /// これより大きい本文は、入力のたびには解析し直さない (「ツリーを更新」のボタンで解析する)。
@@ -360,7 +360,7 @@ pub struct PendingSnap {
     pub buf: String,
 }
 
-const STALE_MSG: &str = "入力欄を開いた後で本文が変わったため、確定できません (Esc で閉じてから、もう一度書き換えてください)";
+const STALE_MSG: &str = "入力欄を開いた後で本文が変わったため、確定できません。必要な内容をコピーし、「取りやめ」を押してください";
 
 /// 行の (原文のバイト範囲, 上端, 下端)
 pub type BlockPos = (Range<usize>, f32, f32);
@@ -1133,6 +1133,9 @@ impl JsonView {
                 e.scroll = true;
                 if e.buf == e.orig {
                     self.editing = None;
+                } else {
+                    let byte = e.byte;
+                    self.reveal_at(byte);
                 }
             }
             None => e.stale = true,
@@ -1503,7 +1506,10 @@ impl JsonView {
         if let Some(caret) = inp.caret.filter(|_| current) {
             if self.followed != Some((inp.rev, caret)) {
                 self.followed = Some((inp.rev, caret));
-                self.reveal_at(caret);
+                // 復元直後の入力欄を、初回のカーソル追従で選び直さない
+                if !self.editing.as_ref().is_some_and(|e| e.scroll && e.live(inp.rev)) {
+                    self.reveal_at(caret);
+                }
             }
         }
         // 検索: 一致を (解析し直したか、検索語が変わったときだけ) 探し直す。今の一致へ移るときは、親を開く
@@ -1609,20 +1615,26 @@ impl JsonView {
         ui.label(
             egui::RichText::new(format!(
                 "⚠ 確定していない{what}の入力が残っています。本文が変わったため、元の場所へは確定できません。\
-                 内容をコピーして取っておくか、取りやめてください"
+                 必要な内容をコピーし、「取りやめ」を押してください"
             ))
             .color(red),
         );
+        let max_h = (ui.available_height() * 0.35).clamp(24.0, 140.0);
+        egui::ScrollArea::vertical()
+            .id_salt(("json_stale", ed.id))
+            .max_height(max_h)
+            .min_scrolled_height(0.0)
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut ed.buf)
+                        .id(ed.id)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_rows(1)
+                        .desired_width(ui.available_width()),
+                );
+            });
         let mut discard = false;
         ui.horizontal(|ui| {
-            let font = FontId::monospace(ui.text_style_height(&egui::TextStyle::Monospace));
-            ui.add(
-                egui::TextEdit::multiline(&mut ed.buf)
-                    .id(ed.id)
-                    .font(font)
-                    .desired_rows(1)
-                    .desired_width((ui.available_width() - 150.0).max(80.0)),
-            );
             if ui.button("コピー").clicked() {
                 ui.ctx().copy_text(ed.buf.clone());
             }
@@ -1939,32 +1951,24 @@ fn shown_char(c: char) -> Option<char> {
 }
 
 fn one_line_max(s: &str, max: usize) -> String {
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i >= max {
-            out.push('…');
-            break;
-        }
-        match c {
-            '\n' => out.push('↵'),
-            '\r' => {}
-            '\t' => out.push('⇥'),
-            c if c.is_control() => out.push('·'),
-            c => out.push(c),
-        }
+    limited_line(s.chars().filter_map(shown_char), max)
+}
+
+fn limited_line(mut chars: impl Iterator<Item = char>, max: usize) -> String {
+    let mut out: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        out.push('…');
     }
     out
 }
 
-/// 文字列の原文の先頭だけを戻して 1 行にする (長い文字列を毎回すべて戻さない)
+/// 検索の位置と同じく、表示しない \r を除いた後で文字数を数える
+fn preview_chars(raw: &str) -> impl Iterator<Item = char> + '_ {
+    parse::str_pieces(raw).filter_map(|(c, _)| shown_char(c))
+}
+
 fn str_preview(raw: &str) -> String {
-    let (s, cut) = decode_str_limit(raw, PREVIEW_CHARS);
-    let mut s = one_line(&s);
-    if cut {
-        // 続きがあるときは必ず付ける (原文の最後の文字が「…」でも見分けられるように)
-        s.push('…');
-    }
-    s
+    limited_line(preview_chars(raw), PREVIEW_CHARS)
 }
 
 /// 検索の今の一致が、切り詰めて出す長さ (`PREVIEW_CHARS`) の外にあるとき、その行のキー・値を
@@ -2118,9 +2122,8 @@ fn row_maps(doc: &JsonDoc, src: &str, n: u32, win: Option<&Win>) -> (FieldMap, F
     let win_of = |f: u8| win.filter(|w| w.field == f);
     // 文字列の (見える文字数, 「…」も含めた組んだ文字数)
     let str_len = |raw: &str| {
-        let (d, cut) = decode_str_limit(raw, PREVIEW_CHARS);
-        let l = one_line(&d).chars().count();
-        (l, l + usize::from(cut))
+        let all = preview_chars(raw).take(PREVIEW_CHARS + 1).count();
+        (all.min(PREVIEW_CHARS), all)
     };
     let none = FieldMap { base: 0, from: 0, to: 0 };
     let (kmap, val_start) = match node.key_span() {
@@ -2263,8 +2266,8 @@ fn draw_tree(
         area = area.vertical_scroll_offset(y);
     } else if let Some(ed) = editing.as_mut().filter(|e| e.scroll && e.live(p.rev)) {
         // 開いた入力欄の行が見えていなければ、見える所までスクロールする (描くのは見えている行だけなので)
-        ed.scroll = false;
         if let Some(i) = rows.iter().position(|r| *r == Row::Node(ed.node)) {
+            ed.scroll = false;
             let off = egui::scroll_area::State::load(ui.ctx(), sid).map_or(0.0, |s| s.offset.y);
             let (top, bottom) = (i as f32 * row_h, (i + 1) as f32 * row_h);
             if top < off {
@@ -3388,6 +3391,90 @@ mod tests {
         v.after_edit(&big, 2, false, 1);
         wait_job(&mut v);
         assert_eq!(v.parsed.as_ref().map(|p| p.rev), Some(2), "ツリーを作った後は、すぐ作り直す");
+    }
+
+    #[test]
+    fn restored_deep_input_is_visible() {
+        check_restored_input("[[[[7]]]]");
+    }
+
+    #[test]
+    fn restored_input_on_second_page_is_visible() {
+        check_restored_input(&format!("[{}7]", "0,".repeat(1000)));
+    }
+
+    fn check_restored_input(src: &str) {
+        let mut v = JsonView::default();
+        let byte = src.find('7').unwrap();
+        v.restore_pending(PendingSnap { byte, field: Field::Value, raw: false, stale: false, buf: "88".into() }, 1);
+        v.refresh(src, 1, 1.0, false, false);
+        v.bind_pending();
+        let p = v.parsed.as_ref().unwrap();
+        let n = p.doc.node_at(byte).unwrap();
+        assert!(build_rows(&p.doc, &p.ids, &v.st).contains(&Row::Node(n)));
+        assert_eq!(v.st.sel_node, Some(n));
+        let ed = v.editing.as_ref().unwrap();
+        assert!(ed.live(1) && ed.scroll && ed.node == n && ed.buf == "88");
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let out = v.show(ui, &Input {
+                    text: src, rev: 1, idle_secs: 1.0, lenient: false, font_size: 14.0,
+                    salt: egui::Id::new("restore"), caret: Some(0), set_scroll_y: None, find: None,
+                });
+                let snap = out.snap.unwrap();
+                let rows = &v.st.rows.as_ref().unwrap().2;
+                let i = rows.iter().position(|r| *r == Row::Node(n)).unwrap();
+                let rh = ctx.fonts(|f| f.row_height(&FontId::monospace(14.0))) + 4.0;
+                let y = i as f32 * rh;
+                assert!(y >= snap.off && y + rh <= snap.off + snap.view_h + 0.01);
+            });
+        });
+        assert_eq!(v.st.sel_node, Some(n));
+        assert!(!v.editing.unwrap().scroll);
+    }
+
+    #[test]
+    fn stale_input_leaves_room_for_tree() {
+        let mut v = JsonView::default();
+        let buf = "入力\n".repeat(300);
+        v.restore_pending(PendingSnap { byte: 0, field: Field::Value, raw: false, stale: true, buf: buf.clone() }, 1);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0))),
+            ..Default::default()
+        };
+        let _ = egui::Context::default().run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                v.show_stale_edit(ui);
+                assert!(ui.available_height() > 200.0);
+            });
+        });
+        assert_eq!(v.editing.unwrap().buf, buf);
+    }
+
+    #[test]
+    fn stale_input_explains_discard_button() {
+        let mut v = JsonView::default();
+        v.restore_pending(PendingSnap { byte: 0, field: Field::Value, raw: false, stale: true, buf: "12".into() }, 1);
+        let msg = v.commit_pending("1", 1).unwrap_err();
+        assert!(msg.contains("コピー") && msg.contains("取りやめ") && !msg.contains("Esc"));
+        assert!(v.has_pending_edit());
+    }
+
+    #[test]
+    fn cr_does_not_hide_hit_at_preview_limit() {
+        let raw = format!(r#""{}{}hit!""#, r"\r".repeat(8), "a".repeat(PREVIEW_CHARS - 3));
+        let mut v = JsonView::default();
+        v.refresh(&raw, 1, 1.0, false, false);
+        let p = v.parsed.as_ref().unwrap();
+        let (hits, _) = search_tree(&p.doc, &raw, "hit", true, 10);
+        assert!(hit_window(&p.doc, &raw, &hits[0]).is_none());
+        assert!(str_preview(&raw).ends_with("hit…"));
+        assert_eq!(row_maps(&p.doc, &raw, hits[0].node, None).1.to, PREVIEW_CHARS);
     }
 
     #[test]
