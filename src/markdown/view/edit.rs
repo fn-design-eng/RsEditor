@@ -339,6 +339,13 @@ impl TSel {
     }
 }
 
+fn leaf_block<'a>(blocks: &'a [Block], leaf: &Leaf) -> Option<&'a Block> {
+    match cell_of(leaf.kind) {
+        Some(c) => tableops::cell_block(tableops::find_table(blocks, c.table)?, c.row, c.col),
+        None => ops::find_block(blocks, leaf.src.start),
+    }
+}
+
 fn cell_of(kind: LeafKind) -> Option<CellAt> {
     match kind {
         LeafKind::Cell { table, row, col } => Some(CellAt { table, row, col }),
@@ -1079,7 +1086,7 @@ pub(super) fn rich_job(
                             let (text, fmt) = math_placeholder(ctx, &m, font_id.clone());
                             let idx = acc.n;
                             ph_sections.push(acc.job.sections.len());
-                            acc.add(&text, fmt, None, &[]);
+                            acc.add(&text, fmt, st.link.as_ref(), &[]);
                             maths.push(MathPh { idx, count: MATH_PH_COUNT, tex: tex.clone(), display: *display, size: base.size, mbox: m });
                         }
                         other => {
@@ -1221,14 +1228,16 @@ impl<'a> EdRt<'a> {
         if let Some(a) = st.as_mut() {
             match a.anchor {
                 Anchor::Block(start) => {
-                    let found = by_start
-                        .get(&start)
-                        .copied()
-                        .filter(|&i| leaves[i].kind != LeafKind::EmptyItem)
-                        .and_then(|i| ops::find_block(&doc.blocks, start).map(|b| (i, b)));
+                    // 補完セルは原文の位置が重なるので、表・行・列で復元する。
+                    let found = match a.cell {
+                        Some(c) => leaves.iter().position(|l| l.editable && cell_of(l.kind) == Some(c)),
+                        None => by_start.get(&start).copied().filter(|&i| leaves[i].kind != LeafKind::EmptyItem),
+                    }
+                    .and_then(|i| leaf_block(&doc.blocks, &leaves[i]).map(|b| (i, b)));
                     match found {
                         Some((i, b)) => {
                             active_leaf = Some(i);
+                            a.anchor = Anchor::Block(b.src.start);
                             a.cell = cell_of(leaves[i].kind);
                             if a.tsel.is_some_and(|s| a.cell.map(|c| c.table) != Some(s.table)) {
                                 a.tsel = None;
@@ -1592,7 +1601,7 @@ impl<'a> EdRt<'a> {
         if l.kind == LeafKind::EmptyItem {
             return Some(Active::empty_item(l.src.start));
         }
-        let b = ops::find_block(self.blocks, l.src.start)?;
+        let b = leaf_block(self.blocks, l)?;
         let mut a = Active::from_block(b, self.input.text, caret)?;
         a.cell = cell_of(l.kind);
         Some(a)
@@ -2018,7 +2027,7 @@ fn sync_inner(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, 
     let raw = st.body();
     let pref = raw.as_ref().map(|b| ops::with_prefix(b, &st.prefix));
     match (raw, pref, range.clone()) {
-        (None, _, Some(rg)) => emptied(ed, st, range, rg),
+        (None, _, Some(rg)) => return emptied(ed, st, range, rg),
         (None, _, None) => {}
         (Some(_), Some(body), Some(rg)) => {
             let (new, r) = rich::replace_block_source(ed.cur_text(), rg, &body);
@@ -2136,7 +2145,7 @@ fn shape_change_ok(old: &[u8], new: &[u8]) -> bool {
 
 /// 段落の本文が空になったとき: 最上位ならブロックを取り除き (続きの空の段落は原文にまだない)、
 /// 項目の最初の段落なら本文のない項目にし、それ以外 (引用の中など) は段落の行を取り除いて前の葉へ戻る
-fn emptied(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, rg: Range<usize>) {
+fn emptied(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, rg: Range<usize>) -> bool {
     let leaf = fresh(ed, st).map(|f| f.leaf().clone());
     let text = ed.cur_text().to_string();
     match leaf {
@@ -2144,7 +2153,7 @@ fn emptied(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, rg:
             let (new, _) = rich::replace_block_source(&text, rg, "");
             // 前の段落の続きとして読まれてしまうときは、land が項目の行を外して覚える
             let start = l.item.as_ref().map_or(0, |c| c.item.start);
-            land(ed, st, range, new, Landing::EmptyItem { start });
+            return land(ed, st, range, new, Landing::EmptyItem { start });
         }
         Some(l) if !l.is_top() => {
             let (new, pos) = ops::remove_container_para(&text, &rg);
@@ -2172,6 +2181,7 @@ fn emptied(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, rg:
             *range = None;
         }
     }
+    true
 }
 
 /// 表のセルの中身を原文へ書き戻す (強制改行は `<br>`、`|` は `\|` にする。空ならセルを空にする)
@@ -2611,7 +2621,11 @@ fn fresh(ed: &EdRt, st: &Active) -> Option<Fresh> {
         Anchor::Block(s) | Anchor::Empty(s) => s,
         _ => return None,
     };
-    fresh_at(ed, start)
+    let mut f = fresh_at(ed, start)?;
+    if let Some(c) = st.cell {
+        f.i = f.leaves.iter().position(|l| cell_of(l.kind) == Some(c))?;
+    }
+    Some(f)
 }
 
 fn fresh_at(ed: &EdRt, start: usize) -> Option<Fresh> {
@@ -3788,6 +3802,9 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
     // 入力された文字を書式つきテキストに反映し、原文へ書き戻す
     if !composing && st.buf != to_buf(&st.rich) {
         let cursor_after = out.cursor_range.map(|c| buf_to_rich_idx(&st.buf, c.primary.ccursor.index));
+        if st.level.is_some() && st.buf.contains('\n') {
+            st.buf = st.buf.replace('\n', " ");
+        }
         let collapsed = collapse(&st.buf);
         let ts = st.typing_style.take();
         st.rich.apply_edit_with_cursor(&collapsed, ts.as_ref(), cursor_after);
@@ -8765,6 +8782,38 @@ short
 
     /// 列の足りない行 (`| りんご |`) の書いていないセルへ入力しても、次の行には書かない
     #[test]
+    fn regression_tab_across_two_omitted_cells() {
+        let mut h = H::new("| 名前 | 数量 | 単価 |\n|---|---|---|\n| りんご |\n| みかん | 20 | 100 |\n");
+        h.click_block(0);
+        h.key(Key::Tab, Modifiers::NONE);
+        h.key(Key::Tab, Modifiers::NONE);
+        h.type_text("150");
+        assert_eq!(table_cell_texts(&h.text)[1], ["りんご", "", "150"]);
+    }
+
+    #[test]
+    fn regression_click_second_omitted_cell() {
+        let mut h = H::new(&TABLE3.replace("| 1 | 2 | 3 |", "| 1 |"));
+        h.click_at(110.0, h.table_row_y(1));
+        h.type_text("150");
+        assert_eq!(table_cell_texts(&h.text)[1], ["1", "", "150"]);
+    }
+
+    #[test]
+    fn regression_empty_parent_preserves_children_and_notifies() {
+        let src = "- 親項目\n  - 子項目\n- 次の項目\n";
+        let mut h = H::new(src);
+        h.click_at(70.0, h.top + h.blocks[0].1 + 10.0);
+        h.caret_at(0);
+        h.key(Key::End, SHIFT);
+        let out = h.key(Key::Backspace, Modifiers::NONE);
+        assert!(out.notice.is_some());
+        assert_eq!(h.text, src);
+        let st = h.ctx.data(|d| d.get_temp::<Option<Active>>(egui::Id::new("t").with("md_edit_state"))).flatten().unwrap();
+        assert_eq!(st.buf, "親項目");
+    }
+
+    #[test]
     fn typing_into_an_omitted_cell_stays_in_its_row() {
         let src = "| 名前 | 数量 |\n| --- | --- |\n| りんご |\n| みかん | 20 |\n";
         let mut h = H::new(src);
@@ -8777,7 +8826,8 @@ short
         // 列がいくつも足りない行: 左の書いていないセルから順に書ける
         let src = "| a | b | c |\n|---|---|---|\n| x |\n| y | 2 | 3 |\n";
         let mut h = H::new(src);
-        h.click_block(0);
+        // 短い英字の表では click_block の位置は 2 列目。先頭の x を選んでから移動する。
+        h.click_at(45.0, h.top + (h.blocks[0].1 + h.blocks[0].2) / 2.0);
         h.key(Key::Tab, Modifiers::NONE);
         h.type_text("B");
         assert_eq!(table_cell_texts(&h.text), vec![vec!["a", "b", "c"], vec!["x", "B", ""], vec!["y", "2", "3"]], "{}", h.text);
@@ -8873,6 +8923,9 @@ short
         h.caret_at(2);
         h.key(Key::Enter, SHIFT);
         assert_eq!(h.text, "## 前半 後半\n");
+        let st = h.ctx.data(|d| d.get_temp::<Option<Active>>(egui::Id::new("t").with("md_edit_state"))).flatten().unwrap();
+        assert_eq!(st.rich.text, "前半 後半");
+        assert_eq!(st.buf, "前半 後半");
         let mut r = RichText::plain("前半\n後半");
         r.runs = rich::build_runs(&vec![rich::RichStyle::default(); 5]);
         assert_eq!(body_of(Some(2), &r, &Conventions::default()), "## 前半 後半");
