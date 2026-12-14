@@ -96,6 +96,20 @@ fn options() -> Options {
     Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_MATH | Options::ENABLE_FOOTNOTES
 }
 
+/// 引用やリストの字下げを含む行で、囲みの候補がコード本文に含まれていないことを確かめる。
+pub(super) fn closes_code(text: &str, src: &Range<usize>, at: usize) -> bool {
+    let mut inside = false;
+    for (event, range) in Parser::new_ext(text, options()).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) if &range == src => inside = true,
+            Event::Text(_) if inside && range.contains(&at) => return false,
+            Event::End(TagEnd::CodeBlock) if inside => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Markdown を解析する
 pub fn parse(text: &str) -> MdDoc {
     parse_inner(text, None).expect("上限を設けない解析")
