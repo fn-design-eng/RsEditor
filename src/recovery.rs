@@ -25,6 +25,8 @@
 
 use crate::encoding::{Enc, Eol};
 use crate::fileio::{self, Fingerprint};
+use crate::json::edit::Field;
+use crate::json::view::PendingSnap;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -87,6 +89,8 @@ pub struct Record {
     /// 別名保存の保存先の保護の状態がまだ決まっていない (`Doc::protect_pending`)。
     /// 復元しても、やり直しの保存で結果が決まったときに退避の抑止へ反映する
     pub protect_pending: bool,
+    /// JSON のツリーの入力欄で、打ったまま確定していない内容 (`Doc::json`)。復元で入力欄を作り直す
+    pub json_edit: Option<PendingSnap>,
     /// 復元して移した文書なら、元の退避のファイル (`file_key`)
     pub restored_from: Option<String>,
     /// カーソルの位置 (文字の番号)
@@ -186,6 +190,36 @@ fn one_line(s: &str) -> String {
     s.replace(['\r', '\n'], " ")
 }
 
+/// JSON のツリーの入力欄の内容を、見出しの 1 行にする (`位置:キーか値か:エスケープのままか:確定できないか:中身(16 進)`)
+fn encode_json_edit(e: &PendingSnap) -> String {
+    let b = |v: bool| if v { '1' } else { '0' };
+    let field = if e.field == Field::Key { 'k' } else { 'v' };
+    format!("{}:{}:{}:{}:{}", e.byte, field, b(e.raw), b(e.stale), hex(e.buf.bytes()))
+}
+
+/// `encode_json_edit` の逆。読めなければ `None` (入力欄は復元しない。本文は復元できる)
+fn decode_json_edit(s: &str) -> Option<PendingSnap> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut it = s.splitn(5, ':');
+    let byte = it.next()?.parse().ok()?;
+    let field = match it.next()? {
+        "k" => Field::Key,
+        "v" => Field::Value,
+        _ => return None,
+    };
+    let flag = |v: &str| match v {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    };
+    let raw = flag(it.next()?)?;
+    let stale = flag(it.next()?)?;
+    let buf = String::from_utf8(unhex(it.next()?)?).ok()?;
+    Some(PendingSnap { byte, field, raw, stale, buf })
+}
+
 /// 退避のファイルの中身にする
 pub fn encode(r: &Record) -> Vec<u8> {
     let b = |v: bool| if v { "1" } else { "0" };
@@ -214,6 +248,7 @@ pub fn encode(r: &Record) -> Vec<u8> {
     kv("unverified", b(r.disk_unverified));
     kv("markdown", b(r.markdown));
     kv("pending", b(r.protect_pending));
+    kv("jedit", &r.json_edit.as_ref().map(encode_json_edit).unwrap_or_default());
     kv("from", &r.restored_from.as_deref().map(one_line).unwrap_or_default());
     kv("cursor", &r.cursor.to_string());
     kv("saved", &r.saved_at.to_string());
@@ -297,6 +332,8 @@ pub fn decode(bytes: &[u8]) -> Result<Record, String> {
             Some("1") => true,
             Some(_) => return Err("pending の値が違う".into()),
         },
+        // 後から足した項目: 無ければ (読めなければ) 入力欄は無い
+        json_edit: decode_json_edit(opt("jedit")),
         restored_from: Some(opt("from")).filter(|v| !v.is_empty()).map(str::to_owned),
         cursor: num("cursor")? as usize,
         saved_at: num("saved")?,
@@ -1346,6 +1383,7 @@ mod tests {
             disk_unverified: false,
             markdown: false,
             protect_pending: false,
+            json_edit: None,
             restored_from: None,
             cursor: 0,
             saved_at: 1000 + id,
@@ -1394,6 +1432,20 @@ mod tests {
         assert_eq!(back.text, "y");
     }
 
+    /// JSON のツリーの入力欄の内容: 書いて読める (改行・「:」・日本語も)。印の無い前の版の退避・読めない印は、入力欄なし
+    #[test]
+    fn json_edit_round_trip_and_old_format() {
+        let e = PendingSnap { byte: 12, field: Field::Key, raw: true, stale: false, buf: "a:b\n日本語\"".into() };
+        let r = Record { json_edit: Some(e.clone()), ..rec(1, "{}") };
+        assert_eq!(decode(&encode(&r)).unwrap().json_edit, Some(e));
+        let s = String::from_utf8(encode(&rec(2, "y"))).unwrap();
+        assert!(s.contains("\njedit=\n"));
+        let old = s.replace("jedit=\n", "");
+        assert_eq!(decode(old.as_bytes()).unwrap().json_edit, None);
+        let bad = s.replace("jedit=\n", "jedit=x:y\n");
+        assert_eq!(decode(bad.as_bytes()).unwrap().json_edit, None, "本文は復元できる");
+    }
+
     #[test]
     fn encode_decode_roundtrip() {
         let t = Tmp::new();
@@ -1426,6 +1478,7 @@ mod tests {
                     disk_unverified: i % 2 == 1,
                     markdown: false,
                     protect_pending: false,
+                    json_edit: None,
                     restored_from: Some("123-4-0/doc-5.txt".into()),
                     cursor: 3,
                     saved_at: 42,

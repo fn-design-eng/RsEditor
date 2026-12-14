@@ -238,6 +238,8 @@ pub struct JsonView {
     blocks: Option<(u64, u64, u32, Arc<Vec<BlockPos>>)>,
     /// 行の中で書き換えている値・キー
     editing: Option<Editing>,
+    /// 入力欄の変更の世代 (数, 最後に数えたときの確定していない入力の印)。`edit_gen` が使う
+    gen_state: std::cell::Cell<(u64, Option<(egui::Id, u64)>)>,
 }
 
 /// 解析の結果: ツリー (解析した本文, 値の表, 識別子) か、誤りを調べただけ (`None`) か、誤り
@@ -306,10 +308,16 @@ struct Editing {
     id: egui::Id,
     /// 次に描くときに、その行が見えるようスクロールする (画面の外の要素を足したときなど)
     scroll: bool,
+    /// 開いたときの、値の原文の書き始めのバイト位置 (自動退避に残し、復元で同じ値に開き直すのに使う)
+    byte: usize,
+    /// 本文が変わって、書き換え先が分からなくなった (確定できない。打った内容は残し、取りやめるまで消さない)
+    stale: bool,
+    /// 自動退避から復元して、まだ解析が追いついていない (`node` は決まっていない)
+    unbound: bool,
 }
 
 impl Editing {
-    fn new(node: u32, rev: u64, field: Field, st: edit::Start) -> Self {
+    fn new(node: u32, rev: u64, byte: usize, field: Field, st: edit::Start) -> Self {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Editing {
@@ -323,9 +331,36 @@ impl Editing {
             err: None,
             id: egui::Id::new(("json_edit", seq)),
             scroll: true,
+            byte,
+            stale: false,
+            unbound: false,
         }
     }
+
+    /// 打った内容を守る必要があるか (変えていない入力欄は、閉じても何も失わない)
+    fn is_pending(&self) -> bool {
+        self.stale || self.unbound || self.buf != self.orig
+    }
+
+    /// 解析 `rev` のツリーの行に描いてよいか
+    fn live(&self, rev: u64) -> bool {
+        !self.stale && !self.unbound && self.rev == rev
+    }
 }
+
+/// 確定していない入力欄の内容 (自動退避に残す)
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingSnap {
+    /// 書き換えている値の原文の書き始めのバイト位置 (`stale` なら意味がない)
+    pub byte: usize,
+    pub field: Field,
+    pub raw: bool,
+    /// 本文が変わって、書き換え先が分からない
+    pub stale: bool,
+    pub buf: String,
+}
+
+const STALE_MSG: &str = "入力欄を開いた後で本文が変わったため、確定できません (Esc で閉じてから、もう一度書き換えてください)";
 
 /// 行の (原文のバイト範囲, 上端, 下端)
 pub type BlockPos = (Range<usize>, f32, f32);
@@ -978,7 +1013,8 @@ impl JsonView {
 
     /// 本文を書き換えた直後: すぐ解析し直し、カーソルを置いたバイト位置 `byte` の値を選ぶ
     pub fn after_edit(&mut self, text: &str, rev: u64, lenient: bool, byte: usize) {
-        self.editing = None;
+        // 打ったままの入力欄は、書き換え先が分からなくなっても捨てない (確定できないものとして残す)
+        self.hold_pending();
         // 大きな本文で、まだツリーを作っていない (「ツリーを更新」を押していない) なら解析しない
         // (ツリーだけの表示での Ctrl+Z などで、止まらないように)
         let force = text.len() <= AUTO_MAX_BYTES || self.parsed.is_some();
@@ -1004,14 +1040,103 @@ impl JsonView {
         if self.error.is_some() {
             return;
         }
+        // 打ったままの入力欄を、別の入力欄で上書きしない
+        if self.editing.as_ref().is_some_and(|e| e.is_pending()) {
+            return;
+        }
         if let Some(st) = edit::start(&p.doc, &p.src, n, field) {
-            self.editing = Some(Editing::new(n, p.rev, field, st));
+            self.editing = Some(Editing::new(n, p.rev, p.doc.nodes[n as usize].start as usize, field, st));
+        }
+    }
+
+    /// 本文が変わった: 打っていない入力欄は閉じ、打ったままのものは、確定できないものとして残す
+    fn hold_pending(&mut self) {
+        match self.editing.as_mut() {
+            Some(e) if e.is_pending() => {
+                e.stale = true;
+                e.unbound = false;
+                e.err = None;
+            }
+            _ => self.editing = None,
         }
     }
 
     /// 入力欄に、まだ確定していない書き換えがあるか (閉じる・終了の前の確認に使う)
     pub fn has_pending_edit(&self) -> bool {
-        self.editing.as_ref().is_some_and(|e| e.buf != e.orig)
+        self.editing.as_ref().is_some_and(|e| e.is_pending())
+    }
+
+    /// 入力欄の中身が変わるたびに増える数 (退避・終了の確認が、本文の世代と合わせて、打ち足しを見分けるのに使う)。
+    /// 確定していない入力が無ければ変わらない
+    pub fn edit_gen(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mark = self.editing.as_ref().filter(|e| e.is_pending()).map(|e| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (e.buf.as_str(), e.stale, e.unbound, e.field == Field::Key).hash(&mut h);
+            (e.id, h.finish())
+        });
+        let (n, last) = self.gen_state.get();
+        if last == mark {
+            return n;
+        }
+        self.gen_state.set((n + 1, mark));
+        n + 1
+    }
+
+    /// 確定していない入力を、自動退避に残す形にする。`rev` は今の本文の版
+    pub fn pending_snapshot(&self, rev: u64) -> Option<PendingSnap> {
+        let e = self.editing.as_ref().filter(|e| e.is_pending())?;
+        Some(PendingSnap {
+            byte: e.byte,
+            field: e.field,
+            raw: e.raw,
+            stale: e.stale || (e.rev != rev && !e.unbound),
+            buf: e.buf.clone(),
+        })
+    }
+
+    /// 自動退避から復元した入力欄を作り直す。`rev` は復元した本文の版 (その本文の解析が追いついたら、
+    /// 元の値に結び付ける。結び付けられなければ、確定できない入力として残す)
+    pub fn restore_pending(&mut self, s: PendingSnap, rev: u64) {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 40);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.editing = Some(Editing {
+            node: NONE,
+            rev,
+            field: s.field,
+            buf: s.buf,
+            orig: String::new(),
+            raw: s.raw,
+            focus: true,
+            err: None,
+            id: egui::Id::new(("json_edit", seq)),
+            scroll: true,
+            byte: s.byte,
+            stale: s.stale,
+            unbound: !s.stale,
+        });
+    }
+
+    /// 復元した入力欄を、解析が追いついた本文の値に結び付ける
+    fn bind_pending(&mut self) {
+        let (Some(p), Some(e)) = (&self.parsed, self.editing.as_mut()) else { return };
+        if !e.unbound || e.rev != p.rev || self.error.is_some() {
+            return;
+        }
+        e.unbound = false;
+        let node = p.doc.node_at(e.byte).filter(|&n| p.doc.nodes[n as usize].start as usize == e.byte);
+        match node.and_then(|n| edit::start(&p.doc, &p.src, n, e.field).map(|st| (n, st))) {
+            Some((n, st)) => {
+                e.node = n;
+                e.orig = st.text;
+                e.focus = true;
+                e.scroll = true;
+                if e.buf == e.orig {
+                    self.editing = None;
+                }
+            }
+            None => e.stale = true,
+        }
     }
 
     /// 保存・表示の切り替えの前: 入力欄の書き換えを確定して、本文への置き換えを返す
@@ -1019,15 +1144,20 @@ impl JsonView {
     /// (本文に当てると `after_edit` で閉じる。当てられなかったら、打った内容が残る)。
     /// 確定できなければ、入力欄を開いたまま理由を出し、その理由を返す
     pub fn commit_pending(&mut self, text: &str, rev: u64) -> Result<Option<(u64, Splice)>, String> {
+        self.bind_pending();
         let Some(ed) = self.editing.as_mut() else { return Ok(None) };
-        if ed.buf == ed.orig {
+        if !ed.is_pending() {
             self.editing = None;
             return Ok(None);
         }
-        let current = self.parsed.as_ref().filter(|p| p.rev == rev && p.rev == ed.rev && p.src == text && self.error.is_none());
+        let current = self
+            .parsed
+            .as_ref()
+            .filter(|p| ed.live(p.rev) && p.rev == rev && p.src == text && self.error.is_none());
         let Some(p) = current else {
             // 入力欄を開いた後で本文が変わった: 古い位置を書き換えないが、打った内容を黙って捨てない
-            let m = "入力欄を開いた後で本文が変わったため、確定できません (Esc で閉じてから、もう一度書き換えてください)".to_string();
+            let m = if ed.unbound { "ツリーの解析が終わっていないため、確定できません (少し待ってからもう一度)" } else { STALE_MSG };
+            let m = m.to_string();
             ed.err = Some(m.clone());
             ed.focus = true;
             return Err(m);
@@ -1349,6 +1479,14 @@ impl JsonView {
                 out.reveal = Some(e.byte);
             }
         }
+        // 本文が変わるより前に打ち始めた入力は、書き換え先が分からなくても捨てない (本文が変わったら確定できないものにする)
+        if self.editing.as_ref().is_some_and(|e| e.rev != inp.rev && !e.stale) {
+            self.hold_pending();
+        }
+        if current {
+            self.bind_pending();
+        }
+        self.show_stale_edit(ui);
         ui.separator();
 
         let Some(p) = &self.parsed else {
@@ -1361,10 +1499,6 @@ impl JsonView {
         };
         // 行の一覧は、解析し直したか、開閉を変えたときだけ作り直す (カーソルを追って開いた後で)
         let current = current && self.error.is_none() && p.rev == inp.rev;
-        // 本文が変わった (古いツリー) なら、入力欄を閉じる (古い位置を書き換えない)
-        if self.editing.as_ref().is_some_and(|e| !current || e.rev != p.rev) {
-            self.editing = None;
-        }
         // ソースのカーソルが動いたら、その場所の値を選び、見えるように親を開く
         if let Some(caret) = inp.caret.filter(|_| current) {
             if self.followed != Some((inp.rev, caret)) {
@@ -1429,7 +1563,8 @@ impl JsonView {
         }
         // F2: 選んだ値 (オブジェクト・配列ならキー) を書き換える (ほかの欄にフォーカスが無いとき)
         if let Some(n) = self.st.sel_node.filter(|_| current && self.editing.is_none()) {
-            let free = ui.ctx().memory(|m| m.focused().is_none());
+            // 保存・終了などの確認の画面を出している間 (操作を止めている間) は受けない
+            let free = ui.is_enabled() && ui.ctx().memory(|m| m.focused().is_none());
             if free && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2)) {
                 let field = if p.doc.nodes[n as usize].kind.is_container() { Field::Key } else { Field::Value };
                 acts.push(Act::Edit(n, field));
@@ -1463,6 +1598,41 @@ impl JsonView {
             self.apply(ui.ctx(), a, &mut out, current);
         }
         out
+    }
+
+    /// 確定できなくなった入力 (本文が変わった後も残してある内容) を、ツリーの上に出す。
+    /// 取りやめ (またはコピーしてから取りやめ) を選ぶまで消さない
+    fn show_stale_edit(&mut self, ui: &mut egui::Ui) {
+        let Some(ed) = self.editing.as_mut().filter(|e| e.stale) else { return };
+        let red = if ui.visuals().dark_mode { Color32::from_rgb(255, 120, 110) } else { Color32::from_rgb(190, 30, 20) };
+        let what = if ed.field == Field::Key { "キー" } else { "値" };
+        ui.label(
+            egui::RichText::new(format!(
+                "⚠ 確定していない{what}の入力が残っています。本文が変わったため、元の場所へは確定できません。\
+                 内容をコピーして取っておくか、取りやめてください"
+            ))
+            .color(red),
+        );
+        let mut discard = false;
+        ui.horizontal(|ui| {
+            let font = FontId::monospace(ui.text_style_height(&egui::TextStyle::Monospace));
+            ui.add(
+                egui::TextEdit::multiline(&mut ed.buf)
+                    .id(ed.id)
+                    .font(font)
+                    .desired_rows(1)
+                    .desired_width((ui.available_width() - 150.0).max(80.0)),
+            );
+            if ui.button("コピー").clicked() {
+                ui.ctx().copy_text(ed.buf.clone());
+            }
+            if ui.button("取りやめ").on_hover_text("この入力を捨てる").clicked() {
+                discard = true;
+            }
+        });
+        if discard {
+            self.editing = None;
+        }
     }
 
     /// 検索の一致を用意する。今の一致へスクロールするなら、その値の親を開き、次に描くときにスクロールする
@@ -1588,7 +1758,14 @@ impl JsonView {
             Act::CopyPath(n) => ctx.copy_text(path_string(&segs_of(doc, src, n))),
             Act::CopyValue(n) => ctx.copy_text(src[node_of(n).span()].to_string()),
             Act::Edit(n, field) => {
-                if !current {
+                if !current || out.edit.is_some() {
+                    return;
+                }
+                // 別の入力欄を開く前に、打ったままのものを確定する (できなければ開かない)
+                if self.editing.as_ref().is_some_and(|e| e.live(p.rev) && e.node == n && e.field == field) {
+                    return;
+                }
+                if !settle_pending(&mut self.editing, p, current, out) {
                     return;
                 }
                 let Some(st) = edit::start(doc, src, n, field) else { return };
@@ -1596,18 +1773,24 @@ impl JsonView {
                     self.st.selected = Some((ids[n as usize], path_string(&segs_of(doc, src, n))));
                     self.st.sel_node = Some(n);
                 }
-                self.editing = Some(Editing::new(n, p.rev, field, st));
+                self.editing = Some(Editing::new(n, p.rev, node_of(n).start as usize, field, st));
             }
             Act::Op(n, o) => {
-                if current {
+                if current && out.edit.is_none() && settle_pending(&mut self.editing, p, current, out) {
                     out.edit = edit::op(doc, src, n, o).map(|sp| (p.rev, sp));
                     self.editing = None;
                 }
             }
             Act::Commit { blur } => {
                 let Some(ed) = self.editing.as_mut() else { return };
-                if !current || ed.rev != p.rev || ed.buf == ed.orig {
+                if !ed.is_pending() {
                     self.editing = None;
+                    return;
+                }
+                if !current || !ed.live(p.rev) {
+                    // 本文が変わった: 打った内容は捨てずに残す (次に描くとき、確定できない入力として出す)
+                    ed.err = Some(STALE_MSG.to_string());
+                    ed.focus = false;
                     return;
                 }
                 match edit::rewrite(doc, src, ed.node, ed.field, &ed.buf, ed.raw) {
@@ -1623,6 +1806,38 @@ impl JsonView {
                 }
             }
             Act::Cancel => self.editing = None,
+        }
+    }
+}
+
+/// 別の入力欄を開く・要素を操作する前に、打ったままの入力欄を片付ける。続けてよければ `true`。
+/// 打っていなければ閉じるだけ。打ったものは確定を試み、確定できたら `out.edit` に入れる (続きの操作はしない:
+/// 本文が変わるので、ツリーの位置が合わなくなる)。確定できなければ、入力欄を開いたまま理由を出し、続けない
+fn settle_pending(editing: &mut Option<Editing>, p: &Parsed, current: bool, out: &mut Out) -> bool {
+    let Some(ed) = editing.as_mut() else { return true };
+    if !ed.is_pending() {
+        *editing = None;
+        return true;
+    }
+    if !current || !ed.live(p.rev) {
+        ed.err = Some(STALE_MSG.to_string());
+        ed.focus = true;
+        return false;
+    }
+    match edit::rewrite(&p.doc, &p.src, ed.node, ed.field, &ed.buf, ed.raw) {
+        Ok(Some(sp)) => {
+            out.edit = Some((p.rev, sp));
+            *editing = None;
+            false
+        }
+        Ok(None) => {
+            *editing = None;
+            true
+        }
+        Err(m) => {
+            ed.err = Some(m);
+            ed.focus = true;
+            false
         }
     }
 }
@@ -1752,20 +1967,109 @@ fn str_preview(raw: &str) -> String {
     s
 }
 
-/// ノードの行の文字 (キーと値)
-fn row_job(doc: &JsonDoc, src: &str, n: u32, font: &FontId, pal: &Pal) -> LayoutJob {
-    let mut job = key_job(doc, src, n, font, pal);
-    push_value(&mut job, doc, src, n, font, pal);
+/// 検索の今の一致が、切り詰めて出す長さ (`PREVIEW_CHARS`) の外にあるとき、その行のキー・値を
+/// 一致の辺りを中心にした部分だけにして出すための窓 (表示の文字の `from..to`)
+struct Win {
+    /// 0 = キー, 1 = 値
+    field: u8,
+    from: usize,
+    to: usize,
+    /// 窓の前・後ろに、省いた文字がある (「…」を付ける)
+    before: bool,
+    after: bool,
+    /// 窓の中の表示の文字
+    text: String,
+}
+
+/// 窓の手前に残す文字数 (一致の前の文脈)
+const WIN_BEFORE: usize = 30;
+
+impl Win {
+    /// 行に出す文字 (省いた側に「…」を付ける)
+    fn shown(&self) -> String {
+        let mut s = String::with_capacity(self.text.len() + 6);
+        if self.before {
+            s.push('…');
+        }
+        s.push_str(&self.text);
+        if self.after {
+            s.push('…');
+        }
+        s
+    }
+
+    fn shown_len(&self) -> usize {
+        usize::from(self.before) + self.text.chars().count() + usize::from(self.after)
+    }
+}
+
+/// 一致 `h` が、普通の切り詰めた表示 (先頭の `PREVIEW_CHARS` 文字) に収まらないなら、その窓
+fn hit_window(doc: &JsonDoc, src: &str, h: &TreeHit) -> Option<Win> {
+    if h.pos.end <= PREVIEW_CHARS {
+        return None;
+    }
+    let (span, is_str) = field_span(doc, h.node, h.field)?;
+    let raw = &src[span];
+    let from = h.pos.start.saturating_sub(WIN_BEFORE);
+    // 一致が長いときは、一致の終わりまで (ただし出す長さには上限を付ける)
+    let to = (from + PREVIEW_CHARS).max(h.pos.end.min(from + PREVIEW_CHARS * 4));
+    let mut text = String::new();
+    let (mut i, mut after) = (0usize, false);
+    let mut take = |c: char| {
+        let Some(c) = shown_char(c) else { return true };
+        if i >= to {
+            after = true;
+            return false;
+        }
+        if i >= from {
+            text.push(c);
+        }
+        i += 1;
+        true
+    };
+    if is_str {
+        for (c, _) in parse::str_pieces(raw) {
+            if !take(c) {
+                break;
+            }
+        }
+    } else {
+        for c in raw.chars() {
+            if !take(c) {
+                break;
+            }
+        }
+    }
+    if text.is_empty() {
+        return None;
+    }
+    Some(Win { field: h.field, from, to: from + text.chars().count(), before: from > 0, after, text })
+}
+
+/// 検索の今の一致のうち、ノード `n` のもの
+fn current_hit<'a>(doc: &JsonDoc, hits: &'a [TreeHit], f: Option<&PreviewFind>, n: u32) -> Option<&'a TreeHit> {
+    let (k, r) = f?.current.as_ref()?;
+    let i = hits.partition_point(|h| h.node < n);
+    hits[i..].iter().take_while(|h| h.node == n).find(|h| h.key(doc) == *k && h.pos == *r)
+}
+
+/// ノードの行の文字 (キーと値)。`win` があれば、その欄は窓の部分だけを出す
+fn row_job(doc: &JsonDoc, src: &str, n: u32, font: &FontId, pal: &Pal, win: Option<&Win>) -> LayoutJob {
+    let mut job = key_job(doc, src, n, font, pal, win);
+    push_value(&mut job, doc, src, n, font, pal, win);
     job
 }
 
 /// 行の前半 (キーと `: `、配列の要素なら番号と `: `)
-fn key_job(doc: &JsonDoc, src: &str, n: u32, font: &FontId, pal: &Pal) -> LayoutJob {
+fn key_job(doc: &JsonDoc, src: &str, n: u32, font: &FontId, pal: &Pal, win: Option<&Win>) -> LayoutJob {
     let node = &doc.nodes[n as usize];
     let mut job = LayoutJob::default();
     let add = |job: &mut LayoutJob, s: &str, c: Color32| job.append(s, 0.0, TextFormat::simple(font.clone(), c));
     if let Some(k) = node.key_span() {
-        add(&mut job, &str_preview(&src[k]), pal.key);
+        match win.filter(|w| w.field == 0) {
+            Some(w) => add(&mut job, &w.shown(), pal.key),
+            None => add(&mut job, &str_preview(&src[k]), pal.key),
+        }
         add(&mut job, ": ", pal.weak);
     } else if node.parent != NONE {
         add(&mut job, &format!("{}: ", node.index), pal.weak);
@@ -1774,43 +2078,78 @@ fn key_job(doc: &JsonDoc, src: &str, n: u32, font: &FontId, pal: &Pal) -> Layout
 }
 
 /// 行の後半 (値)
-fn push_value(job: &mut LayoutJob, doc: &JsonDoc, src: &str, n: u32, font: &FontId, pal: &Pal) {
+fn push_value(job: &mut LayoutJob, doc: &JsonDoc, src: &str, n: u32, font: &FontId, pal: &Pal, win: Option<&Win>) {
     let node = &doc.nodes[n as usize];
     let add = |job: &mut LayoutJob, s: &str, c: Color32| job.append(s, 0.0, TextFormat::simple(font.clone(), c));
+    let win = win.filter(|w| w.field == 1);
     match node.kind {
         Kind::Object => add(job, &format!("{{{} 個}}", node.len), pal.weak),
         Kind::Array => add(job, &format!("[{} 件]", node.len), pal.weak),
-        Kind::String => add(job, &format!("\"{}\"", str_preview(&src[node.span()])), pal.string),
-        Kind::Number => add(job, &one_line(&src[node.span()]), pal.number),
+        Kind::String => match win {
+            Some(w) => add(job, &format!("\"{}\"", w.shown()), pal.string),
+            None => add(job, &format!("\"{}\"", str_preview(&src[node.span()])), pal.string),
+        },
+        Kind::Number => match win {
+            Some(w) => add(job, &w.shown(), pal.number),
+            None => add(job, &one_line(&src[node.span()]), pal.number),
+        },
         Kind::True | Kind::False | Kind::Null => add(job, &src[node.span()], pal.lit),
     }
 }
 
-/// 行 `n` を組んだ文字の中での、キーの見える長さ (キーは先頭から)・値の開始・値の見える長さ (文字数)。
-/// 切り詰めて足した「…」は、見える長さに入れない
-fn row_spans(doc: &JsonDoc, src: &str, n: u32) -> (usize, usize, usize) {
+/// 行を組んだ文字の中の、キー・値の表示の文字 `from..to` が、組んだ文字の何文字目から始まるか
+/// (切り詰めて足した「…」は、`from..to` に入れない)
+struct FieldMap {
+    base: usize,
+    from: usize,
+    to: usize,
+}
+
+impl FieldMap {
+    /// 表示の文字の位置 `c` の、組んだ文字での位置
+    fn at(&self, c: usize) -> usize {
+        self.base + c.saturating_sub(self.from)
+    }
+}
+
+/// 行 `n` のキー・値の位置。`win` の欄は窓の部分、それ以外は先頭から `PREVIEW_CHARS` 文字まで
+fn row_maps(doc: &JsonDoc, src: &str, n: u32, win: Option<&Win>) -> (FieldMap, FieldMap) {
     let node = &doc.nodes[n as usize];
+    let win_of = |f: u8| win.filter(|w| w.field == f);
     // 文字列の (見える文字数, 「…」も含めた組んだ文字数)
     let str_len = |raw: &str| {
         let (d, cut) = decode_str_limit(raw, PREVIEW_CHARS);
         let l = one_line(&d).chars().count();
         (l, l + usize::from(cut))
     };
-    let (key_len, val_start) = match node.key_span() {
+    let none = FieldMap { base: 0, from: 0, to: 0 };
+    let (kmap, val_start) = match node.key_span() {
         Some(k) => {
-            let (l, all) = str_len(&src[k]);
-            (l, all + 2)
+            let (m, all) = match win_of(0) {
+                Some(w) => (FieldMap { base: usize::from(w.before), from: w.from, to: w.to }, w.shown_len()),
+                None => {
+                    let (l, all) = str_len(&src[k]);
+                    (FieldMap { base: 0, from: 0, to: l }, all)
+                }
+            };
+            (m, all + 2)
         }
-        None if node.parent != NONE => (0, format!("{}: ", node.index).chars().count()),
-        None => (0, 0),
+        None if node.parent != NONE => (none, format!("{}: ", node.index).chars().count()),
+        None => (none, 0),
     };
-    let (val_start, val_len) = match node.kind {
-        Kind::String => (val_start + 1, str_len(&src[node.span()]).0),
-        Kind::Number => (val_start, src[node.span()].chars().count().min(PREVIEW_CHARS)),
-        Kind::True | Kind::False | Kind::Null => (val_start, node.span().len()),
-        Kind::Object | Kind::Array => (val_start, 0),
+    let vmap = match node.kind {
+        Kind::String => match win_of(1) {
+            Some(w) => FieldMap { base: val_start + 1 + usize::from(w.before), from: w.from, to: w.to },
+            None => FieldMap { base: val_start + 1, from: 0, to: str_len(&src[node.span()]).0 },
+        },
+        Kind::Number => match win_of(1) {
+            Some(w) => FieldMap { base: val_start + usize::from(w.before), from: w.from, to: w.to },
+            None => FieldMap { base: val_start, from: 0, to: src[node.span()].chars().count().min(PREVIEW_CHARS) },
+        },
+        Kind::True | Kind::False | Kind::Null => FieldMap { base: val_start, from: 0, to: node.span().len() },
+        Kind::Object | Kind::Array => FieldMap { base: val_start, from: 0, to: 0 },
     };
-    (key_len, val_start, val_len)
+    (kmap, vmap)
 }
 
 /// 行 `n` の検索の一致を強調する (`origin` は組んだ行の左上。行の文字を描いた後に、上から重ねる)
@@ -1825,20 +2164,21 @@ fn paint_hits(
     galley: &Arc<egui::Galley>,
     origin: egui::Pos2,
     rect: egui::Rect,
+    win: Option<&Win>,
 ) {
     let i = hits.partition_point(|h| h.node < n);
     let mine = hits[i..].iter().take_while(|h| h.node == n);
-    let mut spans = None;
+    let mut maps = None;
     let (normal, current) = (crate::MATCH_BG, crate::MATCH_BG_CURRENT);
     let mut rects: Vec<(egui::Rect, Color32)> = Vec::new();
     for h in mine {
-        let (kl, vs, vl) = *spans.get_or_insert_with(|| row_spans(doc, src, n));
-        let (base, len) = if h.field == 0 { (0, kl) } else { (vs, vl) };
-        // 切り詰めて見えていない所の一致は描かない
-        if h.pos.start >= len {
+        let (km, vm) = maps.get_or_insert_with(|| row_maps(doc, src, n, win));
+        let m = if h.field == 0 { &*km } else { &*vm };
+        // 切り詰めて見えていない所の一致は描かない (窓の手前から始まる一致も)
+        if h.pos.start < m.from || h.pos.start >= m.to {
             continue;
         }
-        let (a, b) = (base + h.pos.start, base + h.pos.end.min(len));
+        let (a, b) = (m.at(h.pos.start), m.at(h.pos.end.min(m.to)));
         let x = |c: usize| galley.pos_from_ccursor(egui::text::CCursor::new(c)).min.x;
         let rc = egui::Rect::from_x_y_ranges(origin.x + x(a)..=origin.x + x(b), rect.y_range());
         let is_cur = f.current.as_ref().is_some_and(|(k, r)| *k == h.key(doc) && *r == h.pos);
@@ -1888,16 +2228,40 @@ fn draw_tree(
     let sid = ui.make_persistent_id(egui::Id::new(inp.salt));
     let view_h = ui.available_height().max(row_h);
     let scroll_row = scroll_node.and_then(|n| rows.iter().position(|r| *r == Row::Node(n)));
+    // 検索の今の一致の行 (色を付けるときだけ。一致が切り詰めた表示の外なら、その辺りだけを出す)
+    let find_paint = inp.find.as_ref().filter(|f| f.paint);
+    let cur_win = |n: u32| {
+        let h = current_hit(doc, hits, find_paint, n)?;
+        hit_window(doc, src, h).map(|w| (h.field, h.pos.clone(), w))
+    };
     if let Some(i) = scroll_row {
         // 検索の今の一致の行: 見えていなければ、上から 3 割ほどの所に出す
-        let off = egui::scroll_area::State::load(ui.ctx(), sid).map_or(0.0, |s| s.offset.y);
+        let st = egui::scroll_area::State::load(ui.ctx(), sid);
+        let off = st.as_ref().map_or(0.0, |s| s.offset.y);
         let (top, bottom) = (i as f32 * row_h, (i + 1) as f32 * row_h);
         if top < off || bottom > off + view_h {
             area = area.vertical_scroll_offset((top - view_h * 0.3).max(0.0));
         }
+        // 横にはみ出す一致は、横にもスクロールする
+        if let (Some(n), Some(h)) = (scroll_node, scroll_node.and_then(|n| current_hit(doc, hits, find_paint, n))) {
+            let win = cur_win(n).map(|(_, _, w)| w);
+            let galley = ui.fonts(|f| f.layout_job(row_job(doc, src, n, &font, &pal, win.as_ref())));
+            let (km, vm) = row_maps(doc, src, n, win.as_ref());
+            let m = if h.field == 0 { km } else { vm };
+            if h.pos.start >= m.from && h.pos.start < m.to {
+                let x = |c: usize| galley.pos_from_ccursor(egui::text::CCursor::new(c)).min.x;
+                let x0 = doc.nodes[n as usize].depth as f32 * indent_w + tri_w;
+                let (a, b) = (x0 + x(m.at(h.pos.start)), x0 + x(m.at(h.pos.end.min(m.to))));
+                let offx = st.as_ref().map_or(0.0, |s| s.offset.x);
+                let view_w = ui.available_width();
+                if a < offx || b > offx + view_w {
+                    area = area.horizontal_scroll_offset((a - view_w * 0.3).max(0.0));
+                }
+            }
+        }
     } else if let Some(y) = inp.set_scroll_y {
         area = area.vertical_scroll_offset(y);
-    } else if let Some(ed) = editing.as_mut().filter(|e| e.scroll) {
+    } else if let Some(ed) = editing.as_mut().filter(|e| e.scroll && e.live(p.rev)) {
         // 開いた入力欄の行が見えていなければ、見える所までスクロールする (描くのは見えている行だけなので)
         ed.scroll = false;
         if let Some(i) = rows.iter().position(|r| *r == Row::Node(ed.node)) {
@@ -1918,7 +2282,8 @@ fn draw_tree(
                     Row::Node(n) => {
                         let node = &doc.nodes[n as usize];
                         let x0 = node.depth as f32 * indent_w;
-                        let galley = ui.fonts(|f| f.layout_job(row_job(doc, src, n, &font, &pal)));
+                        let win = cur_win(n).map(|(_, _, w)| w);
+                        let galley = ui.fonts(|f| f.layout_job(row_job(doc, src, n, &font, &pal, win.as_ref())));
                         let w = (x0 + tri_w + galley.size().x + 8.0).max(full_w);
                         let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, row_h), egui::Sense::click());
                         let painter = ui.painter();
@@ -1947,7 +2312,7 @@ fn draw_tree(
                             painter.add(egui::Shape::convex_polygon(pts, pal.weak, egui::Stroke::NONE));
                         }
                         let gy = rect.center().y - galley.size().y / 2.0;
-                        match editing.as_mut().filter(|e| e.node == n) {
+                        match editing.as_mut().filter(|e| e.node == n && e.live(p.rev)) {
                             Some(ed) => {
                                 if let Some(a) = draw_editor(ui, ed, doc, src, n, rect, tri.right(), &font, &pal, inp) {
                                     acts.push(a);
@@ -1957,7 +2322,7 @@ fn draw_tree(
                                 let origin = egui::pos2(tri.right(), gy);
                                 ui.painter().galley(origin, galley.clone(), pal.weak);
                                 if let Some(f) = inp.find.as_ref().filter(|f| f.paint) {
-                                    paint_hits(ui, doc, src, n, hits, f, &galley, origin, rect);
+                                    paint_hits(ui, doc, src, n, hits, f, &galley, origin, rect, win.as_ref());
                                 }
                             }
                         }
@@ -2118,7 +2483,7 @@ fn draw_editor(
     let min_w = inp.font_size * 8.0;
     let te_rect = match ed.field {
         Field::Value => {
-            let kg = ui.fonts(|f| f.layout_job(key_job(doc, src, n, font, pal)));
+            let kg = ui.fonts(|f| f.layout_job(key_job(doc, src, n, font, pal, None)));
             let gy = rect.center().y - kg.size().y / 2.0;
             let x1 = x + kg.size().x;
             ui.painter().galley(egui::pos2(x1 - kg.size().x, gy), kg, pal.weak);
@@ -2130,7 +2495,7 @@ fn draw_editor(
             let w = w.max(min_w);
             let mut job = LayoutJob::default();
             job.append(": ", 0.0, TextFormat::simple(font.clone(), pal.weak));
-            push_value(&mut job, doc, src, n, font, pal);
+            push_value(&mut job, doc, src, n, font, pal, None);
             let vg = ui.fonts(|f| f.layout_job(job));
             let gy = rect.center().y - vg.size().y / 2.0;
             ui.painter().galley(egui::pos2(x + w, gy), vg, pal.weak);
@@ -2681,9 +3046,10 @@ mod tests {
         let pal = pal.unwrap();
         let font = FontId::monospace(14.0);
         for n in 1..p.doc.nodes.len() as u32 {
-            let text = row_job(&p.doc, &p.src, n, &font, &pal).text;
+            let text = row_job(&p.doc, &p.src, n, &font, &pal, None).text;
             let chars: Vec<char> = text.chars().collect();
-            let (kl, vs, vl) = row_spans(&p.doc, &p.src, n);
+            let (km, vm) = row_maps(&p.doc, &p.src, n, None);
+            let (kl, vs, vl) = (km.to, vm.base, vm.to);
             let mut key = String::new();
             with_text(&p.doc, &p.src, n, 0, |t| key = t.chars().take(kl).collect());
             assert_eq!(chars[..kl].iter().collect::<String>(), key, "{text}");
@@ -3042,6 +3408,82 @@ mod tests {
         v.editing.as_mut().unwrap().buf = "1".into();
         assert!(matches!(v.commit_pending("[1]", 1), Ok(None)));
         assert!(!v.is_editing());
+    }
+
+    /// 打ったままの入力欄があるとき、別の入力欄を開く・要素を操作する前に確定を試み、
+    /// 確定できなければ入力を残したまま止める (黙って上書き・取りやめにしない)
+    #[test]
+    fn pending_input_is_settled_before_another_edit_or_op() {
+        let ctx = egui::Context::default();
+        let mut v = JsonView::default();
+        v.after_edit("[1, 2]", 1, false, 1);
+        v.open_editor(Field::Value);
+        v.editing.as_mut().unwrap().buf = "\"a\"b\"".into();
+        let mut out = Out::default();
+        // 確定できない入力: 別の値の編集も、要素の操作も止める。入力は残り、理由が付く
+        v.apply(&ctx, Act::Edit(2, Field::Value), &mut out, true);
+        assert!(out.edit.is_none());
+        let e = v.editing.as_ref().expect("残っている");
+        assert_eq!((e.node, e.buf.as_str()), (1, "\"a\"b\""));
+        assert!(e.err.is_some());
+        v.apply(&ctx, Act::Op(2, Op::Delete), &mut out, true);
+        assert!(out.edit.is_none());
+        assert!(v.has_pending_edit());
+        // 確定できる入力: 先に確定して (続きの操作はしない)、入力欄を閉じる
+        v.editing.as_mut().unwrap().buf = "9".into();
+        v.apply(&ctx, Act::Op(2, Op::Delete), &mut out, true);
+        let (rev, sp) = out.edit.take().expect("確定した");
+        assert_eq!((rev, sp.apply_to("[1, 2]")), (1, "[9, 2]".to_string()));
+        assert!(!v.is_editing());
+        // 同じ描画の中で、確定の後に要素の操作が来ても、確定を上書きしない
+        out.edit = Some((1, sp));
+        v.apply(&ctx, Act::Op(2, Op::Delete), &mut out, true);
+        assert_eq!(out.edit.as_ref().map(|e| e.1.text.as_str()), Some("9"));
+        // ツリーが古い (本文が変わった) ときの確定の合図でも、打った内容は捨てない
+        v.editing = None;
+        v.after_edit("[1, 2]", 1, false, 1);
+        v.open_editor(Field::Value);
+        v.editing.as_mut().unwrap().buf = "7".into();
+        let mut out = Out::default();
+        v.apply(&ctx, Act::Commit { blur: true }, &mut out, false);
+        assert!(v.has_pending_edit() && out.edit.is_none());
+        v.after_edit("[3, 2]", 2, false, 1);
+        assert!(v.editing.as_ref().is_some_and(|e| e.stale && e.buf == "7"), "本文が変わっても残る");
+    }
+
+    /// 検索の今の一致が、切り詰めて出す長さの外にあるとき、その辺りを窓にして見せる (前後に「…」)
+    #[test]
+    fn current_hit_beyond_preview_is_windowed() {
+        let long = format!("{}needle{}", "a".repeat(250), "b".repeat(300));
+        let s = format!(r#"["{long}", "short needle"]"#);
+        let mut v = JsonView::default();
+        v.refresh(&s, 1, 1.0, false, false);
+        let p = v.parsed.as_ref().unwrap();
+        let (hits, _) = search_tree(&p.doc, &p.src, "needle", true, 100);
+        assert_eq!(hits.len(), 2);
+        let ctx = egui::Context::default();
+        let mut pal = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| pal = Some(super::pal(ui)));
+        });
+        let (pal, font) = (pal.unwrap(), FontId::monospace(14.0));
+        // 切り詰めた表示に収まる一致は、窓にしない
+        assert!(hit_window(&p.doc, &p.src, &hits[1]).is_none());
+        // 収まらない一致: 一致の辺りを出し、前後に「…」を付け、位置の対応が合う
+        let h = &hits[0];
+        assert_eq!(h.pos, 250..256);
+        let win = hit_window(&p.doc, &p.src, h).expect("窓にする");
+        assert!(win.before && win.after);
+        let text = row_job(&p.doc, &p.src, h.node, &font, &pal, Some(&win)).text;
+        assert!(text.contains("…aaa") && text.contains("needle"), "{text}");
+        let chars: Vec<char> = text.chars().collect();
+        let (_, vm) = row_maps(&p.doc, &p.src, h.node, Some(&win));
+        assert!(h.pos.start >= vm.from && h.pos.start < vm.to);
+        let (a, b) = (vm.at(h.pos.start), vm.at(h.pos.end));
+        assert_eq!(chars[a..b].iter().collect::<String>(), "needle");
+        // 窓にしなければ、一致は表示の外
+        let (_, vm0) = row_maps(&p.doc, &p.src, h.node, None);
+        assert!(h.pos.start >= vm0.to);
     }
 
     #[test]
