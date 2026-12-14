@@ -257,24 +257,14 @@ pub fn op(doc: &JsonDoc, src: &str, n: u32, op: Op) -> Option<Splice> {
         Op::MoveUp | Op::MoveDown => {
             let (prev, next) = neighbors(doc, n);
             let (a, b) = if op == Op::MoveUp { (prev?, n) } else { (n, next?) };
-            let (ra, rb) = (item(doc, a), item(doc, b));
-            // 1 行 1 要素のときは従来どおり間のコメントをその位置に残す。
-            let next = doc.nodes[b as usize].next;
-            if line_indent(src, ra.start).is_none() || line_indent(src, rb.start).is_none()
-                || (next != NONE && !src[rb.end..doc.head(next)].contains('\n'))
-            {
-                return Some(move_inline(doc, src, a, b, op));
-            }
-            let (ta, mid, tb) = (&src[ra.clone()], &src[ra.end..rb.start], &src[rb.clone()]);
-            let caret = if op == Op::MoveUp { ra.start } else { ra.start + tb.len() + mid.len() };
-            Some(Splice { range: ra.start..rb.end, text: format!("{tb}{mid}{ta}"), caret, then: None })
+            Some(move_items_with_comments(doc, src, a, b, op))
         }
     }
 }
 
-/// 行内の要素とその説明を入れ替える。区切りの有無は位置に従い、
+/// 隣り合う要素とその説明を入れ替える。区切りの有無は位置に従い、
 /// 行コメントの移動先に改行がなければ、元の改行を補う。
-fn move_inline(doc: &JsonDoc, src: &str, a: u32, b: u32, op: Op) -> Splice {
+fn move_items_with_comments(doc: &JsonDoc, src: &str, a: u32, b: u32, op: Op) -> Splice {
     let part = |n, needs_comma: bool| {
         let r = item(doc, n);
         let comma = comma_after(src, r.end);
@@ -296,7 +286,13 @@ fn move_inline(doc: &JsonDoc, src: &str, a: u32, b: u32, op: Op) -> Splice {
         let start = if block > first && spaces_after(src, block) == r.start { first } else { r.start };
         let mut text = src[start..end].to_owned();
         match (comma, needs_comma) {
-            (None, true) => text.insert(r.end - start, ','),
+            // ブロックコメントの後ろ、行コメントの手前に区切りを置く。
+            // 「値, /* 説明 */ 次の値」になると、逆に動かすときに次の値の説明と読まれる。
+            (None, true) => text.insert(inline_blocks(src, r.end) - start, ','),
+            (Some(c), true) if !line && end > c + 1 => {
+                text.remove(c - start);
+                text.push(',');
+            }
             (Some(c), false) => { text.remove(c - start); }
             _ => {}
         }
@@ -882,9 +878,34 @@ mod tests {
     }
 
     #[test]
+    fn move_trailing_blocks_round_trip() {
+        for (s, swapped, values) in [
+            ("[1, 2 /* 秒 */]", "[2 /* 秒 */, 1]", "[2,1]"),
+            (r#"{"enabled": true, "timeout": 30 /* 秒 */}"#,
+             r#"{"timeout": 30 /* 秒 */, "enabled": true}"#, r#"{"timeout":30,"enabled":true}"#),
+            ("[\r\n  1, // 回\r\n  2 /* 秒 */ /* 値 */ // 設定値\r\n]",
+             "[\r\n  2 /* 秒 */ /* 値 */, // 設定値\r\n  1 // 回\r\n]", "[2,1]"),
+        ] {
+            for (n, op) in [(2, Op::MoveUp), (1, Op::MoveDown)] {
+                let (out, _) = run_op(s, n, op).unwrap();
+                assert_eq!(flat(&out), flat(values));
+                assert_eq!(out, swapped);
+                assert_eq!(run_op(&out, n, op).unwrap().0, s);
+            }
+        }
+        let (out, _) = run_op("[1, 2, /* 秒 */\n]", 2, Op::MoveUp).unwrap();
+        assert_eq!(out, "[2 /* 秒 */, 1,\n]");
+        assert!(run_op(&out, 1, Op::MoveDown).unwrap().0.contains("2 /* 秒 */,"));
+    }
+
+    #[test]
     fn mixed_line_values_survive_comments() {
         for sep in [", ", " /* // */, ", ", /* 前 */ ", ", // 注\r\n ", " // 注\r\n, ", " /* 注\r\n */ , // 注\r\n "] {
-            for tail in ["", ",", " // 末尾\r\n", " /* 末尾 */, // 注\r\n"] {
+            for (tail, moved) in [
+                ("", ","), (",", ","), (" // 末尾\r\n", ", // 末尾\r\n"),
+                (" /* 末尾 */, // 注\r\n", " /* 末尾 */, // 注\r\n"),
+                (" /* 末尾 */", " /* 末尾 */,"), (" /* 末尾 */ // 注\r\n", " /* 末尾 */, // 注\r\n"),
+            ] {
                 let s = format!("{{\r\n\"a\":[1, 2{sep}3{tail}], \"b\":4}}");
                 for (n, op, values) in [
                     (3, Op::AddAfter, "[1,2,null,3]"), (1, Op::AddChild, "[1,2,3,null]"),
@@ -894,6 +915,13 @@ mod tests {
                     let (out, _) = run_op(&s, n, op).unwrap();
                     assert_eq!(flat(&out), flat(&format!("{{\"a\":{values},\"b\":4}}")), "{s:?} -> {out:?}");
                     assert!(!out.replace("\r\n", "").contains('\n'), "{out:?}");
+                    if matches!(op, Op::MoveDown | Op::MoveUp) {
+                        let prefix = if sep == ", /* 前 */ " { "/* 前 */ " } else { "" };
+                        assert!(out.contains(&format!("{prefix}3{moved}")), "{s:?} -> {out:?}");
+                        let suffix = if prefix.is_empty() { sep.trim_end() } else { "," };
+                        let suffix = if tail.contains(',') { suffix.to_owned() } else { suffix.replace(',', "") };
+                        assert!(out.contains(&format!("2{}", suffix.trim_end())), "{s:?} -> {out:?}");
+                    }
                 }
             }
         }
@@ -909,10 +937,10 @@ mod tests {
     fn move_items() {
         let s = "{\n  \"a\": 1, // x\n  \"b\": [2]\n}";
         let (out, rest) = run_op(s, 2, Op::MoveUp).unwrap();
-        assert_eq!(out, "{\n  \"b\": [2], // x\n  \"a\": 1\n}", "コメントは間に残る");
+        assert_eq!(out, "{\n  \"b\": [2],\n  \"a\": 1 // x\n}", "行末コメントも一緒に動かす");
         assert!(rest.starts_with("\"b\""));
         let (out, rest) = run_op(s, 1, Op::MoveDown).unwrap();
-        assert_eq!(out, "{\n  \"b\": [2], // x\n  \"a\": 1\n}");
+        assert_eq!(out, "{\n  \"b\": [2],\n  \"a\": 1 // x\n}");
         assert!(rest.starts_with("\"a\""), "動かした要素を選ぶ");
         assert!(run_op(s, 1, Op::MoveUp).is_none());
         assert!(run_op(s, 2, Op::MoveDown).is_none());
