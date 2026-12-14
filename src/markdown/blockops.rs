@@ -1013,10 +1013,14 @@ pub fn code_shape(text: &str, src: &Range<usize>) -> CodeShape {
         // 引用符と半角の字下げだけを除き、判定した部分をそのまま置換範囲にする。
         let line = text[last_ls..end].trim_start_matches(['>', ' ', '\t']);
         let last = line.trim_end_matches([' ', '\t', '\r']);
-        if last.len() >= run && last.bytes().all(|b| b == fc as u8) {
+        let at = end - line.len();
+        let indent = &text[last_ls..at];
+        // 通常の閉じは半角空白 3 個まで。引用・リストの接頭辞やタブは解析器の本文範囲で区別する。
+        if last.len() >= run && last.bytes().all(|b| b == fc as u8)
+            && ((indent.len() <= 3 && indent.bytes().all(|b| b == b' ')) || super::parse::closes_code(text, src, at))
+        {
             closed = true;
             region_end = last_ls;
-            let at = end - line.len();
             close = at..at + last.len();
         }
     }
@@ -1632,6 +1636,21 @@ mod tests {
         let src = code_src(t);
         let (out, _) = write_code(t, &src, "", "a", None);
         assert_eq!(out, "```\na\n");
+    }
+
+    #[test]
+    fn review2_indented_last_line_is_code() {
+        for indent in ["    ", "\t"] {
+            let src = format!("~~~markdown\nサンプル\n{indent}~~~");
+            let range = code_src(&src);
+            let body = format!("変更\n{indent}~~~");
+            let (new, _) = write_code(&src, &range, "", &body, None);
+            assert_eq!(new.lines().skip(1).collect::<Vec<_>>(), body.lines().collect::<Vec<_>>());
+            assert!(!code_shape(&src, &range).closed);
+        }
+        for src in ["~~~\na\n   ~~~", "> ~~~\n> a\n>    ~~~", "- ~~~\n  a\n     ~~~"] {
+            assert!(code_shape(src, &code_src(src)).closed, "{src}");
+        }
     }
 
     #[test]
