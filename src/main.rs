@@ -345,6 +345,27 @@ fn modal_dest_is_markdown(m: Option<&Modal>) -> bool {
     }
 }
 
+// 拡張子は markdown::is_markdown・json::is_json に合わせる
+const MD_EXTS: &[&str] = &["md", "markdown"];
+const JSON_EXTS: &[&str] = &["json", "jsonc", "geojson"];
+
+fn open_extensions() -> Vec<&'static str> {
+    let mut exts = vec!["txt", "log", "csv", "ini", "xml", "html", "rs", "c", "h", "cpp", "py", "js", "ts"];
+    exts.extend_from_slice(MD_EXTS);
+    exts.extend_from_slice(JSON_EXTS);
+    exts
+}
+
+fn save_filters(md: bool, json: bool) -> [(&'static str, &'static [&'static str]); 3] {
+    let mut filters = [("テキストファイル", &["txt"][..]), ("Markdown", MD_EXTS), ("JSON", JSON_EXTS)];
+    if md {
+        filters.swap(0, 1);
+    } else if json {
+        filters.swap(0, 2);
+    }
+    filters
+}
+
 /// 名前を付けて保存の画面に最初に入れておく名前。
 /// - `as_md` (「Markdown として保存」): 今の名前の拡張子を .md にする (.md・.markdown ならそのまま)
 /// - 保存先の無い文書: `title` に、Markdown なら .md、そうでなければ .txt を付ける
@@ -8957,13 +8978,7 @@ impl Ctl<'_> {
 
     fn open_dialog(&mut self) {
         let mut dlg = rfd::FileDialog::new()
-            .add_filter(
-                "テキストファイル",
-                &[
-                    "txt", "log", "csv", "md", "ini", "json", "xml", "html", "rs", "c", "h", "cpp",
-                    "py", "js", "ts",
-                ],
-            )
+            .add_filter("テキストファイル", &open_extensions())
             .add_filter("すべてのファイル", &["*"]);
         if let Some(dir) = self
             .docs
@@ -9300,13 +9315,9 @@ impl Ctl<'_> {
                 let name = save_dialog_name(d.path.as_deref(), &d.title(), as_md, md);
                 let mut dlg = rfd::FileDialog::new().set_file_name(name);
                 // 最初の種類が、開いたときに選ばれている種類
-                dlg = if md {
-                    dlg.add_filter("Markdown", &["md", "markdown"])
-                        .add_filter("テキストファイル", &["txt"])
-                } else {
-                    dlg.add_filter("テキストファイル", &["txt"])
-                        .add_filter("Markdown", &["md", "markdown"])
-                };
+                for (label, exts) in save_filters(md, d.is_json()) {
+                    dlg = dlg.add_filter(label, exts);
+                }
                 dlg = dlg.add_filter("すべてのファイル", &["*"]);
                 if let Some(dir) = d.path.as_ref().and_then(|p| p.parent()) {
                     dlg = dlg.set_directory(dir);
@@ -12117,7 +12128,7 @@ impl Ctl<'_> {
                 // (プレビューを触った後に表示を切り替えて戻っても、打っているのはソース)
                 {
                     let d = &self.docs[self.w.active];
-                    if (d.rev, d.cursor_idx) != before && ui.ctx().memory(|m| m.has_focus(editor_id(d.id))) {
+                    if ui.is_enabled() && (d.rev, d.cursor_idx) != before && ui.ctx().memory(|m| m.has_focus(editor_id(d.id))) {
                         let id = d.id;
                         self.w.last_pane.insert(id, FindPane::Source);
                     }
@@ -12128,7 +12139,11 @@ impl Ctl<'_> {
                     jump = if is_json { self.json_pane(ui) } else { self.preview_pane(ui) };
                 });
                 // 最後に触ったペイン (検索の対象): 押した位置の側
-                if let Some(p) = ui.input(|i| i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten()) {
+                // 確認中や、手前のメニュー・ポップアップへの押下は除く
+                let press = ui.input(|i| i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten());
+                if let Some(p) = press.filter(|p| ui.is_enabled() && ui.clip_rect().contains(*p)
+                    && ui.ctx().layer_id_at(*p) == Some(ui.layer_id()))
+                {
                     let pane = if left.contains(p) {
                         Some(FindPane::Source)
                     } else if right.contains(p) {
@@ -12235,6 +12250,7 @@ impl Ctl<'_> {
                 doc_id,
                 markdown::sync::PrevSnap {
                     blocks: snap.blocks,
+                    footnotes: Vec::new(),
                     off: snap.off,
                     view_h: snap.view_h,
                     content_h: snap.content_h,
@@ -12596,6 +12612,7 @@ impl Ctl<'_> {
             d.id,
             markdown::sync::PrevSnap {
                 blocks: std::mem::take(&mut out.block_pos).into(),
+                footnotes: std::mem::take(&mut out.footnote_pos),
                 off: out.scroll_y,
                 view_h: out.view_h,
                 content_h: out.content_h,
@@ -17322,6 +17339,19 @@ body
         assert!(!app[j].shows_preview() && app[j].shows_source());
     }
 
+    #[test]
+    fn dialog_filters_cover_document_extensions() {
+        for ext in ["md", "markdown", "json", "jsonc", "geojson"] {
+            let name = format!("a.{ext}");
+            let path = Some(Path::new(&name));
+            let (md, json) = (markdown::is_markdown(path), json::is_json(path));
+            assert!(md || json);
+            assert!(open_extensions().contains(&ext), "{ext}");
+            assert!(save_filters(md, json)[0].1.contains(&ext), "{ext}");
+            assert!(save_filters(false, false).iter().any(|(_, exts)| exts.contains(&ext)));
+        }
+    }
+
     /// 名前を付けて保存の画面に最初に入れる名前
     #[test]
     fn save_dialog_names() {
@@ -17908,6 +17938,25 @@ body
         }
         app.run(&ctx, Action::FindNext);
         assert_eq!(app.status, "見つかりません");
+    }
+
+    #[test]
+    fn modal_press_keeps_split_find_pane() {
+        let t = Tmp::new();
+        let mut app = app();
+        open(&mut app, &t.file("a.md", b"abc"));
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        app.run(&ctx, Action::SetView(ViewMode::Split));
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        app.push_modal(Modal::Info("確認".into()));
+        let p = egui::pos2(600.0, 300.0);
+        frame(&ctx, &mut app, &mut time, vec![egui::Event::PointerMoved(p), reorder_press(p, true)], false);
+        assert!(!app.ctl(|c| c.find_in_preview()));
+        app.modals.clear();
+        frame(&ctx, &mut app, &mut time, vec![reorder_press(p, false)], false);
+        frame(&ctx, &mut app, &mut time, vec![reorder_press(p, true)], false);
+        assert!(app.ctl(|c| c.find_in_preview()));
     }
 
     /// 分割表示: 最後に触ったのがソースならソースを探し (今までどおり)、プレビューならプレビューを探す
