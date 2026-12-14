@@ -221,6 +221,19 @@ fn trim_cells(blocks: &mut [Block], text: &str) {
             BlockKind::Table { cells, .. } => {
                 for c in cells.iter_mut().flatten() {
                     let s = &text[c.src.clone()];
+                    // 列が足りない行の補完のセル: pulldown-cmark は、行の改行を読み終えた位置 (次の行の頭) に
+                    // 長さ 0 のセルを作る。次の行のセルと位置が重なるので、その行の末尾 (改行の前) に置き直す
+                    if s.is_empty() && c.src.start > 0 && c.src.start <= text.len() {
+                        let b = text.as_bytes();
+                        if c.src.start == text.len() || b[c.src.start - 1] == b'\n' {
+                            let mut p = if c.src.start == text.len() && b[c.src.start - 1] != b'\n' { c.src.start } else { c.src.start - 1 };
+                            if p > 0 && p < text.len() && b[p - 1] == b'\r' && b[p] == b'\n' {
+                                p -= 1;
+                            }
+                            c.src = p..p;
+                            continue;
+                        }
+                    }
                     let lead = s.len() - s.trim_start_matches([' ', '\t']).len();
                     let body = s.trim_matches([' ', '\t']);
                     c.src = if body.is_empty() {
@@ -268,8 +281,11 @@ fn paragraph_kind(inlines: Vec<Inline>) -> BlockKind {
         _ => false,
     };
     let math: Vec<&Inline> = inlines.iter().filter(|i| !ignorable(i)).collect();
-    if let [Inline::Math { tex, display: true }] = math.as_slice() {
-        return BlockKind::Math { tex: tex.clone() };
+    // リンクや強調の中の数式は、ブロックの数式にしない (ブロックの数式は書式を持てず、リンクの行き先などが消える)
+    if let [Inline::Math { tex, display: true, style }] = math.as_slice() {
+        if *style == Style::default() {
+            return BlockKind::Math { tex: tex.clone() };
+        }
     }
     BlockKind::Paragraph { inlines }
 }
@@ -509,7 +525,8 @@ impl Builder {
             alt.push_str(&tex);
         } else {
             let tex = if display { tex.trim().to_string() } else { tex };
-            self.add_inline(Inline::Math { tex, display }, range);
+            let style = self.style();
+            self.add_inline(Inline::Math { tex, display, style }, range);
         }
     }
 
@@ -1346,7 +1363,7 @@ mod tests {
     // ---- 数式 ----
 
     fn math(tex: &str, display: bool) -> Inline {
-        Inline::Math { tex: tex.to_string(), display }
+        Inline::Math { tex: tex.to_string(), display, style: Style::default() }
     }
 
     #[test]
