@@ -82,28 +82,25 @@ fn split(text: &str, l: &Line) -> Vec<Range<usize>> {
     let b = s.as_bytes();
     let mut cells = Vec::new();
     let mut cell_start = usize::from(b.first() == Some(&b'|'));
-    let mut k = cell_start;
-    let mut esc = false;
-    while k < b.len() {
-        match b[k] {
-            b'\\' if !esc => {
-                esc = true;
-                k += 1;
-                continue;
-            }
-            b'|' if !esc => {
-                cells.push(cell_start..k);
-                cell_start = k + 1;
-            }
-            _ => {}
+    // pulldown-cmark は直前がバックスラッシュなら、連続数が偶数でも縦線を本文に含める。
+    for k in cell_start..b.len() {
+        if b[k] == b'|' && (k == 0 || b[k - 1] != b'\\') {
+            cells.push(cell_start..k);
+            cell_start = k + 1;
         }
-        esc = false;
-        k += 1;
     }
     if cell_start <= b.len() && (!s[cell_start..].trim().is_empty() || cells.is_empty()) {
         cells.push(cell_start..b.len());
     }
     cells.into_iter().map(|r| l.start + r.start..l.start + r.end).collect()
+}
+
+/// 行末にセルを足すとき、末尾のバックスラッシュが区切りを本文に取り込まないようにする。
+fn append_cells(line: &str, cell: &str, count: usize) -> String {
+    let tail = line.trim_end_matches([' ', '\t']);
+    let closed = tail.strip_suffix('|').is_some_and(|s| !s.ends_with('\\'));
+    let lead = if closed { "" } else if line.ends_with('\\') { " |" } else { "|" };
+    format!("{lead}{}", format!("{cell}|").repeat(count))
 }
 
 /// 表の行 `row` (見出しが 0) の、原文の行の番号
@@ -187,10 +184,7 @@ pub fn apply(text: &str, table: &Block, row: usize, col: usize, cmd: TableCmd) -
                     let open = k > 0 || text[l.start..].starts_with('|');
                     edits.push((at..at, if open { format!("{cell}|") } else { format!("|{cell}|") }));
                 } else if k == spans.len() {
-                    // 行末の `|` がなければ付ける (付けないと、足した列は行末の空白として読まれる)
-                    let at = spans.last()?.end;
-                    let closed = text[at..l.end].trim_start().starts_with('|');
-                    edits.push((at..at, if closed { format!("|{cell}") } else { format!("|{cell}|") }));
+                    edits.push((l.end..l.end, append_cells(&text[l.start..l.end], cell, 1)));
                 }
             }
             Some((splice(text, edits), (row, k)))
@@ -302,42 +296,73 @@ pub fn clear_cells(text: &str, table_start: usize, rows: (usize, usize), cols: (
     (!edits.is_empty()).then(|| splice(text, edits))
 }
 
-/// 表のセル ((行, 列), 中身の原文) をまとめて書き換える。ないセルは飛ばす。変わらなければ `None`。
+/// 表のセル ((行, 列), 中身の原文) をまとめて書き換える。対象がないか、変わらなければ `None`。
 /// 列が足りない行の、書いていないセルに中身を書くときは、先に行の末尾に区切りを足す
 pub fn write_cells(text: &str, table_start: usize, items: &[((usize, usize), String)]) -> Option<String> {
-    let doc = super::parse(text);
+    let (new, _) = edit_cells(text, super::parse(text), table_start, items.iter().map(|(at, body)| (*at, body.as_str())))?;
+    (new != text).then_some(new)
+}
+
+/// 直接入力・範囲書式・貼り付けに共通の書き戻し。単一セルの編集時には入力本文の範囲も返す。
+fn edit_cells<'a>(
+    text: &str,
+    doc: super::MdDoc,
+    table_start: usize,
+    items: impl Iterator<Item = ((usize, usize), &'a str)>,
+) -> Option<(String, Option<Range<usize>>)> {
+    let items: std::collections::BTreeMap<_, _> = items.collect();
     let t = find_table(&doc.blocks, table_start)?;
-    let need: Vec<(usize, usize)> = items.iter().filter(|(_, b)| !b.is_empty()).map(|(rc, _)| *rc).collect();
-    let padded = pad_rows(text, t, &need)?;
-    let (text, doc) = match padded {
+    let need: Vec<_> = items.iter().filter(|(_, b)| !b.is_empty()).map(|(&at, _)| at).collect();
+    let (text, doc) = match pad_rows(text, t, &need)? {
         Some(pair) => pair,
         None => (text.to_string(), doc),
     };
     let t = find_table(&doc.blocks, table_start)?;
     let mut edits = Vec::new();
-    for ((r, c), body) in items {
-        let Some(cb) = cell_block(t, *r, *c) else { continue };
-        if text.get(cb.src.clone()) == Some(body.as_str()) {
+    let mut range = None;
+    for (&(row, col), &body) in &items {
+        let cb = cell_block(t, row, col)?;
+        if text.get(cb.src.clone()) == Some(body) {
+            range = Some(cb.src.clone());
             continue;
         }
-        let Some((rg, w, _)) = cell_edit(&text, t, *r, *c, body) else { continue };
+        let (rg, w, off) = cell_edit(&text, t, row, col, body)?;
+        let start = rg.start + off;
+        range = Some(start..start + body.len());
         edits.push((rg, w));
     }
-    (!edits.is_empty()).then(|| splice(&text, edits))
-}
-
-/// 表の本文の行で、列 `col` までのセルが原文に書いてあるか (書いていなければ、解析の補完のセル)
-fn cell_written(text: &str, ls: &[Line], row: usize, col: usize) -> bool {
-    ls.get(line_of(row)).is_some_and(|l| split(text, l).len() > col)
+    let new = splice(&text, edits);
+    // 表の形だけではセルの結合・列ずれを検出できない。書き込み先の原文と、ほかのセルの内容を照合する。
+    let parsed = super::parse(&new);
+    let after = find_table(&parsed.blocks, table_start)?;
+    let BlockKind::Table { cells, aligns, .. } = &t.kind else { return None };
+    let BlockKind::Table { cells: result, aligns: next, .. } = &after.kind else { return None };
+    if aligns != next || cells.len() != result.len() {
+        return None;
+    }
+    for (row, (before, after)) in cells.iter().zip(result).enumerate() {
+        if before.len() != after.len() {
+            return None;
+        }
+        for (col, (a, b)) in before.iter().zip(after).enumerate() {
+            if let Some(body) = items.get(&(row, col)) {
+                if &new[b.src.clone()] != body.trim_matches([' ', '\t']) {
+                    return None;
+                }
+            } else if a.kind != b.kind || text[a.src.clone()] != new[b.src.clone()] {
+                return None;
+            }
+        }
+    }
+    Some((new, if items.len() == 1 { range } else { None }))
 }
 
 /// `need` の (行, 列) のセルが原文に書いてない行 (列が足りない行) の末尾に、そのセルまでの区切りを足す。
 /// 足すものがなければ `Some(None)`、表が読めなければ `None`
 fn pad_rows(text: &str, table: &Block, need: &[(usize, usize)]) -> Option<Option<(String, super::MdDoc)>> {
-    let ls = lines(text, &table.src);
     let mut want: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
     for &(row, col) in need {
-        if row == 0 || cell_block(table, row, col).is_none() || cell_written(text, &ls, row, col) {
+        if row == 0 {
             continue;
         }
         let e = want.entry(row).or_insert(col);
@@ -347,15 +372,19 @@ fn pad_rows(text: &str, table: &Block, need: &[(usize, usize)]) -> Option<Option
         return Some(None);
     }
     let mut edits = Vec::new();
-    for (&row, &col) in &want {
+    let ls = lines(text, &table.src);
+    let mut padded_rows = Vec::new();
+    for (row, col) in want {
         let l = ls.get(line_of(row))?;
         let n = split(text, l).len();
-        let line = &text[l.start..l.end];
-        // pulldown-cmark は偶数本のバックスラッシュの直後でも縦線を本文に含める。
-        let slashes = |s: &str| s.bytes().rev().take_while(|&b| b == b'\\').count();
-        let closed = line.trim_end_matches([' ', '\t']).strip_suffix('|').is_some_and(|s| slashes(s) == 0);
-        let lead = if closed { "" } else if slashes(line) > 0 { " |" } else { "|" };
-        edits.push((l.end..l.end, format!("{lead}{}", "   |".repeat(col + 1 - n))));
+        if n > col {
+            continue;
+        }
+        padded_rows.push((row, col));
+        edits.push((l.end..l.end, append_cells(&text[l.start..l.end], "   ", col + 1 - n)));
+    }
+    if edits.is_empty() {
+        return Some(None);
     }
     // 区切りを補っただけで既存の内容が変わったり、対象が補完セルのままなら書かない。
     let padded = splice(text, edits);
@@ -367,7 +396,7 @@ fn pad_rows(text: &str, table: &Block, need: &[(usize, usize)]) -> Option<Option
         return None;
     }
     let ls = lines(&padded, &after.src);
-    for (row, col) in want {
+    for (row, col) in padded_rows {
         let cell = cell_block(after, row, col)?;
         let line = ls.get(line_of(row))?;
         let spans = split(&padded, line);
@@ -396,24 +425,8 @@ fn cell_edit(text: &str, table: &Block, row: usize, col: usize, body: &str) -> O
 /// 表が読めない・セルがないときは `None`。列が足りない行の、書いていないセルに書くときは、
 /// その行の改行の直前に、そのセルまでの区切りを足してから書く (次の行には書かない)
 pub fn write_cell_at(text: &str, table_start: usize, row: usize, col: usize, body: &str) -> Option<(String, Range<usize>)> {
-    let doc = super::parse(text);
-    let t = find_table(&doc.blocks, table_start)?;
-    let cb = cell_block(t, row, col)?;
-    if body.is_empty() && !cell_written(text, &lines(text, &t.src), row, col) {
-        return Some((text.to_string(), cb.src.clone()));
-    }
-    let (text, doc) = match pad_rows(text, t, &[(row, col)])? {
-        Some(pair) => pair,
-        None => (text.to_string(), doc),
-    };
-    let t = find_table(&doc.blocks, table_start)?;
-    let (r, w, off) = cell_edit(&text, t, row, col, body)?;
-    let start = r.start + off;
-    let mut new = String::with_capacity(text.len() + w.len());
-    new.push_str(&text[..r.start]);
-    new.push_str(&w);
-    new.push_str(&text[r.end..]);
-    Some((new, start..start + if w.as_str() == "| " { 0 } else { body.len() }))
+    let (new, range) = edit_cells(text, super::parse(text), table_start, std::iter::once(((row, col), body)))?;
+    Some((new, range?))
 }
 
 /// TSV の 1 つの値 (タブ・改行・引用符を含むなら引用符で囲む)
@@ -463,7 +476,11 @@ pub fn write_cell(text: &str, inner: Range<usize>, body: &str) -> (String, Range
 fn cell_splice(text: &str, inner: Range<usize>, body: &str) -> (Range<usize>, String, usize) {
     let (s, e) = (inner.start.min(text.len()), inner.end.min(text.len()));
     if s != e || body.is_empty() {
-        return (s..e, body.to_string(), 0);
+        let mut value = body.to_string();
+        if body.ends_with('\\') && text[e..].starts_with('|') {
+            value.push(' ');
+        }
+        return (s..e, value, 0);
     }
     let line_end = text[s..].find('\n').map_or(text.len(), |i| s + i);
     let pipe = text[s..line_end].find('|').filter(|&i| text[s..s + i].trim().is_empty());
@@ -754,57 +771,52 @@ pub fn fill_cells(text: &str, table_start: usize, row: usize, col: usize, grid: 
     if h == 0 || w == 0 {
         return None;
     }
-    let mut text = text.to_string();
-    // 列を足す (右端に)
-    loop {
-        let doc = super::parse(&text);
-        let t = find_table(&doc.blocks, table_start)?;
-        let ncol = ncol_of(t);
-        if ncol >= col + w {
-            break;
+    // 拡張するのは見出し・区切りと新しい行だけ。既存の本文行は書き込み先に限り edit_cells で補う。
+    let doc = super::parse(text);
+    let t = find_table(&doc.blocks, table_start)?;
+    let ls = lines(text, &t.src);
+    let ncol = ncol_of(t);
+    let width = ncol.max(col.checked_add(w)?);
+    let height = row.checked_add(h)?;
+    let mut edits = Vec::new();
+    if width > ncol {
+        for (l, cell) in [(ls.first()?, "   "), (ls.get(1)?, " --- ")] {
+            edits.push((l.end..l.end, append_cells(&text[l.start..l.end], cell, width - ncol)));
         }
-        text = apply(&text, t, 0, ncol - 1, TableCmd::ColRight)?.0;
     }
-    // 行を足す (下端に)
-    loop {
-        let doc = super::parse(&text);
-        let t = find_table(&doc.blocks, table_start)?;
-        let ls = lines(&text, &t.src);
-        let nrows = ls.len() - 1;
-        if nrows >= row + h {
-            break;
+    let nrows = ls.len().checked_sub(1)?;
+    if height > nrows {
+        let prefix = &text[ls.get(1)?.full_start..ls[1].start];
+        let at = ls.last()?.end;
+        let rows = format!("{}{}", eol_of(text), empty_row(prefix, width)).repeat(height - nrows);
+        // 本文がまだない場合、区切り行の列追加と挿入位置が同じになる。
+        edits.insert(0, (at..at, rows));
+    }
+    let expanded = splice(text, edits);
+    let doc = if expanded != text {
+        let parsed = super::parse(&expanded);
+        let after = find_table(&parsed.blocks, table_start)?;
+        let BlockKind::Table { cells, .. } = &t.kind else { return None };
+        let BlockKind::Table { cells: result, .. } = &after.kind else { return None };
+        if ncol_of(after) != width || result.len() != nrows.max(height) {
+            return None;
         }
-        text = apply(&text, t, nrows - 1, 0, TableCmd::RowBelow)?.0;
-    }
-    // 書いていないセル (行が短い) を埋める
-    {
-        let doc = super::parse(&text);
-        let t = find_table(&doc.blocks, table_start)?;
-        let ncol = ncol_of(t);
-        let ls = lines(&text, &t.src);
-        let mut edits = Vec::new();
-        for (i, l) in ls.iter().enumerate() {
-            let spans = split(&text, l);
-            if spans.len() < ncol {
-                let cell = if i == 1 { " --- |" } else { "   |" };
-                let tail = &text[l.start..l.end];
-                let lead = if tail.trim_end().ends_with('|') && !tail.trim_end().ends_with("\\|") { "" } else { "|" };
-                edits.push((l.end..l.end, format!("{lead}{}", cell.repeat(ncol - spans.len()))));
+        for (r, line) in cells.iter().enumerate() {
+            for (c, old) in line.iter().enumerate() {
+                if old.kind != cell_block(after, r, c)?.kind {
+                    return None;
+                }
             }
         }
-        text = splice(&text, edits);
-    }
-    // 値を書く (後ろのセルから)
-    let doc = super::parse(&text);
-    let t = find_table(&doc.blocks, table_start)?;
-    let mut edits = Vec::new();
-    for (i, r) in grid.iter().enumerate() {
-        for (j, v) in r.iter().enumerate() {
-            let Some((r, w, _)) = cell_edit(&text, t, row + i, col + j, v) else { continue };
-            edits.push((r, w));
-        }
-    }
-    Some((splice(&text, edits), (row, col)))
+        parsed
+    } else {
+        doc
+    };
+    let items = grid.iter().enumerate().flat_map(|(i, line)| {
+        line.iter().enumerate().map(move |(j, body)| ((row + i, col + j), body.as_str()))
+    });
+    let (new, _) = edit_cells(&expanded, doc, table_start, items)?;
+    Some((new, (row, col)))
 }
 
 #[cfg(test)]
@@ -1091,6 +1103,49 @@ mod tests {
         // 書式つきの値の流し込み
         let (n, _) = fill_cells(t, 0, 1, 0, &[vec!["**z**".to_string()]]).unwrap();
         assert!(n.contains("| **z** | x<br>y |"), "{n}");
+    }
+
+    #[test]
+    fn review2_paste_leaves_unrelated_paths_untouched() {
+        let src = "名前 | パス | 備考\n---|---|---\nA | C:\\work\\\nB | D:\\data | 使用中\nC | E:\\data | 保管中\n";
+        let (new, _) = fill(src, 0, 2, 2, &parse_tsv("確認済\n未確認")).unwrap();
+        assert_eq!(new, src.replace("使用中", "確認済").replace("保管中", "未確認"));
+        let clip = range_clip(src, 0, (3, 3), (1, 2)).unwrap();
+        let (new, _) = fill_cells(src, 0, 2, 1, &clip.cells).unwrap();
+        assert_eq!(new, src.replace("D:\\data | 使用中", "E:\\data | 保管中"));
+        let (new, _) = fill(src, 0, 1, 2, &parse_tsv("一\n二")).unwrap();
+        assert_eq!(cell_texts(&new)[1], ["A", "C:\\work\\", "一"]);
+    }
+
+    #[test]
+    fn review2_paste_expands_only_needed_rows() {
+        let src = "a|b\n---|---\nA|C:\\work\\\nB|D:\\data\n";
+        let (new, _) = fill(src, 0, 2, 1, &parse_tsv("X\tY")).unwrap();
+        assert!(new.contains("\nA|C:\\work\\\n"));
+        assert_eq!(cell_texts(&new)[2], ["B", "X", "Y"]);
+        let (new, _) = fill("a|b\n---|---", 0, 0, 1, &parse_tsv("X\tY\nP\tQ")).unwrap();
+        assert_eq!(cell_texts(&new), [["a", "X", "Y"], ["", "P", "Q"]]);
+    }
+
+    #[test]
+    fn review2_backslash_before_separator() {
+        let src = "名前|パス|備考\n---|---|---\nA|C:\\work|使用中\nB|D:\\data|保管中\n";
+        for body in [r"C:\work\\", r"C:\work\"] {
+            let (new, range) = write_cell_at(src, 0, 1, 1, body).unwrap();
+            assert_eq!(cell_texts(&new)[1], ["A", body, "使用中"]);
+            assert_eq!(&new[range], body);
+        }
+        assert!(write_cell_at(src, 0, 1, 1, "x|y").is_none());
+        assert!(fill_cells(src, 0, 1, 1, &[vec!["x|y".into()]]).is_none());
+    }
+
+    #[test]
+    fn review2_even_backslashes_inside_cell() {
+        let src = "列1 | 列2 | 列3\n---|---|---\nA | B\\\\|C\nD | E | F\n";
+        let (new, _) = write_cell_at(src, 0, 1, 2, "X").unwrap();
+        assert_eq!(cell_texts(&new)[1], ["A", r"B\\|C", "X"]);
+        let (new, _) = fill(src, 0, 1, 2, &parse_tsv("X\nY")).unwrap();
+        assert_eq!(cell_texts(&new)[1], ["A", r"B\\|C", "X"]);
     }
 
     #[test]
