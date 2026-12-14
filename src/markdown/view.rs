@@ -161,8 +161,12 @@ pub struct PreviewOutput {
     /// 描いた葉のブロックの (原文のバイト範囲, 上端, 下端)。縦位置はスクロールの内容の上端からの距離
     /// (スクロール量と同じ座標)。原文の順
     pub block_pos: Vec<BlockPos>,
+    /// 描いた脚注の本文の (原文のバイト範囲, 上端, 下端)。脚注は文書の最後にまとめて描くので、lock_pos とは別にする
+    pub footnote_pos: Vec<BlockPos>,
     /// 編集で書き換えた全文 (`EditIn::editable` のとき)
     pub edit: Option<EditCommit>,
+    /// 利用者に知らせること (編集の書き戻しを断った理由など)。ビュー自身も、しばらくの間ポインターの近くに出す
+    pub notice: Option<String>,
     /// Ctrl+Z / Ctrl+Y が押された (ソース側の履歴で戻す・進める)
     pub undo_req: Option<UndoReq>,
     /// 編集中のブロックの書式の状態 (ツールバーの表示用)。編集中でなければ `None`
@@ -1069,7 +1073,7 @@ fn build_job_math(
                 };
                 add(&mut job, &footnote_number(label), fmt, Some(&footnote_url(label).into()), &[(MarkKind::Atom, Color32::TRANSPARENT)]);
             }
-            Inline::Math { tex, display } => {
+            Inline::Math { tex, display, .. } => {
                 let mode = if *display { MathMode::Display } else { MathMode::Inline };
                 // 行内には、`$$` の書き方でも行内の形で組む
                 let built = env
@@ -1705,7 +1709,11 @@ fn render_blocks(cx: &mut Cx, ui: &mut egui::Ui, blocks: &[Block], id: egui::Id,
         }
     }
     if top {
+        // 脚注の本文は、原文の位置にかかわらず文書の最後に描く。本文の補間の点 (原文の位置が増えていく並び) には
+        // 混ぜず、別に持つ (混ぜると、分割表示のスクロールの連動が、脚注より後ろでずれる)
+        let n0 = cx.out.block_pos.len();
         render_footnotes(cx, ui, blocks, id);
+        cx.out.footnote_pos = cx.out.block_pos.split_off(n0.min(cx.out.block_pos.len()));
     }
     cx.depth -= 1;
 }
@@ -2694,6 +2702,37 @@ mod tests {
         assert!((o.scroll_y - 120.0).abs() < 1.0, "scroll_y = {}", o.scroll_y);
     }
 
+    /// 文書の途中の脚注の定義は、本文の補間の点に混ぜない (脚注はプレビューの最後に描く)
+    #[test]
+    fn footnote_positions_are_kept_apart_from_body_positions() {
+        let src = "最初の文章[^1]\n\n[^1]: ここに脚注の説明があります。\n\n## 第2章\n\n以降、本文が続く。\n";
+        let doc = crate::markdown::parse(src);
+        let ctx = egui::Context::default();
+        let plain = ViewOpts { font_size: 14.0, base_dir: None, scroll_to: None, set_scroll_y: None, find: None };
+        let mut out = None;
+        for _ in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 300.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| out = Some(show(ui, &doc, &plain, egui::Id::new("t"))));
+            });
+        }
+        let o = out.unwrap();
+        let def = src.find("[^1]:").unwrap();
+        let h2_start = src.find("## 第2章").unwrap();
+        assert!(o.block_pos.iter().all(|p| !(def..def + 5).contains(&p.0.start)), "{:?}", o.block_pos);
+        assert!(o.block_pos.windows(2).all(|w| w[0].0.start <= w[1].0.start && w[0].1 <= w[1].1), "{:?}", o.block_pos);
+        assert!(!o.footnote_pos.is_empty() && o.footnote_pos.iter().all(|p| p.0.start >= def && p.0.end <= h2_start), "{:?}", o.footnote_pos);
+        // 見出しの原文の位置が、本文の見出しの縦位置に対応する (脚注の定義に引きずられない)
+        let h2 = src.find("## 第2章").unwrap();
+        let y = crate::markdown::sync::src_to_preview_y(&o.block_pos, h2);
+        let head = o.block_pos.iter().find(|p| p.0.start == h2).unwrap();
+        assert!((y - head.1).abs() < 0.5, "{y} {head:?}");
+        assert!(y < o.footnote_pos[0].1, "脚注より上");
+    }
+
     #[test]
     fn highlight_wiring_renders_with_or_without_loaded_grammar() {
         let doc = sample_doc();
@@ -2953,7 +2992,7 @@ mod tests {
     // ---- 行内の数式 (場所取りの文字) ----
 
     fn math_inl(tex: &str) -> Inline {
-        Inline::Math { tex: tex.into(), display: false }
+        Inline::Math { tex: tex.into(), display: false, style: Style::default() }
     }
 
     /// 1 フレームの中で `f` を実行する (数式の組版は、フレームの中の入力 (テクスチャの上限など) を使う)
@@ -3357,7 +3396,7 @@ $E = mc^2$ 見出しHx
         assert!(maths.is_empty());
         assert!(job.sections.iter().all(|s| s.format.valign == TextFormat::default().valign));
         // 数式を組まないとき (env なし) は、元の書き方のまま文字で出す
-        let inl = vec![t("a "), math_inl("x^2"), t(" "), Inline::Math { tex: "y".into(), display: true }];
+        let inl = vec![t("a "), math_inl("x^2"), t(" "), Inline::Math { tex: "y".into(), display: true, style: Style::default() }];
         let (job, _, _, maths) = build_job_math(&inl, Base { size: 14.0, color: Color32::WHITE, bold: false }, &test_theme(), None);
         assert!(maths.is_empty());
         assert_eq!(job.text, "a $x^2$ $$y$$");

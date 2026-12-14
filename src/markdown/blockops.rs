@@ -295,14 +295,19 @@ impl Walk<'_> {
                     let id = self.next_container;
                     let mut k = 0;
                     for (row, line) in cells.iter().enumerate() {
+                        // 列が足りない行の補完のセルは、行の末尾の同じ位置に重なる。編集できるのは最初の 1 つだけ
+                        // (書き込むと原文にセルができ、次の補完のセルが最初になる)
+                        let mut last_empty: Option<usize> = None;
                         for (col, c) in line.iter().enumerate() {
+                            let dup = c.src.is_empty() && last_empty == Some(c.src.start);
+                            last_empty = c.src.is_empty().then_some(c.src.start);
                             self.out.push(Leaf {
                                 src: c.src.clone(),
                                 kind: LeafKind::Cell { table: b.src.start, row, col },
                                 top: top_idx,
                                 container: id,
                                 blk_idx: k,
-                                editable: (self.eligible)(c),
+                                editable: !dup && (self.eligible)(c),
                                 item: None,
                                 quote: None,
                                 footnote: self.footnote.0.clone(),
@@ -510,12 +515,10 @@ pub fn parse_marker(text: &str, start: usize) -> Option<Marker> {
     let text_at0 = if rest_empty { b.len() } else { mlen + gap };
     let tail = &line[text_at0.min(line.len())..];
     let (mut box_at, mut checked, mut text_at) = (None, false, text_at0);
-    if tail.len() >= 3
-        && matches!(&tail[..3], "[ ]" | "[x]" | "[X]")
-        && (tail.len() == 3 || matches!(tail.as_bytes()[3], b' ' | b'\t'))
-    {
+    let tb = tail.as_bytes();
+    if matches!(tb.get(..3), Some(b"[ ]" | b"[x]" | b"[X]")) && (tb.len() == 3 || matches!(tb[3], b' ' | b'\t')) {
         box_at = Some(text_at0);
-        checked = &tail[..3] != "[ ]";
+        checked = tb[1] != b' ';
         let after = text_at0 + 3;
         let sp2 = line.as_bytes()[after..].iter().take_while(|c| matches!(c, b' ' | b'\t')).count();
         text_at = if after + sp2 >= line.len() { line.len() } else { after + sp2 };
@@ -980,6 +983,12 @@ pub struct CodeShape {
     pub info: Range<usize>,
     /// 閉じのフェンスがあるか
     pub closed: bool,
+    /// フェンスの文字 (バッククォートか `~`。インデントのコードブロックは空白)
+    pub fence_char: char,
+    /// 開きのフェンスの文字数 (インデントのコードブロックは 0)
+    pub open_run: usize,
+    /// 閉じのフェンスの文字の範囲 (閉じが無いときは空)
+    pub close: Range<usize>,
 }
 
 /// コードブロック (`src`) の構造を調べる
@@ -992,7 +1001,7 @@ pub fn code_shape(text: &str, src: &Range<usize>) -> CodeShape {
     if run < 3 {
         // インデントのコードブロック
         let e = trimmed_end(text, &(start..end));
-        return CodeShape { fenced: false, region: start..e, first_at_line_start: false, info: e..e, closed: false };
+        return CodeShape { fenced: false, region: start..e, first_at_line_start: false, info: e..e, closed: false, fence_char: ' ', open_run: 0, close: e..e };
     }
     let fc = fence_char.unwrap();
     let first_le = line_end(text, start).min(end);
@@ -1004,15 +1013,18 @@ pub fn code_shape(text: &str, src: &Range<usize>) -> CodeShape {
     let last_ls = start + s.rfind('\n').map_or(0, |i| i + 1);
     let mut closed = false;
     let mut region_end = end;
+    let mut close = end..end;
     if last_ls > start && last_ls >= content_start {
         let last = text[last_ls..end].trim_matches(|c: char| c == '>' || c.is_whitespace());
         let n = last.chars().take_while(|&c| c == fc).count();
         if n >= run && last.chars().all(|c| c == fc) {
             closed = true;
             region_end = last_ls;
+            let lead = text[last_ls..end].bytes().take_while(|&b| b == b'>' || b.is_ascii_whitespace()).count();
+            close = (last_ls + lead)..(last_ls + lead + n);
         }
     }
-    CodeShape { fenced: true, region: content_start.min(region_end)..region_end, first_at_line_start: true, info, closed }
+    CodeShape { fenced: true, region: content_start.min(region_end)..region_end, first_at_line_start: true, info, closed, fence_char: fc, open_run: run, close }
 }
 
 /// 中身の編集欄の文字列 (中身の最後の改行は除く) を、原文の中身の範囲に書く文字列にする。
@@ -1050,6 +1062,17 @@ pub fn write_code(text: &str, src: &Range<usize>, prefix: &str, buf: &str, info:
     }
     let mut ed = Edits::default();
     ed.replace(shape.region.start, shape.region.len(), region);
+    // 中身にフェンスと同じ文字の並びがあるときは、衝突しない長さまでフェンスを延ばす (開きも閉じも)
+    if shape.fenced {
+        let longest = buf.lines().map(|l| l.trim_start().chars().take_while(|&c| c == shape.fence_char).count()).max().unwrap_or(0);
+        if longest >= shape.open_run {
+            let fence = shape.fence_char.to_string().repeat(longest + 1);
+            ed.replace(src.start.min(text.len()), shape.open_run, fence.clone());
+            if shape.closed {
+                ed.replace(shape.close.start, shape.close.len(), fence);
+            }
+        }
+    }
     if let (true, Some(info)) = (shape.fenced, info) {
         ed.replace(shape.info.start, shape.info.len(), info.trim());
     }
@@ -1613,5 +1636,51 @@ mod tests {
         let src = code_src(t);
         let (out, _) = write_code(t, &src, "", "a", None);
         assert_eq!(out, "```\na\n");
+    }
+
+    #[test]
+    fn write_code_extends_fence_when_body_collides() {
+        let t = "```markdown\nx\n```\n\n## next\n\ntext\n";
+        let src = code_src(t);
+        let (out, r) = write_code(t, &src, "", "a\n```\nb\n```", None);
+        assert_eq!(out, "````markdown\na\n```\nb\n```\n````\n\n## next\n\ntext\n");
+        assert_eq!(&out[r], "````markdown\na\n```\nb\n```\n````");
+        let doc = parse(&out);
+        assert_eq!(doc.blocks.len(), 3, "後ろのブロックが保たれる");
+        // 既に十分長いフェンスはそのまま
+        let t = "````\nx\n````\n";
+        let (out, _) = write_code(t, &code_src(t), "", "```\ny", None);
+        assert_eq!(out, "````\n```\ny\n````\n");
+        // 引用の中・チルダ
+        let t = "> ```\n> a\n> ```\n";
+        let src = code_src(t);
+        let p = prefix_for(t, src.start);
+        let (out, _) = write_code(t, &src, &p, "```\nb", None);
+        assert_eq!(out, "> ````\n> ```\n> b\n> ````\n");
+        let t = "~~~\na\n~~~\n";
+        let (out, _) = write_code(t, &code_src(t), "", "~~~\nb", None);
+        assert_eq!(out, "~~~~\n~~~\nb\n~~~~\n");
+    }
+
+    #[test]
+    fn list_ops_with_ascii_then_multibyte_text_do_not_panic() {
+        for body in ["A項目", "1件目", "AI関連", "📝 メモ", "[あ] x", "[x項"] {
+            let t = format!("- {body}\n- B項目\n");
+            let m = parse_marker(&t, 0).unwrap();
+            assert_eq!(m.box_at, None, "{body}");
+            let c = item_of(&t, body);
+            let p = para_range(&t, body);
+            assert!(split_item(&t, &c, &p, "a", "b").is_some());
+            let _ = indent_item(&t, &item_of(&t, "B項目"), Some(para_range(&t, "B項目").start), Caret::Start);
+            let _ = convert_list(&t, &c, true, Some(p.start), Caret::Start);
+            let _ = set_task(&t, &c, true, Some(p.start), Caret::Start);
+            let _ = merge_item(&t, &item_of(&t, "B項目"), &p, "x", &para_range(&t, "B項目"), 0);
+            let n = format!("1. {body}\n2. B項目\n");
+            let _ = parse_marker(&n, 0).unwrap();
+        }
+        let m = parse_marker("- [x]あ\n", 0).unwrap();
+        assert_eq!(m.box_at, None);
+        let m = parse_marker("- [X] あ\n", 0).unwrap();
+        assert_eq!((m.box_at, m.checked), (Some(2), true));
     }
 }

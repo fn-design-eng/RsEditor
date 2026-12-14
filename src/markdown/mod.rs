@@ -151,7 +151,8 @@ pub enum Inline {
     Image { url: String, alt: String, title: String, style: Style },
     /// 数式 (`$...$` / `$$...$$`)。`tex` は区切りの中の LaTeX。`display` は `$$` の書き方
     /// (段落が `$$...$$` だけならブロックの数式になり、ここには来ない)
-    Math { tex: String, display: bool },
+    /// `style` は数式を囲む書式 (リンク・強調など。数式だけのリンク `[$x$](url)` の行き先を保つ)
+    Math { tex: String, display: bool, style: Style },
     /// 行内の HTML (描画せず、原文を薄く出す)
     Html(String),
     /// 脚注の参照 (`[^label]`)。`label` は書いたままの名前

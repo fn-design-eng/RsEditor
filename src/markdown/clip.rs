@@ -238,9 +238,13 @@ fn inlines_html(inlines: &[Inline]) -> String {
             Inline::Image { url, alt, .. } => {
                 s.push_str(&format!("<img src=\"{}\" alt=\"{}\">", html_escape(url), html_escape(alt)));
             }
-            Inline::Math { tex, display } => {
+            Inline::Math { tex, display, style } => {
                 let d = if *display { "$$" } else { "$" };
-                s.push_str(&html_escape(&format!("{d}{tex}{d}")));
+                let t = html_escape(&format!("{d}{tex}{d}"));
+                match &style.link {
+                    Some(url) => s.push_str(&format!("<a href=\"{}\">{t}</a>", html_escape(url))),
+                    None => s.push_str(&t),
+                }
             }
             Inline::Html(raw) => s.push_str(&html_escape(raw)),
             Inline::FootnoteRef(label) => s.push_str(&format!("<sup>[{}]</sup>", html_escape(label))),
