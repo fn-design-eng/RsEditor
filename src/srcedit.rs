@@ -339,8 +339,12 @@ struct Mem {
     ime: Option<usize>,
     /// 変換中の文字を本文に入れてある (空の変換中の文字が来たら外す)
     ime_preedit: bool,
-    /// 変換中の文字が空になった (取り消しか確定の直前)。次の変換の始まりで履歴の段を閉じる
-    ime_emptied: bool,
+    /// 変換中の文字が置き換えた元の文字と選択 (変換中の書き換えは履歴に入れない一時的な編集で、
+    /// 確定したときに 1 段として記録し、取り消したときは元に戻す)
+    ime_orig: Option<ImeOrig>,
+    /// 検索などの飛び先の文字位置の確かめ直し (文字位置, 前に見た画面上の y, 残りの回数)。
+    /// 折り返しの行数の見積もりが実測で直ったら、見える位置へ置き直す
+    jump: Option<(usize, f32, u8)>,
     /// 前の描画の、本文の左上 (画面上) と見えている範囲。同じ描画にクリックと入力が届いたとき、
     /// 届いた順に、クリックした所へキャレットを動かしてから入力を処理するため
     /// (本文の左上, 見えている範囲, 縦・横のスクロールバーが出ているか)
@@ -357,6 +361,19 @@ struct Mem {
     view_h: f32,
     /// ダブルクリック・トリプルクリックで選んだ範囲 (ドラッグでは、その単位で広げる)
     drag_unit: Option<(CCursorRange, DragUnit)>,
+}
+
+/// 変換中の文字が本文に入る前の状態
+#[derive(Clone)]
+struct ImeOrig {
+    /// 変換中の文字の先頭 (文字位置)
+    start: usize,
+    /// 変換中の文字が置き換えた (選んであった) 文字
+    removed: String,
+    /// 変換を始める前の選択範囲
+    range: CCursorRange,
+    /// 今、本文に入っている変換中の文字
+    pre: String,
 }
 
 // ---- 取り消しの履歴 (差分で持つ) ----
@@ -429,9 +446,14 @@ impl History {
     /// 書き換えを記録する。`kind` が前と同じで続けて (`TYPING_MERGE_SECS` 以内に) 来たら、前の段に足す
     fn record(&mut self, edit: Edit, before: CCursorRange, after: CCursorRange, kind: EditKind, now: f64) {
         // IME の 1 回の変換 (変換中の書き換えから確定まで) は、時間がかかっても 1 段にまとめる
+        // (打ち続けるときは、前の書き換えの後の選択と、今回の書き換えの前の選択が同じときだけ。
+        // 検索などで選択が動いていたら、別の段にする)
         let merge = kind != EditKind::Other
             && matches!(self.open, Some((t, k)) if k == kind && (kind == EditKind::Ime || now - t < TYPING_MERGE_SECS))
-            && !self.undo.is_empty();
+            && self.undo.back().is_some_and(|g| {
+                kind == EditKind::Ime
+                    || (g.after.primary.index == before.primary.index && g.after.secondary.index == before.secondary.index)
+            });
         self.redo.clear();
         self.bytes += edit.removed.len() + edit.inserted.len();
         if merge {
@@ -575,6 +597,19 @@ enum DragUnit {
     Word,
     Line,
 }
+
+/// 書き換えを履歴にどう入れるか
+enum Rec {
+    /// 普通に 1 つの書き換えとして
+    Normal,
+    /// 入れない (変換中の文字の出し入れ)
+    Skip,
+    /// 変換を始める前の (文字, 選択) からの書き換えとして
+    Orig(String, CCursorRange),
+}
+
+/// 検索などで飛んだ先の位置を、折り返しの行数が直った後に確かめ直す回数の上限
+const JUMP_RECHECKS: u8 = 90;
 
 /// 続けて打った文字を 1 回の取り消しにまとめる時間 (秒)
 const TYPING_MERGE_SECS: f64 = 1.0;
@@ -886,7 +921,15 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
         if range.primary != range.secondary {
             range = CCursorRange::one(range.sorted()[1]);
         }
-        history(&ctx, id).lock().break_group();
+        let hist = history(&ctx, id);
+        let mut hist = hist.lock();
+        hist.break_group();
+        // 本文に入ったままの変換中の文字は、確定した書き換えとして履歴へ入れる
+        if let Some(o) = mem.ime_orig.take().filter(|o| o.removed != o.pre) {
+            let at = index.char_to_byte(text, o.start);
+            hist.record(Edit { at, removed: o.removed, inserted: o.pre }, o.range, range, EditKind::Ime, now);
+            hist.break_group();
+        }
     }
 
     mem.pressed_in_stream = false;
@@ -1245,8 +1288,32 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
         if let Some(c) = p.scroll_to_char {
             let r = char_rect(ui, CCursor { index: c.min(index.total_chars()), prefer_next_row: true }).expand2(egui::vec2(0.5, 0.0));
             ui.scroll_to_rect(r, Some(egui::Align::Center));
-        } else if follow {
-            ui.scroll_to_rect(cr.expand2(egui::vec2(char_w, 0.0)), None);
+            // 折り返しの行数の見積もりが、飛んだ先の付近を描いて直ると位置がずれるので、
+            // 後の描画で位置を確かめ直す (この描画で求めた画面上の y を覚えておく)
+            mem.jump = (wrap_w.is_some()).then_some((c, r.min.y - rect.min.y, JUMP_RECHECKS));
+            ui.ctx().request_repaint();
+        } else if follow || changed {
+            mem.jump = None;
+            if follow {
+                ui.scroll_to_rect(cr.expand2(egui::vec2(char_w, 0.0)), None);
+            }
+        } else if let Some((c, y0, left)) = mem.jump {
+            let r = char_rect(ui, CCursor { index: c.min(index.total_chars()), prefer_next_row: true }).expand2(egui::vec2(0.5, 0.0));
+            let y = r.min.y - rect.min.y;
+            // 利用者がスクロールした・見積もりが直って位置が定まり、目的の行が見えている: 終わり
+            let user_scrolled = ui.input(|i| i.raw_scroll_delta != egui::Vec2::ZERO);
+            let moved = (y - y0).abs() > 0.5;
+            let shown = y >= vp.min.y && y + row_h <= vp.max.y;
+            if user_scrolled || left == 0 || (!moved && shown) {
+                mem.jump = None;
+            } else {
+                if moved {
+                    // 見積もりが実測で直った: 置き直して、もう一度確かめる
+                    ui.scroll_to_rect(r, Some(egui::Align::Center));
+                }
+                ui.ctx().request_repaint();
+                mem.jump = Some((c, y, left - 1));
+            }
         }
         resp
     });
@@ -1487,6 +1554,33 @@ impl Editor<'_> {
 
     /// 文字範囲 `a..b` を `ins` に置き換え、キャレットを入れた文字の後ろへ
     fn replace(&mut self, a: usize, b: usize, ins: &str, kind: EditKind) {
+        // 変換中の文字が本文に入ったままなら、先に履歴へ入れる
+        self.flush_ime();
+        self.replace_ex(a, b, ins, kind, Rec::Normal);
+    }
+
+    /// 本文に入ったままの変換中の文字を、確定した書き換えとして履歴へ入れる (置き換えた元の文字 → 変換中の文字)
+    fn record_ime(&mut self, o: ImeOrig) {
+        if o.removed == o.pre {
+            return;
+        }
+        let at = self.index.char_to_byte(self.text, o.start);
+        self.hist.break_group();
+        self.hist.record(Edit { at, removed: o.removed, inserted: o.pre }, o.range, *self.range, EditKind::Ime, self.now);
+        self.hist.break_group();
+    }
+
+    /// 変換を終えて、変換中の文字を本文に残す (履歴へ入れ、変換の印を外す)
+    fn flush_ime(&mut self) {
+        if let Some(o) = self.mem.ime_orig.take() {
+            self.record_ime(o);
+            self.mem.ime = None;
+            self.mem.ime_preedit = false;
+        }
+    }
+
+    /// `replace` の本体。`rec` で履歴への入れ方を選ぶ
+    fn replace_ex(&mut self, a: usize, b: usize, ins: &str, kind: EditKind, rec: Rec) {
         if a == b && ins.is_empty() {
             return;
         }
@@ -1504,7 +1598,16 @@ impl Editor<'_> {
         self.mem.dragging = false;
         let before = *self.range;
         *self.range = CCursorRange::one(CCursor::new(caret));
-        self.hist.record(Edit { at: ba, removed, inserted: ins.to_owned() }, before, *self.range, kind, self.now);
+        match rec {
+            Rec::Normal => self.hist.record(Edit { at: ba, removed, inserted: ins.to_owned() }, before, *self.range, kind, self.now),
+            // 変換中の文字の出し入れは、履歴に入れない
+            Rec::Skip => {}
+            // 確定: 変換を始める前の文字 → 確定の文字、を 1 段に
+            Rec::Orig(orig_removed, orig_before) => {
+                self.hist.break_group();
+                self.hist.record(Edit { at: ba, removed: orig_removed, inserted: ins.to_owned() }, orig_before, *self.range, kind, self.now);
+            }
+        }
         self.changed = true;
         self.follow = true;
         self.mem.pref_x = None;
@@ -1831,6 +1934,7 @@ impl Editor<'_> {
 
     /// 取り消し (`redo` ならやり直し)
     fn undo(&mut self, redo: bool) {
+        self.flush_ime();
         // 行の表は、書き換えた所だけ直す (ほかの行の、描いて測った表示の行数を保つ)
         let index = &mut *self.index;
         let edits = &mut self.edits;
@@ -1863,23 +1967,40 @@ impl Editor<'_> {
                 if s == "\n" || s == "\r" {
                     return;
                 }
+                // 選択が変換中の文字から動いていたら、その変換は終えて本文に残す
+                let [a, b] = self.range.sorted();
+                if self.mem.ime_orig.as_ref().is_some_and(|o| a.index != o.start || b.index != o.start + o.pre.chars().count()) {
+                    self.flush_ime();
+                }
                 let [a, b] = self.range.sorted();
                 let start = a.index;
-                if !s.is_empty() && self.mem.ime_emptied {
-                    // 前の変換が (確定せずに) 空になって終わった後の、新しい変換
-                    self.hist.break_group();
+                if s.is_empty() {
+                    // 空の変換中の文字は、取り消しか確定の直前: 変換前の文字と選択に戻す。
+                    // 確定なら、続く Commit が (戻した選択を) 確定の文字に置き換え、変換前からの 1 段になる。
+                    // 取り消しなら、本文も履歴 (取り消し・やり直し) も変換の前のまま
+                    if let Some(o) = self.mem.ime_orig.take() {
+                        self.replace_ex(a.index, b.index, &o.removed, EditKind::Ime, Rec::Skip);
+                        let n = self.total();
+                        let c = |c: CCursor| CCursor { index: c.index.min(n), prefer_next_row: c.prefer_next_row };
+                        *self.range = CCursorRange::two(c(o.range.secondary), c(o.range.primary));
+                    }
+                    // 変換中の印を外す (矢印などを編集に使えるように)
+                    self.mem.ime = None;
+                    self.mem.ime_preedit = false;
+                    return;
                 }
-                if a != b || !s.is_empty() {
-                    self.replace(a.index, b.index, s, EditKind::Ime);
-                }
+                let mut o = self.mem.ime_orig.take().unwrap_or_else(|| {
+                    let (ba, bb) = (self.index.char_to_byte(self.text, a.index), self.index.char_to_byte(self.text, b.index));
+                    ImeOrig { start, removed: self.text[ba..bb].to_owned(), range: *self.range, pre: String::new() }
+                });
+                // 変換中の文字の出し入れは履歴に入れない (確定したときに、変換前からの 1 段として入れる)
+                self.replace_ex(a.index, b.index, s, EditKind::Ime, Rec::Skip);
                 let end = start + s.chars().count();
                 *self.range = CCursorRange::two(CCursor::new(start), CCursor::new(end));
-                // 変換中の文字が空になったら、変換中の印を外す (矢印などを編集に使えるように)。
-                // 遅れて届く確定は、同じ段に入れる (`ime_emptied`)
-                self.mem.ime = (!s.is_empty()).then_some(start);
-                // 空の変換中の文字は、取り消しか確定の直前。確定なら同じ段に入れるので、ここでは閉じない
-                self.mem.ime_preedit = !s.is_empty();
-                self.mem.ime_emptied = s.is_empty();
+                o.pre = s.clone();
+                self.mem.ime_orig = Some(o);
+                self.mem.ime = Some(start);
+                self.mem.ime_preedit = true;
             }
             ImeEvent::Commit(s) => {
                 if s == "\n" || s == "\r" {
@@ -1888,17 +2009,35 @@ impl Editor<'_> {
                 // 変換の途中で選択が動いていなければ、変換中の文字 (選んである) を確定の文字に置き換える
                 let started = self.mem.ime.take();
                 self.mem.ime_preedit = false;
-                self.mem.ime_emptied = false;
+                let orig = self.mem.ime_orig.take();
                 let start = self.range.sorted()[0].index;
                 if !s.is_empty() && started.is_none_or(|a| a == start) {
-                    self.insert(s, EditKind::Ime);
+                    match orig {
+                        // 変換中の文字が本文に入ったまま: 変換前の文字 → 確定の文字、を 1 段に
+                        Some(o) => {
+                            let [a, b] = self.range.sorted();
+                            self.replace_ex(a.index, b.index, s, EditKind::Ime, Rec::Orig(o.removed, o.range));
+                        }
+                        None => self.insert(s, EditKind::Ime),
+                    }
                     self.hist.break_group();
                 } else {
+                    if let Some(o) = orig {
+                        self.record_ime(o);
+                    }
                     let c = self.range.primary.index;
                     *self.range = CCursorRange::one(CCursor::new(c));
                 }
             }
             ImeEvent::Disabled => {
+                // 変換中の文字が本文に入ったまま (固まった状態を戻すときなど): 文字は残し、
+                // 選択を末尾へ畳んで履歴を区切る (続く入力が、未確定の文字を置き換えないように)
+                if self.mem.ime_orig.is_some() {
+                    let [_, end] = self.range.sorted();
+                    *self.range = CCursorRange::one(end);
+                    self.flush_ime();
+                    self.hist.break_group();
+                }
                 self.mem.ime = None;
                 self.mem.ime_preedit = false;
             }
@@ -2334,5 +2473,221 @@ mod tests {
         assert_eq!(word_at(t, &i, 8), (7, 9));
         assert_eq!(word_at(t, &i, 12), (12, 13));
         assert_eq!(word_at(t, &i, 18), (17, 20));
+    }
+
+    /// `show` を何フレームか動かす試験用の枠
+    struct Hn {
+        ctx: egui::Context,
+        text: String,
+        index: LineIndex,
+        rev: u64,
+        t: f64,
+        id: Id,
+        wrap: bool,
+        composing: bool,
+    }
+
+    impl Hn {
+        fn new(text: &str) -> Self {
+            let mut h = Hn { ctx: egui::Context::default(), text: text.to_owned(), index: LineIndex::build(text), rev: 0, t: 1.0, id: Id::new("ed"), wrap: false, composing: false };
+            h.ctx.memory_mut(|m| m.request_focus(h.id));
+            h.frame(vec![], None);
+            h.frame(vec![], None);
+            h
+        }
+
+        fn frame(&mut self, events: Vec<Event>, scroll_to_char: Option<usize>) -> Output {
+            self.t += 0.05;
+            let raw = egui::RawInput {
+                time: Some(self.t),
+                events,
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))),
+                ..Default::default()
+            };
+            let mut res = None;
+            let (text, index, rev, id, wrap, composing) = (&mut self.text, &mut self.index, &mut self.rev, self.id, self.wrap, self.composing);
+            let _ = self.ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let p = Params {
+                        id,
+                        scroll_id: Id::new("sc"),
+                        font: FontId::monospace(14.0),
+                        text_color: Color32::WHITE,
+                        highlights: &[],
+                        current: None,
+                        colors: (Color32::YELLOW, Color32::RED),
+                        composing,
+                        segs: &[],
+                        wrap,
+                        markdown: false,
+                        fg: &[],
+                        marks: &[],
+                        scroll_to_char,
+                        set_offset_y: None,
+                    };
+                    let o = show(ui, text, index, *rev, &p);
+                    if o.changed {
+                        *rev += 1;
+                    }
+                    res = Some(o);
+                });
+            });
+            res.unwrap()
+        }
+
+        fn set_sel(&mut self, a: usize, b: usize) {
+            let mut st = egui::text_edit::TextEditState::load(&self.ctx, self.id).unwrap_or_default();
+            st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
+            st.store(&self.ctx, self.id);
+        }
+
+        fn sel(&self) -> (usize, usize) {
+            let r = egui::text_edit::TextEditState::load(&self.ctx, self.id).unwrap().cursor.char_range().unwrap();
+            let [a, b] = r.sorted();
+            (a.index, b.index)
+        }
+
+        fn key(&mut self, key: Key, modifiers: egui::Modifiers) {
+            self.frame(vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }], None);
+        }
+
+        /// ImeGuard を通した IME の入力を、1 フレームで届ける
+        fn feed(&mut self, g: &mut crate::ImeGuard, mut events: Vec<Event>) {
+            g.filter(self.t + 0.05, &mut events);
+            self.composing = g.composing;
+            self.frame(events, None);
+        }
+
+        fn undo_redo_len(&self) -> (usize, usize) {
+            let h = history(&self.ctx, self.id);
+            let h = h.lock();
+            (h.undo.len(), h.redo.len())
+        }
+    }
+
+    fn ime(e: ImeEvent) -> Event {
+        Event::Ime(e)
+    }
+
+    /// 文字を選んだまま変換を始めて取り消すと、選んでいた文字と選択が戻る (履歴も変わらない)
+    #[test]
+    fn ime_cancel_restores_selected_text_and_keeps_history() {
+        let mut h = Hn::new("東京都に住んでいます");
+        let mut g = crate::ImeGuard::default();
+        h.set_sel(0, 3);
+        h.frame(vec![], None);
+        h.feed(&mut g, vec![ime(ImeEvent::Enabled), ime(ImeEvent::Preedit("お".into()))]);
+        assert_eq!(h.text, "おに住んでいます");
+        h.feed(&mut g, vec![ime(ImeEvent::Preedit("おおさか".into()))]);
+        assert_eq!(h.text, "おおさかに住んでいます");
+        // 取り消し (ImeGuard が Disabled の前に空の Preedit を足す)
+        h.feed(&mut g, vec![ime(ImeEvent::Disabled)]);
+        assert_eq!(h.text, "東京都に住んでいます");
+        assert_eq!(h.sel(), (0, 3));
+        assert_eq!(h.undo_redo_len(), (0, 0), "取り消しは履歴を変えない");
+        // 取り消しの後の確定は、選んでいた文字を置き換え、変換前からの 1 段になる
+        h.feed(&mut g, vec![ime(ImeEvent::Enabled), ime(ImeEvent::Preedit("おおさか".into()))]);
+        h.feed(&mut g, vec![ime(ImeEvent::Disabled), ime(ImeEvent::Commit("大阪".into()))]);
+        assert_eq!(h.text, "大阪に住んでいます");
+        assert_eq!(h.undo_redo_len(), (1, 0));
+        h.key(Key::Z, egui::Modifiers::COMMAND);
+        assert_eq!(h.text, "東京都に住んでいます");
+        assert_eq!(h.sel(), (0, 3));
+        h.key(Key::Y, egui::Modifiers::COMMAND);
+        assert_eq!(h.text, "大阪に住んでいます");
+    }
+
+    /// 変換を取り消しただけでは、やり直し (Ctrl+Y) の履歴が消えない
+    #[test]
+    fn ime_cancel_keeps_redo_history() {
+        let mut h = Hn::new("");
+        let mut g = crate::ImeGuard::default();
+        h.frame(vec![Event::Text("ab".into())], None);
+        h.key(Key::Z, egui::Modifiers::COMMAND);
+        assert_eq!(h.text, "");
+        assert_eq!(h.undo_redo_len(), (0, 1));
+        h.feed(&mut g, vec![ime(ImeEvent::Enabled), ime(ImeEvent::Preedit("あ".into()))]);
+        assert_eq!(h.text, "あ");
+        h.feed(&mut g, vec![ime(ImeEvent::Disabled)]);
+        assert_eq!(h.text, "");
+        assert_eq!(h.undo_redo_len(), (0, 1), "取り消し・やり直しの履歴の両方が変わらない");
+        h.key(Key::Y, egui::Modifiers::COMMAND);
+        assert_eq!(h.text, "ab");
+    }
+
+    /// Windows の確定: 確定の直前に空の Preedit が届いても、取り消しにしない
+    #[test]
+    fn ime_empty_preedit_before_commit_is_not_a_cancel() {
+        let mut h = Hn::new("xyz");
+        let mut g = crate::ImeGuard::default();
+        h.set_sel(1, 2);
+        h.frame(vec![], None);
+        h.feed(&mut g, vec![ime(ImeEvent::Enabled), ime(ImeEvent::Preedit("あ".into()))]);
+        h.feed(&mut g, vec![ime(ImeEvent::Preedit(String::new())), ime(ImeEvent::Commit("亜".into())), ime(ImeEvent::Disabled)]);
+        assert_eq!(h.text, "x亜z");
+        assert_eq!(h.undo_redo_len(), (1, 0));
+        h.key(Key::Z, egui::Modifiers::COMMAND);
+        assert_eq!(h.text, "xyz");
+    }
+
+    /// 変換の状態が固まった後の Tab: 未確定の文字は残り、Tab はその後ろに入る (履歴も区切る)
+    #[test]
+    fn ime_stuck_release_keeps_preedit_before_tab() {
+        let mut h = Hn::new("abc");
+        let mut g = crate::ImeGuard::default();
+        h.set_sel(3, 3);
+        h.frame(vec![], None);
+        h.feed(&mut g, vec![ime(ImeEvent::Enabled), ime(ImeEvent::Preedit("あい".into()))]);
+        assert_eq!(h.text, "abcあい");
+        h.t += 5.0;
+        g.os_composing = Some(false);
+        let tab = Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        h.feed(&mut g, vec![tab]);
+        assert_eq!(h.text, "abcあい\t");
+        assert_eq!(h.sel(), (6, 6));
+        h.key(Key::Z, egui::Modifiers::COMMAND);
+        assert_eq!(h.text, "abcあい", "Tab だけが戻る");
+        h.key(Key::Z, egui::Modifiers::COMMAND);
+        assert_eq!(h.text, "abc");
+    }
+
+    /// 検索などで選択が外から動いたら、続けて打った文字を前の入力にまとめない
+    #[test]
+    fn typing_is_not_merged_after_selection_moved() {
+        for use_break in [true, false] {
+            let mut h = Hn::new("abc xyz abc");
+            h.set_sel(0, 0);
+            h.frame(vec![Event::Text("q".into())], None);
+            assert_eq!(h.text, "qabc xyz abc");
+            // 検索で別の一致を選ぶ
+            if use_break {
+                history(&h.ctx, h.id).lock().break_group();
+            }
+            h.set_sel(9, 12);
+            h.frame(vec![], None);
+            h.frame(vec![Event::Text("r".into())], None);
+            assert_eq!(h.text, "qabc xyz r");
+            h.key(Key::Z, egui::Modifiers::COMMAND);
+            assert_eq!(h.text, "qabc xyz abc", "{use_break}: 移った先の入力だけが戻る");
+        }
+    }
+
+    /// 折り返しで、飛んだ先の位置を見積もりが直った後に確かめ直す (画面の外に出ない)
+    #[test]
+    fn wrapped_jump_is_rechecked_after_rows_are_measured() {
+        let mut lines: Vec<String> = (0..40).map(|_| "\t".repeat(300)).collect();
+        lines.push("target".into());
+        let text = lines.join("\n");
+        let target_line = lines.len() - 1;
+        let target = text.chars().count() - 6;
+        let mut h = Hn::new(&text);
+        h.wrap = true;
+        h.frame(vec![], None);
+        h.frame(vec![], Some(target));
+        let mut seen = false;
+        for _ in 0..30 {
+            let o = h.frame(vec![], None);
+            seen = o.visible.iter().any(|&(l, y)| l == target_line && y >= 0.0 && y < 300.0);        }
+        assert!(seen, "飛んだ先の行が見えている");
     }
 }

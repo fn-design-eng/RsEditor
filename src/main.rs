@@ -760,6 +760,8 @@ fn editor_sel(ctx: &egui::Context, id: egui::Id) -> Option<(usize, usize)> {
 
 /// 編集欄の選択範囲を設定する (次の描画から反映される)
 fn set_editor_sel(ctx: &egui::Context, id: egui::Id, start: usize, end: usize) {
+    // 外から選択を動かしたら (検索で別の一致へ移ったときなど)、次の入力を前の入力にまとめない
+    srcedit::history(ctx, id).lock().break_group();
     let mut state = TextEditState::load(ctx, id).unwrap_or_default();
     state.cursor.set_char_range(Some(CCursorRange::two(
         CCursor::new(start),
