@@ -301,9 +301,9 @@ impl RichText {
                     push_style(&mut runs, &mut n, &RichStyle::from(style), 1);
                     atoms.push(Atom::Image { url: url.clone(), alt: alt.clone(), title: title.clone() });
                 }
-                Inline::Math { tex, display } => {
+                Inline::Math { tex, display, style } => {
                     text.push(ATOM_CHAR);
-                    push_style(&mut runs, &mut n, &RichStyle::default(), 1);
+                    push_style(&mut runs, &mut n, &RichStyle::from(style), 1);
                     atoms.push(Atom::Math { tex: tex.clone(), display: *display });
                 }
                 Inline::FootnoteRef(label) => {
@@ -1193,7 +1193,7 @@ fn reparse(md: &str) -> Option<RichText> {
         [] => Some(RichText::default()),
         [b] => match &b.kind {
             BlockKind::Paragraph { inlines } | BlockKind::Heading { inlines, .. } => Some(RichText::from_inlines(inlines)),
-            BlockKind::Math { tex } => Some(RichText::from_inlines(&[Inline::Math { tex: tex.clone(), display: true }])),
+            BlockKind::Math { tex } => Some(RichText::from_inlines(&[Inline::Math { tex: tex.clone(), display: true, style: Style::default() }])),
             _ => None,
         },
         _ => None,
@@ -1715,6 +1715,24 @@ mod tests {
     }
 
     #[test]
+    fn math_inside_link_keeps_the_link() {
+        let s = "説明は [$E=mc^2$](https://example.com) を参照";
+        let r = rt(s);
+        assert_eq!(r.atoms, vec![Atom::Math { tex: "E=mc^2".into(), display: false }]);
+        let at = r.text.chars().position(|c| c == ATOM_CHAR).unwrap();
+        assert_eq!(style_of(&r, at).link.as_deref(), Some("https://example.com"));
+        assert_eq!(roundtrip(s), s);
+        // 「説明」を書き換えても、数式のリンクは残る
+        let mut r = rt(s);
+        r.apply_edit("詳細は \u{FFFC} を参照", None);
+        let md = r.to_markdown(&Conventions::default());
+        assert!(md.contains("[$E=mc^2$](https://example.com)"), "{md}");
+        // 数式だけの段落のリンクは、ブロックの数式にしない
+        let doc = crate::markdown::parse("[$$x$$](https://example.com)\n");
+        assert!(matches!(doc.blocks[0].kind, BlockKind::Paragraph { .. }), "{:?}", doc.blocks[0].kind);
+    }
+
+    #[test]
     fn images() {
         let r = rt("a ![alt text](img/a.png) b");
         assert_eq!(r.atoms, vec![Atom::Image { url: "img/a.png".into(), alt: "alt text".into(), title: String::new() }]);
@@ -1946,7 +1964,7 @@ mod tests {
         let (a, b) = r.split_at(5);
         assert_eq!(a.atoms.len(), 1);
         assert_eq!(b.atoms.len(), 1);
-        assert_eq!(a.to_markdown(&Conventions::default()), "ab **c**$x$");
+        assert_eq!(a.to_markdown(&Conventions::default()), "ab **c$x$**", "数式も周りの書式を保つ");
         // 端
         let (a, b) = r.split_at(999);
         assert_eq!(a, r);

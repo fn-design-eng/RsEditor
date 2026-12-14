@@ -58,6 +58,12 @@ pub enum FormatCmd {
 
 #[cfg(test)]
 thread_local! {
+    /// 次の書き戻しを断る (テスト用。断ったときに編集欄と選択が戻ることの確認)
+    #[cfg(test)]
+    static REJECT_NEXT_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
     /// 編集できる表で、セルの文字の位置を計算した回数 (テスト用。見えていないセルを飛ばすことの確認)
     static TABLE_POS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -269,6 +275,8 @@ struct Active {
     auto_redo: Option<AutoRedo>,
     /// まだ原文にない空の段落を、引用として作る (行頭の `> ` を変えたとき。最初の文字で `> ` を付けて書く)
     quote_new: bool,
+    /// このフレームの入力を受ける前の選択 (文字。(選択の反対側, カーソル))。書き戻しを断ったとき、これに戻す
+    prev_sel: Option<(usize, usize)>,
 }
 
 /// 記法をブロックに変える前の状態
@@ -550,6 +558,8 @@ pub(super) struct EdRt<'a> {
     msel_req: Option<MReq>,
     /// 段落 (の一部・複数) のコピー
     copy_blocks: Option<BlocksCopy>,
+    /// 利用者に知らせること (書き戻しを断ったときの理由)
+    notice: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -625,6 +635,7 @@ impl Active {
             auto_undo: None,
             auto_redo: None,
             quote_new: false,
+            prev_sel: None,
         }
     }
 
@@ -787,10 +798,21 @@ fn snap_mid(buf: &str, idx: usize, right: bool) -> usize {
 
 /// 書式つきテキストを、段落・見出しの原文にする
 pub(super) fn body_of(level: Option<u8>, rich: &RichText, conv: &Conventions) -> String {
-    let md = rich.to_markdown(conv);
     match level {
-        Some(l) => rich::heading_markdown(l, &md),
-        None => md,
+        Some(l) => {
+            // 見出しは 1 行。強制改行 (Shift+Enter) は、Markdown にする前に空白にする
+            // (Markdown にしてから改行だけを空白にすると、`前半\ 後半` のようにバックスラッシュが残る)
+            let mut flat;
+            let rich = if rich.text.contains('\n') {
+                flat = rich.clone();
+                flat.text = flat.text.replace('\n', " ");
+                &flat
+            } else {
+                rich
+            };
+            rich::heading_markdown(l, &rich.to_markdown(conv))
+        }
+        None => rich.to_markdown(conv),
     }
 }
 
@@ -1308,6 +1330,7 @@ impl<'a> EdRt<'a> {
             hits: Vec::new(),
             msel_req: None,
             copy_blocks: None,
+            notice: None,
         }
     }
 
@@ -1738,6 +1761,19 @@ impl<'a> EdRt<'a> {
             });
             ctx.request_repaint();
         }
+        // 書き戻しを断った理由は、しばらくの間、ポインターの近くに出す
+        if let Some(msg) = self.notice.take() {
+            out.notice = Some(msg.clone());
+            let until = ctx.input(|i| i.time) + 4.0;
+            ctx.data_mut(|d| d.insert_temp(self.key.with("notice"), (msg, until)));
+        }
+        if let Some((msg, until)) = ctx.data(|d| d.get_temp::<(String, f64)>(self.key.with("notice"))) {
+            if ctx.input(|i| i.time) < until {
+                let layer = egui::LayerId::new(egui::Order::Tooltip, self.key.with("notice_layer"));
+                egui::show_tooltip_text(ctx, layer, self.key.with("notice_tip"), msg);
+                ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            }
+        }
         out.undo_req = self.undo_req;
         out.edit_info = self.info;
         out.table_copy = self.copy.take();
@@ -1940,15 +1976,44 @@ fn set_cursor(ctx: &egui::Context, te_id: egui::Id, range: CCursorRange) {
 
 /// 編集中のブロックの内容を原文へ書き戻す。空なら (種類に応じて) 原文のブロックを取り除く。
 /// `range` は原文でのブロックの範囲 (まだ原文にない段落なら `None`)。書き換えた後の範囲に更新する
-fn sync_to_source(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, kind: CommitKind) {
+fn sync_to_source(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, kind: CommitKind) -> bool {
+    if sync_inner(ed, st, range, kind) {
+        return true;
+    }
+    reject_sync(ed, st, range);
+    false
+}
+
+/// 書き戻しを断ったとき: 編集欄を、原文のブロックの内容 (編集の前の状態) と入力の前の選択に戻し、理由を知らせる。
+/// 断った変更は、原文にも取り消しの履歴にも入っていない
+fn reject_sync(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>) {
+    ed.notice = Some("この編集は、文書のほかの部分の構造を変えてしまうため、反映しませんでした".to_string());
+    let Anchor::Block(start) = st.anchor else { return };
+    let text = ed.cur_text();
+    let doc = crate::markdown::parse(text);
+    let Some(b) = ops::find_block(&doc.blocks, start) else { return };
+    let sel = st.prev_sel;
+    st.reload(b, text, sel.map_or(0, |s| s.1));
+    *range = Some(b.src.clone());
+    if let Some(s) = sel {
+        st.caret = None;
+        st.sel_restore = Some(s);
+    }
+    st.focus_req = true;
+}
+
+fn sync_inner(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, kind: CommitKind) -> bool {
     st.auto_redo = None;
     if st.code.is_some() {
         sync_code(ed, st, range, kind);
-        return;
+        return true;
     }
     if st.cell.is_some() {
-        sync_cell(ed, st, range, kind);
-        return;
+        return sync_cell(ed, st, range, kind);
+    }
+    #[cfg(test)]
+    if REJECT_NEXT_SYNC.with(|c| c.replace(false)) {
+        return false;
     }
     let raw = st.body();
     let pref = raw.as_ref().map(|b| ops::with_prefix(b, &st.prefix));
@@ -1959,8 +2024,9 @@ fn sync_to_source(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize
             let (new, r) = rich::replace_block_source(ed.cur_text(), rg, &body);
             if new != ed.cur_text() {
                 // 書き換えで、ほかのブロックの構造が変わってしまうなら、書かない
-                if shape_of(&new) != shape_of(ed.cur_text()) {
-                    return;
+                // (編集中の段落が `$$...$$` だけになって表示数式に変わるのは、正常な変換として許す)
+                if !shape_change_ok(&shape_of(ed.cur_text()), &shape_of(&new)) {
+                    return false;
                 }
                 ed.set_text(new, kind, r.start);
             }
@@ -2037,7 +2103,7 @@ fn sync_to_source(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize
                 }
                 new.push_str(&text[pos..]);
                 if ops::find_block(&crate::markdown::parse(&new).blocks, para_start).is_none() {
-                    return;
+                    return false;
                 }
                 let r = para_start..para_start + body.len();
                 ed.set_text(new, CommitKind::Point, para_start);
@@ -2057,6 +2123,15 @@ fn sync_to_source(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize
         },
         _ => {}
     }
+    true
+}
+
+/// 書き換えの前後のブロックの構造 (shape_of) が、許せる違いか。同じか、編集した段落 1 つが表示数式になっただけ
+fn shape_change_ok(old: &[u8], new: &[u8]) -> bool {
+    if old == new {
+        return true;
+    }
+    old.len() == new.len() && old.iter().zip(new).filter(|(a, b)| a != b).count() == 1 && old.iter().zip(new).any(|(&a, &b)| a == b'p' && b == b'm')
 }
 
 /// 段落の本文が空になったとき: 最上位ならブロックを取り除き (続きの空の段落は原文にまだない)、
@@ -2100,8 +2175,8 @@ fn emptied(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, rg:
 }
 
 /// 表のセルの中身を原文へ書き戻す (強制改行は `<br>`、`|` は `\|` にする。空ならセルを空にする)
-fn sync_cell(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, kind: CommitKind) {
-    let Some(rg) = range.clone() else { return };
+fn sync_cell(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, kind: CommitKind) -> bool {
+    let Some(rg) = range.clone() else { return true };
     let mut conv = st.conv.clone();
     conv.hard_break = rich::HardBreak::Backslash;
     let body = if st.rich.text.trim().is_empty() && st.rich.atoms.is_empty() {
@@ -2111,17 +2186,27 @@ fn sync_cell(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, k
     };
     if slice(ed.cur_text(), &rg) == body {
         st.last_src = body;
-        return;
+        return true;
     }
-    let (new, r) = tableops::write_cell(ed.cur_text(), rg, &body);
+    // 列が足りない行の書いていないセルは、行の末尾に区切りを足してから書く (セルは表の位置・行・列で決める)
+    let (new, r) = match st.cell {
+        Some(c) => match tableops::write_cell_at(ed.cur_text(), c.table, c.row, c.col, &body) {
+            Some(x) => x,
+            None => return false,
+        },
+        None => tableops::write_cell(ed.cur_text(), rg, &body),
+    };
     // 書き換えで、表やほかのブロックの構造が変わってしまうなら、書かない
     if shape_of(&new) != shape_of(ed.cur_text()) {
-        return;
+        return false;
     }
-    ed.set_text(new, kind, r.start);
+    if new != ed.cur_text() {
+        ed.set_text(new, kind, r.start);
+    }
     st.anchor = Anchor::Block(r.start);
     st.last_src = body;
     *range = Some(r);
+    true
 }
 
 /// 表を書き換え (行・列の追加と削除、寄せ)、書き換えた後のセルの編集に移る
@@ -3517,6 +3602,11 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
         set_cursor(&ctx, te_id, CCursorRange::two(CCursor::new(a), CCursor::new(b)));
     }
     let prev_caret_buf = TextEditState::load(&ctx, te_id).and_then(|s| s.cursor.char_range()).map_or(0, |r| r.primary.index);
+    // 入力を受ける前の選択 (書き戻しを断ったとき、これに戻す)
+    st.prev_sel = (st.code.is_none() && !composing)
+        .then(|| TextEditState::load(&ctx, te_id).and_then(|s| s.cursor.char_range()))
+        .flatten()
+        .map(|r| (buf_to_rich_idx(&st.buf, r.secondary.index), buf_to_rich_idx(&st.buf, r.primary.index)));
 
     // 段落の中の選択のコピー・切り取り: 書式なしの文字・HTML・RsEditor 用の Markdown の 3 つの形で
     if !composing && !structural && st.cell.is_none() && has_focus {
@@ -3706,8 +3796,8 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
             st.caret = Some(cursor_after.unwrap_or(0).min(st.rich.char_len()));
         }
         let ed = cx.ed.as_mut().expect("ed");
-        sync_to_source(ed, &mut st, &mut range, CommitKind::Typing);
-        if input.autoformat {
+        let synced = sync_to_source(ed, &mut st, &mut range, CommitKind::Typing);
+        if input.autoformat && synced {
             if let Some(c) = cursor_after {
                 autoformat_space(ed, &mut st, &mut range, c);
             }
@@ -3911,6 +4001,10 @@ pub(super) fn render_table_edit(cx: &mut Cx, ui: &mut egui::Ui, aligns: &[Align]
         ),
         None => (None, None),
     };
+    // セルの葉は、表の中で行・列の順に並ぶ。位置 (開始位置) ではなく、行・列で葉を決める
+    // (列が足りない行の書いていないセルは、同じ位置に重なる)
+    let first_leaf = cells.first().and_then(|l| l.first()).and_then(|b| cx.ed.as_ref()?.by_start.get(&b.src.start).copied());
+    let mut row_start = 0usize;
     let mut table: Vec<Vec<C>> = Vec::with_capacity(cells.len());
     for (r, line) in cells.iter().enumerate() {
         let base = Base { size, color: cx.th.text, bold: r == 0 };
@@ -3919,7 +4013,9 @@ pub(super) fn render_table_edit(cx: &mut Cx, ui: &mut egui::Ui, aligns: &[Align]
             let block = line.get(c);
             let li = block.and_then(|b| {
                 let ed = cx.ed.as_ref()?;
-                ed.by_start.get(&b.src.start).copied().filter(|&i| cell_of(ed.leaves[i].kind).is_some())
+                let i = first_leaf? + row_start + c;
+                let l = ed.leaves.get(i)?;
+                (l.editable && cell_of(l.kind).is_some() && l.src == b.src).then_some(i)
             });
             let active = li.is_some() && li == active_leaf;
             let (rich, plain) = match (active, &active_rich, block.and_then(block_rich)) {
@@ -3936,6 +4032,7 @@ pub(super) fn render_table_edit(cx: &mut Cx, ui: &mut egui::Ui, aligns: &[Align]
             let galley = ctx.fonts(|f| f.layout_job(rj.job.clone()));
             row.push(C { block, li, active, rich, rj: Some(rj), galley });
         }
+        row_start += line.len();
         table.push(row);
     }
     // 編集中のセル・セルの範囲の選択 (この表のものだけ)
@@ -8657,5 +8754,138 @@ short
         let out = h.frame(vec![], None);
         h.settle();
         assert!(out.scroll_y > 0.0 || h.frame(vec![], None).scroll_y > 0.0);
+    }
+
+    fn table_cell_texts(text: &str) -> Vec<Vec<String>> {
+        let doc = parse(text);
+        let t = doc.blocks.iter().find(|b| matches!(b.kind, BlockKind::Table { .. })).expect("table");
+        let BlockKind::Table { cells, .. } = &t.kind else { unreachable!() };
+        cells.iter().map(|r| r.iter().map(|c| text[c.src.clone()].to_string()).collect()).collect()
+    }
+
+    /// 列の足りない行 (`| りんご |`) の書いていないセルへ入力しても、次の行には書かない
+    #[test]
+    fn typing_into_an_omitted_cell_stays_in_its_row() {
+        let src = "| 名前 | 数量 |\n| --- | --- |\n| りんご |\n| みかん | 20 |\n";
+        let mut h = H::new(src);
+        h.click_block(0);
+        // 表の中ほどをクリックすると、本文の最初の行のセル。その右の (書いていない) セルへ
+        h.key(Key::Tab, Modifiers::NONE);
+        h.type_text("10");
+        assert_eq!(h.text, "| 名前 | 数量 |\n| --- | --- |\n| りんご | 10 |\n| みかん | 20 |\n");
+        assert_eq!(table_cell_texts(&h.text)[2], vec!["みかん", "20"]);
+        // 列がいくつも足りない行: 左の書いていないセルから順に書ける
+        let src = "| a | b | c |\n|---|---|---|\n| x |\n| y | 2 | 3 |\n";
+        let mut h = H::new(src);
+        h.click_block(0);
+        h.key(Key::Tab, Modifiers::NONE);
+        h.type_text("B");
+        assert_eq!(table_cell_texts(&h.text), vec![vec!["a", "b", "c"], vec!["x", "B", ""], vec!["y", "2", "3"]], "{}", h.text);
+        h.key(Key::Tab, Modifiers::NONE);
+        h.type_text("C");
+        assert_eq!(table_cell_texts(&h.text), vec![vec!["a", "b", "c"], vec!["x", "B", "C"], vec!["y", "2", "3"]], "{}", h.text);
+    }
+
+    /// 外側の縦線のない表の最初のセルを空にしても、後ろのセルは左へずれない
+    #[test]
+    fn emptying_the_first_cell_of_a_pipeless_table_keeps_columns() {
+        let src = "名前 | 数量 | 単価\n--- | --- | ---\nりんご | 10 | 100\nみかん | 20 | 200\n";
+        let mut h = H::new(src);
+        h.click_block(0);
+        h.key(Key::Home, Modifiers::NONE);
+        h.key(Key::Delete, Modifiers::NONE);
+        h.key(Key::Delete, Modifiers::NONE);
+        h.key(Key::Delete, Modifiers::NONE);
+        h.key(Key::Delete, Modifiers::NONE);
+        assert_eq!(table_cell_texts(&h.text), vec![vec!["名前", "数量", "単価"], vec!["", "10", "100"], vec!["みかん", "20", "200"]], "{}", h.text);
+    }
+
+    /// 段落が `$$...$$` だけになる編集は、表示数式への正常な変換として書き戻す
+    #[test]
+    fn paragraph_becoming_display_math_is_written() {
+        let mut h = H::new("計算式 $$x^2$$\n");
+        h.click_block(0);
+        h.caret_at(0);
+        for _ in 0..4 {
+            h.key(Key::Delete, Modifiers::NONE);
+        }
+        assert_eq!(h.text, "$$x^2$$\n");
+        assert!(matches!(parse(&h.text).blocks[0].kind, BlockKind::Math { .. }));
+    }
+
+    /// 書き戻しを断ったとき、編集欄は編集前の文字と選択に戻り、理由を知らせ、取り消しの履歴には入らない
+    #[test]
+    fn rejected_write_restores_the_editor_and_selection() {
+        let mut h = H::new("abc def\n\nzzz\n");
+        h.click_block(0);
+        h.caret_at(0);
+        for _ in 0..3 {
+            h.key(Key::ArrowRight, SHIFT);
+        }
+        let before = h.commits.len();
+        REJECT_NEXT_SYNC.with(|c| c.set(true));
+        let out = h.frame(vec![Event::Text("X".into())], None);
+        assert!(out.notice.is_some(), "理由を知らせる");
+        h.settle();
+        assert_eq!(h.text, "abc def\n\nzzz\n");
+        assert_eq!(h.commits.len(), before, "取り消しの履歴に入らない");
+        let st = h.ctx.data(|d| d.get_temp::<Option<Active>>(egui::Id::new("t").with("md_edit_state"))).flatten().unwrap();
+        assert_eq!(st.rich.text, "abc def", "編集欄は編集前の文字");
+        assert_eq!(st.buf, "abc def");
+        // 選択 (先頭の 3 文字) が戻る
+        let te = TextEditState::load(&h.ctx, egui::Id::new("t").with("md_edit_te")).and_then(|s| s.cursor.char_range());
+        assert!(te.is_some_and(|r| r.sorted().map(|c| c.index) == [0, 3]), "{te:?}");
+        // その後の入力は通る
+        h.type_text("Y");
+        assert!(h.text.starts_with("Ydef") || h.text.starts_with("Y def"), "{:?}", h.text);
+    }
+
+    /// 数式だけのリンクがある段落を編集しても、リンクの行き先は消えない
+    #[test]
+    fn editing_a_paragraph_keeps_a_math_only_link() {
+        let mut h = H::new("説明は [$E=mc^2$](https://example.com) を参照してください。\n");
+        h.click_block(0);
+        h.caret_at(2);
+        h.key(Key::Backspace, Modifiers::NONE);
+        h.key(Key::Backspace, Modifiers::NONE);
+        h.type_text("詳細");
+        assert_eq!(h.text, "詳細は [$E=mc^2$](https://example.com) を参照してください。\n");
+    }
+
+    /// 英数字と日本語が混ざる項目で Enter を押しても落ちない
+    #[test]
+    fn enter_in_a_list_item_with_ascii_then_japanese_does_not_panic() {
+        for body in ["A項目", "1件目", "AI関連"] {
+            let mut h = H::new(&format!("- {body}\n- 次\n"));
+            h.click_block(0);
+            h.key(Key::End, Modifiers::NONE);
+            h.key(Key::Enter, Modifiers::NONE);
+            h.type_text("x");
+            assert!(h.text.starts_with(&format!("- {body}\n- x\n")), "{:?}", h.text);
+        }
+    }
+
+    /// 見出しの中の強制改行は、空白になる (バックスラッシュを残さない)
+    #[test]
+    fn shift_enter_in_a_heading_becomes_a_space() {
+        let mut h = H::new("## 前半後半\n");
+        h.click_block(0);
+        h.caret_at(2);
+        h.key(Key::Enter, SHIFT);
+        assert_eq!(h.text, "## 前半 後半\n");
+        let mut r = RichText::plain("前半\n後半");
+        r.runs = rich::build_runs(&vec![rich::RichStyle::default(); 5]);
+        assert_eq!(body_of(Some(2), &r, &Conventions::default()), "## 前半 後半");
+        assert_eq!(body_of(None, &r, &Conventions::default()), "前半\\\n後半");
+    }
+
+    #[test]
+    fn shape_changes_allowed_only_for_paragraph_to_math() {
+        assert!(shape_change_ok(b"pp", b"pp"));
+        assert!(shape_change_ok(b"pp", b"pm"));
+        assert!(!shape_change_ok(b"pp", b"pt"));
+        assert!(!shape_change_ok(b"pp", b"ppp"));
+        assert!(!shape_change_ok(b"pp", b"mm"));
+        assert!(!shape_change_ok(b"mp", b"pp"));
     }
 }
