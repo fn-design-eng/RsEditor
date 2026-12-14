@@ -752,6 +752,8 @@ fn nth_status(n: usize, i: usize, capped: bool) -> String {
     }
 }
 
+const HISTORY_MISMATCH: &str = "本文と履歴が合わないため、取り消し・やり直しを中止しました";
+
 /// 文書ごとの編集欄の id
 fn editor_id(doc_id: u64) -> egui::Id {
     egui::Id::new(("editor", doc_id))
@@ -848,7 +850,6 @@ fn replace_text_with_undo(
 /// 別の内容に戻ってしまわないように)
 fn reset_editor_state(ctx: &egui::Context, id: egui::Id) {
     srcedit::history(ctx, id).lock().clear();
-    srcedit::reset_width(ctx, id);
     let mut state = TextEditState::load(ctx, id).unwrap_or_default();
     state
         .cursor
@@ -1703,7 +1704,7 @@ fn is_find_jump(e: &egui::Event) -> bool {
 fn is_find_jump_before_edit(events: &[egui::Event], n: usize) -> bool {
     is_find_jump(&events[n])
         && events[n + 1..].iter().any(|e| {
-            !is_find_jump(e) && (mutates_text(e) || matches!(e, egui::Event::Key { pressed: true, key, .. } if *key != Key::F3))
+            !is_find_jump(e) && (mutates_text(e) || matches!(e, egui::Event::Copy) || matches!(e, egui::Event::Key { pressed: true, key, .. } if *key != Key::F3))
         })
 }
 
@@ -2781,6 +2782,13 @@ impl ImeGuard {
     /// IME はもう終わっている (アプリだけが変換中と思っている) とみなして解除する。
     /// 候補を選びながら考えている間も、Enter が来た時点で OS の IME が変換中なら解除しない
     const STUCK_SECS: f64 = 3.0;
+
+    fn flush_source(&mut self, ctx: &egui::Context, d: &Doc) {
+        if srcedit::flush_ime(ctx, editor_id(d.id), d.rev) && self.doc == Some(d.id) {
+            // 確定した変換の遅れて届く通知を、切り替え先へ入れない。
+            self.note_active(None);
+        }
+    }
 
     /// 入力を整える前に呼ぶ。選択中の文書が `active` で、変換の途中に切り替わっていたら、その変換を
     /// 確定したものとして終える (未確定文字列の扱いは egui に任せる。保持はしない)
@@ -4395,6 +4403,11 @@ impl Core {
         self.windows.iter_mut().find(|w| w.ui.id == id)
     }
 
+    fn flush_tab_ime(&mut self, win: usize, doc: u64) {
+        let Some(d) = self.docs.get(&doc) else { return };
+        self.windows[win].ui.ime_guard.flush_source(&self.sh.ctx, d);
+    }
+
     /// 文書 `doc` を、ウィンドウ `dst` の `index` 番目のタブへ移す (同じウィンドウなら並べ替え)。
     /// 移した文書を選択する。元のウィンドウのタブが 0 個になったら、そのウィンドウは閉じる
     /// (空のタブは作らない)。確認の画面が出ているウィンドウが絡むときは何もしない
@@ -4415,10 +4428,14 @@ impl Core {
         }
         let ctx = self.sh.ctx.clone();
         if si == di {
-            let w = &mut self.windows[si];
-            if !w.ui.modals.is_empty() {
+            if !self.windows[si].ui.modals.is_empty() {
                 return false;
             }
+            if let Some(&old) = self.windows[si].tabs.get(self.windows[si].ui.active) {
+                self.flush_tab_ime(si, old);
+            }
+            self.flush_tab_ime(si, doc);
+            let w = &mut self.windows[si];
             let from = w.tabs.iter().position(|&t| t == doc).unwrap_or(0);
             let to = index.min(w.tabs.len() - 1);
             if from != to {
@@ -4438,6 +4455,10 @@ impl Core {
         // 行き先を失って消える。次のフレームで入力が反映されてから動かす (呼び出し側が再試行する)
         if self.has_pending_input(si) || self.has_pending_input(di) {
             return false;
+        }
+        self.flush_tab_ime(si, doc);
+        if let Some(&old) = self.windows[di].tabs.get(self.windows[di].ui.active) {
+            self.flush_tab_ime(di, old);
         }
         // 検索の今の一致と最後に触ったペインは、移した文書に付いていく (移動先の検索設定が同じときの一致だけ)
         let carried = {
@@ -4552,6 +4573,9 @@ impl Core {
             if !self.windows[si].ui.modals.is_empty() || self.has_pending_input(si) {
                 return false;
             }
+        }
+        if let Some(&old) = self.windows[di].tabs.get(self.windows[di].ui.active) {
+            self.flush_tab_ime(di, old);
         }
         // 別のウィンドウのタブを、まず `dst` へ移す (確かめたとおり、断られない)
         for d in group {
@@ -8271,6 +8295,9 @@ impl Core {
         for doc_id in std::mem::take(&mut self.sh.activate_requests) {
             for w in &mut self.windows {
                 if let Some(i) = w.tabs.iter().position(|&t| t == doc_id) {
+                    if let Some(old) = w.tabs.get(w.ui.active).and_then(|id| self.docs.get(id)) {
+                        w.ui.ime_guard.flush_source(ctx, old);
+                    }
                     w.ui.active = i;
                     w.ui.focus_editor = true;
                     raise_window(&*self.sh.sys, ctx, w.ui.viewport, w.ui.hwnd);
@@ -8887,12 +8914,25 @@ impl Ctl<'_> {
             .map(|d| d.id)
     }
 
+    fn flush_source_ime(&mut self, idx: usize) {
+        if let Some(d) = self.docs.get(idx) {
+            self.w.ime_guard.flush_source(&self.sh.ctx, d);
+        }
+    }
+
+    fn select_tab(&mut self, idx: usize) {
+        if idx != self.w.active {
+            self.flush_source_ime(self.w.active);
+            self.w.active = idx;
+        }
+    }
+
     /// 文書 `id` を選択して、編集欄にフォーカスを移す。他のウィンドウのタブなら、
     /// そのウィンドウを選択・前面にするようホストに頼む (他のウィンドウの状態は触れない)
     fn activate_doc(&mut self, id: u64) {
         match self.index_of(id) {
             Some(i) => {
-                self.w.active = i;
+                self.select_tab(i);
                 self.w.focus_editor = true;
             }
             None => {
@@ -8911,7 +8951,7 @@ impl Ctl<'_> {
             d.view_mode = self.sh.markdown_view;
         }
         self.docs.push(d);
-        self.w.active = self.docs.len() - 1;
+        self.select_tab(self.docs.len() - 1);
         self.w.focus_editor = true;
     }
 
@@ -9172,7 +9212,7 @@ impl Ctl<'_> {
                 } else {
                     self.docs.push(doc);
                     if follow {
-                        self.w.active = self.docs.len() - 1;
+                        self.select_tab(self.docs.len() - 1);
                     }
                 }
                 if follow {
@@ -9199,6 +9239,7 @@ impl Ctl<'_> {
                 let notes = load_notes(loaded.lossy, loaded.mixed_eol, loaded.eol);
                 // 読み直したときは、プレビューの画像も読み直す (画像のファイルが変わっているかもしれない)
                 ctx.forget_all_images();
+                self.w.ime_guard.flush_source(ctx, d);
                 d.text = loaded.text;
                 d.enc = loaded.enc;
                 d.eol = loaded.eol;
@@ -9229,6 +9270,7 @@ impl Ctl<'_> {
     /// 保存。成功 (または保存する変更がない) なら true。
     /// 確認の画面を出して中断したとき、保存に失敗したとき、キャンセルしたときは false
     fn try_save(&mut self, ctx: &egui::Context, idx: usize, save_as: bool, then: Then) -> bool {
+        self.flush_source_ime(idx);
         // JSON のツリーの入力欄で打ったままの書き換えは、先に確定して本文に入れる
         // (確定できなければ保存しない。入力欄は開いたまま理由を出す)
         if self.docs[idx].json.has_pending_edit() {
@@ -9325,7 +9367,7 @@ impl Ctl<'_> {
         let mut i = 0;
         while i < self.docs.len() {
             if self.docs[i].has_unsaved() {
-                self.w.active = i;
+                self.select_tab(i);
                 if !self.try_save(ctx, i, false, Then::SaveAll) {
                     return; // キャンセル・失敗・確認待ちのときは終了を中止
                 }
@@ -9426,6 +9468,7 @@ impl Ctl<'_> {
         then: Then,
         ok: Confirmed,
     ) -> bool {
+        self.flush_source_ime(idx);
         // 前回の保存の通知の持ち越しを捨てる (この保存で出した通知だけを、続きの判断に使う)
         self.w.save_notice = None;
         let key = fileio::FileKey::of(&path);
@@ -9781,7 +9824,7 @@ impl Ctl<'_> {
 
     fn request_close(&mut self, idx: usize) {
         if self.docs[idx].has_unsaved() {
-            self.w.active = idx;
+            self.select_tab(idx);
             self.push_modal(Modal::ConfirmClose(self.docs[idx].id));
         } else {
             self.close_now(idx);
@@ -9812,6 +9855,7 @@ impl Ctl<'_> {
     /// 文字コードを指定してディスクから読み直す (文字化けの修正用)。
     /// 未保存の編集があるときは、捨ててよいか先に確認する
     fn request_reload(&mut self, enc: Enc) {
+        self.flush_source_ime(self.w.active);
         let d = &self.docs[self.w.active];
         if d.path.is_none() {
             self.w.status = "保存されていない文書は再読み込みできません".into();
@@ -9902,6 +9946,7 @@ impl Ctl<'_> {
     /// 選択中の Markdown のタブの表示モードを変える。本文・変更あり・Undo の履歴は変えない。
     /// 最後に選んだモードとして設定にも覚える (次に開く Markdown のタブの初期モード)
     fn set_view_mode(&mut self, mode: ViewMode) {
+        self.flush_source_ime(self.w.active);
         let d = &mut self.docs[self.w.active];
         if !d.has_view() {
             return;
@@ -10047,6 +10092,7 @@ impl Ctl<'_> {
 
     /// ソースの次 (forward) / 前の一致を選ぶ (プレビューだけの表示なら分割表示にする)
     fn find_jump_source(&mut self, ctx: &egui::Context, forward: bool) {
+        self.flush_source_ime(self.w.active);
         let cs = self.w.find.case_sensitive;
         let query = self.w.find.query.clone();
         let d = &mut self.docs[self.w.active];
@@ -10094,6 +10140,7 @@ impl Ctl<'_> {
     /// 置換せずに次の一致へ移動する。一致の一覧 (件数に上限がある) は参照しないので、
     /// 手で選択した範囲でも、上限を超える件数の文書でも、挙動は変わらない
     fn replace_one(&mut self, ctx: &egui::Context) {
+        self.flush_source_ime(self.w.active);
         if self.w.find.query.is_empty() {
             self.w.status = "検索語を入力してください".into();
             return;
@@ -10169,6 +10216,7 @@ impl Ctl<'_> {
     /// 書き戻せない一致 (書き戻すと見た目の文字が狙いどおりにならない・JSON の値として正しくなくなる) は
     /// 置き換えずに残し、件数を出す
     fn replace_in_preview(&mut self, ctx: &egui::Context, all: bool) {
+        self.flush_source_ime(self.w.active);
         let cs = self.w.find.case_sensitive;
         let limit = search::MAX_REPLACE_RESULT;
         let doc_id = self.docs[self.w.active].id;
@@ -10340,6 +10388,7 @@ impl Ctl<'_> {
     /// 一致の一覧は使わず、文書を 2 回走査する (1 回目は件数と置換後の大きさだけを数え、
     /// 上限を超えるときは何も作らずに断る。2 回目で結果を組み立てる)
     fn replace_all_matches(&mut self, ctx: &egui::Context) {
+        self.flush_source_ime(self.w.active);
         if self.w.find.query.is_empty() {
             self.w.status = "検索語を入力してください".into();
             return;
@@ -10424,12 +10473,12 @@ impl Ctl<'_> {
                     .filter_map(|d| self.index_of(*d))
                     .min_by_key(|j| j.abs_diff(i));
                 if let Some(j) = next {
-                    self.w.active = j;
+                    self.select_tab(j);
                 }
             }
         } else {
             self.w.tab_sel.push(id);
-            self.w.active = i;
+            self.select_tab(i);
         }
         if self.w.tab_sel.len() < 2 {
             self.w.tab_sel.clear();
@@ -10451,12 +10500,13 @@ impl Ctl<'_> {
         if self.w.tab_sel.len() < 2 {
             self.w.tab_sel.clear();
         }
-        self.w.active = i;
+        self.select_tab(i);
         self.w.focus_editor = true;
     }
 
     /// タブを並び `order` にする (`Action::ReorderTabs`)
     fn reorder_tabs(&mut self, order: &[u64]) {
+        self.flush_source_ime(self.w.active);
         if !self.w.modals.is_empty() {
             return;
         }
@@ -10476,6 +10526,7 @@ impl Ctl<'_> {
     }
 
     fn move_tab(&mut self, doc: u64, order: &[u64]) {
+        self.flush_source_ime(self.w.active);
         if !self.w.modals.is_empty() {
             return;
         }
@@ -10527,7 +10578,7 @@ impl Ctl<'_> {
     fn run_for(&mut self, ctx: &egui::Context, owner: u64, act: Action) {
         if Self::targets_active(&act) {
             match self.index_of(owner) {
-                Some(i) => self.w.active = i,
+                Some(i) => self.select_tab(i),
                 None => return,
             }
         }
@@ -10576,7 +10627,7 @@ impl Ctl<'_> {
             }
             Action::SelectTab(id) => {
                 if let Some(i) = self.index_of(id) {
-                    self.w.active = i;
+                    self.select_tab(i);
                     self.w.focus_editor = true;
                     self.w.tab_sel.clear();
                 }
@@ -10589,7 +10640,7 @@ impl Ctl<'_> {
                 self.reorder_tabs(&order);
                 self.w.modals = modals;
                 if let Some(i) = active.and_then(|a| self.index_of(a)) {
-                    self.w.active = i;
+                    self.select_tab(i);
                 }
             }
             Action::Close(i) => {
@@ -10599,12 +10650,12 @@ impl Ctl<'_> {
             }
             Action::CloseActive => self.request_close(self.w.active),
             Action::NextTab => {
-                self.w.active = (self.w.active + 1) % self.docs.len();
+                self.select_tab((self.w.active + 1) % self.docs.len());
                 self.w.focus_editor = true;
                 self.w.tab_sel.clear();
             }
             Action::PrevTab => {
-                self.w.active = (self.w.active + self.docs.len() - 1) % self.docs.len();
+                self.select_tab((self.w.active + self.docs.len() - 1) % self.docs.len());
                 self.w.focus_editor = true;
                 self.w.tab_sel.clear();
             }
@@ -10612,7 +10663,7 @@ impl Ctl<'_> {
             Action::SelectDoc(id) => {
                 // 確認の画面が出ている間は選択を変えない (並べ替えも断っている)
                 if let Some(i) = self.index_of(id).filter(|_| self.w.modals.is_empty()) {
-                    self.w.active = i;
+                    self.select_tab(i);
                     self.w.focus_editor = true;
                 }
             }
@@ -12331,6 +12382,7 @@ impl Ctl<'_> {
     /// ツリーでの編集を本文に当てる (版 `rev` の本文に対するもののときだけ)。Ctrl+Z 1 回で元に戻せる
     /// 当てたら `true`。版が違う・置き換えられなかった (メモリ不足) ときは何も変えずに `false`
     fn apply_json_edit(&mut self, ctx: &egui::Context, now: f64, rev: u64, sp: json::edit::Splice) -> bool {
+        self.flush_source_ime(self.w.active);
         let d = &mut self.docs[self.w.active];
         let ok = d.rev == rev
             && sp.range.end <= d.text.len()
@@ -12392,6 +12444,7 @@ impl Ctl<'_> {
     /// JSON のタブの本文を整形・圧縮する。Ctrl+Z 1 回で元に戻せる。
     /// 書き方に誤りがある・コメントがあって圧縮できないときは、何も変えずに理由を出す
     fn json_reformat(&mut self, ctx: &egui::Context, style: json::format::Style) {
+        self.flush_source_ime(self.w.active);
         let d = &mut self.docs[self.w.active];
         // ツリーだけの表示では、Ctrl+Z を受けるソースの欄が無いので行わない
         if !d.is_json() || !d.shows_source() {
@@ -12455,6 +12508,7 @@ impl Ctl<'_> {
     /// ソースのカーソルを原文のバイト位置へ移し、見える所までスクロールする
     /// (表示モードもフォーカスも変えない。JSON のツリーで行を選んだとき)
     fn move_source_cursor(&mut self, ctx: &egui::Context, byte: usize) {
+        self.flush_source_ime(self.w.active);
         let d = &mut self.docs[self.w.active];
         let mut b = byte.min(d.text.len());
         while !d.text.is_char_boundary(b) {
@@ -12593,6 +12647,7 @@ impl Ctl<'_> {
     /// プレビューの編集 (段落・見出しの書き換え) を本文へ反映する。
     /// ソースの編集欄の履歴 (Undo) に入れる: 続けて打った文字は 1 つにまとめ、それ以外は区切りにする
     fn apply_preview_edit(&mut self, ctx: &egui::Context, now: f64, commit: view::EditCommit) {
+        self.flush_source_ime(self.w.active);
         let d = &mut self.docs[self.w.active];
         let id = editor_id(d.id);
         let at = commit.at.min(commit.text.len());
@@ -12616,6 +12671,10 @@ impl Ctl<'_> {
             let mut h = hist.lock();
             let revert = commit.kind == view::CommitKind::Revert;
             let res = if revert { h.undo(&mut d.text) } else { h.redo(&mut d.text) };
+            if h.take_mismatch() {
+                self.w.status = HISTORY_MISMATCH.into();
+                return;
+            }
             if let Some(r) = res {
                 if d.text == commit.text {
                     drop(h);
@@ -12663,6 +12722,7 @@ impl Ctl<'_> {
 
     /// プレビューの Ctrl+Z / Ctrl+Y: ソースの編集欄と同じ履歴で戻す・進める
     fn apply_preview_undo(&mut self, ctx: &egui::Context, now: f64, req: view::UndoReq) {
+        self.flush_source_ime(self.w.active);
         let d = &mut self.docs[self.w.active];
         let id = editor_id(d.id);
         let mut state = TextEditState::load(ctx, id).unwrap_or_default();
@@ -12670,10 +12730,15 @@ impl Ctl<'_> {
             let res = {
                 let hist = srcedit::history(ctx, id);
                 let mut h = hist.lock();
-                match req {
+                let result = match req {
                     view::UndoReq::Undo => h.undo(&mut d.text),
                     view::UndoReq::Redo => h.redo(&mut d.text),
+                };
+                if h.take_mismatch() {
+                    self.w.status = HISTORY_MISMATCH.into();
+                    return;
                 }
+                result
             };
             let Some(r) = res else { return };
             state.cursor.set_char_range(Some(r));
@@ -12903,6 +12968,7 @@ impl Ctl<'_> {
     /// プレビューのダブルクリック: 原文のその位置へカーソルを移し、ソースの欄で見せる
     /// (プレビューだけのタブは分割にする)
     fn jump_from_preview(&mut self, ctx: &egui::Context, byte: usize) {
+        self.flush_source_ime(self.w.active);
         let d = &mut self.docs[self.w.active];
         let mut b = byte.min(d.text.len());
         while !d.text.is_char_boundary(b) {
@@ -13028,6 +13094,9 @@ impl Ctl<'_> {
                     set_offset_y: src_set,
                 };
                 let out = srcedit::show(ui, text, src_index, rev, &params);
+                if out.history_mismatch {
+                    self.w.status = HISTORY_MISMATCH.into();
+                }
                 let mut caret = (*cursor_idx, false);
                 if let Some(r) = out.cursor {
                     let idx = r.primary.index;
@@ -13491,6 +13560,11 @@ impl Ctl<'_> {
         {
             let time = raw_input.time.unwrap_or(0.0);
             let active_doc = self.docs.get(self.w.active).map(|d| d.id);
+            if let Some(old) = self.w.ime_guard.doc.filter(|&id| Some(id) != active_doc) {
+                if let Some(idx) = self.index_of(old) {
+                    self.flush_source_ime(idx);
+                }
+            }
             self.w.ime_guard.note_active(active_doc);
             let mut raw_part = raw_input.events.split_off(raw_start.min(raw_input.events.len()));
             // 変換中のまま固まっていないかを見分けるため、Enter・Tab が来たときだけ OS の IME の状態を調べる
@@ -16926,6 +17000,95 @@ body
         assert!(!app.ctl(|c| c.find_in_preview()));
     }
 
+    #[test]
+    fn regression_preview_undo_during_preedit() {
+        let t = Tmp::new();
+        let mut app = app();
+        open(&mut app, &t.file("a.md", b""));
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        app.run(&ctx, Action::SetView(ViewMode::Split));
+        app.focus_editor = true;
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        frame(&ctx, &mut app, &mut time, vec![egui::Event::Text("A".into())], false);
+        assert_eq!(app[0].text, "A");
+        let id = editor_id(app[0].id);
+        set_editor_sel(&ctx, id, 0, 1);
+        frame(&ctx, &mut app, &mut time, vec![
+            egui::Event::Ime(egui::ImeEvent::Enabled),
+            egui::Event::Ime(egui::ImeEvent::Preedit("あ".into())),
+        ], false);
+        assert_eq!(app[0].text, "あ");
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        ctx.memory_mut(|m| m.surrender_focus(id));
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Z, CTRL_MOD)], false);
+        assert_eq!(app[0].text, "A");
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Y, CTRL_MOD)], false);
+        assert_eq!(app[0].text, "あ");
+    }
+
+    #[test]
+    fn regression_replace_and_detach_during_preedit() {
+        for detach in [false, true] {
+            let (mut core, _sys, ctx) = core_with_sys();
+            let w = core.add_window();
+            let id = win(&core, w).tabs[0];
+            add_tab(&mut core, w);
+            core.window_mut(w).unwrap().ui.active = 0;
+            let shared = Mutex::new(core);
+            let mut time = 0.0;
+            for _ in 0..3 {
+                prod_frame(&ctx, &shared, w, vec![], Modifiers::NONE, true, &mut time);
+            }
+            prod_frame(&ctx, &shared, w, vec![
+                egui::Event::Ime(egui::ImeEvent::Enabled),
+                egui::Event::Ime(egui::ImeEvent::Preedit("あ".into())),
+            ], Modifiers::NONE, true, &mut time);
+            let mut core = shared.lock().unwrap();
+            assert_eq!(core.docs[&id].text, "あ");
+            let hist = srcedit::history(&ctx, editor_id(id));
+            if detach {
+                core.detach_doc(id, None).unwrap();
+            } else {
+                core.with_window(w, |c| {
+                    c.w.find.query = "あ".into();
+                    c.w.find.replacement = "い".into();
+                    c.replace_all_matches(&ctx);
+                });
+                let text = &mut core.docs.get_mut(&id).unwrap().text;
+                assert_eq!(text, "い");
+                assert!(hist.lock().undo(text).is_some());
+                assert_eq!(text, "あ");
+            }
+            let text = &mut core.docs.get_mut(&id).unwrap().text;
+            assert!(hist.lock().undo(text).is_some());
+            assert!(text.is_empty());
+        }
+    }
+
+    #[test]
+    fn regression_find_jump_copies_new_selection() {
+        for (mods, start, expected) in [(Modifiers::NONE, 0, "abc"), (Modifiers::SHIFT, 4, "ABC")] {
+            let mut app = app();
+            let ctx = app.core.sh.ctx.clone();
+            let mut time = 0.0;
+            app[0].text = "ABC abc".into();
+            app.find.query = "abc".into();
+            app.find.case_sensitive = false;
+            app.focus_editor = true;
+            frame(&ctx, &mut app, &mut time, vec![], false);
+            set_editor_sel(&ctx, editor_id(app[0].id), start, start + 3);
+            let mut events = vec![key_ev(Key::F3, mods), egui::Event::Copy];
+            let mut copied = String::new();
+            for _ in 0..2 {
+                let mut raw = egui::RawInput { events: std::mem::take(&mut events), time: Some(time + 0.05), ..Default::default() };
+                app.hook(&ctx, &mut raw);
+                copied.push_str(&frame(&ctx, &mut app, &mut time, raw.events, false).platform_output.copied_text);
+            }
+            assert_eq!(copied, expected);
+        }
+    }
+
     /// F3 の後ろに編集の操作が続くときは、後ろを次のフレームへ持ち越す (移る前の文字を編集しない)。
     /// 続けて押した F3 の順序は保つ
     #[test]
@@ -16934,6 +17097,7 @@ body
         let sf3 = key_ev(Key::F3, Modifiers::SHIFT);
         let del = key_ev(Key::Delete, Modifiers::NONE);
         let txt = || egui::Event::Text("x".into());
+        assert_eq!(target_change_split(&[f3.clone(), egui::Event::Cut], false), Some((0, 1)));
         assert_eq!(target_change_split(&[f3.clone(), del.clone()], false), Some((0, 1)), "F3 だけをこのフレームで");
         assert_eq!(target_change_split(&[sf3.clone(), txt()], false), Some((0, 1)));
         assert_eq!(target_change_split(&[txt(), f3.clone(), del.clone()], false), Some((1, 1)), "F3 とそれ以降を持ち越す");

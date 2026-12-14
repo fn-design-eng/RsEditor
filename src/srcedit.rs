@@ -32,8 +32,13 @@ pub struct LineIndex {
     /// 各行の先頭の文字位置 (最初は 0)
     chars: Vec<usize>,
     total_chars: usize,
-    /// いちばん長い行のバイト数 (横の大きさの見積もり。編集では減らさない)
+    /// いちばん長い行のバイト数 (横の大きさの見積もり)
     max_line_bytes: usize,
+    /// 長い行を初めて縮めたときに作る、バイト数ごとの行数。
+    /// 以降は連続した削除でも全行を調べず、書き換えた行の分だけ直す。
+    lengths: Option<std::collections::BTreeMap<usize, usize>>,
+    /// 折り返さず描いた行のうち最も広かった行と実測幅 (タブなどは見積もりを超える)
+    widest: Option<(usize, f32)>,
     /// 折り返すときの、各行の表示の行数 (`EXACT` の印が付いていれば描いて測った数、無ければ見積もり)。
     /// 折り返さないときは空
     rows: Vec<u32>,
@@ -231,6 +236,16 @@ impl LineIndex {
         (a, b)
     }
 
+    fn byte_len(&self, line: usize) -> usize {
+        self.bytes.get(line + 1).map_or(self.len, |e| e - 1) - self.bytes[line]
+    }
+
+    fn note_width(&mut self, line: usize, width: f32) {
+        if self.widest.is_none_or(|(_, w)| width > w) {
+            self.widest = Some((line, width));
+        }
+    }
+
     /// 行 `line` の文字数 (改行を含まない)
     pub fn line_chars(&self, line: usize) -> usize {
         match self.chars.get(line + 1) {
@@ -281,6 +296,29 @@ impl LineIndex {
         let ins_chars = nc;
         let removed_chars = removed.chars().count();
         let added = new_b.len();
+        // 変更前の行を集計から外す。まだ集計が無ければ最長の行に触れたかだけ調べる。
+        let mut touched_max = false;
+        for line in la..=la + k {
+            let n = self.byte_len(line);
+            if let Some(counts) = &mut self.lengths {
+                let count = counts.get_mut(&n).unwrap();
+                *count -= 1;
+                if *count == 0 {
+                    counts.remove(&n);
+                }
+            } else if n == self.max_line_bytes {
+                touched_max = true;
+                break;
+            }
+        }
+        // 実測した最大幅は、その行を書き換えたときだけ忘れる。前の行の増減には追従する。
+        if let Some((line, w)) = self.widest {
+            if line > la + k {
+                self.widest = Some((line - k + added, w));
+            } else if line >= la {
+                self.widest = None;
+            }
+        }
         self.bytes.splice(la + 1..la + 1 + k, new_b);
         self.chars.splice(la + 1..la + 1 + k, new_c);
         let (db, dc) = (ins.len() as isize - removed.len() as isize, ins_chars as isize - removed_chars as isize);
@@ -292,10 +330,25 @@ impl LineIndex {
         }
         self.total_chars = (self.total_chars as isize + dc) as usize;
         self.len = text.len();
-        for l in la..=la + added {
-            let (s, e) = self.line_bytes(text, l);
-            self.max_line_bytes = self.max_line_bytes.max(e - s);
+        let mut new_max = 0;
+        for line in la..=la + added {
+            let n = self.byte_len(line);
+            new_max = new_max.max(n);
+            if let Some(counts) = &mut self.lengths {
+                *counts.entry(n).or_default() += 1;
+            }
         }
+        if touched_max && new_max < self.max_line_bytes {
+            let mut counts = std::collections::BTreeMap::new();
+            for line in 0..self.lines() {
+                *counts.entry(self.byte_len(line)).or_insert(0) += 1;
+            }
+            self.lengths = Some(counts);
+        }
+        self.max_line_bytes = match &self.lengths {
+            Some(counts) => *counts.last_key_value().unwrap().0,
+            None => self.max_line_bytes.max(new_max),
+        };
         // 折り返すときの表示の行数: 変わった行を見積もり直す
         if let Some((w, cw)) = self.row_key {
             let (w, cw) = (f32::from_bits(w), f32::from_bits(cw));
@@ -325,9 +378,6 @@ impl LineIndex {
 struct Mem {
     /// 上下の移動で保つ横の位置
     pref_x: Option<f32>,
-    /// 折り返さないとき、これまでに配置した行のいちばん広い幅 (横のスクロールの大きさ。タブなどで
-    /// バイト数からの見積もりより広い行があるため)
-    max_w: f32,
     /// 前の描画で支援技術に伝えた表示の行 (節の番号, その表示の行の先頭の文字位置, 文字数)。支援技術から
     /// 選択の要求が来たとき、位置を本文の文字位置に戻すため
     a11y_rows: Vec<(u64, usize, usize)>,
@@ -366,6 +416,9 @@ struct Mem {
 /// 変換中の文字が本文に入る前の状態
 #[derive(Clone)]
 struct ImeOrig {
+    /// 変換中の文字を入れた後の本文の版とバイト位置
+    rev: u64,
+    at: usize,
     /// 変換中の文字の先頭 (文字位置)
     start: usize,
     /// 変換中の文字が置き換えた (選んであった) 文字
@@ -374,6 +427,43 @@ struct ImeOrig {
     range: CCursorRange,
     /// 今、本文に入っている変換中の文字
     pre: String,
+}
+
+impl ImeOrig {
+    fn record(self, hist: &mut History, after: CCursorRange, now: f64) {
+        if self.removed != self.pre {
+            hist.break_group();
+            hist.record(Edit { at: self.at, removed: self.removed, inserted: self.pre }, self.range, after, EditKind::Ime, now);
+            hist.break_group();
+        }
+    }
+}
+
+/// 編集欄を離れる前・外から本文や履歴を変える前に、本文に残る変換中文字を確定する。
+pub fn flush_ime(ctx: &egui::Context, id: Id, rev: u64) -> bool {
+    let orig = ctx.data_mut(|d| {
+        let key = id.with("srcedit");
+        let mem = d.get_temp_mut_or_default::<Mem>(key);
+        let o = mem.ime_orig.take()?;
+        mem.ime = None;
+        mem.ime_preedit = false;
+        Some(o)
+    });
+    let Some(o) = orig else { return false };
+    if o.rev == rev {
+        let mut state = TextEditState::load(ctx, id).unwrap_or_default();
+        let end = o.start + o.pre.chars().count();
+        let after = CCursorRange::one(CCursor::new(end));
+        if let Some([a, b]) = state.cursor.char_range().map(|r| r.sorted()) {
+            if a.index == o.start && b.index == end {
+                state.cursor.set_char_range(Some(after));
+                state.store(ctx, id);
+            }
+        }
+        let now = ctx.input(|i| i.time);
+        o.record(&mut history(ctx, id).lock(), after, now);
+    }
+    true
 }
 
 // ---- 取り消しの履歴 (差分で持つ) ----
@@ -401,6 +491,29 @@ struct Group {
 }
 
 impl Group {
+    /// まとめた段の途中で食い違ったら、そこまでの変更も逆順で戻す。
+    fn apply(&self, text: &mut String, redo: bool, mut f: impl FnMut(&str, usize, &str, &str)) -> bool {
+        let step = |i: usize| {
+            let e = &self.edits[if redo { i } else { self.edits.len() - 1 - i }];
+            if redo { (e.at, &e.removed, &e.inserted) } else { (e.at, &e.inserted, &e.removed) }
+        };
+        for i in 0..self.edits.len() {
+            let (at, from, to) = step(i);
+            let range = at..at.saturating_add(from.len());
+            if text.get(range.clone()) != Some(from.as_str()) {
+                for j in (0..i).rev() {
+                    let (at, from, to) = step(j);
+                    text.replace_range(at..at + to.len(), from);
+                    f(text, at, to, from);
+                }
+                return false;
+            }
+            text.replace_range(range, to);
+            f(text, at, from, to);
+        }
+        true
+    }
+
     fn bytes(&self) -> usize {
         self.edits.iter().map(|e| e.removed.len() + e.inserted.len()).sum()
     }
@@ -409,6 +522,7 @@ impl Group {
 /// 文書ごとの取り消しの履歴。本文の写しではなく、書き換えた所だけを持つ
 #[derive(Debug, Default)]
 pub struct History {
+    mismatch: bool,
     undo: std::collections::VecDeque<Group>,
     redo: Vec<Group>,
     bytes: usize,
@@ -422,6 +536,10 @@ pub fn history(ctx: &egui::Context, id: Id) -> Arc<egui::mutex::Mutex<History>> 
 }
 
 impl History {
+    pub fn take_mismatch(&mut self) -> bool {
+        std::mem::take(&mut self.mismatch)
+    }
+
     /// 最後の段の、やり直した後の選択範囲を直す (記録した後でキャレットを動かしたとき)
     pub fn set_last_after(&mut self, after: CCursorRange) {
         if let Some(g) = self.undo.back_mut() {
@@ -510,13 +628,13 @@ impl History {
 
     /// 1 段戻す。書き換えるたびに `f(書き換えた後の本文, 位置, 取り除いた文字列, 入れた文字列)` を呼ぶ
     /// (行の表を書き換えた所だけ直すため)
-    pub fn undo_with(&mut self, text: &mut String, mut f: impl FnMut(&str, usize, &str, &str)) -> Option<CCursorRange> {
+    pub fn undo_with(&mut self, text: &mut String, f: impl FnMut(&str, usize, &str, &str)) -> Option<CCursorRange> {
+        if !self.undo.back()?.apply(text, false, f) {
+            self.mismatch = true;
+            return None;
+        }
         let g = self.undo.pop_back()?;
         self.bytes -= g.bytes();
-        for e in g.edits.iter().rev() {
-            text.replace_range(e.at..e.at + e.inserted.len(), &e.removed);
-            f(text, e.at, &e.inserted, &e.removed);
-        }
         let sel = g.before;
         self.redo.push(g);
         self.open = None;
@@ -529,12 +647,12 @@ impl History {
     }
 
     /// 1 段やり直す (`f` は [`History::undo_with`] と同じ)
-    pub fn redo_with(&mut self, text: &mut String, mut f: impl FnMut(&str, usize, &str, &str)) -> Option<CCursorRange> {
-        let g = self.redo.pop()?;
-        for e in &g.edits {
-            text.replace_range(e.at..e.at + e.removed.len(), &e.inserted);
-            f(text, e.at, &e.removed, &e.inserted);
+    pub fn redo_with(&mut self, text: &mut String, f: impl FnMut(&str, usize, &str, &str)) -> Option<CCursorRange> {
+        if !self.redo.last()?.apply(text, true, f) {
+            self.mismatch = true;
+            return None;
         }
+        let g = self.redo.pop()?;
         let sel = g.after;
         self.bytes += g.bytes();
         self.undo.push_back(g);
@@ -863,6 +981,7 @@ fn accesskit_rows(
 
 /// 描いた結果
 pub struct Output {
+    pub history_mismatch: bool,
     /// 本文を変えた
     pub changed: bool,
     /// 選択範囲 (文字位置)
@@ -886,6 +1005,11 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
     index.ensure(text, rev);
     let now = ui.input(|i| i.time);
     let mut mem: Mem = ctx.data(|d| d.get_temp(id.with("srcedit"))).unwrap_or_default();
+    if mem.ime_orig.as_ref().is_some_and(|o| o.rev != rev) {
+        mem.ime_orig = None;
+        mem.ime = None;
+        mem.ime_preedit = false;
+    }
     let mut state = TextEditState::load(&ctx, id).unwrap_or_default();
     let clamp = |r: CCursorRange, n: usize| {
         let c = |c: CCursor| CCursor { index: c.index.min(n), prefer_next_row: c.prefer_next_row };
@@ -905,6 +1029,7 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
     let mut edits: Vec<(usize, usize, usize)> = Vec::new();
     // キーでキャレットを動かした・編集した (キャレットが見えるようにスクロールする)
     let mut follow = false;
+    let mut history_mismatch = false;
 
     let layout = |ui: &Ui, s: &str| -> Arc<egui::Galley> {
         match wrap_w {
@@ -925,10 +1050,8 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
         let mut hist = hist.lock();
         hist.break_group();
         // 本文に入ったままの変換中の文字は、確定した書き換えとして履歴へ入れる
-        if let Some(o) = mem.ime_orig.take().filter(|o| o.removed != o.pre) {
-            let at = index.char_to_byte(text, o.start);
-            hist.record(Edit { at, removed: o.removed, inserted: o.pre }, o.range, range, EditKind::Ime, now);
-            hist.break_group();
+        if let Some(o) = mem.ime_orig.take() {
+            o.record(&mut hist, range, now);
         }
     }
 
@@ -969,6 +1092,7 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
         changed = ed.changed;
         follow = ed.follow;
         edits = std::mem::take(&mut ed.edits);
+        history_mismatch = hist.take_mismatch();
         if changed {
             index.mark(rev + 1);
         }
@@ -993,8 +1117,9 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
     // 折り返さないときは、キャレットの行の幅も横のスクロールの大きさに入れる (End で行の終わりへ動いたとき、
     // その位置までスクロールできるように)
     if wrap_w.is_none() {
-        let g = layout(ui, index.line_text(text, index.line_of_char(range.primary.index)));
-        mem.max_w = mem.max_w.max(g.rect.width());
+        let line = index.line_of_char(range.primary.index);
+        let g = layout(ui, index.line_text(text, line));
+        index.note_width(line, g.rect.width());
     }
     let n_lines = index.lines();
     let mut scroll = if wrap_w.is_some() { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() };
@@ -1010,7 +1135,8 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
         let content_w = if wrap_w.is_some() {
             ui.available_width()
         } else {
-            ((index.max_line_bytes as f32 * char_w).max(mem.max_w) + 2.0 * PAD.x + char_w).max(ui.available_width())
+            let measured = index.widest.map_or(0.0, |(_, w)| w);
+            ((index.max_line_bytes as f32 * char_w).max(measured) + 2.0 * PAD.x + char_w).max(ui.available_width())
         };
         let content_h = (index.total_rows() as f32 * row_h + 2.0 * PAD.y).max(ui.available_height());
         let (rect, _) = ui.allocate_exact_size(egui::vec2(content_w, content_h), Sense::hover());
@@ -1219,7 +1345,7 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
                 }
             }
             if wrap_w.is_none() {
-                mem.max_w = mem.max_w.max(g.rect.width());
+                index.note_width(line, g.rect.width());
             }
             a11y.push((lc, lchars, g.clone(), egui::pos2(origin.x, y)));
             if p.composing {
@@ -1285,7 +1411,8 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait.max(0.01)));
             }
         }
-        if let Some(c) = p.scroll_to_char {
+        // 検索の直後に貼り付けたときは、一致の先頭より編集後のキャレットを優先する。
+        if let Some(c) = p.scroll_to_char.filter(|_| !changed) {
             let r = char_rect(ui, CCursor { index: c.min(index.total_chars()), prefer_next_row: true }).expand2(egui::vec2(0.5, 0.0));
             ui.scroll_to_rect(r, Some(egui::Align::Center));
             // 折り返しの行数の見積もりが、飛んだ先の付近を描いて直ると位置がずれるので、
@@ -1352,6 +1479,7 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
     state.store(&ctx, id);
     ctx.data_mut(|d| d.insert_temp(id.with("srcedit"), mem));
     Output {
+        history_mismatch,
         changed,
         cursor: Some(range),
         visible,
@@ -1424,11 +1552,6 @@ fn press_at(text: &str, index: &LineIndex, range: &mut CCursorRange, mem: &mut M
 }
 
 /// 閉じた文書の編集欄の状態を、egui の記憶から取り除く
-/// 横のスクロールの大きさに覚えている行の幅を忘れる (読み直しなどで本文を入れ替えたとき)
-pub fn reset_width(ctx: &egui::Context, id: Id) {
-    ctx.data_mut(|d| d.get_temp_mut_or_default::<Mem>(id.with("srcedit")).max_w = 0.0);
-}
-
 pub fn forget(ctx: &egui::Context, id: Id) {
     ctx.data_mut(|d| {
         d.remove::<Mem>(id.with("srcedit"));
@@ -1560,20 +1683,9 @@ impl Editor<'_> {
     }
 
     /// 本文に入ったままの変換中の文字を、確定した書き換えとして履歴へ入れる (置き換えた元の文字 → 変換中の文字)
-    fn record_ime(&mut self, o: ImeOrig) {
-        if o.removed == o.pre {
-            return;
-        }
-        let at = self.index.char_to_byte(self.text, o.start);
-        self.hist.break_group();
-        self.hist.record(Edit { at, removed: o.removed, inserted: o.pre }, o.range, *self.range, EditKind::Ime, self.now);
-        self.hist.break_group();
-    }
-
-    /// 変換を終えて、変換中の文字を本文に残す (履歴へ入れ、変換の印を外す)
     fn flush_ime(&mut self) {
         if let Some(o) = self.mem.ime_orig.take() {
-            self.record_ime(o);
+            o.record(self.hist, *self.range, self.now);
             self.mem.ime = None;
             self.mem.ime_preedit = false;
         }
@@ -1991,13 +2103,14 @@ impl Editor<'_> {
                 }
                 let mut o = self.mem.ime_orig.take().unwrap_or_else(|| {
                     let (ba, bb) = (self.index.char_to_byte(self.text, a.index), self.index.char_to_byte(self.text, b.index));
-                    ImeOrig { start, removed: self.text[ba..bb].to_owned(), range: *self.range, pre: String::new() }
+                    ImeOrig { rev: self.rev, at: ba, start, removed: self.text[ba..bb].to_owned(), range: *self.range, pre: String::new() }
                 });
                 // 変換中の文字の出し入れは履歴に入れない (確定したときに、変換前からの 1 段として入れる)
                 self.replace_ex(a.index, b.index, s, EditKind::Ime, Rec::Skip);
                 let end = start + s.chars().count();
                 *self.range = CCursorRange::two(CCursor::new(start), CCursor::new(end));
                 o.pre = s.clone();
+                o.rev = self.rev + 1;
                 self.mem.ime_orig = Some(o);
                 self.mem.ime = Some(start);
                 self.mem.ime_preedit = true;
@@ -2023,7 +2136,7 @@ impl Editor<'_> {
                     self.hist.break_group();
                 } else {
                     if let Some(o) = orig {
-                        self.record_ime(o);
+                        o.record(self.hist, *self.range, self.now);
                     }
                     let c = self.range.primary.index;
                     *self.range = CCursorRange::one(CCursor::new(c));
@@ -2055,6 +2168,7 @@ mod tests {
         assert_eq!(idx.chars, fresh.chars, "chars for {text:?}");
         assert_eq!(idx.total_chars, fresh.total_chars);
         assert_eq!(idx.len, fresh.len);
+        assert_eq!(idx.max_line_bytes, fresh.max_line_bytes);
     }
 
     #[test]
@@ -2109,6 +2223,28 @@ mod tests {
         assert_eq!(diff_span("あい", "あう"), (3, 6, 6), "共通の先頭のバイトがあっても文字の途中で切らない");
         assert_eq!(diff_span("いあ", "うあ"), (0, 3, 3));
         assert_eq!(diff_span("", "x"), (0, 0, 1));
+    }
+
+    #[test]
+    fn regression_history_rejects_mismatched_group() {
+        let mut h = History::default();
+        for (at, a, b) in [(0, "a", "A"), (1, "b", "B")] {
+            h.record(Edit { at, removed: a.into(), inserted: b.into() }, r(at), r(at + 1), EditKind::Typing, 0.0);
+        }
+        for bad in ["あ", "XB"] {
+            let mut t = bad.to_owned();
+            assert!(h.undo(&mut t).is_none());
+            assert_eq!(t, bad);
+        }
+        let mut t = "AB".to_owned();
+        assert!(h.undo(&mut t).is_some());
+        for bad in ["あ", "ax"] {
+            let mut t = bad.to_owned();
+            assert!(h.redo(&mut t).is_none());
+            assert_eq!(t, bad);
+        }
+        assert!(h.redo(&mut t).is_some());
+        assert_eq!(t, "AB");
     }
 
     #[test]
@@ -2567,6 +2703,81 @@ mod tests {
 
     fn ime(e: ImeEvent) -> Event {
         Event::Ime(e)
+    }
+
+    #[test]
+    fn width_cache_tracks_lines_without_rescanning_short_edits() {
+        let mut text = format!("{}0123456789\nabcdef", "x\n".repeat(5000));
+        let mut idx = LineIndex::build(&text);
+        idx.note_width(5000, 95.0);
+        let edit = |idx: &mut LineIndex, text: &mut String, a: usize, b: usize, ins: &str| {
+            let old = text[a..b].to_owned();
+            text.replace_range(a..b, ins);
+            idx.apply_edit(text, a, &old, ins);
+            check(text, idx);
+        };
+        edit(&mut idx, &mut text, 0, 1, "ab\nc");
+        assert!(idx.lengths.is_none());
+        assert_eq!(idx.widest, Some((5001, 95.0)));
+        edit(&mut idx, &mut text, 0, 4, "x");
+        assert!(idx.lengths.is_none());
+        assert_eq!(idx.widest, Some((5000, 95.0)));
+        edit(&mut idx, &mut text, 10004, 10010, "");
+        assert_eq!(idx.widest, None);
+        assert_eq!(idx.max_line_bytes, 6);
+        assert_eq!(idx.lengths.as_ref().unwrap()[&1], 5000);
+        edit(&mut idx, &mut text, 10004, 10005, "");
+        assert_eq!(idx.max_line_bytes, 10);
+        edit(&mut idx, &mut text, 10002, 10010, "\nxx");
+        assert_eq!(idx.lengths.as_ref().unwrap()[&2], 2);
+        edit(&mut idx, &mut text, 10000, 10003, "");
+        assert_eq!(idx.max_line_bytes, 2);
+    }
+
+    #[test]
+    fn horizontal_range_shrinks_after_undo_or_delete() {
+        let mut h = Hn::new("abc\n");
+        let horizontal = |h: &Hn| {
+            h.ctx.data(|d| d.get_temp::<Mem>(h.id.with("srcedit"))).unwrap().last_area.unwrap().2[1]
+        };
+        assert!(!horizontal(&h));
+        h.set_sel(4, 4);
+        h.frame(vec![Event::Paste("x".repeat(1024))], None);
+        assert!(horizontal(&h));
+        h.key(Key::Z, egui::Modifiers::COMMAND);
+        assert_eq!(h.text, "abc\n");
+        assert!(!horizontal(&h), "取り消した行の横幅が残った");
+        h.key(Key::Y, egui::Modifiers::COMMAND);
+        assert!(horizontal(&h));
+        h.set_sel(3, 1028);
+        h.key(Key::Delete, egui::Modifiers::NONE);
+        assert_eq!(h.text, "abc");
+        assert!(!horizontal(&h), "削除した行の横幅が残った");
+    }
+
+    #[test]
+    fn regression_stale_preedit_is_not_recorded() {
+        let mut h = Hn::new("A");
+        h.set_sel(0, 1);
+        h.frame(vec![ime(ImeEvent::Preedit("あ".into()))], None);
+        h.rev += 1;
+        h.text = "い".into();
+        h.frame(vec![], None);
+        assert_eq!(h.undo_redo_len(), (0, 0));
+        assert_eq!(h.text, "い");
+    }
+
+    #[test]
+    fn regression_jump_then_long_paste_shows_caret() {
+        let mut h = Hn::new("abc abc");
+        h.wrap = true;
+        h.set_sel(4, 7);
+        h.frame(vec![Event::Paste("x\n".repeat(80))], Some(4));
+        for _ in 0..20 {
+            h.frame(vec![], None);
+        }
+        let o = h.frame(vec![], None);
+        assert!(o.visible.iter().any(|&(l, y)| l == 80 && (0.0..300.0).contains(&y)));
     }
 
     /// 文字を選んだまま変換を始めて取り消すと、選んでいた文字と選択が戻る (履歴も変わらない)
