@@ -308,6 +308,8 @@ struct Editing {
     id: egui::Id,
     /// 次に描くときに、その行が見えるようスクロールする (画面の外の要素を足したときなど)
     scroll: bool,
+    /// 自動退避から開き直した欄。最初のスクロールはツリーを主にする
+    restored: bool,
     /// 開いたときの、値の原文の書き始めのバイト位置 (自動退避に残し、復元で同じ値に開き直すのに使う)
     byte: usize,
     /// 本文が変わって、書き換え先が分からなくなった (確定できない。打った内容は残し、取りやめるまで消さない)
@@ -331,6 +333,7 @@ impl Editing {
             err: None,
             id: egui::Id::new(("json_edit", seq)),
             scroll: true,
+            restored: false,
             byte,
             stale: false,
             unbound: false,
@@ -943,6 +946,8 @@ pub struct Input<'a> {
 /// 描いたツリーの様子 (分割のときのスクロールの連動に使う)
 #[derive(Debug, Default, PartialEq)]
 pub struct TreeSnap {
+    /// このフレームで復元した入力欄の行を表示した
+    pub showed_restored_input: bool,
     /// 行ごとの (原文のバイト範囲, 上端, 下端)。縦位置はスクロールの内容の上端から
     pub blocks: Arc<Vec<BlockPos>>,
     /// 縦のスクロール量・見える高さ・内容の高さ
@@ -1111,6 +1116,7 @@ impl JsonView {
             err: None,
             id: egui::Id::new(("json_edit", seq)),
             scroll: true,
+            restored: true,
             byte: s.byte,
             stale: s.stale,
             unbound: !s.stale,
@@ -1594,6 +1600,7 @@ impl JsonView {
             }
         };
         out.snap = Some(TreeSnap {
+            showed_restored_input: drawn.showed_restored_input,
             blocks,
             off: drawn.off,
             view_h: drawn.view_h,
@@ -2194,6 +2201,7 @@ fn paint_hits(
 
 /// 描いたツリーの様子
 struct Drawn {
+    showed_restored_input: bool,
     row_h: f32,
     off: f32,
     view_h: f32,
@@ -2215,6 +2223,7 @@ fn draw_tree(
     scroll_node: Option<u32>,
 ) -> (Vec<Act>, Drawn) {
     let mut acts = Vec::new();
+    let mut showed_restored_input = false;
     let (doc, src) = (&p.doc, p.src.as_str());
     let font = FontId::monospace(inp.font_size);
     let row_h = ui.fonts(|f| f.row_height(&font)) + 4.0;
@@ -2262,12 +2271,16 @@ fn draw_tree(
                 }
             }
         }
-    } else if let Some(y) = inp.set_scroll_y {
+    } else if let Some(y) = inp.set_scroll_y.filter(|_| {
+        // 復元直後は、前のフレームから届いたソース側の位置より入力欄を優先する
+        !editing.as_ref().is_some_and(|e| e.restored && e.scroll && e.live(p.rev))
+    }) {
         area = area.vertical_scroll_offset(y);
     } else if let Some(ed) = editing.as_mut().filter(|e| e.scroll && e.live(p.rev)) {
         // 開いた入力欄の行が見えていなければ、見える所までスクロールする (描くのは見えている行だけなので)
         if let Some(i) = rows.iter().position(|r| *r == Row::Node(ed.node)) {
             ed.scroll = false;
+            showed_restored_input = ed.restored;
             let off = egui::scroll_area::State::load(ui.ctx(), sid).map_or(0.0, |s| s.offset.y);
             let (top, bottom) = (i as f32 * row_h, (i + 1) as f32 * row_h);
             if top < off {
@@ -2461,6 +2474,7 @@ fn draw_tree(
             }
         });
     let drawn = Drawn {
+        showed_restored_input,
         row_h,
         off: shown.state.offset.y,
         view_h: shown.inner_rect.height(),
@@ -3424,9 +3438,10 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let out = v.show(ui, &Input {
                     text: src, rev: 1, idle_secs: 1.0, lenient: false, font_size: 14.0,
-                    salt: egui::Id::new("restore"), caret: Some(0), set_scroll_y: None, find: None,
+                    salt: egui::Id::new("restore"), caret: Some(0), set_scroll_y: Some(0.0), find: None,
                 });
                 let snap = out.snap.unwrap();
+                assert!(snap.showed_restored_input);
                 let rows = &v.st.rows.as_ref().unwrap().2;
                 let i = rows.iter().position(|r| *r == Row::Node(n)).unwrap();
                 let rh = ctx.fonts(|f| f.row_height(&FontId::monospace(14.0))) + 4.0;
