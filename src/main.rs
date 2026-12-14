@@ -498,6 +498,12 @@ impl Doc {
         }
     }
 
+    /// 変更の世代 (`generation`) に、JSON のツリーの入力欄で打った内容の変更も加えたもの。
+    /// 自動退避・終了の確認が「前と同じか」を見るのに使う (入力欄だけの変更も見分ける)
+    fn gen(&self) -> u64 {
+        self.generation + self.json.edit_gen()
+    }
+
     /// 本文を変更したとき (版と世代を進める)
     fn edited(&mut self) {
         self.rev += 1;
@@ -1678,9 +1684,25 @@ fn target_change_split(events: &[egui::Event], esc_closes: bool) -> Option<(usiz
                 if !modifiers.ctrl && !modifiers.alt && !modifiers.shift
                     && !modifiers.command && !modifiers.mac_cmd)
     };
-    let t = events.iter().position(|e| changes_target(e) || is_esc(e))?;
+    let t = events.iter().enumerate().position(|(n, e)| changes_target(e) || is_esc(e) || is_find_jump_before_edit(events, n))?;
     let at = if t > 0 { t } else { t + 1 };
     (at < events.len()).then_some((t, at))
+}
+
+/// F3 / Shift+F3 (次・前の一致へ移る) の押下か
+fn is_find_jump(e: &egui::Event) -> bool {
+    matches!(e, egui::Event::Key { key: Key::F3, pressed: true, modifiers, .. }
+        if !modifiers.ctrl && !modifiers.alt && !modifiers.command && !modifiers.mac_cmd)
+}
+
+/// `events[n]` が F3 で、後ろに (同じフレームの) 編集の操作 (文字の入力・削除・貼り付け・キーの押下など) が
+/// 続くか。F3 の移動は、編集欄の処理が終わった後に行うので、続く操作は移った先ではなく、移る前の
+/// 選択に対して行われてしまう。続けて押した F3 だけなら切らない (届いた順に処理される)
+fn is_find_jump_before_edit(events: &[egui::Event], n: usize) -> bool {
+    is_find_jump(&events[n])
+        && events[n + 1..].iter().any(|e| {
+            !is_find_jump(e) && (mutates_text(e) || matches!(e, egui::Event::Key { pressed: true, key, .. } if *key != Key::F3))
+        })
 }
 
 /// タブの操作 (押して離すまで) の区切りで切る位置。タブの列にかかわる押下が 1 つ終わった
@@ -4188,6 +4210,7 @@ impl Doc {
             disk_unverified: self.disk_unverified,
             markdown: self.path.is_none() && self.md_untitled,
             protect_pending: self.protect_pending,
+            json_edit: self.json.pending_snapshot(self.rev),
             restored_from: None,
             cursor: self.cursor_idx,
             saved_at: recovery::now_secs(),
@@ -4199,13 +4222,16 @@ impl Doc {
     /// 元のファイルの指紋は退避した時点のものなので、その後にほかで書き換えられていれば、
     /// 保存のときに「ファイルが変更されています」の確認が出る
     /// `md_view` は最後に選んだ Markdown の表示モード (Markdown の文書のときだけ使う)
-    fn from_recovered(id: u64, untitled_no: usize, r: recovery::Record, md_view: ViewMode) -> Self {
+    /// `json_view` は最後に選んだ JSON の表示モード (JSON の文書のときだけ使う。通常の開き方と同じ決め方)
+    fn from_recovered(id: u64, untitled_no: usize, r: recovery::Record, md_view: ViewMode, json_view: ViewMode) -> Self {
         let mut d = Doc::blank(id, untitled_no);
         d.md_untitled = r.path.is_none() && r.markdown;
         d.path = r.path;
-        if d.is_md() {
-            d.view_mode = md_view;
-        }
+        d.view_mode = match &d.path {
+            Some(p) => view_mode_for_path(Some(p), md_view, json_view),
+            None if d.md_untitled => md_view,
+            None => ViewMode::Source,
+        };
         d.text = r.text;
         d.enc = r.enc;
         d.eol = r.eol;
@@ -4228,6 +4254,14 @@ impl Doc {
         };
         d.dirty = true;
         d.generation = 1;
+        // ツリーの入力欄で打ったまま確定していなかった内容は、入力欄を作り直す
+        // (ツリーが見えるよう、ソースだけの表示なら分割にする)
+        if let Some(snap) = r.json_edit.filter(|_| d.is_json()) {
+            d.json.restore_pending(snap, d.rev);
+            if d.view_mode == ViewMode::Source {
+                d.view_mode = ViewMode::Split;
+            }
+        }
         d
     }
 }
@@ -7813,7 +7847,7 @@ impl Core {
                         !w.ui.closing
                             && w.tabs.iter().any(|d| {
                                 docs.get(d).is_some_and(|d| {
-                                    d.has_unsaved() && ex.approved.get(&d.id) != Some(&d.generation)
+                                    d.has_unsaved() && ex.approved.get(&d.id) != Some(&d.gen())
                                 })
                             })
                     })
@@ -7842,7 +7876,7 @@ impl Core {
                                 .sh
                                 .exit
                                 .as_ref()
-                                .is_some_and(|ex| ex.approved.get(&d.id) != Some(&d.generation))
+                                .is_some_and(|ex| ex.approved.get(&d.id) != Some(&d.gen()))
                     })
                 })
             });
@@ -8042,12 +8076,12 @@ impl Core {
         });
         for (id, d) in docs {
             let t = track.entry(*id).or_insert(RecTrack {
-                seen_gen: d.generation,
+                seen_gen: d.gen(),
                 changed_at: now,
                 ..RecTrack::default()
             });
-            if t.seen_gen != d.generation {
-                t.seen_gen = d.generation;
+            if t.seen_gen != d.gen() {
+                t.seen_gen = d.gen();
                 t.changed_at = now;
             }
             if !recoverable(d) {
@@ -8072,12 +8106,12 @@ impl Core {
                 };
                 continue;
             }
-            if t.written_gen == Some(d.generation) {
+            if t.written_gen == Some(d.gen()) {
                 t.pending_since = None;
                 continue;
             }
             // 退避していない変更が始まった時刻は、書いている途中でも記録する (待った分も上限に数える)
-            if t.in_flight != Some(d.generation) {
+            if t.in_flight != Some(d.gen()) {
                 t.pending_since.get_or_insert(t.changed_at);
             }
             if t.in_flight.is_some() || t.retry_at.is_some_and(|r| now < r) {
@@ -8092,12 +8126,12 @@ impl Core {
                             restored_from: Some(key.clone()),
                             ..rec
                         },
-                        d.generation,
+                        d.gen(),
                         old.clone(),
                     ),
-                    None => sess.write_doc(rec, d.generation),
+                    None => sess.write_doc(rec, d.gen()),
                 }
-                t.in_flight = Some(d.generation);
+                t.in_flight = Some(d.gen());
                 t.has_file = true;
                 t.retry_at = None;
                 t.pending_since = None;
@@ -8974,7 +9008,7 @@ impl Ctl<'_> {
         let origin = LoadOrigin {
             active_doc: self.docs.get(self.w.active).map(|d| d.id),
             focus: self.sh.ctx.memory(|m| m.focused()),
-            active_generation: self.docs.get(self.w.active).map(|d| d.generation),
+            active_generation: self.docs.get(self.w.active).map(|d| d.gen()),
         };
         self.sh.loads.push(PendingLoad {
             window: self.w.id,
@@ -9024,7 +9058,7 @@ impl Ctl<'_> {
         }
         // 読み込みの間に、選択中の文書を編集していた (打ち続けている) なら、フォーカスが
         // 同じままでも、新しいタブへ切り替えない (以降の入力が新しいタブへ入ってしまう)
-        if self.docs.get(self.w.active).map(|d| d.generation) != o.active_generation {
+        if self.docs.get(self.w.active).map(|d| d.gen()) != o.active_generation {
             return false;
         }
         let focus = ctx.memory(|m| m.focused());
@@ -9156,7 +9190,7 @@ impl Ctl<'_> {
                     .as_deref()
                     .is_some_and(|p| fileio::FileKey::of(p).same_as(&key));
                 // ツリーの入力欄で打ち始めた書き換えも、本文の編集と同じく守る
-                if d.generation != generation || !same_path || d.json.has_pending_edit() {
+                if d.gen() != generation || !same_path || d.json.has_pending_edit() {
                     self.w.status = "読み込み中に変更されたため、開き直しを中止しました".into();
                     return;
                 }
@@ -9314,7 +9348,7 @@ impl Ctl<'_> {
             // 閉じる直前の再走査で改めて確認する)
             if let Some(ex) = &mut self.sh.exit {
                 for d in self.docs.iter().filter(|d| d.has_unsaved()) {
-                    ex.approved.insert(d.id, d.generation);
+                    ex.approved.insert(d.id, d.gen());
                 }
             }
             ctx.request_repaint_of(egui::ViewportId::ROOT);
@@ -9810,7 +9844,7 @@ impl Ctl<'_> {
         // ツリーの入力欄で打ったままの内容は、捨ててよいと確かめた後 (または打っていない)。
         // 閉じておき、読み込み中に打ち始めたものだけを、取り込むときに見分ける
         self.docs[i].json.cancel_edit();
-        let generation = self.docs[i].generation;
+        let generation = self.docs[i].gen();
         let known_encrypted = self.docs[i].decrypted;
         self.start_load(
             path,
@@ -10682,6 +10716,15 @@ impl Ctl<'_> {
         let c = Modifiers::COMMAND;
         let sc = |m, k| KeyboardShortcut::new(m, k);
         let find_open = self.w.find.open;
+        // JSON のツリーの入力欄にフォーカスがあるときの Esc は、入力欄の取りやめに先に渡す
+        // (検索バーが取ってしまうと、入力欄がフォーカスを失った扱いになって、取りやめでなく確定される)。
+        // 検索バーは、次の Esc で閉じる
+        let json_edit_focus = self
+            .docs
+            .get(self.w.active)
+            .and_then(|d| d.json.editor_id())
+            // (egui は Esc でフォーカスを外す処理を、この関数より先に済ませるので、前のフレームの状態も見る)
+            .is_some_and(|id| ctx.memory(|m| m.has_focus(id) || m.had_focus_last_frame(id)));
         ctx.input_mut(|i| {
             // Shift付きを先に判定する (Ctrl+S が Ctrl+Shift+S にもマッチするため)
             if i.consume_shortcut(&sc(cs, Key::S)) {
@@ -10727,7 +10770,7 @@ impl Ctl<'_> {
                 }
                 _ => true,
             });
-            if find_open && i.consume_key(Modifiers::NONE, Key::Escape) {
+            if find_open && !json_edit_focus && i.consume_key(Modifiers::NONE, Key::Escape) {
                 acts.push(Action::CloseFind);
             }
             if i.consume_shortcut(&sc(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab)) {
@@ -12009,10 +12052,23 @@ impl Ctl<'_> {
                     full.y_range(),
                     ui.visuals().widgets.noninteractive.bg_stroke,
                 );
+                let before = {
+                    let d = &self.docs[self.w.active];
+                    (d.rev, d.cursor_idx)
+                };
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(left), |ui| {
                     ui.set_clip_rect(left.intersect(ui.clip_rect()));
                     self.source_editor(ui);
                 });
+                // ソースで文字を打った・カーソルを動かした: 検索・置換の対象もソースにする
+                // (プレビューを触った後に表示を切り替えて戻っても、打っているのはソース)
+                {
+                    let d = &self.docs[self.w.active];
+                    if (d.rev, d.cursor_idx) != before && ui.ctx().memory(|m| m.has_focus(editor_id(d.id))) {
+                        let id = d.id;
+                        self.w.last_pane.insert(id, FindPane::Source);
+                    }
+                }
                 // プレビューは、ソースの編集の後に描く (このフレームの入力を反映した版で解析する)
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(right), |ui| {
                     ui.set_clip_rect(right.intersect(ui.clip_rect()));
@@ -12057,7 +12113,7 @@ impl Ctl<'_> {
         let doc_id = self.docs[self.w.active].id;
         // ツリーでの Ctrl+Z / Ctrl+Y (どの欄にもフォーカスが無く、行の入力欄も開いていないとき):
         // ソースの編集欄と同じ履歴で戻す・進める (開いた最初のフレームの Ctrl+Z は、入力欄のもの)
-        if ui.ctx().memory(|m| m.focused().is_none()) && !self.docs[self.w.active].json.is_editing() {
+        if ui.is_enabled() && ui.ctx().memory(|m| m.focused().is_none()) && !self.docs[self.w.active].json.is_editing() {
             let req = ui.input_mut(|i| {
                 if i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Z)
                     || i.consume_key(egui::Modifiers::COMMAND, Key::Y)
@@ -12339,6 +12395,18 @@ impl Ctl<'_> {
         if !d.is_json() || !d.shows_source() {
             return;
         }
+        // ツリーの入力欄で打ったままの内容は、本文を書き換える前に確定する (確定できなければ、整形・圧縮しない。
+        // 本文が変わると、打った内容を元の場所へ確定できなくなる)
+        if d.json.has_pending_edit() {
+            if let Err(m) = self.commit_tree_edit(ctx) {
+                let what = if style == json::format::Style::Minify { "圧縮" } else { "整形" };
+                self.push_modal(Modal::Info(format!(
+                    "{what}できません。ツリーの入力欄に確定していない内容があります。\n\n{m}"
+                )));
+                return;
+            }
+        }
+        let d = &mut self.docs[self.w.active];
         let lenient = json::is_lenient(d.path.as_deref());
         let f = match json::format::reformat(&d.text, lenient, style, d.cursor_idx) {
             Ok(f) => f,
@@ -12439,7 +12507,8 @@ impl Ctl<'_> {
         // 本文と解析結果が食い違っている間 (ソースを編集した直後) は、プレビューでは編集しない
         let edit_in = view::EditIn {
             text: &d.text,
-            editable: md.rev == d.rev,
+            // 確認の画面を出している間 (操作を止めている間) は、プレビューでも編集しない
+            editable: md.rev == d.rev && ui.is_enabled(),
             composing,
             segs: &segs,
             format_cmd,
@@ -12492,7 +12561,7 @@ impl Ctl<'_> {
         }
         if let Some(req) = out.undo_req {
             self.apply_preview_undo(ui.ctx(), now, req);
-        } else if ui.ctx().memory(|m| m.focused().is_none()) {
+        } else if ui.is_enabled() && ui.ctx().memory(|m| m.focused().is_none()) {
             // どの欄にもフォーカスが無いとき (段落を編集していない・プレビューの中で置換した後など) の
             // Ctrl+Z / Ctrl+Y: ソースの編集欄と同じ履歴で戻す・進める (JSON のツリーと同じ)
             let req = ui.input_mut(|i| {
@@ -14111,7 +14180,7 @@ impl Ctl<'_> {
         } else {
             0
         };
-        let doc = Doc::from_recovered(id, untitled_no, found.rec, self.sh.markdown_view);
+        let doc = Doc::from_recovered(id, untitled_no, found.rec, self.sh.markdown_view, self.sh.json_view);
         let now = self.sh.clock();
         if let Some(sess) = &self.sh.recovery {
             // 元のファイルを書いておく: 移した後、元を消す前に落ちても、次の起動で見分けて消す
@@ -14120,13 +14189,13 @@ impl Ctl<'_> {
                 restored_from: Some(key.clone()),
                 ..doc.recovery_record()
             };
-            sess.write_restored(rec, doc.generation, found.file.clone());
+            sess.write_restored(rec, doc.gen(), found.file.clone());
             self.sh.rec_docs.insert(
                 id,
                 RecTrack {
-                    seen_gen: doc.generation,
+                    seen_gen: doc.gen(),
                     changed_at: now,
-                    in_flight: Some(doc.generation),
+                    in_flight: Some(doc.gen()),
                     has_file: true,
                     migrate: Some((found.file, key)),
                     ..RecTrack::default()
@@ -16538,6 +16607,340 @@ body
         assert!(app[ji].json.has_pending_edit());
     }
 
+    /// ツリーに打ったまま確定していない入力は、本文の版が変わっても (ソースの編集・整形・圧縮) 黙って捨てない。
+    /// 取りやめるまで残し、確定できない入力として知らせる。整形・圧縮の前には確定を試み、できなければ止める
+    #[test]
+    fn json_tree_pending_input_survives_text_change() {
+        let t = Tmp::new();
+        let js = t.file("a.json", b"[1, 2]");
+        let mut app = app();
+        open(&mut app, &js);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        let ji = app.tabs_iter().position(|d| d.path.as_deref() == Some(js.as_path())).unwrap();
+        app.active = ji;
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        app.ctl(|c| {
+            let d = &mut c.docs[c.w.active];
+            let (t, r, l) = (d.text.clone(), d.rev, json::is_lenient(d.path.as_deref()));
+            d.json.after_edit(&t, r, l, 1);
+        });
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::F2, Modifiers::NONE)], false);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::A, CTRL_MOD), egui::Event::Text("\"a\"b\"".into())], false);
+        assert!(app[ji].json.has_pending_edit());
+        // 分割にして (ソースも編集できるように) から
+        app.run(&ctx, Action::SetView(ViewMode::Split));
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert!(app[ji].json.has_pending_edit());
+        // 整形: 確定できない入力があるので、整形しない (本文も入力も変えない)
+        app.run(&ctx, Action::JsonFormat(json::format::Style::Spaces2));
+        assert_eq!(app[ji].text, "[1, 2]");
+        assert!(matches!(app.modal(), Some(Modal::Info(m)) if m.contains("整形できません")), "{:?}", app.modal().is_some());
+        app.window_mut().ui.modals.clear();
+        assert!(app[ji].json.has_pending_edit());
+        // ソースの編集 (本文の版が変わる): 打った内容は残り、確定できない入力になる
+        app.ctl(|c| {
+            let d = &mut c.docs[c.w.active];
+            d.text = "[1, 2, 3]".into();
+            d.edited();
+            d.update_dirty();
+        });
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        assert!(app[ji].json.has_pending_edit(), "本文が変わっても入力は捨てない");
+        let snap = app[ji].json.pending_snapshot(app[ji].rev).expect("残っている");
+        assert!(snap.stale);
+        assert_eq!(snap.buf, "\"a\"b\"");
+        assert!(app[ji].has_unsaved());
+        // 取りやめるまで残る。整形・圧縮もしない
+        app.run(&ctx, Action::JsonFormat(json::format::Style::Minify));
+        assert!(matches!(app.modal(), Some(Modal::Info(_))));
+        assert_eq!(app[ji].text, "[1, 2, 3]");
+        app.window_mut().ui.modals.clear();
+        app.ctl(|c| c.docs[c.w.active].json.cancel_edit());
+        assert!(!app[ji].json.has_pending_edit());
+        // 打っていない入力欄は、本文が変わったら閉じる
+        app.ctl(|c| {
+            let d = &mut c.docs[c.w.active];
+            let (t, r, l) = (d.text.clone(), d.rev, json::is_lenient(d.path.as_deref()));
+            d.json.after_edit(&t, r, l, 1);
+            d.json.open_editor(json::edit::Field::Value);
+        });
+        assert!(app[ji].json.is_editing() && !app[ji].json.has_pending_edit());
+        app.ctl(|c| {
+            let d = &mut c.docs[c.w.active];
+            d.text = "[4]".into();
+            d.edited();
+        });
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        assert!(!app[ji].json.is_editing());
+    }
+
+    /// 打ったままの入力は、ツリーの入力欄の変更も世代に反映し、終了の確認や自動退避が見落とさない
+    #[test]
+    fn json_tree_input_counts_in_generation() {
+        let t = Tmp::new();
+        let js = t.file("a.json", b"[1, 2]");
+        let mut app = app();
+        open(&mut app, &js);
+        let ji = app.tabs_iter().position(|d| d.path.as_deref() == Some(js.as_path())).unwrap();
+        app.active = ji;
+        let base = app[ji].generation;
+        let g0 = app[ji].gen();
+        app.ctl(|c| {
+            let d = &mut c.docs[c.w.active];
+            let (t, r, l) = (d.text.clone(), d.rev, json::is_lenient(d.path.as_deref()));
+            d.json.after_edit(&t, r, l, 1);
+            d.json.open_editor(json::edit::Field::Value);
+        });
+        assert_eq!(app[ji].gen(), g0, "開いただけ (打っていない) では変わらない");
+        app.ctl(|c| c.docs[c.w.active].json.set_editor_text("7"));
+        let g1 = app[ji].gen();
+        assert!(g1 > g0, "打った");
+        assert_eq!(app[ji].gen(), g1, "そのままなら変わらない");
+        app.ctl(|c| c.docs[c.w.active].json.set_editor_text("78"));
+        let g2 = app[ji].gen();
+        assert!(g2 > g1, "打ち足した");
+        app.ctl(|c| c.docs[c.w.active].json.cancel_edit());
+        assert!(app[ji].gen() > g2, "取りやめた");
+        assert_eq!(app[ji].generation, base, "本文の世代は変わらない");
+    }
+
+    /// ツリーの入力欄の内容は自動退避に残り、復元で入力欄を作り直す (ソースだけの表示なら分割にして見せる)
+    #[test]
+    fn json_tree_pending_input_is_recovered() {
+        let t = Tmp::new();
+        let js = t.file("a.json", b"{\"k\": \"old\", \"n\": 1}");
+        let mut app = app();
+        open(&mut app, &js);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        let ji = app.tabs_iter().position(|d| d.path.as_deref() == Some(js.as_path())).unwrap();
+        app.active = ji;
+        app.run(&ctx, Action::SetView(ViewMode::Split));
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        app.ctl(|c| {
+            let d = &mut c.docs[c.w.active];
+            let (t, r, l) = (d.text.clone(), d.rev, json::is_lenient(d.path.as_deref()));
+            d.json.after_edit(&t, r, l, t.find("\"old\"").unwrap());
+            d.json.open_editor(json::edit::Field::Value);
+            d.json.set_editor_text("new \"value\" in progress");
+        });
+        assert!(recoverable(&app[ji]));
+        let rec = app[ji].recovery_record();
+        let back = recovery::decode(&recovery::encode(&rec)).unwrap();
+        assert_eq!(back.json_edit, rec.json_edit);
+        assert_eq!(back.json_edit.as_ref().map(|e| e.buf.as_str()), Some("new \"value\" in progress"));
+        // 復元: 入力欄を作り直す。保存してある表示 (ここではソース) のままだと見えないので、分割にする
+        let mut d = Doc::from_recovered(99, 1, back, ViewMode::Split, ViewMode::Source);
+        assert_eq!(d.view_mode, ViewMode::Split);
+        assert!(d.has_unsaved() && d.json.has_pending_edit());
+        // 解析が追いつくと、元の値に結び付く (確定できる)
+        let (t, r) = (d.text.clone(), d.rev);
+        d.json.commit_pending(&t, r).expect_err("解析が追いついていない (入力欄の中身は残す)");
+        let mut v = std::mem::take(&mut d.json);
+        let c2 = egui::Context::default();
+        let _ = c2.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let inp = json::view::Input {
+                    text: &t,
+                    rev: r,
+                    idle_secs: 1.0,
+                    lenient: false,
+                    font_size: 14.0,
+                    salt: egui::Id::new("t"),
+                    caret: None,
+                    set_scroll_y: None,
+                    find: None,
+                };
+                let _ = v.show(ui, &inp);
+            });
+        });
+        assert!(v.has_pending_edit());
+        let (rev, sp) = v.commit_pending(&t, r).unwrap().expect("元の値へ確定できる");
+        assert_eq!(rev, r);
+        assert_eq!(sp.apply_to(&t), "{\"k\": \"new \\\"value\\\" in progress\", \"n\": 1}");
+    }
+
+    /// 保存してある JSON の表示 (ツリー・分割) は、自動退避から復元しても反映する
+    #[test]
+    fn recovered_json_uses_saved_view() {
+        let mut app = app();
+        let ctx = app.core.sh.ctx.clone();
+        app.run(&ctx, Action::New);
+        let j = app.active;
+        app[j].path = Some(PathBuf::from(r"D:\x\a.json"));
+        edit(&mut app, j, |s| s.push_str("[1]"));
+        let rec = app[j].recovery_record();
+        let d = Doc::from_recovered(99, 1, rec.clone(), ViewMode::Preview, ViewMode::Split);
+        assert_eq!(d.view_mode, ViewMode::Split, "JSON は最後に選んだ JSON の表示");
+        let d = Doc::from_recovered(99, 1, recovery::Record { path: Some(PathBuf::from(r"D:\x\a.txt")), ..rec }, ViewMode::Preview, ViewMode::Split);
+        assert_eq!(d.view_mode, ViewMode::Source, "JSON でも Markdown でもなければソース");
+    }
+
+    /// 終了の確認で「保存せずに終了」と答えた後に、ツリーの入力欄を打ち足したら、改めて確認する
+    #[test]
+    fn exit_all_asks_again_for_json_tree_input_after_approval() {
+        let (mut core, _, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let w2 = core.add_window();
+        core.with_window(w1, |c| {
+            let d = &mut c.docs[0];
+            d.path = Some(PathBuf::from(r"D:\x\a.json"));
+            d.text = "[1]".into();
+            d.edited();
+            let (t, r) = (d.text.clone(), d.rev);
+            d.json.after_edit(&t, r, false, 1);
+            d.json.open_editor(json::edit::Field::Value);
+            d.json.set_editor_text("2");
+        });
+        dirty_edit(&mut core, w2);
+        core.with_window(w1, |c| c.run(&ctx, Action::Exit));
+        core.pump(&ctx);
+        assert!(matches!(win(&core, w1).ui.modals.front(), Some(Modal::ConfirmExit)), "打ったままの入力も未保存");
+        core.with_window(w1, |c| c.run(&ctx, Action::ExitNow)); // ウィンドウ 1: 答え済み
+        core.pump(&ctx);
+        assert!(matches!(win(&core, w2).ui.modals.front(), Some(Modal::ConfirmExit)));
+        // 答えた後に、ツリーの入力欄を書き換える (本文は変わらない)
+        core.with_window(w1, |c| c.docs[0].json.set_editor_text("23"));
+        core.with_window(w2, |c| c.run(&ctx, Action::ExitNow));
+        core.pump(&ctx);
+        assert!(core.windows.iter().all(|w| !w.ui.closing), "まだ閉じない");
+        assert!(matches!(win(&core, w1).ui.modals.front(), Some(Modal::ConfirmExit)));
+        core.with_window(w1, |c| c.run(&ctx, Action::ExitNow));
+        core.pump(&ctx);
+        assert!(core.windows.iter().all(|w| w.ui.closing));
+    }
+
+    /// 検索バーを開いたままツリーの入力欄で Esc を押すと、先に入力欄の取りやめになる (確定しない)。
+    /// 検索バーは次の Esc で閉じる
+    #[test]
+    fn esc_cancels_json_tree_input_before_closing_find_bar() {
+        let t = Tmp::new();
+        let js = t.file("a.json", b"[123, 5]");
+        let mut app = app();
+        open(&mut app, &js);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        let ji = app.tabs_iter().position(|d| d.path.as_deref() == Some(js.as_path())).unwrap();
+        app.active = ji;
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        app.find.open = true;
+        app.find.query = "5".into();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        app.ctl(|c| {
+            let d = &mut c.docs[c.w.active];
+            let (t, r, l) = (d.text.clone(), d.rev, json::is_lenient(d.path.as_deref()));
+            d.json.after_edit(&t, r, l, 1);
+        });
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::F2, Modifiers::NONE)], false);
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::A, CTRL_MOD), egui::Event::Text("456".into())], false);
+        assert!(app[ji].json.is_editing());
+        assert!(
+            app.ctl(|c| {
+                let id = c.docs[c.w.active].json.editor_id().unwrap();
+                ctx.memory(|m| m.has_focus(id))
+            }),
+            "入力欄にフォーカスがある"
+        );
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Escape, Modifiers::NONE)], false);
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert_eq!(app[ji].text, "[123, 5]", "取りやめのつもりが確定されない");
+        assert!(!app[ji].json.is_editing());
+        assert!(app.find.open, "1 回目の Esc は入力欄の取りやめ");
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Escape, Modifiers::NONE)], false);
+        assert!(!app.find.open, "2 回目の Esc で検索バーを閉じる");
+    }
+
+    /// 確認の画面を出している間は、背後のツリー・プレビューの Ctrl+Z・Alt+↑/↓ は効かない
+    #[test]
+    fn modal_blocks_tree_and_preview_shortcuts() {
+        let t = Tmp::new();
+        let js = t.file("a.json", b"[1, 2]");
+        let mut app = app();
+        open(&mut app, &js);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        let ji = app.tabs_iter().position(|d| d.path.as_deref() == Some(js.as_path())).unwrap();
+        app.active = ji;
+        app.run(&ctx, Action::SetView(ViewMode::Preview));
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        app.ctl(|c| {
+            let d = &mut c.docs[c.w.active];
+            let (t, r, l) = (d.text.clone(), d.rev, json::is_lenient(d.path.as_deref()));
+            d.json.after_edit(&t, r, l, 1);
+        });
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        // 確認の画面を出す
+        app.ctl(|c| c.push_modal(Modal::Info("確認".into())));
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::ArrowDown, Modifiers::ALT)], false);
+        assert_eq!(app[ji].text, "[1, 2]", "背後のツリーで要素を動かさない");
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::F2, Modifiers::NONE)], false);
+        assert!(!app[ji].json.is_editing(), "背後で入力欄を開かない");
+        // 閉じると、また効く
+        app.window_mut().ui.modals.clear();
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::ArrowDown, Modifiers::ALT)], false);
+        assert_eq!(app[ji].text, "[2, 1]");
+        // 確認の画面の間は、Ctrl+Z も効かない
+        app.ctl(|c| c.push_modal(Modal::Info("確認".into())));
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Z, CTRL_MOD)], false);
+        assert_eq!(app[ji].text, "[2, 1]");
+    }
+
+    /// 分割で、ソースに打った・カーソルを動かしたら、検索・置換の対象はソースになる
+    /// (プレビューを触った後に表示を切り替えて戻っても)
+    #[test]
+    fn typing_in_source_makes_source_the_find_target() {
+        let t = Tmp::new();
+        let md = t.file("a.md", "abc\n\nabc\n".as_bytes());
+        let mut app = app();
+        open(&mut app, &md);
+        let ctx = app.core.sh.ctx.clone();
+        let mut time = 0.0;
+        app.run(&ctx, Action::SetView(ViewMode::Split));
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let id = app[0].id;
+        app.last_pane.insert(id, FindPane::Preview);
+        assert!(app.ctl(|c| c.find_in_preview()));
+        app.focus_editor = true;
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        frame(&ctx, &mut app, &mut time, vec![egui::Event::Text("x".into())], false);
+        assert!(app[0].text.contains('x'), "ソースに打てた");
+        assert_eq!(app.last_pane.get(&id), Some(&FindPane::Source));
+        assert!(!app.ctl(|c| c.find_in_preview()));
+    }
+
+    /// F3 の後ろに編集の操作が続くときは、後ろを次のフレームへ持ち越す (移る前の文字を編集しない)。
+    /// 続けて押した F3 の順序は保つ
+    #[test]
+    fn find_jump_defers_following_edits() {
+        let f3 = key_ev(Key::F3, Modifiers::NONE);
+        let sf3 = key_ev(Key::F3, Modifiers::SHIFT);
+        let del = key_ev(Key::Delete, Modifiers::NONE);
+        let txt = || egui::Event::Text("x".into());
+        assert_eq!(target_change_split(&[f3.clone(), del.clone()], false), Some((0, 1)), "F3 だけをこのフレームで");
+        assert_eq!(target_change_split(&[sf3.clone(), txt()], false), Some((0, 1)));
+        assert_eq!(target_change_split(&[txt(), f3.clone(), del.clone()], false), Some((1, 1)), "F3 とそれ以降を持ち越す");
+        assert_eq!(target_change_split(&[f3.clone(), f3.clone(), del.clone()], false), Some((0, 1)), "F3 の順序は保つ");
+        assert_eq!(target_change_split(&[f3.clone(), f3.clone()], false), None, "F3 だけなら切らない");
+        assert_eq!(target_change_split(&[del.clone(), f3.clone()], false), None, "F3 の後ろに操作が無い");
+        assert_eq!(target_change_split(&[f3], false), None);
+    }
+
     #[test]
     fn json_tree_editor_scrolls_to_added_item() {
         let t = Tmp::new();
@@ -16800,11 +17203,11 @@ body
         let bytes = recovery::encode(&rec);
         let back = recovery::decode(&bytes).unwrap();
         assert!(back.markdown);
-        let d = Doc::from_recovered(99, 3, back.clone(), ViewMode::Preview);
+        let d = Doc::from_recovered(99, 3, back.clone(), ViewMode::Preview, ViewMode::Source);
         assert!(d.is_md());
         assert_eq!(d.view_mode, ViewMode::Preview, "最後に選んだモードで開く");
         // Markdown でない文書はソース
-        let d = Doc::from_recovered(99, 3, recovery::Record { markdown: false, ..back }, ViewMode::Preview);
+        let d = Doc::from_recovered(99, 3, recovery::Record { markdown: false, ..back }, ViewMode::Preview, ViewMode::Source);
         assert!(!d.is_md() && d.view_mode == ViewMode::Source);
         // 保存先のある文書は、印を書かない (拡張子で決まる)
         let mut d2 = Doc::blank(5, 0);
@@ -18750,7 +19153,7 @@ body
             let rec = recovery::decode(&recovery::encode(&app[0].recovery_record())).unwrap();
             assert!(rec.protect_pending);
             let id = app[0].id;
-            app[0] = Doc::from_recovered(id, 1, rec, ViewMode::Preview);
+            app[0] = Doc::from_recovered(id, 1, rec, ViewMode::Preview, ViewMode::Source);
             assert!(app[0].protect_pending);
             // 同じ保存先へ保存し直し、暗号化し直されたと確かめられる
             app.write_doc(&ctx, 0, q.clone(), Then::None, Confirmed::default());
@@ -30529,6 +30932,7 @@ x");
                     disk_unverified: false,
                     markdown: false,
                     protect_pending: false,
+                    json_edit: None,
                     restored_from: None,
                     cursor: 0,
                     saved_at: recovery::now_secs(),
@@ -30798,6 +31202,7 @@ x");
                 disk_unverified: true,
                 markdown: false,
                 protect_pending: false,
+                json_edit: None,
                 restored_from: None,
                 cursor: 4,
                 saved_at: recovery::now_secs(),
