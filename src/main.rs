@@ -9285,7 +9285,8 @@ impl Ctl<'_> {
     /// 保存。成功 (または保存する変更がない) なら true。
     /// 確認の画面を出して中断したとき、保存に失敗したとき、キャンセルしたときは false
     fn try_save(&mut self, ctx: &egui::Context, idx: usize, save_as: bool, then: Then) -> bool {
-        self.flush_source_ime(idx);
+        // ソースは変換中の文字を含む今の本文を保存する。同じ欄で続く変換・確定・取り消しを
+        // 受け取れるよう、保存だけでは IME の状態も履歴も変えない。
         // JSON のツリーの入力欄で打ったままの書き換えは、先に確定して本文に入れる
         // (確定できなければ保存しない。入力欄は開いたまま理由を出す)
         if self.docs[idx].json.has_pending_edit() {
@@ -9479,7 +9480,6 @@ impl Ctl<'_> {
         then: Then,
         ok: Confirmed,
     ) -> bool {
-        self.flush_source_ime(idx);
         // 前回の保存の通知の持ち越しを捨てる (この保存で出した通知だけを、続きの判断に使う)
         self.w.save_notice = None;
         let key = fileio::FileKey::of(&path);
@@ -9619,6 +9619,11 @@ impl Ctl<'_> {
         let out = encoding::apply_eol(&d.text, d.eol);
         let (bytes, lossy) = encoding::encode(&out, d.enc);
         drop(out);
+        // 保存後に文字コードに合わせて本文を置き換えると、変換を続けられなくなる。
+        if lossy && srcedit::has_preedit(ctx, editor_id(id)) {
+            self.w.status = "保存すると一部の文字が変わるため、変換を終えてから保存してください".into();
+            return false;
+        }
         if lossy && !ok.lossy {
             self.w.modals.push_back(Modal::Lossy {
                 id,
@@ -9726,7 +9731,7 @@ impl Ctl<'_> {
         if d.path.as_deref() != Some(path.as_path()) {
             // 表示モード: Markdown・JSON でなくなればソースへ。Markdown・JSON になったときは、
             // 最後に選んだモードへ (すでに同じ種類だったタブは、そのタブのモードを保つ)
-            d.view_mode = if markdown::is_markdown(Some(&path)) {
+            let mode = if markdown::is_markdown(Some(&path)) {
                 if d.is_md() {
                     d.view_mode
                 } else {
@@ -9741,6 +9746,11 @@ impl Ctl<'_> {
             } else {
                 ViewMode::Source
             };
+            // 別名保存で入力欄を隠すときは、表示切り替えと同じく履歴を確定する。
+            if mode == ViewMode::Preview && d.shows_source() {
+                self.w.ime_guard.flush_source(ctx, d);
+            }
+            d.view_mode = mode;
         }
         d.path = Some(path.clone());
         // ディスクに書いた内容 (平文)。次の保存で、暗号化し直されただけかの判定に使う
@@ -31754,6 +31764,58 @@ x");
         assert_eq!(app[0].text, "\ntwo");
         frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
         assert_eq!(app[0].text, "one\ntwo");
+    }
+
+    #[test]
+    fn dev222_save_then_continue_ime() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "ab", 1);
+        let path = app[0].path.clone().unwrap();
+        let ime = egui::Event::Ime;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Enabled), ime(egui::ImeEvent::Preedit("か".into()))]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::S)]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "aかb");
+        assert!(!app[0].dirty);
+        // 同じ変換の続きなので、Enabled はもう届かない。
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Preedit("かん".into()))]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Commit("漢".into()))]);
+        assert_eq!(app[0].text, "a漢b");
+        assert!(app[0].dirty);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "aかb");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::S)]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a漢b");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+        assert_eq!(app[0].text, "ab");
+    }
+
+    #[test]
+    fn dev222_lossy_save_keeps_ime_and_file() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "ab", 1);
+        app[0].enc = Enc::Legacy(encoding_rs::SHIFT_JIS);
+        let ime = egui::Event::Ime;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Enabled), ime(egui::ImeEvent::Preedit("\u{a5}".into()))]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::S)]);
+        assert!(app.status.contains("変換"), "変換中の文字を書き換えずに中止を知らせる");
+        assert!(app.modal().is_none());
+        assert_eq!(std::fs::read(app[0].path.as_ref().unwrap()).unwrap(), b"ab");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Commit("円".into()))]);
+        assert_eq!(app[0].text, "a円b");
+    }
+
+    #[test]
+    fn dev222_save_then_cancel_ime() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app(&t, "abc", 1);
+        set_editor_sel(&ctx, editor_id(app[0].id), 1, 2);
+        let ime = egui::Event::Ime;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Enabled), ime(egui::ImeEvent::Preedit("か".into()))]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::S)]);
+        assert_eq!(std::fs::read_to_string(app[0].path.as_ref().unwrap()).unwrap(), "aかc");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Disabled)]);
+        assert_eq!(app[0].text, "abc");
+        assert_eq!(sel_of(&ctx, &app), Some((1, 2)));
+        assert!(app[0].dirty);
     }
 
     /// IME: 変換中の文字は本文に入って選ばれ、確定で置き換わる。取り消しは確定の前の状態へ
