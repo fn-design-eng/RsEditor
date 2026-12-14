@@ -803,6 +803,12 @@ fn snap_mid(buf: &str, idx: usize, right: bool) -> usize {
     idx
 }
 
+fn flatten_heading(text: &mut String) {
+    if text.contains('\n') {
+        *text = text.replace('\n', " ");
+    }
+}
+
 /// 書式つきテキストを、段落・見出しの原文にする
 pub(super) fn body_of(level: Option<u8>, rich: &RichText, conv: &Conventions) -> String {
     match level {
@@ -812,7 +818,7 @@ pub(super) fn body_of(level: Option<u8>, rich: &RichText, conv: &Conventions) ->
             let mut flat;
             let rich = if rich.text.contains('\n') {
                 flat = rich.clone();
-                flat.text = flat.text.replace('\n', " ");
+                flatten_heading(&mut flat.text);
                 &flat
             } else {
                 rich
@@ -2486,27 +2492,30 @@ fn paste_table(
     clip: Option<&tableops::TableClip>,
     top_end: Option<usize>,
 ) -> bool {
-    // RsEditor でコピーした表: セルの中なら書式を保って流し込み、外なら表を入れる
-    if let Some(clip) = clip {
-        if let Some(cell) = st.cell {
-            let Some((new, (r, c))) = tableops::fill_cells(ed.cur_text(), cell.table, cell.row, cell.col, &clip.cells) else {
+    if let Some(cell) = st.cell {
+        let result = if let Some(clip) = clip {
+            tableops::fill_cells(ed.cur_text(), cell.table, cell.row, cell.col, &clip.cells)
+        } else {
+            let p = pasted.strip_suffix('\n').map(|p| p.strip_suffix('\r').unwrap_or(p)).unwrap_or(pasted);
+            if !p.contains('\t') && !p.contains('\n') {
                 return false;
-            };
-            return land_cell(ed, st, range, new, CellAt { table: cell.table, row: r, col: c }, Caret::End);
+            }
+            tableops::fill(ed.cur_text(), cell.table, cell.row, cell.col, &tableops::parse_tsv(pasted))
+        };
+        let applied = result.is_some_and(|(new, _)| {
+            shape_of(&new) == shape_of(ed.cur_text()) && land_cell(ed, st, range, new, cell, Caret::End)
+        });
+        if !applied {
+            ed.notice = Some("表のほかのセルや文書の構造が変わるおそれがあるため、貼り付けませんでした".to_string());
         }
+        // 拒否した貼り付けもここで消費し、通常の文字入力に回さない。
+        return true;
+    }
+    if let Some(clip) = clip {
         let Some(pos) = top_end else { return false };
         let eol = if ed.cur_text().contains("\r\n") { "\r\n" } else { "\n" };
         let (new, r) = rich::insert_block_source(ed.cur_text(), pos, &clip.markdown("", eol));
         return land_cell(ed, st, range, new, CellAt { table: r.start, row: 0, col: 0 }, Caret::End);
-    }
-    if let Some(cell) = st.cell {
-        let p = pasted.strip_suffix('\n').map(|p| p.strip_suffix('\r').unwrap_or(p)).unwrap_or(pasted);
-        if !p.contains('\t') && !p.contains('\n') {
-            return false;
-        }
-        let grid = tableops::parse_tsv(pasted);
-        let Some((new, (r, c))) = tableops::fill(ed.cur_text(), cell.table, cell.row, cell.col, &grid) else { return false };
-        return land_cell(ed, st, range, new, CellAt { table: cell.table, row: r, col: c }, Caret::End);
     }
     if !sheet {
         return false;
@@ -2787,6 +2796,9 @@ fn apply_format(st: &mut Active, cmd: FormatCmd, ctl: &Ctl) -> bool {
             let new = if n == 0 { None } else { Some(n.min(6)) };
             if st.level != new {
                 st.level = new;
+                if new.is_some() {
+                    flatten_heading(&mut st.rich.text);
+                }
                 return true;
             }
             false
@@ -3802,8 +3814,8 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
     // 入力された文字を書式つきテキストに反映し、原文へ書き戻す
     if !composing && st.buf != to_buf(&st.rich) {
         let cursor_after = out.cursor_range.map(|c| buf_to_rich_idx(&st.buf, c.primary.ccursor.index));
-        if st.level.is_some() && st.buf.contains('\n') {
-            st.buf = st.buf.replace('\n', " ");
+        if st.level.is_some() {
+            flatten_heading(&mut st.buf);
         }
         let collapsed = collapse(&st.buf);
         let ts = st.typing_style.take();
@@ -6300,6 +6312,18 @@ short
     }
 
     #[test]
+    fn review2_refused_paste_is_not_inserted_as_plain_text() {
+        let mut h = enter_table3();
+        let before = h.commits.len();
+        h.clip = Some(tableops::TableClip { cells: vec![vec!["x|y".into(), "z".into()]], ..Default::default() });
+        let out = h.frame(vec![Event::Paste("x|y\tz".into())], None);
+        h.settle();
+        assert!(out.notice.is_some());
+        assert_eq!(h.text, TABLE3);
+        assert_eq!(h.commits.len(), before);
+    }
+
+    #[test]
     fn pasting_tsv_fills_cells_and_makes_tables() {
         // セルの中: 右下へ流し込み、足りない行・列を足す
         let mut h = enter_table();
@@ -7287,6 +7311,24 @@ short
         assert_eq!(h.text, "# 見出し\n\nx\n");
         h.type_text("y");
         assert_eq!(h.text, "# 見出し\n\nx\n\ny\n");
+    }
+
+    #[test]
+    fn review2_heading_conversion_flattens_breaks() {
+        for toolbar in [false, true] {
+            let mut h = H::new("前半\\\n後半\n");
+            h.click_block(0);
+            if toolbar {
+                h.frame(vec![], Some(FormatCmd::Heading(2)));
+                h.settle();
+            } else {
+                h.key(Key::Num2, CTRL);
+            }
+            assert_eq!(h.text, "## 前半 後半\n");
+            let st = h.ctx.data(|d| d.get_temp::<Option<Active>>(egui::Id::new("t").with("md_edit_state"))).flatten().unwrap();
+            assert_eq!(st.rich.text, "前半 後半");
+            assert_eq!(st.buf, st.rich.text);
+        }
     }
 
     #[test]
