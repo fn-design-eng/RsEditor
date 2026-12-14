@@ -1842,7 +1842,9 @@ fn paint_hits(
         let x = |c: usize| galley.pos_from_ccursor(egui::text::CCursor::new(c)).min.x;
         let rc = egui::Rect::from_x_y_ranges(origin.x + x(a)..=origin.x + x(b), rect.y_range());
         let is_cur = f.current.as_ref().is_some_and(|(k, r)| *k == h.key(doc) && *r == h.pos);
-        rects.push((rc, if is_cur { current } else { normal }));
+        if is_cur || !f.only_current {
+            rects.push((rc, if is_cur { current } else { normal }));
+        }
     }
     crate::paint_matches(ui.painter(), galley, origin, &rects);
 }
@@ -2722,7 +2724,7 @@ mod tests {
             });
             out
         };
-        let f = PreviewFind { query: "2500".into(), case_sensitive: false, current: None, scroll_to_current: false, paint: true };
+        let f = PreviewFind { query: "2500".into(), case_sensitive: false, current: None, scroll_to_current: false, paint: true, only_current: false };
         let out = run(&mut v, Some(f.clone()));
         assert_eq!(out.find_hits.len(), 1, "たたまれた所の一致も数える");
         assert!(!out.find_capped);

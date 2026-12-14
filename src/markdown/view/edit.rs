@@ -8513,7 +8513,7 @@ short
     }
 
     fn find_of(q: &str, cs: bool) -> Option<PreviewFind> {
-        Some(PreviewFind { query: q.into(), case_sensitive: cs, current: None, scroll_to_current: false, paint: true })
+        Some(PreviewFind { query: q.into(), case_sensitive: cs, current: None, scroll_to_current: false, paint: true, only_current: false })
     }
 
     const FIND_DOC: &str = "# 見出し abc\n\nAlpha abc Abc\n\n| h | abc |\n|---|---|\n| abc | x |\n\n```\nabc code\n```\n";
