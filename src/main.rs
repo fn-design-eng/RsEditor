@@ -662,6 +662,11 @@ struct PvFind {
     pending: Vec<(bool, Arc<str>, bool)>,
     /// 次のフレームで、バーが閉じていても 1 回だけ検索する (一覧の作り直し・選んだ一致へのスクロール)
     refresh: bool,
+    /// バーが閉じている間に F3 で移った: 今の一致だけに色を付ける (そのため、描画のたびに検索する)。
+    /// Esc・バーを開く・今の一致が無くなる・本文を書き換えると消す
+    show_current: bool,
+    /// `show_current` にしたときの本文の版 (書き換えたら、消した一致の所へ次の一致が来ても色を付けない)
+    shown_rev: u64,
 }
 
 impl PvFind {
@@ -9926,6 +9931,8 @@ impl Ctl<'_> {
             // 解析を待つ間に押した順に持つ (上限を超えた分は捨てる)
             // 要求を受けたときの検索語・大文字小文字の設定を結び付ける (変わっていたら適用時に捨てる)
             st.queue_jump(forward, &self.w.find.query, cs);
+            st.show_current = true;
+            st.shown_rev = self.docs[self.w.active].rev;
             ctx.request_repaint();
             return;
         }
@@ -9980,6 +9987,10 @@ impl Ctl<'_> {
         }
         self.w.find.open = true;
         self.w.find.focus_query = true;
+        // バーを閉じた後の F3 で付けた今の一致だけの色をやめる (プレビューを描いていないときに開いても)
+        if let Some(st) = self.w.pv_find.get_mut(&self.docs[self.w.active].id) {
+            st.show_current = false;
+        }
     }
 
     /// 次 (forward) / 前の一致を選択し、画面内にスクロールする。
@@ -12152,14 +12163,24 @@ impl Ctl<'_> {
             None
         } else {
             let open = self.w.find.open;
+            let rev = self.docs.iter().find(|d| d.id == doc_id).map_or(0, |d| d.rev);
             let st = self.w.pv_find.entry(doc_id).or_default();
+            if open || st.shown_rev != rev {
+                st.show_current = false;
+            } else if st.show_current && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                // Esc で移った先の色を消す (Esc はほかの操作にも渡す)
+                st.show_current = false;
+                ctx.request_repaint();
+            }
+            // バーが閉じている間に F3 で移った先を示す: 今の一致だけに色を付けて描く
+            let mark = !open && st.show_current && (st.current.is_some() || !st.pending.is_empty());
             if !open && !st.pending.is_empty() && stale {
                 // バーが閉じていて F3 を待っている間、解析が本文に追いついていないフレームは、検索も一覧の更新も
                 // 今の一致の照合もしない (古い一覧で今の一致を消さないため)。追いついてから 1 回だけ検索する
                 st.refresh = true;
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 None
-            } else if !open && !std::mem::take(&mut st.refresh) {
+            } else if !open && !(std::mem::take(&mut st.refresh) | mark) {
                 None
             } else {
                 let (q, cs) = (self.w.find.query.clone(), self.w.find.case_sensitive);
@@ -12175,7 +12196,8 @@ impl Ctl<'_> {
                     // 解析が本文に追いついていない間は、スクロールの要求を取っておく (置換の後の次の一致へは、
                     // 新しい解析の一覧で移る)
                     scroll_to_current: if stale { false } else { std::mem::take(&mut st.scroll) },
-                    paint: open,
+                    paint: open || mark,
+                    only_current: !open,
                 })
             }
         }
@@ -17383,16 +17405,26 @@ body
         frame(&ctx, &mut app, &mut time, vec![], false);
         assert_eq!(app.status, "2 件中 2 件目を選択しました", "{}", app.status);
         assert_eq!(app[0].view_mode, ViewMode::Preview);
-        // 選んだ一致へスクロールするための検索を 1 回したあとは、また検索しない
+        // 移った先を示すため、今の一致だけに色を付ける (そのあいだは描画のたびに検索する)
         for _ in 0..3 {
             frame(&ctx, &mut app, &mut time, vec![], false);
         }
-        let n1 = view::find_searches();
-        assert!(n1 > n0);
+        let (s0, n1) = (view::find_shapes(), view::find_searches());
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert_eq!(view::find_shapes() - s0, 1, "今の一致だけに色を付ける");
+        assert!(view::find_searches() > n1);
+        // Esc で色を消し、また描画では検索しない
+        frame(&ctx, &mut app, &mut time, vec![key_ev(Key::Escape, Modifiers::NONE)], false);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let (s1, n1) = (view::find_shapes(), view::find_searches());
         for _ in 0..3 {
             frame(&ctx, &mut app, &mut time, vec![], false);
         }
         assert_eq!(view::find_searches(), n1);
+        assert_eq!(view::find_shapes(), s1, "Esc の後は色を付けない");
+        assert!(!app.find.open);
         // さらに F3 (今の一致は引き継がれて 1 件目へ回る)。文書が変わっていても新しい一覧で動く
         app[0].text.push_str("\nabc\n");
         app[0].edited();
@@ -17401,6 +17433,34 @@ body
             frame(&ctx, &mut app, &mut time, vec![], false);
         }
         assert!(app.status.starts_with("3 件中"), "{}", app.status);
+        // 本文を書き換えたら、今の一致だけの色をやめる (消した一致の所へ来た別の一致に色を付けない)
+        let s4 = view::find_shapes();
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert_eq!(view::find_shapes() - s4, 1);
+        app[0].text.push('x');
+        app[0].edited();
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let s5 = view::find_shapes();
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert_eq!(view::find_shapes(), s5, "書き換えた後は色を付けない");
+        // バーを開くと、ふだんどおりすべての一致に色を付ける
+        app.find.open = true;
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let s2 = view::find_shapes();
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert_eq!(view::find_shapes() - s2, 3);
+        // 閉じ直しても、F3 を押すまでは色を付けない
+        app.find.open = false;
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        let s3 = view::find_shapes();
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        assert_eq!(view::find_shapes(), s3);
     }
 
     /// JSON のツリーだけの表示でも検索できる: キーと値を探し、F3 で移る (たたまれた所の値も)。

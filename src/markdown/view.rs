@@ -145,6 +145,8 @@ pub struct PreviewFind {
     pub scroll_to_current: bool,
     /// 一致に色を付ける (検索バーが開いているとき。閉じていても、F3 で続けられるよう一覧は作る)
     pub paint: bool,
+    /// 色を付けるのは今の一致だけ (検索バーを閉じた後に F3 で移ったとき、移った先を示す)
+    pub only_current: bool,
 }
 
 /// 描画の結果
@@ -348,6 +350,12 @@ pub fn find_searches() -> usize {
     FIND_SEARCHES.with(|c| c.get())
 }
 
+/// 描いた一致の色の数 (テスト用。このスレッドで数えた累計)
+#[cfg(test)]
+pub fn find_shapes() -> usize {
+    FIND_SHAPES.with(|c| c.get())
+}
+
 #[cfg(test)]
 thread_local! {
     /// 表のセルの文字の位置を計算した回数 (テスト用。見えていないセルを飛ばすことの確認)
@@ -431,7 +439,7 @@ impl Cx<'_> {
                 bottom = origin.y + row.rect.max.y;
                 next_row += row.char_count_including_newline();
                 let (a, b) = (r.start.max(off), r.end.min(off + row.char_count_excluding_newline()));
-                if a >= b || (!is_cur && (!f.paint || bottom < clip.top() || origin.y + row.rect.min.y > clip.bottom())) {
+                if a >= b || (!is_cur && (!f.paint || f.only_current || bottom < clip.top() || origin.y + row.rect.min.y > clip.bottom())) {
                     continue;
                 }
                 // `x_offset` は galley の中の x (行をずらした分を含む)。行の左端は足さない
@@ -445,7 +453,7 @@ impl Cx<'_> {
                 if is_cur {
                     cur_rect = Some(cur_rect.map_or(rc, |c| c.union(rc)));
                 }
-                if f.paint && rc.intersects(clip) {
+                if f.paint && (is_cur || !f.only_current) && rc.intersects(clip) {
                     #[cfg(test)]
                     FIND_SHAPES.with(|c| c.set(c.get() + 1));
                     let bg = if is_cur { current } else { normal };
@@ -3588,7 +3596,7 @@ $E = mc^2$ 見出しHx
         let doc = crate::markdown::parse("# 見出し abc\n\nAlpha abc Abc\n\n| h | abc |\n|---|---|\n| abc | x |\n\n```\nabc code\n```\n");
         let ctx = egui::Context::default();
         let f = |q: &str, cs: bool| ViewOpts {
-            find: Some(PreviewFind { query: q.into(), case_sensitive: cs, current: None, scroll_to_current: false, paint: true }),
+            find: Some(PreviewFind { query: q.into(), case_sensitive: cs, current: None, scroll_to_current: false, paint: true, only_current: false }),
             ..ViewOpts { font_size: 14.0, base_dir: None, scroll_to: None, set_scroll_y: None, find: None }
         };
         let out = run_with(&ctx, &doc, 3, &f("abc", false)).pop().unwrap();
@@ -3638,7 +3646,7 @@ $E = mc^2$ 見出しHx
             base_dir: None,
             scroll_to: None,
             set_scroll_y: None,
-            find: Some(PreviewFind { query: q.into(), case_sensitive: false, current, scroll_to_current: scroll, paint: true }),
+            find: Some(PreviewFind { query: q.into(), case_sensitive: false, current, scroll_to_current: scroll, paint: true, only_current: false }),
         }
     }
 
