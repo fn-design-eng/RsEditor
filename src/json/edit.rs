@@ -210,6 +210,19 @@ pub fn op(doc: &JsonDoc, src: &str, n: u32, op: Op) -> Option<Splice> {
             // (コメントが足した要素の説明に見えないように)
             if let Some(ind) = line_indent(src, head) {
                 let e = node.end as usize;
+                // 末尾の `,` が無い最後の要素: 値の直後に `,` を補い、行末コメントの次の行へ足す
+                if comma_after(src, e).is_none() {
+                    if let Some(le) = trailing_line_comment(src, e) {
+                        let eol = match &src[le..] {
+                            r if r.starts_with("\r\n") => "\r\n",
+                            r if r.starts_with('\n') => "\n",
+                            _ => eol_before(src, head),
+                        };
+                        let sep = format!("{eol}{ind}");
+                        let caret = le + 1 + sep.len();
+                        return Some(Splice { range: e..le, text: format!(",{}{sep}{text}", &src[e..le]), caret, then: Some(then) });
+                    }
+                }
                 if let Some(c) = comma_after(src, e).filter(|&c| is_blank(&src[e..c])) {
                     if let Some(le) = line_comment_rest(src, c + 1).filter(|&le| src[c + 1..le].contains("//")) {
                         let eol = match &src[le..] {
@@ -296,9 +309,54 @@ fn line_comment_rest(src: &str, at: usize) -> Option<usize> {
 }
 
 /// 位置 `at` の前の空白 (改行を含む) の始まり。`floor` より前には戻らない
+/// 直前の行コメントを終わらせる改行は残す (消すと、後ろの本文がコメントに取り込まれる)
 fn blank_before(src: &str, at: usize, floor: usize) -> usize {
     let t = src[floor..at].trim_end_matches(char::is_whitespace);
-    floor + t.len()
+    let start = floor + t.len();
+    match last_line_comment_eol(src, floor, at) {
+        Some(nl) => start.max(nl + 1),
+        None => start,
+    }
+}
+
+/// `floor..at` (空白とコメントだけの所) にある、最後の行コメントを終わらせる改行 (`\n`) の位置
+fn last_line_comment_eol(src: &str, floor: usize, at: usize) -> Option<usize> {
+    let (mut i, mut found) = (floor, None);
+    while i < at {
+        if src[i..].starts_with("//") {
+            let nl = src[i..].find('\n').map(|k| i + k).filter(|&k| k < at)?;
+            found = Some(nl);
+            i = nl + 1;
+        } else if src[i..].starts_with("/*") {
+            i = src[i + 2..].find("*/").map_or(at, |k| i + 2 + k + 2);
+        } else {
+            i += 1;
+            while i < at && !src.is_char_boundary(i) {
+                i += 1;
+            }
+        }
+    }
+    found
+}
+
+/// 位置 `at` から行末までが、空白・ブロックコメントと行コメント (`//`) だけなら、行の中身の終わり (改行の前) の位置
+fn trailing_line_comment(src: &str, at: usize) -> Option<usize> {
+    let mut i = at;
+    loop {
+        i = spaces_after(src, i);
+        if src[i..].starts_with("/*") {
+            let k = src[i + 2..].find("*/")? + i + 4;
+            if src[i..k].contains('\n') {
+                return None;
+            }
+            i = k;
+        } else if src[i..].starts_with("//") {
+            let le = src[i..].find('\n').map_or(src.len(), |k| i + k);
+            return Some(if le > i && src.as_bytes()[le - 1] == b'\r' { le - 1 } else { le });
+        } else {
+            return None;
+        }
+    }
 }
 
 /// 位置 `at` の後ろの、行の中の空白 (スペース・タブ) の終わり
@@ -315,6 +373,17 @@ fn after_eol(src: &str, le: usize) -> usize {
     } else {
         le
     }
+}
+
+/// 前の行コメントの改行を残した (`start` の前が改行) とき、消す要素の行の残りが空なら、その行の改行も消す
+/// (残した改行と重なって、空行ができないように)
+fn eat_eol_if_kept(src: &str, start: usize, end: usize, own_line: bool) -> usize {
+    if own_line && src[..start].ends_with('\n') {
+        if let Some(le) = line_comment_rest(src, end).filter(|&le| is_blank(&src[end..le])) {
+            return after_eol(src, le);
+        }
+    }
+    end
 }
 
 /// 要素 `n` を消す。区切りの `,` と、その要素だけの行は消すが、ほかの要素のコメントは残す。
@@ -355,20 +424,28 @@ fn delete(doc: &JsonDoc, src: &str, n: u32) -> Splice {
             if own_line {
                 end = line_comment_rest(src, e).unwrap_or(e);
             }
-            cuts.push(blank_before(src, h, c + 1)..end);
+            let start = blank_before(src, h, c + 1);
+            cuts.push(start..eat_eol_if_kept(src, start, end, own_line));
             caret = doc.head(pv);
         }
         // ただ 1 つの要素: 要素と、その後ろの `,` (あれば) を消す
         (None, None) => {
             let open = doc.nodes[node.parent as usize].start as usize + 1;
-            let mut end = e;
-            if let Some(c) = comma_after(src, e).filter(|&c| is_blank(&src[e..c])) {
-                end = c + 1;
-            }
+            // 値と末尾の `,` の間にコメントがあっても、`,` は消す (間のコメントは残す)
+            let comma = comma_after(src, e);
+            let after = comma.map_or(e, |c| c + 1);
+            let mut end = after;
             if own_line {
-                end = line_comment_rest(src, end).unwrap_or(end);
+                end = line_comment_rest(src, after).unwrap_or(after);
             }
-            cuts.push(blank_before(src, h, open)..end);
+            let start = blank_before(src, h, open);
+            match comma.filter(|&c| !is_blank(&src[e..c])) {
+                Some(c) => {
+                    cuts.push(start..e);
+                    cuts.push(c..end);
+                }
+                None => cuts.push(start..eat_eol_if_kept(src, start, end, own_line)),
+            }
             caret = doc.head(node.parent);
         }
     }
@@ -569,6 +646,82 @@ mod tests {
         assert!(rest.starts_with("null"));
         let s = "[\r\n  1, // c\r\n  2\r\n]";
         assert_eq!(run_op(s, 1, Op::AddAfter).unwrap().0, "[\r\n  1, // c\r\n  null,\r\n  2\r\n]");
+    }
+
+    /// 解析し直した値を、「パス=値」の並びにする (コメントや空白によらない中身の比較用)
+    fn flat(s: &str) -> Vec<String> {
+        fn walk(d: &JsonDoc, src: &str, n: u32, path: &str, out: &mut Vec<String>) {
+            let node = &d.nodes[n as usize];
+            if node.kind.is_container() {
+                out.push(format!("{path}:container"));
+                for c in d.children(n) {
+                    let key = match d.nodes[c as usize].key_span() {
+                        Some(k) => decode_str(&src[k]),
+                        None => d.nodes[c as usize].index.to_string(),
+                    };
+                    walk(d, src, c, &format!("{path}/{key}"), out);
+                }
+            } else {
+                out.push(format!("{path}={}", &src[node.span()]));
+            }
+        }
+        let d = doc(s);
+        let mut out = Vec::new();
+        walk(&d, s, 0, "", &mut out);
+        out
+    }
+
+    #[test]
+    fn delete_after_line_comment_keeps_the_newline() {
+        // 最後の要素: 直前の行コメントを終わらせる改行を残す (後ろの b がコメントに取り込まれない)
+        let s = "{\"a\":[1, // note\n 2], \"b\":[3\n]}";
+        let (out, _) = run_op(s, 3, Op::Delete).unwrap();
+        assert_eq!(flat(&out), flat("{\"a\":[1],\"b\":[3]}"), "{out:?}");
+        assert!(out.contains("// note\n"), "{out:?}");
+        // 要素が行頭にある形
+        let s = "{\"a\":[1, // note\n  2\n], \"b\":[3]}";
+        let (out, _) = run_op(s, 3, Op::Delete).unwrap();
+        assert_eq!(flat(&out), flat("{\"a\":[1],\"b\":[3]}"), "{out:?}");
+        // 唯一の要素
+        let s = "{\"a\":[ // note\n 2], \"b\":[3\n]}";
+        let (out, _) = run_op(s, 2, Op::Delete).unwrap();
+        assert_eq!(flat(&out), flat("{\"a\":[],\"b\":[3]}"), "{out:?}");
+        assert!(out.contains("// note\n"), "{out:?}");
+        // CRLF
+        let s = "{\"a\":[1, // note\r\n 2], \"b\":[3\r\n]}";
+        let (out, _) = run_op(s, 3, Op::Delete).unwrap();
+        assert_eq!(flat(&out), flat("{\"a\":[1],\"b\":[3]}"), "{out:?}");
+        // ブロックコメント内の // は行コメントではない
+        let s = "[1, /* // x */ 2, 3]";
+        assert_eq!(run_op(s, 3, Op::Delete).unwrap().0, "[1, /* // x */ 2]");
+    }
+
+    #[test]
+    fn delete_sole_item_with_comment_before_comma() {
+        let s = "{\n  \"a\": 1 /* 設定値 */,\n}";
+        let (out, _) = run_op(s, 1, Op::Delete).unwrap();
+        assert!(out.contains("/* 設定値 */"), "{out:?}");
+        assert!(!out.contains(','), "{out:?}");
+        assert_eq!(flat(&out), flat("{}"));
+        let (out, _) = run_op("[1 /* c */,]", 1, Op::Delete).unwrap();
+        assert_eq!(out, "[ /* c */]");
+        let (out, _) = run_op("[1 // c\n ,]", 1, Op::Delete).unwrap();
+        assert_eq!(flat(&out), flat("[]"));
+        assert!(out.contains("// c"), "{out:?}");
+    }
+
+    #[test]
+    fn add_after_last_item_with_line_comment() {
+        // 末尾の `,` が無い最後の要素: コメントは元の要素に残り、新しい要素はその次の行へ
+        let s = "{\n  \"timeout\": 30 // 秒\n}";
+        let (out, rest) = run_op(s, 1, Op::AddAfter).unwrap();
+        assert_eq!(out, "{\n  \"timeout\": 30, // 秒\n  \"新しいキー\": null\n}");
+        assert!(rest.starts_with("\"新しいキー\""));
+        assert_eq!(run_op(s, 0, Op::AddChild).unwrap().0, out);
+        let s = "[\r\n  1 /* a */ // c\r\n]";
+        assert_eq!(run_op(s, 1, Op::AddAfter).unwrap().0, "[\r\n  1, /* a */ // c\r\n  null\r\n]");
+        // 行末コメントが無ければ今までどおり
+        assert_eq!(run_op("[\n  1\n]", 1, Op::AddAfter).unwrap().0, "[\n  1,\n  null\n]");
     }
 
     #[test]
