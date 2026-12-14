@@ -163,6 +163,8 @@ pub struct PreviewOutput {
     pub block_pos: Vec<BlockPos>,
     /// 描いた脚注の本文の (原文のバイト範囲, 上端, 下端)。脚注は文書の最後にまとめて描くので、lock_pos とは別にする
     pub footnote_pos: Vec<BlockPos>,
+    /// リンクで移動した脚注の定義の先頭。同じスクロール位置になる脚注を区別する
+    pub footnote_target: Option<usize>,
     /// 編集で書き換えた全文 (`EditIn::editable` のとき)
     pub edit: Option<EditCommit>,
     /// 利用者に知らせること (編集の書き戻しを断った理由など)。ビュー自身も、しばらくの間ポインターの近くに出す
@@ -1753,6 +1755,7 @@ fn render_footnotes(cx: &mut Cx, ui: &mut egui::Ui, blocks: &[Block], id: egui::
         }
         let top_y = ui.cursor().top();
         if !cx.out.scrolled && cx.opts.scroll_to.as_deref() == Some(footnote_url(label).trim_start_matches('#')) {
+            cx.out.footnote_target = Some(b.src.start);
             cx.scroll_target_y = Some(top_y - cx.content_top);
             cx.out.scrolled = true;
         }

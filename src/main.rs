@@ -12268,6 +12268,9 @@ impl Ctl<'_> {
                 },
                 set_scroll_y.is_some(),
             );
+            if snap.showed_restored_input {
+                self.w.md_sync.follow_preview(doc_id);
+            }
         }
         let d = &self.docs[self.w.active];
         if let Some(wait) = out.repaint_after {
@@ -12631,6 +12634,9 @@ impl Ctl<'_> {
             // カーソルを見せるために自分でスクロールしたときは、プレビューを主にする
             opts.set_scroll_y.is_some() && scroll_to.is_none() && !out.caret_scrolled,
         );
+        if let Some(byte) = out.footnote_target {
+            self.w.md_sync.follow_footnote(d.id, byte);
+        }
         let doc_id = d.id;
         self.w.md_edit_info = out.edit_info.map(|i| (doc_id, i));
         if let Some(line) = out.active_src_line {
@@ -16593,6 +16599,34 @@ body
         assert!(!app[ji].json.is_editing());
     }
 
+    #[test]
+    fn restored_json_split_keeps_last_input_visible() {
+        let t = Tmp::new();
+        let body = format!("[{}7]", "0,".repeat(1000));
+        let mut app = app();
+        app.core.sh.wrap = false;
+        open(&mut app, &t.file("restore.json", body.as_bytes()));
+        let ctx = app.core.sh.ctx.clone();
+        app.run(&ctx, Action::SetView(ViewMode::Split));
+        app.ctl(|c| {
+            let d = &mut c.docs[c.w.active];
+            d.json.restore_pending(json::view::PendingSnap {
+                byte: body.find('7').unwrap(), field: json::edit::Field::Value,
+                raw: false, stale: false, buf: "88".into(),
+            }, d.rev);
+        });
+        let mut time = 0.0;
+        frame(&ctx, &mut app, &mut time, vec![], false);
+        let first = app.md_sync.offsets().1.unwrap();
+        assert!(first > 1000.0);
+        for _ in 0..5 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+            assert_eq!(app.md_sync.offsets().1, Some(first));
+        }
+        assert!(app.md_sync.preview_leads());
+        assert!(app[0].json.has_pending_edit());
+    }
+
     /// 分割で、ツリーの入力欄で書き換えて確定しても、ツリーのスクロールは動かない
     /// (ソースをカーソルの所へスクロールさせると、連動の主がソースに替わり、ツリーが引き戻される)
     #[test]
@@ -17542,6 +17576,40 @@ body
     #[test]
     fn md_preview_edit_goes_through_source_history() {
         md_preview_history_case();
+    }
+
+    #[test]
+    fn split_footnote_links_choose_definition_at_same_offset() {
+        check_split_footnote_links("短い脚注");
+    }
+
+    #[test]
+    fn split_footnote_link_with_top_margin() {
+        check_split_footnote_links(&"長い脚注".repeat(500));
+    }
+
+    fn check_split_footnote_links(note: &str) {
+        let t = Tmp::new();
+        let gap = "本文です。\n\n".repeat(36);
+        let body = format!("参照[^c]、[^a]、[^b]\n\n{gap}[^a]: {note}\n\n{gap}[^b]: 乙\n\n{gap}[^c]: 丙\n\n{gap}");
+        let mut app = app();
+        open(&mut app, &t.file("notes.md", body.as_bytes()));
+        let ctx = app.core.sh.ctx.clone();
+        app.run(&ctx, Action::SetView(ViewMode::Split));
+        let mut time = 0.0;
+        for _ in 0..3 {
+            frame(&ctx, &mut app, &mut time, vec![], false);
+        }
+        for label in ["a", "b", "c", "a"] {
+            app.ctl(|c| c.open_md_link(&ctx, &format!("#fn-{label}")));
+            for _ in 0..5 {
+                frame(&ctx, &mut app, &mut time, vec![], false);
+            }
+            let byte = body.find(&format!("[^{label}]:")).unwrap();
+            let y = app.md_sync.source_y(&app[0].src_index, body[..byte].chars().count());
+            let actual = app.md_sync.offsets().0.unwrap();
+            assert!((actual - y).abs() <= 1.0, "{label}: {actual} != {y}");
+        }
     }
 
     /// 分割表示で、新しい編集欄のソースを動かすとプレビューがついてくる。プレビューを動かすとソースも

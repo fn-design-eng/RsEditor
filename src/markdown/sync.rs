@@ -186,6 +186,8 @@ pub struct MdSync {
     leader: Option<Side>,
     src: Option<SrcSnap>,
     prev: Option<PrevSnap>,
+    /// 同じ位置でソースの追従を反映する間は、リンク先を再推定しない
+    footnote_target: Option<usize>,
     /// 次のフレームでそれぞれのスクロール量にする値 (欄が `take_*` で受け取る)
     src_set: Option<f32>,
     prev_set: Option<f32>,
@@ -210,6 +212,12 @@ impl MdSync {
     #[cfg(test)]
     pub fn offsets(&self) -> (Option<f32>, Option<f32>) {
         (self.last_src_off, self.last_prev_off)
+    }
+
+    #[cfg(test)]
+    pub fn source_y(&self, index: &LineIndex, ch: usize) -> f32 {
+        let src = self.src.as_ref().unwrap();
+        SrcMap(index, src.row_h, src.top).y_of(ch)
     }
 
     /// 主がプレビューか (テスト用)
@@ -238,6 +246,7 @@ impl MdSync {
         let changed = self.last_src_off.is_some_and(|l| (l - snap.off).abs() > USER_SCROLL_EPS);
         if (changed && !applied) || caret_moved {
             self.leader = Some(Side::Source);
+            self.footnote_target = None;
         }
         self.last_src_off = Some(snap.off);
         self.src = Some(snap);
@@ -254,6 +263,9 @@ impl MdSync {
         if changed && !applied && !resized {
             self.leader = Some(Side::Preview);
         }
+        if changed || self.prev.as_ref().is_some_and(|p| p.rev != snap.rev) {
+            self.footnote_target = None;
+        }
         self.last_prev_off = Some(snap.off);
         self.prev = Some(snap);
     }
@@ -264,6 +276,12 @@ impl MdSync {
         self.ensure_doc(doc_id);
         self.leader = Some(Side::Preview);
         self.sig = None;
+    }
+
+    /// 末尾で移動量が 0 でも、選んだ脚注の定義に合わせ直す
+    pub fn follow_footnote(&mut self, doc_id: u64, byte: usize) {
+        self.follow_preview(doc_id);
+        self.footnote_target = Some(byte);
     }
 
     /// 表示モードを切り替えた。ソースだけ・プレビューだけだった側を主にして、1 回合わせる
@@ -346,14 +364,16 @@ impl MdSync {
                 let footnote = prev.footnotes.iter().find(|(_, top, bottom)| {
                     prev.off < *bottom && (*top <= prev.off || (at_end && *top < prev.off + prev.view_h))
                 });
-                let byte = if let Some((r, top, bottom)) = footnote {
+                let byte = if let Some(byte) = self.footnote_target {
+                    byte
+                } else if let Some((r, top, bottom)) = footnote {
                     let frac = (prev.off - top).max(0.0) / (bottom - top).max(1.0);
                     r.start + (r.len() as f32 * frac) as usize
                 } else {
                     byte_at(pts, prev.off)
                 };
                 let y = map.y_of(byte_to_char(text, rev, index, byte));
-                let tt = if footnote.is_some() {
+                let tt = if self.footnote_target.is_some() || footnote.is_some() {
                     y.clamp(0.0, src_max)
                 } else {
                     follower_target(prev.off, prev_max, y, src_max)
@@ -498,6 +518,33 @@ mod tests {
 
     /// テストの表示の行の高さ
     const RH: f32 = 17.0;
+
+    #[test]
+    fn scrolling_after_footnote_link_uses_current_range_in_both_directions() {
+        let text = "x\n".repeat(60);
+        let ix = LineIndex::build(&text);
+        let src = |off| SrcSnap { off, view_h: 100.0, content_h: 61.0 * RH, caret: 0, row_h: RH, top: 0.0 };
+        let prev = |off| PrevSnap {
+            blocks: vec![(0..20, 0.0, 100.0)].into(),
+            footnotes: vec![(80..88, 400.0, 480.0), (20..28, 500.0, 580.0), (40..48, 600.0, 680.0)],
+            off, view_h: 100.0, content_h: 680.0, rev: 7,
+        };
+        let mut s = MdSync::default();
+        s.note_src(1, src(0.0), false, false);
+        s.note_prev(1, prev(492.0), false);
+        s.follow_footnote(1, 20);
+        assert!(s.step(&text, 7, true, &ix));
+        assert_eq!(s.take_src_set(1), Some(10.0 * RH));
+        // リンクの後で手動で別の脚注の中ほどまで戻る
+        s.note_src(1, src(10.0 * RH), true, false);
+        s.note_prev(1, prev(440.0), false);
+        assert!(s.step(&text, 7, true, &ix));
+        assert_eq!(s.take_src_set(1), Some(42.0 * RH));
+        // ソース側からも、定義順でなく参照順の位置へ移る
+        s.note_src(1, src(12.0 * RH), false, false);
+        assert!(s.step(&text, 7, true, &ix));
+        assert_eq!(s.take_prev_set(1), Some(540.0));
+    }
 
     #[test]
     fn source_definition_follows_short_footnote() {
