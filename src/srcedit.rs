@@ -39,6 +39,8 @@ pub struct LineIndex {
     lengths: Option<std::collections::BTreeMap<usize, usize>>,
     /// 折り返さず描いた行のうち最も広かった行と実測幅 (タブなどは見積もりを超える)
     widest: Option<(usize, f32)>,
+    /// 最大幅を測ったときのフォント (文字サイズを含む)
+    width_font: Option<FontId>,
     /// 折り返すときの、各行の表示の行数 (`EXACT` の印が付いていれば描いて測った数、無ければ見積もり)。
     /// 折り返さないときは空
     rows: Vec<u32>,
@@ -437,6 +439,11 @@ impl ImeOrig {
             hist.break_group();
         }
     }
+}
+
+/// ソースの本文にまだ確定していない変換中の文字があるか。
+pub fn has_preedit(ctx: &egui::Context, id: Id) -> bool {
+    ctx.data(|d| d.get_temp::<Mem>(id.with("srcedit")).is_some_and(|m| m.ime_orig.is_some()))
 }
 
 /// 編集欄を離れる前・外から本文や履歴を変える前に、本文に残る変換中文字を確定する。
@@ -1117,6 +1124,10 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
     // 折り返さないときは、キャレットの行の幅も横のスクロールの大きさに入れる (End で行の終わりへ動いたとき、
     // その位置までスクロールできるように)
     if wrap_w.is_none() {
+        if index.width_font.as_ref() != Some(&p.font) {
+            index.widest = None;
+            index.width_font = Some(p.font.clone());
+        }
         let line = index.line_of_char(range.primary.index);
         let g = layout(ui, index.line_text(text, line));
         index.note_width(line, g.rect.width());
@@ -1411,8 +1422,8 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait.max(0.01)));
             }
         }
-        // 検索の直後に貼り付けたときは、一致の先頭より編集後のキャレットを優先する。
-        if let Some(c) = p.scroll_to_char.filter(|_| !changed) {
+        // 検索の直後に編集・移動したときは、一致の先頭より今のキャレットを優先する。
+        if let Some(c) = p.scroll_to_char.filter(|_| !changed && !follow) {
             let r = char_rect(ui, CCursor { index: c.min(index.total_chars()), prefer_next_row: true }).expand2(egui::vec2(0.5, 0.0));
             ui.scroll_to_rect(r, Some(egui::Align::Center));
             // 折り返しの行数の見積もりが、飛んだ先の付近を描いて直ると位置がずれるので、
@@ -2633,6 +2644,10 @@ mod tests {
         }
 
         fn frame(&mut self, events: Vec<Event>, scroll_to_char: Option<usize>) -> Output {
+            self.frame_at_size(events, scroll_to_char, 14.0)
+        }
+
+        fn frame_at_size(&mut self, events: Vec<Event>, scroll_to_char: Option<usize>, size: f32) -> Output {
             self.t += 0.05;
             let raw = egui::RawInput {
                 time: Some(self.t),
@@ -2647,7 +2662,7 @@ mod tests {
                     let p = Params {
                         id,
                         scroll_id: Id::new("sc"),
-                        font: FontId::monospace(14.0),
+                        font: FontId::monospace(size),
                         text_color: Color32::WHITE,
                         highlights: &[],
                         current: None,
@@ -2765,6 +2780,44 @@ mod tests {
         h.frame(vec![], None);
         assert_eq!(h.undo_redo_len(), (0, 0));
         assert_eq!(h.text, "い");
+    }
+
+    #[test]
+    fn dev222_smaller_font_shrinks_horizontal_range() {
+        let mut h = Hn::new(&"a".repeat(30));
+        for (size, expected) in [(40.0, true), (8.0, false)] {
+            h.frame_at_size(vec![], None, size);
+            let mem = h.ctx.data(|d| d.get_temp::<Mem>(h.id.with("srcedit"))).unwrap();
+            assert_eq!(mem.last_area.unwrap().2[1], expected, "文字サイズ {size}");
+        }
+    }
+
+    #[test]
+    fn dev222_find_jump_then_move_shows_caret() {
+        let text = "x\n".repeat(1000);
+        for (key, start, modifiers) in [
+            (Key::End, 2, egui::Modifiers::COMMAND),
+            (Key::Home, 1800, egui::Modifiers::COMMAND),
+            (Key::PageDown, 400, egui::Modifiers::NONE),
+        ] {
+            let mut h = Hn::new(&text);
+            h.wrap = true;
+            h.set_sel(start, start + 1);
+            // F3 の一致を選んだ次の描画で、持ち越したキーと検索先へのスクロール要求が重なる。
+            let e = Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+            h.frame(vec![e], Some(start));
+            let line = h.index.line_of_char(h.sel().1);
+            match key {
+                Key::End => assert_eq!(line, 1000),
+                Key::Home => assert_eq!(line, 0),
+                _ => assert!(line > start / 2),
+            }
+            for _ in 0..20 {
+                h.frame(vec![], None);
+            }
+            let out = h.frame(vec![], None);
+            assert!(out.visible.iter().any(|&(l, y)| l == line && (0.0..300.0).contains(&y)), "{key:?} の移動先 {line}");
+        }
     }
 
     #[test]
