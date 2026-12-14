@@ -1713,7 +1713,7 @@ fn render_blocks(cx: &mut Cx, ui: &mut egui::Ui, blocks: &[Block], id: egui::Id,
         // 混ぜず、別に持つ (混ぜると、分割表示のスクロールの連動が、脚注より後ろでずれる)
         let n0 = cx.out.block_pos.len();
         render_footnotes(cx, ui, blocks, id);
-        cx.out.footnote_pos = cx.out.block_pos.split_off(n0.min(cx.out.block_pos.len()));
+        cx.out.block_pos.truncate(n0);
     }
     cx.depth -= 1;
 }
@@ -1768,6 +1768,8 @@ fn render_footnotes(cx: &mut Cx, ui: &mut egui::Ui, blocks: &[Block], id: egui::
                 render_blocks(cx, ui, inner, id.with(("md_fn", i)), false);
             }
         });
+        // 行頭の [^番号]: と空の脚注も含め、定義全体を表示位置に対応させる
+        cx.out.footnote_pos.push((b.src.clone(), top_y - cx.content_top, fr.response.rect.bottom() - cx.content_top));
         let left = fr.response.rect.left();
         let font = FontId::new(size * 0.85, FontFamily::Proportional);
         let num = ui.fonts(|f| f.layout_no_wrap(format!("{}.", footnote_number(label)), font.clone(), cx.th.weak));
