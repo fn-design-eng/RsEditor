@@ -1073,7 +1073,7 @@ fn build_job_math(
                 };
                 add(&mut job, &footnote_number(label), fmt, Some(&footnote_url(label).into()), &[(MarkKind::Atom, Color32::TRANSPARENT)]);
             }
-            Inline::Math { tex, display, .. } => {
+            Inline::Math { tex, display, style } => {
                 let mode = if *display { MathMode::Display } else { MathMode::Inline };
                 // 行内には、`$$` の書き方でも行内の形で組む
                 let built = env
@@ -1085,7 +1085,7 @@ fn build_job_math(
                         let (text, fmt) = math_placeholder(ctx, &m, FontId::new(base.size, family));
                         let idx = n.get();
                         ph_sections.push(job.sections.len());
-                        add(&mut job, &text, fmt, None, &[]);
+                        add(&mut job, &text, fmt, style.link.as_ref(), &[]);
                         maths.push(MathPh { idx, count: MATH_PH_COUNT, tex: tex.clone(), display: *display, size: base.size, mbox: m });
                     }
                     other => {
@@ -1097,7 +1097,7 @@ fn build_job_math(
                             line_height: line_h,
                             ..Default::default()
                         };
-                        add(&mut job, &math::markdown_source(tex, mode), fmt, None, &[(MarkKind::Atom, Color32::TRANSPARENT)]);
+                        add(&mut job, &math::markdown_source(tex, mode), fmt, style.link.as_ref(), &[(MarkKind::Atom, Color32::TRANSPARENT)]);
                     }
                 }
             }
@@ -3403,6 +3403,27 @@ $E = mc^2$ 見出しHx
     }
 
     /// 解析できない数式は、元の書き方を赤い文字で出す。正しい数式の前後の文字のリンクの範囲はずれない
+    #[test]
+    fn regression_math_links_cover_rendered_and_invalid_formulas() {
+        let ctx = egui::Context::default();
+        in_frame(&ctx, |ctx| {
+            let mut cache = MathCache::default();
+            cache.begin_frame(ctx);
+            let base = Base { size: 14.0, color: Color32::WHITE, bold: false };
+            for tex in ["E=mc^2", r"\frac{a}"] {
+                let inl = [Inline::Math { tex: tex.into(), display: false, style: link_style("https://example.com") }];
+                let rich = crate::markdown::rich::RichText::from_inlines(&inl);
+                let rj = edit::rich_job(ctx, Some(&mut cache), &rich, base, &test_theme(), None);
+                let mut env = MathEnv { ctx, cache: &mut cache };
+                let (job, links, _, maths) = build_job_math(&inl, base, &test_theme(), Some(&mut env));
+                assert_eq!(maths.len(), usize::from(tex == "E=mc^2"));
+                for (job, links) in [(rj.job, rj.links), (job, links)] {
+                    assert_eq!(links, vec![LinkSpan { start: 0, end: job.text.chars().count(), url: "https://example.com".into() }]);
+                }
+            }
+        });
+    }
+
     #[test]
     fn invalid_math_is_red_text_and_links_keep_positions() {
         let ctx = egui::Context::default();
