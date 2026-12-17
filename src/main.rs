@@ -1208,12 +1208,48 @@ fn clipboard_fragment(html: &str) -> Option<&str> {
 }
 
 /// HTML だけを根拠にする場合は、単一の表と TSV の行・列が一致するときだけ変換する。
-/// セルの値は HTML から取り出さず、貼り付けイベントの TSV を使う。
 fn clipboard_html_table(html: &str, text: &str) -> bool {
+    check_html_table(html, text, None)
+}
+
+/// 書式なし文字列がないときだけ、1 行 1 列と照合しつつ HTML の値を読む。
+fn html_single_tsv(html: &str) -> Option<String> {
+    let mut value = String::new();
+    if !check_html_table(html, "", Some(&mut value)) {
+        return None;
+    }
+    // 文字参照だけを解く。セル本文に含まれる Markdown はそのまま保つ。
+    let mut decoded = String::new();
+    let mut rest = value.as_str();
+    while let Some((before, after)) = rest.split_once('&') {
+        decoded.push_str(before);
+        let len = after.bytes().take(32).take_while(|b| b.is_ascii_alphanumeric() || *b == b'#').count();
+        if len > 0 && after.as_bytes().get(len) == Some(&b';') {
+            let entity = format!("&{};", &after[..len]);
+            for event in pulldown_cmark::Parser::new(&entity) {
+                if let pulldown_cmark::Event::Text(t) = event {
+                    decoded.push_str(&t);
+                }
+            }
+            rest = &after[len + 1..];
+        } else {
+            decoded.push('&');
+            rest = after;
+        }
+    }
+    decoded.push_str(rest);
+    Some(format!("{}\n", markdown::tableops::tsv_quote(&decoded)))
+}
+
+fn check_html_table(html: &str, text: &str, mut value: Option<&mut String>) -> bool {
     let Some(mut rest) = clipboard_fragment(html) else { return false };
     // 選択断片が行やセルから始まる場合は、欠けている外枠だけを補う。
     // 後続の文章、閉じ忘れ、TSV の行列数の不一致は完全な表と同じ検査で除く。
     let wrapped;
+    while let Some(comment) = rest.trim_start().strip_prefix("<!--") {
+        let Some((_, tail)) = comment.split_once("-->") else { return false };
+        rest = tail;
+    }
     let first = rest.trim_start().strip_prefix('<').unwrap_or("")
         .split(|c: char| c.is_ascii_whitespace() || c == '>').next().unwrap_or("");
     match first.to_ascii_lowercase().as_str() {
@@ -1230,18 +1266,23 @@ fn clipboard_html_table(html: &str, text: &str) -> bool {
     let mut widths = Vec::new();
     let (mut table, mut row, mut cell) = (false, false, false);
     while !rest.is_empty() {
-        rest = rest.trim_start();
+        if !cell {
+            rest = rest.trim_start();
+        }
         if rest.is_empty() {
             break;
         }
-        if let Some(comment) = rest.strip_prefix("<!--") {
+        let Some((body, tag)) = rest.split_once('<') else { return false };
+        if let Some(out) = value.as_deref_mut().filter(|_| cell) {
+            out.push_str(body);
+        }
+        if !cell && !body.trim().is_empty() {
+            return false;
+        }
+        if let Some(comment) = tag.strip_prefix("!--") {
             let Some((_, tail)) = comment.split_once("-->") else { return false };
             rest = tail;
             continue;
-        }
-        let Some((body, tag)) = rest.split_once('<') else { return false };
-        if !cell && !body.trim().is_empty() {
-            return false;
         }
         let Some((tag, tail)) = tag.split_once('>') else { return false };
         rest = tail;
@@ -1260,14 +1301,22 @@ fn clipboard_html_table(html: &str, text: &str) -> bool {
             }
             "/td" | "/th" if cell => cell = false,
             "table" | "/table" | "tr" | "/tr" | "td" | "th" | "/td" | "/th" => return false,
-            _ if cell => {}
+            _ if cell => {
+                if let Some(out) = value.as_deref_mut() {
+                    match name.trim_matches('/') {
+                        "br" => out.push('\n'),
+                        "span" | "b" | "strong" | "i" | "em" | "u" | "font" | "a" | "s" => {}
+                        // 画像や未知の要素を空セルと取り違えて選択を消さない。
+                        _ => return false,
+                    }
+                }
+            }
             _ if table && matches!(name.trim_start_matches('/'), "thead" | "tbody" | "tfoot" | "colgroup" | "col") => {}
             _ if !table && matches!(name.trim_start_matches('/'), "html" | "body" | "div" | "span" | "section") => {}
             _ => return false,
         }
     }
-    !table && !widths.is_empty() && markdown::tableops::tsv_table(text)
-        .is_some_and(|grid| widths.into_iter().eq(grid.iter().map(Vec::len)))
+    !table && !widths.is_empty() && widths.into_iter().eq(markdown::tableops::parse_tsv(text).iter().map(Vec::len))
 }
 
 #[cfg(not(windows))]
@@ -1397,6 +1446,26 @@ fn clipboard_private(_fmt_name: &str) -> Option<String> {
     None
 }
 
+/// egui-winit は書式なし文字列がないと貼り付けキーの押下を消費し、解放だけを渡す。
+/// 通常の貼り付けと重ならないよう、文字列形式のない HTML の 1 セルだけを補う。
+#[cfg(windows)]
+fn md_html_only_paste(events: &mut Vec<egui::Event>) {
+    use egui::{Event, Key};
+    use windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    const CF_UNICODETEXT: u32 = 13;
+    let Some(at) = events.iter().position(|e| matches!(e,
+        Event::Key { key, pressed: false, modifiers, .. }
+            if (*key == Key::V && modifiers.command) || (*key == Key::Insert && modifiers.shift) || *key == Key::Paste
+    )) else { return };
+    // SAFETY: 形式の有無だけを調べる。クリップボードを開く必要はない。
+    if events.iter().any(|e| matches!(e, Event::Paste(_))) || unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 } {
+        return;
+    }
+    if let Some(tsv) = clipboard_private("HTML Format").as_deref().and_then(html_single_tsv) {
+        events.insert(at, Event::Paste(tsv));
+    }
+}
+
 /// ソースの編集欄への貼り付けが表計算ソフトからのもので、表として読めるなら、貼り付ける文字列を表の原文にする
 fn md_paste_table_in_source(ctx: &egui::Context, id: egui::Id, text: &str) {
     if !ctx.memory(|m| m.has_focus(id)) {
@@ -1427,11 +1496,23 @@ fn md_paste_table_in_source(ctx: &egui::Context, id: egui::Id, text: &str) {
             if let egui::Event::Paste(s) = e {
                 let kind = clipboard_paste_kind(s);
                 if let Some(t) = md_source_paste(text, a, b, clip.as_ref(), kind, s) {
-                    *s = t;
+                    *e = md_value_event(t, a != b);
                 }
             }
         }
     });
+}
+
+/// 空文字の貼り付けを無視する編集欄でも、選択部分だけを消す。
+fn md_value_event(value: String, selected: bool) -> egui::Event {
+    if value.is_empty() && selected {
+        egui::Event::Key {
+            key: egui::Key::Delete, physical_key: None, pressed: true,
+            repeat: false, modifiers: egui::Modifiers::NONE,
+        }
+    } else {
+        egui::Event::Paste(value)
+    }
 }
 
 /// 専用形式の表を優先し、文字として貼る場合は入力イベントをそのまま残す。
@@ -1442,7 +1523,7 @@ fn md_source_paste(
     match clip {
         Some(clip) => md_table_paste_clip(text, a, b, clip),
         None if kind == markdown::tableops::PasteKind::Table => md_table_paste(text, a, b, pasted),
-        None => None,
+        None => kind.single_value(pasted),
     }
 }
 
@@ -1463,7 +1544,7 @@ fn md_table_paste_clip(text: &str, a: usize, b: usize, clip: &markdown::tableops
     if a == 0 && b == text.len() {
         return Some(clip.markdown("", "\n"));
     }
-    if markdown::parse::code_context(text, ls).is_some() {
+    if markdown::parse::partial_code_selection(text, a, b) {
         return None;
     }
     let le = text[b..].find('\n').map_or(text.len(), |p| b + p);
@@ -13665,6 +13746,16 @@ impl Ctl<'_> {
             });
             ctx.request_repaint_of(self.w.viewport);
         }
+        #[cfg(windows)]
+        if !self.w.ime_guard.composing && !raw_input.events.is_empty() {
+            if let Some(d) = self.docs.get(self.w.active).filter(|d| d.is_md()) {
+                let salt = egui::Id::new(("md_preview", self.w.id, d.id));
+                if ctx.memory(|m| m.has_focus(editor_id(d.id)) || m.has_focus(salt.with("md_edit_te"))
+                    || m.has_focus(salt.with("md_edit_state").with("msel"))) {
+                    md_html_only_paste(&mut raw_input.events);
+                }
+            }
+        }
         normalize_text_events(&mut raw_input.events);
         // このフレームで届いた入力はすべて未整理 (`ImeGuard` を通していない)。持ち越した入力のうち、
         // タブの操作の区切りで持ち越した分 (`deferred_raw`) も未整理。それ以外 (自動インデントなどで
@@ -16333,6 +16424,109 @@ mod undo_tests {
             let got = md_source_paste("ab", 1, 1, private, kind, pasted);
             let want = if table { format!("\n\n{expected}\n\n") } else { expected.to_string() };
             assert_eq!(got.as_deref().unwrap_or(pasted), want);
+        }
+    }
+
+    #[test]
+    fn review12_code_selection() {
+        use markdown::tableops::{PasteKind, TableClip};
+        let rich = "a|b\n---|---:\n**x**|y";
+        let clip = TableClip::from_markdown(rich).unwrap();
+        let raw = "a\tb\nx\ty";
+        let html = html_paste_kind(Some("<tr><td>a</td><td>b</td></tr><tr><td>x</td><td>y</td></tr>"), raw);
+        for code in ["~~~rust\nabc\ndef\n~~~", "```\nabc\ndef\n```", "    abc\n    def", "\tabc\n\tdef"] {
+            for nl in ["\n", "\r\n"] {
+                let code = code.replace('\n', nl);
+                let doc = format!("前{nl}{nl}{code}{nl}{nl}後");
+                let a = doc.find(&code).unwrap();
+                let b = a + code.len();
+                let mid = doc.find("abc").unwrap() + 1;
+                for (start, end, whole) in [(a,b,true),(a,b+nl.len(),true),(0,doc.len(),true),
+                                             (a,mid,false),(mid,b,false),(mid,mid+1,false),(0,mid,false)] {
+                    for (kind, private, expected) in [
+                        (PasteKind::Plain, Some(&clip), rich),
+                        (PasteKind::Table, None, "| a | b |\n| --- | --- |\n| x | y |"),
+                        (html, None, "| a | b |\n| --- | --- |\n| x | y |"),
+                        (PasteKind::Text, None, raw),
+                    ] {
+                        let paste = md_source_paste(&doc, start, end, private, kind, raw);
+                        let actual = paste.as_deref().unwrap_or(raw);
+                        let want = if whole { expected } else { raw };
+                        assert_eq!(actual.trim_end_matches('\n'), want, "{doc:?} {start}..{end}");
+                        let result = format!("{}{actual}{}", &doc[..start], &doc[end..]);
+                        if whole && expected != raw {
+                            assert!(markdown::tableops::TableClip::from_markdown(&result).is_some(), "{result:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review12_html_single() {
+        for raw in ["\"a\nb\"\n", "\"a\tb\"", "\"a\"\"b\"\r\n", "\"\"\r\n", "\n"] {
+            let value = markdown::tableops::parse_tsv(raw)[0][0].clone();
+            let html = format!("<table><tr><td>{}</td></tr></table>", value.replace('\n', "<br/>"));
+            let kind = html_paste_kind(Some(&html), raw);
+            assert_eq!(md_source_paste("old", 0, 3, None, kind, raw), Some(value));
+        }
+    }
+
+    #[test]
+    fn review12_html_only() {
+        for (body, want) in [
+            ("a<!--x-->b", "ab"), ("a<br>b", "a\nb"), (" a<BR />b ", " a\nb "), ("<b>東京</b>&#9;駅", "東京\t駅"),
+            ("&quot;&amp;&#x22;", "\"&\""), ("<!--空-->", ""), ("*a* | b\\", "*a* | b\\"),
+        ] {
+            let html = format!(" <!--x--> <tr><td>{body}</td></tr>");
+            let raw = html_single_tsv(&html).unwrap();
+            let kind = html_paste_kind(Some(&html), &raw);
+            assert_eq!(md_source_paste("old", 0, 3, None, kind, &raw).as_deref(), Some(want));
+        }
+        for bad in ["<td><img src=x></td>", "<td></td><td></td>", "文章<td></td>", "<td>"] {
+            assert!(html_single_tsv(bad).is_none());
+        }
+    }
+
+    #[test]
+    fn review12_partial_indent_and_plain_quotes() {
+        for indent in ["    ", "\t"] {
+            let doc = format!("{indent}abc\n\n後");
+            for (a,b) in [(0,1), (0,indent.len()), (indent.len(),indent.len()+3)] {
+                assert!(md_table_paste(&doc, a, b, "a\tb").is_none());
+            }
+        }
+        for plain in ["\"件名\"\n", "\"未完\n", "\"引用\" と本文\n", "\"a\"b\"\r\n"] {
+            assert_eq!(markdown::tableops::PasteKind::Plain.single_value(plain), None);
+        }
+    }
+
+    #[test]
+    fn review12_source_empty() {
+        for (a,b,want) in [(1,1,"abc"), (1,2,"ac"), (0,3,"")] {
+            let mut h = Harness::with_indent("abc");
+            h.markdown = true;
+            h.select(a,b);
+            let value = md_table_paste("abc", a, b, "\"\"\r\n").unwrap();
+            h.frame(0.05, vec![md_value_event(value, a != b)]);
+            assert_eq!(h.text, want);
+        }
+    }
+
+    #[test]
+    fn review12_comments() {
+        for n in 1..=4 {
+            for gap in ["<!-- 注 -->", " \t<!--a-->\n<!--b-->　", "<!-- <td> -->\r\n"] {
+                let cells = format!("{gap}<td>A</td>").repeat(n);
+                let raw = vec!["A"; n].join("\t");
+                for part in [cells.clone(), format!("{gap}<tr>{cells}</tr>{gap}")] {
+                    let html = format!("<!--StartFragment-->{part}<!--EndFragment-->");
+                    assert!(clipboard_html_table(&html, &raw), "{html}");
+                    assert!(!clipboard_html_table(&format!("{part}後"), &raw));
+                    assert!(!clipboard_html_table(&format!("<!-- {part}<!--"), &raw));
+                }
+            }
         }
     }
 

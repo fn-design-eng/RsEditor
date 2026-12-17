@@ -127,6 +127,34 @@ pub(crate) fn code_context(text: &str, line_start: usize) -> Option<CodeContext>
     parsed_code_context(&probe, line_start, probe.len())
 }
 
+/// 表で置き換える選択がコードの一部だけを切り取るか。行末の改行は選択しなくてもよい。
+pub(crate) fn partial_code_selection(text: &str, a: usize, b: usize) -> bool {
+    let ls = text[..a].rfind('\n').map_or(0, |p| p + 1);
+    if a == b {
+        return code_context(text, ls).is_some();
+    }
+    // 字下げコードの開始位置は先頭の空白の後になる。選択末尾の行まで調べる。
+    let limit = text[b..].find('\n').map_or(text.len(), |n| b + n);
+    for (ev, range) in Parser::new_ext(text, options()).into_offset_iter() {
+        if range.start > limit {
+            break;
+        }
+        if let Event::Start(Tag::CodeBlock(kind)) = ev {
+            let start = if matches!(kind, CodeBlockKind::Indented) {
+                // 本文だけを選んだ場合は行頭の字下げが残り、引き続きコードになる。
+                text[..range.start].rfind('\n').map_or(0, |p| p + 1)
+            } else {
+                range.start
+            };
+            let end = text[..range.end].trim_end_matches(['\r', '\n']).len();
+            if start < b && a < end && (a > start || b < end) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn parsed_code_context(input: &str, line_start: usize, end: usize) -> Option<CodeContext> {
     let mut quotes = 0;
     for (event, range) in Parser::new_ext(input, options()).into_offset_iter() {

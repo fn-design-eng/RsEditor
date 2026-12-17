@@ -664,6 +664,21 @@ pub enum PasteKind {
     Plain,
 }
 
+impl PasteKind {
+    pub fn single_value(self, s: &str) -> Option<String> {
+        match self {
+            Self::Table => single_tsv_value(s),
+            // 形式なしでは普通の引用文や末尾改行を保ち、TSV の特徴がある引用セルだけを解く。
+            Self::Plain if s.starts_with('"') => {
+                let value = single_tsv_value(s)?;
+                let record = s.strip_suffix("\r\n").or_else(|| s.strip_suffix('\n')).unwrap_or(s);
+                (value.len() < record.len() && (value.is_empty() || value.contains(['\n', '\t', '"']))).then_some(value)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// 表計算ソフトの 1 セルは、区切りと引用符を外した後に通常の文字として挿入する。
 /// 変換の必要がない文字や複数セルは従来の経路に残す。
 pub fn single_tsv_value(s: &str) -> Option<String> {
