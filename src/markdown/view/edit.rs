@@ -1227,18 +1227,26 @@ fn paint_labels(ui: &egui::Ui, galley: &Galley, origin: egui::Pos2, labels: &[La
 impl EditIn<'_> {
     /// 複数段落の選択・単一の編集欄・コードのどれでも、1 セルを再度 TSV として読まない。
     pub(super) fn decode_single_cell(&mut self, ctx: &egui::Context, salt: egui::Id) {
-        if self.paste_kind != tableops::PasteKind::Table || self.clip.is_some() || self.blocks.is_some() {
+        if self.paste_kind == tableops::PasteKind::Text || self.clip.is_some() || self.blocks.is_some() {
             return;
         }
-        let focused = ctx.memory(|m| m.has_focus(salt.with("md_edit_te")) || m.has_focus(salt.with("md_edit_state").with("msel")));
+        let te = salt.with("md_edit_te");
+        let (editing, multi) = ctx.memory(|m| (m.has_focus(te), m.has_focus(salt.with("md_edit_state").with("msel"))));
+        let focused = editing || multi;
         if !focused && !(self.focus && self.text.trim().is_empty()) {
             return;
         }
+        if !ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))) {
+            return;
+        }
+        // 複数段落の選択は空文字での置換を直接処理する。
+        let selected = editing && TextEditState::load(ctx, te).and_then(|s| s.cursor.char_range())
+            .is_some_and(|r| r.primary.index != r.secondary.index);
         ctx.input_mut(|i| {
             for event in &mut i.events {
                 if let egui::Event::Paste(s) = event {
-                    if let Some(value) = tableops::single_tsv_value(s) {
-                        *s = value;
+                    if let Some(value) = self.paste_kind.single_value(s) {
+                        *event = crate::md_value_event(value, selected);
                         self.paste_kind = tableops::PasteKind::Text;
                     }
                 }
@@ -7578,6 +7586,66 @@ short
             h.settle();
             assert_eq!(h.text, src);
             assert!(out.notice.is_some() && h.commits.is_empty());
+        }
+    }
+
+    #[test]
+    fn review12_single_matrix() {
+        fn paste(dest: &str, raw: &str, kind: tableops::PasteKind) -> String {
+            let mut h = match dest {
+                "セル" => enter_table3(),
+                _ => H::new("前\n\nAa\n\nBb\n\n後\n"),
+            };
+            match dest {
+                "セル" => { h.key(Key::A, CTRL); }
+                "段落" => select_from_second(&mut h, 1),
+                "複数" => select_from_second(&mut h, 5),
+                _ => {
+                    h.click_block(1);
+                    h.key(Key::A, CTRL);
+                    h.key(Key::A, CTRL);
+                }
+            }
+            h.paste_kind = kind;
+            let mut events = vec![Event::Paste(raw.into())];
+            crate::normalize_text_events(&mut events);
+            h.frame(events, None);
+            h.settle();
+            h.text
+        }
+        use tableops::PasteKind;
+        for value in ["東京\n駅", "a\tb", "a\"b", ""] {
+            let raw = format!("\"{}\"\r\n", value.replace('"', "\"\""));
+            let html = format!("<td>{}</td>", value.replace('\n', "<br>"));
+            for dest in ["セル", "段落", "複数", "全選択"] {
+                let want = if value.is_empty() {
+                    match dest {
+                        "セル" => TABLE3.replace("| 1 |", "|  |"),
+                        "段落" => "前\n\na\n\nBb\n\n後\n".to_string(),
+                        "複数" => "前\n\n後\n".to_string(),
+                        _ => String::new(),
+                    }
+                } else {
+                    paste(dest, value, PasteKind::Text)
+                };
+                let only = crate::html_single_tsv(&html).unwrap();
+                assert_eq!(paste(dest, &only, crate::html_paste_kind(Some(&html), &only)), want, "{dest} {value:?}");
+                for kind in [PasteKind::Table, crate::html_paste_kind(Some(&html), &raw), PasteKind::Plain] {
+                    assert_eq!(paste(dest, &raw, kind), want, "{dest} {value:?} {kind:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review12_empty_cell() {
+        for raw in ["\r\n", "\"\"\r\n"] {
+            let mut h = enter_table3();
+            h.key(Key::A, CTRL);
+            h.paste_kind = tableops::PasteKind::Table;
+            h.frame(vec![Event::Paste(raw.into())], None);
+            h.settle();
+            assert_eq!(h.text, TABLE3.replace("| 1 |", "|  |"));
         }
     }
 
