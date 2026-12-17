@@ -115,12 +115,13 @@ pub(super) fn row_tails<'a>(text: &'a str, table: &Block) -> Vec<&'a str> {
     lines(text, &table.src).iter().map(|l| row_tail(&text[l.start..l.end], width)).collect()
 }
 
-/// 非表示列と元の行末を保つ。外枠のない最終セルを消すと直前の区切りが行末になる。
+/// 外枠とその周りの半角空白だけなら本文はない。非表示列は空セルも含め原文で比較する。
+fn hidden_tail(tail: &str) -> &str {
+    if tail.strip_prefix('|').is_some_and(|s| !s.trim_matches([' ', '\t']).is_empty()) { tail } else { "" }
+}
+
 pub(super) fn tails_preserved(before: &[&str], after: &[&str]) -> bool {
-    before.len() == after.len() && before.iter().zip(after).all(|(&old, &new)| {
-        old == new || (!old.starts_with('|') && new.strip_suffix(old)
-            .is_some_and(|extra| extra == "|" || extra.trim_matches([' ', '\t']).is_empty()))
-    })
+    before.len() == after.len() && before.iter().zip(after).all(|(a, b)| hidden_tail(a) == hidden_tail(b))
 }
 
 /// 行末にセルを足すとき、末尾のバックスラッシュが区切りを本文に取り込まないようにする。
@@ -237,11 +238,30 @@ pub fn apply(text: &str, table: &Block, row: usize, col: usize, cmd: TableCmd) -
                     let closed = text[spans[col].end..l.end].trim_start().starts_with('|');
                     (spans[col - 1].end..spans[col].end, if closed { "" } else { "|" })
                 } else {
+                    // この行で唯一書かれている値を削除する。空行になると表から外れる。
+                    let end = l.start + text[l.start..l.end].trim_end_matches([' ', '\t']).len();
+                    edits.push((l.start..end, empty_row("", ncol - 1)));
                     continue;
                 };
                 edits.push((r, keep.to_string()));
             }
-            Some((splice(text, edits), (row, col.min(ncol - 2))))
+            let new = splice(text, edits);
+            let doc = super::parse(&new);
+            let after = find_table(&doc.blocks, table.src.start)?;
+            let BlockKind::Table { cells, aligns, .. } = &table.kind else { return None };
+            let BlockKind::Table { cells: result, aligns: next, .. } = &after.kind else { return None };
+            if result.len() != cells.len()
+                || !aligns.iter().take(col).chain(aligns.iter().skip(col + 1)).eq(next)
+                || !tails_preserved(&row_tails(text, table), &row_tails(&new, after)) {
+                return None;
+            }
+            for (old, line) in cells.iter().zip(result) {
+                if old.len() != line.len() + 1 || old.iter().take(col).chain(old.iter().skip(col + 1)).zip(line)
+                    .any(|(a, b)| a.kind != b.kind || text[a.src.clone()] != new[b.src.clone()]) {
+                    return None;
+                }
+            }
+            Some((new, (row, col.min(ncol - 2))))
         }
         TableCmd::Align(a) => {
             let spans = split(text, &ls[1]);
@@ -447,13 +467,21 @@ fn pad_rows(text: &str, table: &Block, need: &[(usize, usize)]) -> Option<Option
 /// 外側の縦線のない行の最初のセルを空にするときは、行頭の縦線を補う (補わないと、後ろのセルが左にずれる)
 fn cell_edit(text: &str, table: &Block, row: usize, col: usize, body: &str) -> Option<(Range<usize>, String, usize)> {
     let cb = cell_block(table, row, col)?;
-    if col == 0 && body.is_empty() && !cb.src.is_empty() {
-        let ls = lines(text, &table.src);
-        if ls.get(line_of(row)).is_some_and(|l| !text[l.start..l.end].starts_with('|')) {
-            return Some((cb.src.clone(), "| ".to_string(), 2));
+    Some(cell_value(text, cb.src.clone(), body, col == 0, row == 0 && col + 1 == ncol_of(table)))
+}
+
+/// 空欄になっても先頭列を外枠と誤認させず、見出しの列数を維持する。検索置換でも共用する。
+pub(super) fn cell_value(text: &str, src: Range<usize>, body: &str, first: bool, last_header: bool) -> (Range<usize>, String, usize) {
+    if body.is_empty() && !src.is_empty() {
+        let open = first && !text[..src.start].trim_end_matches([' ', '\t']).ends_with('|');
+        let close = last_header && !text[src.end..].trim_start_matches([' ', '\t']).starts_with('|');
+        if open || close {
+            let left = if open { "| " } else { "" };
+            let right = if close { " |" } else { "" };
+            return (src, format!("{left}{right}"), left.len());
         }
     }
-    Some(cell_splice(text, cb.src.clone(), body))
+    cell_splice(text, src, body)
 }
 
 /// 表 (開始位置 `table_start`) のセル (`row`, `col`) の中身を `body` に書き換える。書き換えた全文と、中身の新しい範囲を返す。
@@ -515,7 +543,7 @@ pub(super) fn protect_separator(text: &str, end: usize, value: &mut String) {
 
 /// セルの中身を `body` にするために書き換える (範囲, 入れる文字列, 文字列の中の `body` の開始位置)。
 /// 空のセルに書くときは、区切りの `|` までの空白を `" body "` の形にそろえる
-pub(super) fn cell_splice(text: &str, inner: Range<usize>, body: &str) -> (Range<usize>, String, usize) {
+fn cell_splice(text: &str, inner: Range<usize>, body: &str) -> (Range<usize>, String, usize) {
     let (s, e) = (inner.start.min(text.len()), inner.end.min(text.len()));
     if s != e || body.is_empty() {
         let mut value = body.to_string();
@@ -651,12 +679,14 @@ pub fn table_markdown(grid: &[Vec<String>], prefix: &str, eol: &str) -> String {
 pub struct TableClip {
     pub aligns: Vec<Align>,
     pub cells: Vec<Vec<String>>,
+    /// 表全体のコピーだけ、行末や非表示列を含む行の原文を持つ。
+    pub(super) source: Option<Vec<String>>,
 }
 
 impl TableClip {
     /// TSV の値から (セルの中身の原文にする)
     pub fn from_tsv(grid: &[Vec<String>]) -> TableClip {
-        TableClip { aligns: Vec::new(), cells: grid.iter().map(|r| r.iter().map(|v| tsv_cell(v)).collect()).collect() }
+        TableClip { source: None, aligns: Vec::new(), cells: grid.iter().map(|r| r.iter().map(|v| tsv_cell(v)).collect()).collect() }
     }
 
     /// Markdown の表 (最初の表) から
@@ -664,10 +694,19 @@ impl TableClip {
         let doc = super::parse(md);
         doc.blocks.iter().find_map(|b| match &b.kind {
             BlockKind::Table { aligns, cells, .. } => Some(TableClip {
+                source: Some(clip_lines(md, b)),
                 aligns: aligns.clone(),
                 cells: cells.iter().map(|r| r.iter().map(|c| md.get(c.src.clone()).unwrap_or("").to_string()).collect()).collect(),
             }),
             _ => None,
+        })
+    }
+
+    /// 表示セルだけのコピーでは失われる非表示列・行末の空白があるか。
+    pub(super) fn needs_source(&self) -> bool {
+        self.source.as_ref().is_some_and(|lines| {
+            let width = self.ncol();
+            lines.iter().any(|s| s.ends_with([' ', '\t']) || !hidden_tail(row_tail(s, width)).is_empty())
         })
     }
 
@@ -678,6 +717,9 @@ impl TableClip {
 
     /// Markdown の表の原文 (各行に `prefix` を付け、`eol` でつなぐ。最後の改行はなし)
     pub fn markdown(&self, prefix: &str, eol: &str) -> String {
+        if let Some(lines) = &self.source {
+            return lines.iter().map(|line| format!("{prefix}{line}")).collect::<Vec<_>>().join(eol);
+        }
         let ncol = self.ncol();
         let row = |r: &[String]| {
             let mut s = format!("{prefix}|");
@@ -709,6 +751,13 @@ impl TableClip {
     }
 }
 
+fn clip_lines(text: &str, table: &Block) -> Vec<String> {
+    let prefix = super::blockops::prefix_for(text, table.src.start);
+    lines(text, &table.src).iter().map(|l| {
+        text[l.full_start..l.end].strip_prefix(&prefix).unwrap_or(&text[l.start..l.end]).to_string()
+    }).collect()
+}
+
 /// 表の範囲の写し (ないセルは空)
 pub fn range_clip(text: &str, table_start: usize, rows: (usize, usize), cols: (usize, usize)) -> Option<TableClip> {
     let doc = super::parse(text);
@@ -719,7 +768,30 @@ pub fn range_clip(text: &str, table_start: usize, rows: (usize, usize), cols: (u
         .map(|r| (c0..=c1).map(|c| cell_block(t, r, c).and_then(|cb| text.get(cb.src.clone())).unwrap_or("").to_string()).collect())
         .collect();
     let aligns = (c0..=c1).map(|c| aligns.get(c).copied().unwrap_or(Align::None)).collect();
-    Some(TableClip { aligns, cells })
+    let whole = matches!(&t.kind, BlockKind::Table { cells, .. } if r0 == 0 && r1 + 1 == cells.len() && c0 == 0 && c1 + 1 == ncol_of(t));
+    Some(TableClip { aligns, cells, source: whole.then(|| clip_lines(text, t)) })
+}
+
+/// 非表示部分を持つ表の貼り付け。貼り付け先にも保護が必要な原文があれば上書きしない。
+pub(super) fn replace_whole(text: &str, start: usize, clip: &TableClip) -> Option<String> {
+    let doc = super::parse(text);
+    let table = doc.blocks.iter().find(|b| b.src.start == start && matches!(b.kind, BlockKind::Table { .. }))?;
+    let ls = lines(text, &table.src);
+    let width = ncol_of(table);
+    if ls.iter().any(|l| {
+        let s = &text[l.start..l.end];
+        s.ends_with([' ', '\t']) || !hidden_tail(row_tail(s, width)).is_empty()
+    }) {
+        return None;
+    }
+    let end = ls.last()?.end;
+    let new = splice(text, vec![(start..end, clip.markdown("", eol_of(text)))]);
+    let parsed = super::parse(&new);
+    let after = find_table(&parsed.blocks, start)?;
+    if clip.source.as_ref()? != &clip_lines(&new, after) {
+        return None;
+    }
+    Some(new)
 }
 
 /// 表の範囲を HTML の表にする (Excel・Word などに貼り付けるため)。見出しの行は `<th>`
@@ -826,7 +898,7 @@ pub fn fill_cells(text: &str, table_start: usize, row: usize, col: usize, grid: 
         // 非表示列の直前に空欄を挿入し、貼り付け対象外の行も含めて元の末尾を右へ送る。
         for line in ls.iter().skip(2) {
             let tail = row_tail(&text[line.start..line.end], ncol);
-            if tail.strip_prefix('|').is_some_and(|s| !s.trim_matches([' ', '\t']).is_empty()) {
+            if !hidden_tail(tail).is_empty() {
                 let at = line.end - tail.len();
                 edits.push((at..at, "|   ".repeat(width - ncol)));
             }
@@ -851,7 +923,7 @@ pub fn fill_cells(text: &str, table_start: usize, row: usize, col: usize, grid: 
         }
         let tails = row_tails(text, t);
         let new_tails = row_tails(&expanded, after);
-        if tails.get(2..) != new_tails.get(2..tails.len())
+        if !tails_preserved(tails.get(2..)?, new_tails.get(2..tails.len())?)
             || result.iter().any(|row| row.iter().skip(ncol).any(|c| !c.src.is_empty()))
         {
             return None;
@@ -1145,7 +1217,7 @@ mod tests {
         assert_eq!(c.aligns, vec![Align::Center, Align::Right]);
         assert_eq!(c.cells, vec![vec!["a", "**b**"], vec!["1", "x<br>y"], vec!["`c\\|d`", ""]]);
         let md = c.markdown("", "\n");
-        assert_eq!(md, "| a | **b** |\n| :---: | ---: |\n| 1 | x<br>y |\n| `c\\|d` |   |");
+        assert_eq!(md, t.trim_end_matches('\n'), "表全体は区切り行と省略セルも原文を保つ");
         assert_eq!(TableClip::from_markdown(&md).unwrap(), c, "Markdown から読み戻せる");
         let h = range_html(t, 0, (0, 1), (0, 1)).unwrap();
         assert_eq!(
@@ -1259,6 +1331,70 @@ mod tests {
                                 let lines: Vec<_> = new.split(eol).collect();
                                 assert!(lines[2].ends_with(&tail), "{new:?}");
                                 assert!(lines[3].ends_with(&tail.replace("保留", "発注済")), "{new:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review4_whole_clip_preserves_source() {
+        for end in ["", " |", " \t"] {
+            for tail in ["|保留", "|a\\|b||確認", "|　", ""] {
+                let src = format!("名前 | 数量\n---|---\nA | 10{tail}{end}\nB | 20 | 発注済{end}");
+                let clip = range_clip(&src, 0, (0, 2), (0, 1)).unwrap();
+                let md = clip.markdown("", "\r\n");
+                assert_eq!(md, src.replace('\n', "\r\n"));
+                let back = TableClip::from_markdown(&md).unwrap();
+                assert_eq!(back.markdown("", "\n"), src);
+                assert!(!range_clip(&src, 0, (1, 2), (0, 1)).unwrap().markdown("", "\n").contains("発注済"));
+            }
+        }
+    }
+
+    #[test]
+    fn review4_replace_whole_preserves_both_sources() {
+        let md = "h|h\n---|---\nx|y|保留 \t";
+        let clip = TableClip::from_markdown(md).unwrap();
+        let dst = "a|b\n---|---\n1|2";
+        assert_eq!(replace_whole(dst, 0, &clip).unwrap(), md);
+        assert!(replace_whole(&format!("{dst}|既存"), 0, &clip).is_none());
+        assert!(replace_whole(&format!("{dst} \t"), 0, &clip).is_none());
+        let (new, _) = fill(&format!("{dst}|既存 \t"), 0, 0, 0, &parse_tsv("h\th\nx\ty")).unwrap();
+        assert!(new.ends_with("x|y|既存 \t"));
+    }
+
+    #[test]
+    fn review4_clear_final_spaced_cells() {
+        for ws in [" ", "  ", "\t", " \t "] {
+            let src = format!("名前 | 数量\n--- | ---\nA |{ws}10\nB |{ws}20");
+            let (new, _) = write_cell_at(&src, 0, 1, 1, "").unwrap();
+            assert_eq!(new, src.replace("10", ""));
+            assert_eq!(clear_cells(&src, 0, (1, 2), (1, 1)).unwrap(), new.replace("20", ""));
+        }
+    }
+
+    #[test]
+    fn review4_delete_short_columns() {
+        for width in 2..=4 {
+            for written in 1..width {
+                for outer in ["|", ""] {
+                    for ws in ["", " ", "\t"] {
+                        let sep = format!("{ws}|{ws}");
+                        let line = |n| format!("{outer}{}{outer}", (0..n).map(|i| format!("値{i}")).collect::<Vec<_>>().join(&sep));
+                        let src = format!("{}\n{outer}{}{outer}\n{}\n{}|保留", line(width), vec!["---"; width].join(&sep.replace('\t', " ")), line(written), line(width));
+                        let cells = cell_texts(&src);
+                        for start in 0..width {
+                            for end in start..width {
+                                if end - start + 1 == width { continue; }
+                                let (new, _) = apply_range(&src, 0, (0, 1), (start, end), TableCmd::DelCol)
+                                    .unwrap_or_else(|| panic!("{src:?} {start}..={end}"));
+                                let mut expected = cells.clone();
+                                for row in &mut expected { row.drain(start..=end); }
+                                assert_eq!(cell_texts(&new), expected, "{src:?} => {new:?}");
+                                assert!(new.ends_with("保留"));
                             }
                         }
                     }
