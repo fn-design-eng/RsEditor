@@ -43,7 +43,7 @@ enum Kind {
     /// 段落 (`None`)・見出し (段階)
     Rich(Option<u8>),
     /// 表のセル
-    Cell,
+    Cell { first: bool, last_header: bool },
     /// コードブロック
     Code,
 }
@@ -85,9 +85,12 @@ fn visit_leaves<'a>(blocks: &'a [Block], f: &mut impl FnMut(Leaf<'a>) -> bool) -
                 }
             }
             BlockKind::Table { cells, .. } => {
-                for c in cells.iter().flatten() {
-                    if matches!(c.kind, BlockKind::Paragraph { .. }) && !f(Leaf { b: c, kind: Kind::Cell }) {
-                        return false;
+                for (r, row) in cells.iter().enumerate() {
+                    for (col, c) in row.iter().enumerate() {
+                        let kind = Kind::Cell { first: col == 0, last_header: r == 0 && col + 1 == row.len() };
+                        if matches!(c.kind, BlockKind::Paragraph { .. }) && !f(Leaf { b: c, kind }) {
+                            return false;
+                        }
                     }
                 }
             }
@@ -289,6 +292,7 @@ enum How {
 }
 
 struct Job {
+    leaf_index: usize,
     /// 葉の原文の範囲 (元の全文)
     src: Range<usize>,
     kind: Kind,
@@ -321,7 +325,7 @@ fn literal(text: &str, spans: &[Range<usize>], job: &Job, matcher: &Matcher, rep
         if spans.get(i).is_some_and(|r| r.start <= a && b <= r.end) {
             if job.ordinals.get(selected) == Some(&ordinal) {
                 let mut value = repl.to_string();
-                if job.kind == Kind::Cell && b == src.end {
+                if matches!(job.kind, Kind::Cell { .. }) && b == src.end {
                     tableops::protect_separator(text, b, &mut value);
                 }
                 occ.push((a..b, value));
@@ -343,7 +347,7 @@ fn rewrite(text: &str, job: &Job, repl: &str, limit: usize) -> Result<Option<Vec
     let len = text.len();
     let (s0, e0) = (job.src.start.min(len), job.src.end.min(len));
     // 表セルは非空なら本文範囲だけ差し替え、同じ行の別セルを複製しない
-    let (w0, w1) = if job.kind == Kind::Cell {
+    let (w0, w1) = if matches!(job.kind, Kind::Cell { .. }) {
         (s0, e0)
     } else {
         let w0 = ops::line_start(text, s0);
@@ -370,9 +374,9 @@ fn rewrite(text: &str, job: &Job, repl: &str, limit: usize) -> Result<Option<Vec
                 return Err(());
             }
             let buf = replaced(&job.t, &job.targets, repl);
-            ops::write_code(win, &s, &prefix, &buf, None).0
+            ops::write_code_window(text, &job.src, w0..w1, &prefix, &buf, None).0
         }
-        Kind::Rich(_) | Kind::Cell => {
+        Kind::Rich(_) | Kind::Cell { .. } => {
             let rt = expected_rt(job, repl);
             if !rt.link_output_fits(limit) {
                 return Err(());
@@ -389,7 +393,7 @@ fn rewrite(text: &str, job: &Job, repl: &str, limit: usize) -> Result<Option<Vec
             if text.len().saturating_add(markdown_bytes).saturating_add(prefix_bytes) > limit {
                 return Err(());
             }
-            if rt.text.trim().is_empty() && rt.atoms.is_empty() && job.kind != Kind::Cell {
+            if rt.text.trim().is_empty() && rt.atoms.is_empty() && !matches!(job.kind, Kind::Cell { .. }) {
                 // ブロックが空になる置き換えはしない (ブロックを消すことになる)
                 return Ok(None);
             }
@@ -406,7 +410,8 @@ fn rewrite(text: &str, job: &Job, repl: &str, limit: usize) -> Result<Option<Vec
                     tableops::cell_markdown(&rt.to_markdown(&conv))
                 };
                 // 本文の外の区切りを見て空白を補う。同じ行の他セルは複製しない。
-                let (range, value, _) = tableops::cell_splice(text, s0..e0, &body);
+                let Kind::Cell { first, last_header } = job.kind else { unreachable!() };
+                let (range, value, _) = tableops::cell_value(text, s0..e0, &body, first, last_header);
                 if range != (s0..e0) {
                     return Ok(None);
                 }
@@ -653,6 +658,7 @@ pub fn replace_hits(text: &str, doc: &MdDoc, targets: &[(HitKey, Range<usize>)],
             _ => Vec::new(),
         };
         jobs.push(Job {
+            leaf_index: li,
             src: l.b.src.clone(),
             kind: l.kind,
             t,
@@ -751,7 +757,13 @@ pub fn replace_hits(text: &str, doc: &MdDoc, targets: &[(HitKey, Range<usize>)],
             let k = all.partition_point(|((r, _), _)| r.end <= job.src.start && r.start < job.src.start);
             let ns = (job.src.start as isize + acc[k]) as usize;
             let want = replaced(&job.t, &job.targets, &repl);
-            let ok = nmap.get(&ns).is_some_and(|l| {
+            // 空になったセルの位置は区切りや余白の補完でずれる。表は解析順で対応させる。
+            let candidate = if matches!(job.kind, Kind::Cell { .. }) {
+                nls.get(job.leaf_index)
+            } else {
+                nmap.get(&ns).copied()
+            };
+            let ok = candidate.is_some_and(|l| {
                 l.kind == job.kind
                     && leaf_text(l.b).as_deref() == Some(want.as_str())
                     && (job.kind == Kind::Code || attrs_of(&expected_rt(job, &repl)) == attrs(l.b))
@@ -768,7 +780,7 @@ pub fn replace_hits(text: &str, doc: &MdDoc, targets: &[(HitKey, Range<usize>)],
             let mut next = nls.iter();
             let intact = old_tails.is_empty() || visit_leaves(&doc.blocks, &mut |old| {
                 let Some(new) = next.next() else { return false };
-                if old.kind != Kind::Cell {
+                if !matches!(old.kind, Kind::Cell { .. }) {
                     return true;
                 }
                 let src = &old.b.src;
@@ -887,6 +899,7 @@ mod tests {
         leaves(&doc.blocks, &mut ls);
         let BlockKind::Paragraph { inlines } = &ls[0].b.kind else { panic!() };
         let job = Job {
+            leaf_index: 0,
             src: ls[0].b.src.clone(),
             kind: Kind::Rich(None),
             t: leaf_text(ls[0].b).unwrap(),
@@ -1127,6 +1140,76 @@ mod tests {
                 assert_eq!((r.done, r.failed), (count, 0), "{:?}", r.text);
                 let pad = if ws.is_empty() { " " } else { "" };
                 assert_eq!(r.text, src.replacen("work", &format!("work\\{pad}"), count));
+            }
+        }
+    }
+
+    #[test]
+    fn review4_list_fence_replacement() {
+        for (parent, pre) in [("- 項目", "  "), ("1. 項目", "   "), ("> - 項目", ">   ")] {
+            for mark in ["~~~", "```"] {
+                for eol in ["\n", "\r\n"] {
+                    let blank = if pre.starts_with('>') { ">" } else { "" };
+                    let src = format!("{parent}\n{blank}\n{pre}  {mark}\n{pre}  old\n{pre}{mark}\n{pre}続き\n").replace('\n', eol);
+                    let doc = crate::markdown::parse(&src);
+                    let mut ls = Vec::new();
+                    leaves(&doc.blocks, &mut ls);
+                    let b = ls.iter().find(|l| l.kind == Kind::Code).unwrap().b;
+                    let direct = ops::write_code(&src, &b.src, &ops::prefix_for(&src, b.src.start), mark, None).0;
+                    let result = all(&src, "old", mark);
+                    assert_eq!((result.done, result.failed), (1, 0), "{src:?}");
+                    assert_eq!(result.text, direct);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review4_every_cell_accepts_edits() {
+        for width in 1..=4 {
+            for (open, close) in [("", ""), ("|", "|"), ("", "|"), ("|", "")] {
+                if width == 1 && (open.is_empty() || close.is_empty()) {
+                    continue;
+                }
+                for ws in [" ", "", "  ", "\t"] {
+                    for rule in ["---", ":---", "---:", ":---:"] {
+                        let sep = format!("{ws}|{ws}");
+                        let line = |r| format!("{open}{}{close}", (0..width).map(|c| format!("v{r}{c}")).collect::<Vec<_>>().join(&sep));
+                        let src = format!("{}\n{open}{}{close}\n{}\n{}", line(0), vec![rule; width].join(&sep.replace('\t', " ")), line(1), line(2));
+                        for r in 0..3 {
+                            for c in 0..width {
+                                let check = |new: &str, value: &str| {
+                                    let doc = crate::markdown::parse(new);
+                                    let BlockKind::Table { cells, .. } = &doc.blocks[0].kind else { panic!("{new:?}") };
+                                    assert_eq!(cells.len(), 3);
+                                    for (i, row) in cells.iter().enumerate() {
+                                        assert_eq!(row.len(), width);
+                                        for (j, cell) in row.iter().enumerate() {
+                                            let old = format!("v{i}{j}");
+                                            assert_eq!(&new[cell.src.clone()], if (i,j) == (r,c) { value } else { &old }, "{src:?} => {new:?}");
+                                        }
+                                    }
+                                };
+                                for value in ["", "変更"] {
+                                    let (new, _) = tableops::write_cell_at(&src, 0, r, c, value).unwrap_or_else(|| panic!("入力 {src:?} {r} {c} {value}"));
+                                    check(&new, value);
+                                    if value.is_empty() {
+                                        let (again, _) = tableops::write_cell_at(&new, 0, r, c, "再入力")
+                                            .unwrap_or_else(|| panic!("再入力 {new:?} {r} {c}"));
+                                        check(&again, "再入力");
+                                    }
+                                    let (new, _) = tableops::fill(&src, 0, r, c, &[vec![value.into()]]).unwrap_or_else(|| panic!("貼付 {src:?} {r} {c} {value}"));
+                                    check(&new, value);
+                                    let result = all(&src, &format!("v{r}{c}"), value);
+                                    assert_eq!((result.done, result.failed), (1, 0), "置換 {src:?} {r} {c} {value}");
+                                    check(&result.text, value);
+                                }
+                            }
+                        }
+                        let new = tableops::clear_cells(&src, 0, (1, 2), (width-1, width-1)).unwrap();
+                        assert!(!new.contains(&format!("v1{}", width-1)));
+                    }
+                }
             }
         }
     }

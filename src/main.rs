@@ -1467,25 +1467,7 @@ fn md_backspace_edit(text: &str, caret: usize) -> Option<MdEdit> {
 
 /// 行 (`line_start` から始まる) が、フェンス (```` ``` ````・`~~~`) で囲んだコードブロックの中か
 fn md_in_code_fence(text: &str, line_start: usize) -> bool {
-    let mut open: Option<(char, usize)> = None;
-    for l in text[..line_start.min(text.len())].lines() {
-        let t = l.trim_start();
-        let t = t.trim_start_matches(|c| c == '>' || c == ' ');
-        let ch = match t.chars().next() {
-            Some(c @ ('`' | '~')) => c,
-            _ => continue,
-        };
-        let n = t.chars().take_while(|&c| c == ch).count();
-        if n < 3 {
-            continue;
-        }
-        match open {
-            None => open = Some((ch, n)),
-            Some((c, m)) if c == ch && n >= m && t[n..].trim().is_empty() => open = None,
-            _ => {}
-        }
-    }
-    open.is_some()
+    markdown::parse::in_code_fence(text, line_start)
 }
 
 /// キャレットや選択範囲を動かす入力か (この入力の後ろにある Enter は、動いた後の位置で

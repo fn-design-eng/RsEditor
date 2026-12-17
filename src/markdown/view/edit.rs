@@ -2238,7 +2238,12 @@ fn sync_cell(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, k
 fn table_edit(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, cell: CellAt, cmd: TableCmd) -> bool {
     let doc = crate::markdown::parse(ed.cur_text());
     let Some(t) = tableops::find_table(&doc.blocks, cell.table) else { return false };
-    let Some((new, (r, c))) = tableops::apply(ed.cur_text(), t, cell.row, cell.col, cmd) else { return false };
+    let Some((new, (r, c))) = tableops::apply(ed.cur_text(), t, cell.row, cell.col, cmd) else {
+        if cmd == TableCmd::DelCol {
+            ed.notice = Some("ほかの列の内容を保てないため、列を削除しませんでした".to_string());
+        }
+        return false;
+    };
     land_cell(ed, st, range, new, CellAt { table: cell.table, row: r, col: c }, Caret::End)
 }
 
@@ -2260,6 +2265,9 @@ fn land_cell(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, n
 /// 表のセルの範囲への、行・列の追加と削除・寄せ。寄せのときは範囲を選んだまま
 fn range_table(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, sel: TSel, cmd: TableCmd) -> bool {
     let Some((new, (r, c))) = tableops::apply_range(ed.cur_text(), sel.table, sel.rows(), sel.cols(), cmd) else {
+        if cmd == TableCmd::DelCol {
+            ed.notice = Some("ほかの列の内容を保てないため、列を削除しませんでした".to_string());
+        }
         return false;
     };
     let keep = matches!(cmd, TableCmd::Align(_)).then_some(sel);
@@ -2350,11 +2358,16 @@ fn range_tsv(text: &str, sel: TSel) -> Option<String> {
 }
 
 /// 表のセルの範囲のコピー (タブ区切り・HTML・Markdown)
-fn table_copy(text: &str, sel: TSel) -> Option<TableCopy> {
+fn table_copy(text: &str, sel: TSel, cut: bool) -> Option<TableCopy> {
+    let clip = tableops::range_clip(text, sel.table, sel.rows(), sel.cols())?;
+    // 専用形式の書き込みが失敗して表示セルだけの TSV になる場合にも、元の表を失わない。
+    if cut && clip.needs_source() {
+        return None;
+    }
     Some(TableCopy {
         tsv: range_tsv(text, sel)?,
         html: tableops::range_html(text, sel.table, sel.rows(), sel.cols())?,
-        md: tableops::range_clip(text, sel.table, sel.rows(), sel.cols())?.markdown("", "\r\n"),
+        md: clip.markdown("", "\r\n"),
     })
 }
 
@@ -2383,7 +2396,7 @@ fn remove_table(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>
 fn insert_table(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, rows: usize, cols: usize, pos: Option<usize>) -> bool {
     let Some(pos) = pos else { return false };
     let eol = if ed.cur_text().contains("\r\n") { "\r\n" } else { "\n" };
-    let clip = tableops::TableClip { aligns: Vec::new(), cells: vec![vec![String::new(); cols.max(1)]; rows.max(1)] };
+    let clip = tableops::TableClip { source: None, aligns: Vec::new(), cells: vec![vec![String::new(); cols.max(1)]; rows.max(1)] };
     let (new, r) = rich::insert_block_source(ed.cur_text(), pos, &clip.markdown("", eol));
     land_cell(ed, st, range, new, CellAt { table: r.start, row: 0, col: 0 }, Caret::End)
 }
@@ -2423,6 +2436,7 @@ fn range_keys(ctx: &egui::Context, ed: &mut EdRt, st: &mut Active, range: &mut O
         Collapse,
     }
     let multi = st.tsel.is_some();
+    let paste_whole = st.tsel.is_some_and(|s| is_whole(ed, s)) && ed.input.clip.is_some_and(|c| c.needs_source());
     let mut ks = Vec::new();
     ctx.input_mut(|i| {
         i.events.retain(|e| {
@@ -2445,6 +2459,7 @@ fn range_keys(ctx: &egui::Context, ed: &mut EdRt, st: &mut Active, range: &mut O
                 }
                 Event::Copy if multi => (Some(K::Copy { cut: false }), true),
                 Event::Cut if multi => (Some(K::Copy { cut: true }), true),
+                Event::Paste(_) if paste_whole => (None, false),
                 Event::Text(_) | Event::Paste(_) if multi => (Some(K::Collapse), false),
                 _ => (None, false),
             };
@@ -2478,7 +2493,15 @@ fn range_keys(ctx: &egui::Context, ed: &mut EdRt, st: &mut Active, range: &mut O
             }
             K::Copy { cut } => {
                 if let Some(s) = sel {
-                    ed.copy = table_copy(ed.cur_text(), s);
+                    let Some(copy) = table_copy(ed.cur_text(), s, cut) else {
+                        ed.notice = Some(if cut {
+                            "表示されていない列や行末の原文を保てないため、切り取りませんでした"
+                        } else {
+                            "表の原文を保てないため、コピーしませんでした"
+                        }.to_string());
+                        continue;
+                    };
+                    ed.copy = Some(copy);
                     if cut {
                         // 表のすべてを切り取ったら、表を消す (一部なら中身を消す)
                         if is_whole(ed, s) && remove_table(ed, st, range, s) {
@@ -2513,6 +2536,17 @@ fn paste_table(
 ) -> bool {
     if let Some(cell) = st.cell {
         let result = if let Some(clip) = clip {
+            if clip.needs_source() {
+                // セル単位では写せない原文は、表全体を選んだときだけまとめて差し替える。
+                let applied = st.tsel.filter(|s| is_whole(ed, *s))
+                    .and_then(|s| tableops::replace_whole(ed.cur_text(), s.table, clip))
+                    .is_some_and(|new| shape_of(&new) == shape_of(ed.cur_text())
+                        && land_cell(ed, st, range, new, CellAt { table: cell.table, row: 0, col: 0 }, Caret::End));
+                if !applied {
+                    ed.notice = Some("表示されていない列や行末の原文を保つため、表の外に貼り付けてください".to_string());
+                }
+                return true;
+            }
             tableops::fill_cells(ed.cur_text(), cell.table, cell.row, cell.col, &clip.cells)
         } else {
             let p = pasted.strip_suffix('\n').map(|p| p.strip_suffix('\r').unwrap_or(p)).unwrap_or(pasted);
@@ -2531,10 +2565,15 @@ fn paste_table(
         return true;
     }
     if let Some(clip) = clip {
-        let Some(pos) = top_end else { return false };
-        let eol = if ed.cur_text().contains("\r\n") { "\r\n" } else { "\n" };
-        let (new, r) = rich::insert_block_source(ed.cur_text(), pos, &clip.markdown("", eol));
-        return land_cell(ed, st, range, new, CellAt { table: r.start, row: 0, col: 0 }, Caret::End);
+        let applied = top_end.is_some_and(|pos| {
+            let eol = if ed.cur_text().contains("\r\n") { "\r\n" } else { "\n" };
+            let (new, r) = rich::insert_block_source(ed.cur_text(), pos, &clip.markdown("", eol));
+            land_cell(ed, st, range, new, CellAt { table: r.start, row: 0, col: 0 }, Caret::End)
+        });
+        if !applied {
+            ed.notice = Some("表の原文を保てないため、貼り付けませんでした".to_string());
+        }
+        return true;
     }
     if !sheet {
         return false;
@@ -7207,6 +7246,57 @@ short
         // 文字の途中では Shift+← は文字の選択
         h.key(Key::ArrowLeft, SHIFT);
         assert_eq!(h.info.unwrap().sel_cols, 1);
+    }
+
+    #[test]
+    fn review4_cut_with_hidden_column_is_refused_before_copy() {
+        let src = "First\n\n名前 | 数量\n---|---\nA | 10 | 要確認\nB | 20 | 発注済\n\nLast\n";
+        let mut h = H::new(src);
+        h.click_block(0);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::ArrowRight, Modifiers::NONE);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::ArrowRight, SHIFT);
+        h.key(Key::ArrowDown, SHIFT);
+        h.key(Key::ArrowDown, SHIFT);
+        assert!(h.info.is_some_and(|i| i.sel_cols == 2));
+        let out = h.frame(vec![Event::Cut], None);
+        assert_eq!(h.text, src);
+        assert!(out.notice.is_some() && out.table_copy.is_none());
+        assert!(h.commits.is_empty());
+        let copy = h.frame(vec![Event::Copy], None).table_copy.unwrap();
+        assert!(!copy.tsv.contains("要確認") && !copy.html.contains("発注済"));
+        let clip = tableops::TableClip::from_markdown(&copy.md).unwrap();
+        let mut dest = H::new("本文\n");
+        dest.click_block(0);
+        dest.clip = Some(clip.clone());
+        dest.frame(vec![Event::Paste(copy.tsv.clone())], None);
+        dest.settle();
+        assert!(dest.text.contains("A | 10 | 要確認\nB | 20 | 発注済"));
+        h.clip = Some(clip);
+        let out = h.frame(vec![Event::Paste(copy.tsv)], None);
+        assert!(out.notice.is_some());
+        assert_eq!(h.text, src);
+    }
+
+    #[test]
+    fn review4_ordinary_whole_table_cut_and_paste() {
+        let mut h = H::new("First\n\na | b\n---|---\n1 | 2\n\nLast\n");
+        h.click_block(0);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::ArrowRight, Modifiers::NONE);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::ArrowRight, SHIFT);
+        h.key(Key::ArrowDown, SHIFT);
+        let out = h.frame(vec![Event::Cut], None);
+        let copy = out.table_copy.unwrap();
+        h.settle();
+        assert_eq!(h.text, "First\n\nLast\n");
+        h.clip = tableops::TableClip::from_markdown(&copy.md);
+        h.click_block(1);
+        h.frame(vec![Event::Paste(copy.tsv)], None);
+        h.settle();
+        assert_eq!(h.text, "First\n\nLast\n\na | b\n---|---\n1 | 2\n");
     }
 
     #[test]
