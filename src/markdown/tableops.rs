@@ -664,6 +664,20 @@ pub enum PasteKind {
     Plain,
 }
 
+/// 表計算ソフトの 1 セルは、区切りと引用符を外した後に通常の文字として挿入する。
+/// 変換の必要がない文字や複数セルは従来の経路に残す。
+pub fn single_tsv_value(s: &str) -> Option<String> {
+    if !s.starts_with('"') {
+        let value = s.strip_suffix('\n')?.trim_end_matches('\r');
+        return (!value.contains(['\t', '\n'])).then(|| value.to_owned());
+    }
+    let mut rows = parse_tsv(s);
+    if rows.len() == 1 && rows[0].len() == 1 {
+        return rows.pop()?.pop();
+    }
+    None
+}
+
 /// 貼り付けた文字列が、表 (2 列以上か 2 行以上の TSV) として扱えるか。表なら読んだ結果
 pub fn tsv_table(s: &str) -> Option<Vec<Vec<String>>> {
     if !s.contains(['\t', '\n']) {
