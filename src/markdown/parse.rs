@@ -109,13 +109,25 @@ pub(crate) fn code_context(text: &str, line_start: usize) -> Option<CodeContext>
     let line = &text[line_start..end];
     let before = &text[..end];
     let blank = line.trim_matches([' ', '\t', '>', '\r', '\n']).is_empty();
-    if !blank && !line.contains("    ") && !line.contains('\t')
+    let indented = line.contains("    ") || line.contains('\t');
+    if !blank && !indented
         && !before.contains("~~~") && !before.contains("```")
     {
         return None;
     }
-    // 字下げコードの途中の空行は、後続行がないと末尾の空白として解析から除かれる。
-    let input = if blank { text } else { &text[..end] };
+    // 字下げを省略した途中の空行は、後続行も含めた原文で判定する。
+    let input = if blank { text } else { before };
+    let context = parsed_code_context(input, line_start, end);
+    if context.is_some() || !blank || !indented {
+        return context;
+    }
+    // 末尾の空行はパーサーがコードの範囲から外す。仮の本文を置き、
+    // リスト・引用の分を除いてもコードとして成立するかを同じパーサーで確かめる。
+    let probe = format!("{}x", before.trim_end_matches(['\r', '\n']));
+    parsed_code_context(&probe, line_start, probe.len())
+}
+
+fn parsed_code_context(input: &str, line_start: usize, end: usize) -> Option<CodeContext> {
     let mut quotes = 0;
     for (event, range) in Parser::new_ext(input, options()).into_offset_iter() {
         if range.start >= end {
@@ -126,7 +138,7 @@ pub(crate) fn code_context(text: &str, line_start: usize) -> Option<CodeContext>
             Event::End(TagEnd::BlockQuote(_)) => quotes -= 1,
             Event::Start(Tag::CodeBlock(kind)) => {
                 let fenced = matches!(kind, CodeBlockKind::Fenced(_));
-                let overlaps = range.end > line_start || (fenced && rest.is_empty() && range.end == line_start);
+                let overlaps = range.end > line_start || (fenced && input.len() == line_start && range.end == line_start);
                 if overlaps {
                     return Some(CodeContext { start: range.start, quotes });
                 }

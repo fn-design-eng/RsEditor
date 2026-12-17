@@ -1173,7 +1173,7 @@ fn html_paste_kind(html: Option<&str>, text: &str) -> markdown::tableops::PasteK
 #[cfg(windows)]
 fn clipboard_paste_kind(text: &str) -> markdown::tableops::PasteKind {
     use markdown::tableops::PasteKind;
-    if !text.contains(['\t', '\n']) {
+    if !text.contains(['\t', '\n']) && !text.starts_with('"') {
         return PasteKind::Text;
     }
     use windows_sys::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
@@ -1211,6 +1211,22 @@ fn clipboard_fragment(html: &str) -> Option<&str> {
 /// セルの値は HTML から取り出さず、貼り付けイベントの TSV を使う。
 fn clipboard_html_table(html: &str, text: &str) -> bool {
     let Some(mut rest) = clipboard_fragment(html) else { return false };
+    // 選択断片が行やセルから始まる場合は、欠けている外枠だけを補う。
+    // 後続の文章、閉じ忘れ、TSV の行列数の不一致は完全な表と同じ検査で除く。
+    let wrapped;
+    let first = rest.trim_start().strip_prefix('<').unwrap_or("")
+        .split(|c: char| c.is_ascii_whitespace() || c == '>').next().unwrap_or("");
+    match first.to_ascii_lowercase().as_str() {
+        "tr" | "thead" | "tbody" | "tfoot" => {
+            wrapped = format!("<table>{rest}</table>");
+            rest = &wrapped;
+        }
+        "th" | "td" => {
+            wrapped = format!("<table><tr>{rest}</tr></table>");
+            rest = &wrapped;
+        }
+        _ => {}
+    }
     let mut widths = Vec::new();
     let (mut table, mut row, mut cell) = (false, false, false);
     while !rest.is_empty() {
@@ -1402,23 +1418,15 @@ fn md_paste_table_in_source(ctx: &egui::Context, id: egui::Id, text: &str) {
         return;
     }
     // RsEditor でコピーした表なら、書式を保った表に。表計算ソフトの表なら、表に
-    let clip = clipboard_table().or_else(|| {
-        let tsv = ctx.input(|i| {
-            i.events.iter().find_map(|e| match e {
-                egui::Event::Paste(s) if clipboard_paste_kind(s) == markdown::tableops::PasteKind::Table => markdown::tableops::tsv_table(s),
-                _ => None,
-            })
-        })?;
-        Some(markdown::tableops::TableClip::from_tsv(&tsv))
-    });
-    let Some(clip) = clip else { return };
+    let clip = clipboard_table();
     let Some(range) = TextEditState::load(ctx, id).and_then(|s| s.cursor.char_range()) else { return };
     let [r0, r1] = range.sorted();
     let (a, b) = (search::char_to_byte(text, r0.index), search::char_to_byte(text, r1.index));
     ctx.input_mut(|i| {
         for e in i.events.iter_mut() {
             if let egui::Event::Paste(s) = e {
-                if let Some(t) = md_table_paste_clip(text, a, b, &clip) {
+                let kind = clipboard_paste_kind(s);
+                if let Some(t) = md_source_paste(text, a, b, clip.as_ref(), kind, s) {
                     *s = t;
                 }
             }
@@ -1426,10 +1434,24 @@ fn md_paste_table_in_source(ctx: &egui::Context, id: egui::Id, text: &str) {
     });
 }
 
+/// 専用形式の表を優先し、文字として貼る場合は入力イベントをそのまま残す。
+fn md_source_paste(
+    text: &str, a: usize, b: usize, clip: Option<&markdown::tableops::TableClip>,
+    kind: markdown::tableops::PasteKind, pasted: &str,
+) -> Option<String> {
+    match clip {
+        Some(clip) => md_table_paste_clip(text, a, b, clip),
+        None if kind == markdown::tableops::PasteKind::Table => md_table_paste(text, a, b, pasted),
+        None => None,
+    }
+}
+
 /// 表計算ソフトから貼り付けた TSV (`pasted`) を、ソースの選択範囲 (`a..b`。バイト) に入れる表の原文にする。
-/// 表の前後には空行をはさむ (行の途中なら改行する)。引用の中なら各行に `>` を付ける。コードブロックの中・表として読めなければ `None`
-#[cfg(test)]
+/// 1 セルは値だけを挿入。複数セルはコードの外でだけ表にする。
 fn md_table_paste(text: &str, a: usize, b: usize, pasted: &str) -> Option<String> {
+    if let Some(value) = markdown::tableops::single_tsv_value(pasted) {
+        return Some(value);
+    }
     let grid = markdown::tableops::tsv_table(pasted)?;
     md_table_paste_clip(text, a, b, &markdown::tableops::TableClip::from_tsv(&grid))
 }
@@ -1437,6 +1459,10 @@ fn md_table_paste(text: &str, a: usize, b: usize, pasted: &str) -> Option<String
 /// 表の写し (`clip`) を、ソースの選択範囲 (`a..b`。バイト) に入れる表の原文にする (`md_table_paste` と同じ決まり)
 fn md_table_paste_clip(text: &str, a: usize, b: usize, clip: &markdown::tableops::TableClip) -> Option<String> {
     let ls = text[..a].rfind('\n').map_or(0, |p| p + 1);
+    // 全文を取り替える場合は、削除される先頭ブロックの種類に依存しない。
+    if a == 0 && b == text.len() {
+        return Some(clip.markdown("", "\n"));
+    }
     if markdown::parse::code_context(text, ls).is_some() {
         return None;
     }
@@ -16266,6 +16292,119 @@ mod undo_tests {
                     assert_eq!(md_table_paste_clip(&src, at, at, &clip), None, "{src:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn review11_source_matrix() {
+        use markdown::tableops::{PasteKind, TableClip};
+        let rows = "<tr><td>A</td><td>B</td></tr><tr><td>x</td><td>y</td></tr>";
+        let html = format!("<table>{rows}</table>");
+        let mixed = format!("説明{html}補足");
+        let grid = "A\tB\nx\ty";
+        let md = "| A | B |\n| --- | --- |\n| x | y |";
+        let rich = "A|B\n---|---:\n**x**|y|保留";
+        let clip = TableClip::from_markdown(rich).unwrap();
+        for (pasted, kind, private, expected, table) in [
+            ("値\r\n", PasteKind::Table, None, "値", false),
+            ("\"a\"\"b\tc\r\nd\"\r\n", PasteKind::Table, None, "a\"b\tc\nd", false),
+            ("\"a\"\"b\"", PasteKind::Table, None, "a\"b", false),
+            ("A\nB\n", PasteKind::Table, None, "| A |\n| --- |\n| B |", true),
+            (grid, PasteKind::Table, None, md, true),
+            (grid, PasteKind::Plain, Some(&clip), rich, true),
+            (grid, html_paste_kind(Some(&html), grid), None, md, true),
+            (grid, html_paste_kind(Some(rows), grid), None, md, true),
+            (grid, html_paste_kind(Some(&mixed), grid), None, grid, false),
+            ("\tx\n\ty", PasteKind::Plain, None, "\tx\n\ty", false),
+            ("\"普通\"", PasteKind::Plain, None, "\"普通\"", false),
+        ] {
+            for old in ["", "段落", "~~~\nx\n~~~\n\n後", "    code\n\n後", "\tcode"] {
+                let got = md_source_paste(old, 0, old.len(), private, kind, pasted);
+                assert_eq!(got.as_deref().unwrap_or(pasted), expected, "{old:?} {pasted:?}");
+            }
+            for (left, right) in [("~~~\na", "b\n~~~"), ("~~~\na\n", ""), ("    a", "b"),
+                                  ("    a\n    ", ""), ("\ta\n\t", ""), (">     a\n>     ", "\n\n後")] {
+                let mut doc = format!("{left}{right}");
+                let got = md_source_paste(&doc, left.len(), left.len(), private, kind, pasted);
+                doc.insert_str(left.len(), got.as_deref().unwrap_or(pasted));
+                let want = if table { pasted } else { expected };
+                assert_eq!(doc, format!("{left}{want}{right}"));
+            }
+            let got = md_source_paste("ab", 1, 1, private, kind, pasted);
+            let want = if table { format!("\n\n{expected}\n\n") } else { expected.to_string() };
+            assert_eq!(got.as_deref().unwrap_or(pasted), want);
+        }
+    }
+
+    #[test]
+    fn review11_source_all() {
+        let md = "a|b\n---|---:\n**x**|y|保留";
+        let clip = markdown::tableops::TableClip::from_markdown(md).unwrap();
+        for head in ["~~~rust\nx\n~~~", "```\nx", "    x", "\tx", "> - ~~~\n>   x\n>   ~~~", "本文", ""] {
+            for tail in ["", "\n\n次の段落\n"] {
+                for eol in ["\n", "\r\n"] {
+                    let src = format!("{head}{tail}").replace('\n', eol);
+                    assert_eq!(md_table_paste_clip(&src, 0, src.len(), &clip).as_deref(), Some(md), "{src:?}");
+                    for tsv in ["a\nb\n", "\"a\tb\"\tc\n\"x\"\"y\"\tz"] {
+                        let want = markdown::tableops::table_markdown(&markdown::tableops::parse_tsv(tsv), "", "\n");
+                        assert_eq!(md_table_paste(&src, 0, src.len(), tsv), Some(want));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review11_code_tail() {
+        let clip = markdown::tableops::TableClip::from_markdown("a|b\n---|---\n1|2").unwrap();
+        for (first, prefix, _) in review10_code_lines() {
+            for eol in ["\n", "\r\n"] {
+                for shift in [false, true] {
+                    let src = format!("{first}{prefix}abc").replace('\n', eol);
+                    let next = review8_split(&format!("{src}|"), shift);
+                    assert_eq!(next, format!("{src}{eol}{prefix}"));
+                    let at = next.len();
+                    for tail in ["", "\n", "\n\n本文"] {
+                        let doc = format!("{next}{}", tail.replace('\n', eol));
+                        assert!(markdown::parse::code_context(&doc, src.len() + eol.len()).is_some(), "{doc:?}");
+                        assert_eq!(md_table_paste_clip(&doc, at, at, &clip), None, "{doc:?}");
+                        for tsv in ["a\nb", "a\tb\n1\t2"] {
+                            assert_eq!(md_table_paste(&doc, at, at, tsv), None, "{doc:?}");
+                        }
+                    }
+                }
+            }
+        }
+        // リスト内のコードの途中では、親の分しか字下げしていない空行もコードの一部。
+        for pad in ["    ", "\t"] {
+            let left = format!("10. start\n\n        first\n{pad}");
+            let text = format!("{left}\n        last");
+            assert_eq!(md_table_paste(&text, left.len(), left.len(), "a\tb"), None, "{text:?}");
+        }
+        for text in ["    code\n\n", "    code\n   ", "~~~\nx\n~~~\n"] {
+            assert!(md_table_paste(text, text.len(), text.len(), "a\tb").is_some(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn review11_html_rows() {
+        for cols in 2..=4 {
+            for rows in 1..=3 {
+                let cells = "<TD class=x><b>値</b></TD>".repeat(cols);
+                let body = format!("<tr>{cells}</tr>\n").repeat(rows);
+                let text = vec![vec!["値"; cols].join("\t"); rows].join("\n");
+                for part in [body.clone(), format!(" <tbody>{body}</tbody> ")] {
+                    let html = format!("<table><!--StartFragment-->{part}<!--EndFragment--></table>");
+                    assert!(clipboard_html_table(&html, &text), "{html}");
+                    assert!(!clipboard_html_table(&html, &format!("{text}\tX")));
+                    assert!(!clipboard_html_table(&cf_html(&format!("{part}後")), &text));
+                    assert!(!clipboard_html_table(&cf_html(&format!("前{part}")), &text));
+                }
+                assert_eq!(clipboard_html_table(&cells, &text), rows == 1);
+            }
+        }
+        for bad in ["<td>a</td><td>b", "<tr><td>a</td><td>b</td>", "<tr><td>a</td></tr>本文"] {
+            assert!(!clipboard_html_table(bad, "a\tb"));
         }
     }
 
