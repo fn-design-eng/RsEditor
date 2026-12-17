@@ -1224,6 +1224,29 @@ fn paint_labels(ui: &egui::Ui, galley: &Galley, origin: egui::Pos2, labels: &[La
 // 開始・終了
 // ---------------------------------------------------------------------------
 
+impl EditIn<'_> {
+    /// 複数段落の選択・単一の編集欄・コードのどれでも、1 セルを再度 TSV として読まない。
+    pub(super) fn decode_single_cell(&mut self, ctx: &egui::Context, salt: egui::Id) {
+        if self.paste_kind != tableops::PasteKind::Table || self.clip.is_some() || self.blocks.is_some() {
+            return;
+        }
+        let focused = ctx.memory(|m| m.has_focus(salt.with("md_edit_te")) || m.has_focus(salt.with("md_edit_state").with("msel")));
+        if !focused && !(self.focus && self.text.trim().is_empty()) {
+            return;
+        }
+        ctx.input_mut(|i| {
+            for event in &mut i.events {
+                if let egui::Event::Paste(s) = event {
+                    if let Some(value) = tableops::single_tsv_value(s) {
+                        *s = value;
+                        self.paste_kind = tableops::PasteKind::Text;
+                    }
+                }
+            }
+        });
+    }
+}
+
 impl<'a> EdRt<'a> {
     pub(super) fn begin(
         ctx: &egui::Context,
@@ -2652,7 +2675,8 @@ fn paste_table(
             let Some(grid) = tableops::tsv_table(pasted) else { return false };
             // 形式のない TSV は、複数列がそろう場合だけ従来どおりセルに流し込む。
             let width = grid.first().map_or(0, Vec::len);
-            if !sheet && (width < 2 || grid.iter().any(|row| row.len() != width)) {
+            // 先頭列が空白だけの行は、タブ字下げの文章と区別できないので流し込まない。
+            if !sheet && (width < 2 || grid.iter().any(|row| row.len() != width || row[0].trim().is_empty())) {
                 return false;
             }
             tableops::fill(ed.cur_text(), cell.table, cell.row, cell.col, &grid)
@@ -7554,6 +7578,98 @@ short
             h.settle();
             assert_eq!(h.text, src);
             assert!(out.notice.is_some() && h.commits.is_empty());
+        }
+    }
+
+    #[test]
+    fn review11_excel_single() {
+        fn paste(dest: &str, text: &str, kind: tableops::PasteKind) -> String {
+            let mut h = match dest {
+                "セル" => enter_table3(),
+                "空" => H::new(""),
+                "コード" => H::new("~~~\nabc\n~~~\n"),
+                "コードから全選択" => H::new("~~~\nabc\n~~~\n\nFirst\n\nLast\n"),
+                _ => H::new("First\n\nLast\n"),
+            };
+            match dest {
+                "セル" => { h.key(Key::End, Modifiers::NONE); }
+                "空" => { h.focus = true; h.frame(vec![], None); }
+                "段落" | "コード" => { h.click_block(0); h.caret_at(2); }
+                _ => {
+                    h.click_block(usize::from(dest == "コードから全選択"));
+                    h.key(Key::A, CTRL);
+                    h.key(Key::A, CTRL);
+                }
+            }
+            h.paste_kind = kind;
+            let mut events = vec![Event::Paste(text.into())];
+            crate::normalize_text_events(&mut events);
+            h.frame(events, None);
+            h.settle();
+            h.text
+        }
+        for value in ["東京\n駅", "a\tb", "a\"b", "\"引用\"\n二行目\t末尾", "通常"] {
+            for eol in ["\n", "\r\n"] {
+                let raw = format!("\"{}\"\n", value.replace('"', "\"\"")).replace('\n', eol);
+                for dest in ["セル", "段落", "全選択", "空", "コード", "コードから全選択"] {
+                    let got = paste(dest, &raw, tableops::PasteKind::Table);
+                    if dest == "セル" {
+                        assert_eq!(got, TABLE3.replace("| 1 |", &format!("| 1{} |", value.replace('\n', "<br>"))));
+                    } else {
+                        assert_eq!(got, paste(dest, value, tableops::PasteKind::Text), "{dest} {raw:?}");
+                        assert!(!got.contains("Last") || dest == "段落", "{dest} {got:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review11_tables_in_preview() {
+        use tableops::PasteKind;
+        let rows = "<tr><td>A</td><td>B</td></tr><tr><td>x</td><td>y</td></tr>";
+        for (text, kind, first, second) in [
+            ("A\tB\nx\ty", crate::html_paste_kind(Some(rows), "A\tB\nx\ty"), "A | B", "x | y"),
+            ("\"a\"\"b\"\t\"c\td\"\n\"x\ny\"\tz\n", PasteKind::Table, "a\"b | c\td", "x<br>y | z"),
+            ("\tB\n\tD", PasteKind::Table, "  | B", "  | D"),
+        ] {
+            for dest in ["セル", "段落", "空", "全選択"] {
+                let mut h = match dest {
+                    "セル" => enter_table3(),
+                    "空" => H::new(""),
+                    _ => H::new("~~~\nabc\n~~~\n\nFirst\n\nLast\n"),
+                };
+                match dest {
+                    "空" => { h.focus = true; h.frame(vec![], None); }
+                    "段落" => { h.click_block(1); h.caret_at(2); }
+                    "全選択" => { h.click_block(1); h.key(Key::A, CTRL); h.key(Key::A, CTRL); }
+                    _ => {}
+                }
+                h.paste_kind = kind;
+                h.frame(vec![Event::Paste(text.into())], None);
+                h.settle();
+                assert!(h.text.contains(first) && h.text.contains(second), "{dest} {:?}", h.text);
+                if dest == "セル" {
+                    assert!(h.text.contains("| 3 |") && h.text.contains("| 6 |"));
+                } else {
+                    assert!(parse(&h.text).blocks.iter().any(|b| matches!(b.kind, BlockKind::Table { .. })));
+                    assert_eq!(h.text.contains("~~~"), dest == "段落");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review11_plain_indent() {
+        for pad in ["\t", "\t\t", " \t", "　\t"] {
+            for raw in [format!("{pad}\"name\": \"sample\",\n{pad}\"count\": 10"),
+                        format!("A\tB\n{pad}x"), format!("{pad}x\ty\n{pad}z\tw")] {
+                let mut h = enter_table3();
+                h.key(Key::End, Modifiers::NONE);
+                h.frame(vec![Event::Paste(raw.clone())], None);
+                h.settle();
+                assert_eq!(h.text, TABLE3.replace("| 1 |", &format!("| 1{} |", raw.replace('\n', "<br>"))));
+            }
         }
     }
 
