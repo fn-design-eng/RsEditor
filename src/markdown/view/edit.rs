@@ -2604,6 +2604,17 @@ fn range_keys(ctx: &egui::Context, ed: &mut EdRt, st: &mut Active, range: &mut O
     changed
 }
 
+/// 選択を表で置き換えるときは、原文を持つ専用形式を優先する。
+fn selected_table_clip<'a>(
+    clip: Option<&'a tableops::TableClip>, sheet: bool, pasted: &str,
+) -> Option<std::borrow::Cow<'a, tableops::TableClip>> {
+    use std::borrow::Cow;
+    clip.map(Cow::Borrowed).or_else(|| {
+        let grid = sheet.then(|| tableops::tsv_table(pasted))??;
+        Some(Cow::Owned(tableops::TableClip::from_tsv(&grid)))
+    })
+}
+
 /// 表の貼り付け。セルの中なら、タブ・改行で区切った値を、そのセルから右下へ流し込む (足りない行・列は足す)。
 /// 表の外 (最上位の段落・空の段落) で、表計算ソフトからの貼り付け (`sheet`) なら、段落の後ろに表を入れる。
 /// 書き換えたら true (貼り付けの入力は捨てる)
@@ -2616,6 +2627,7 @@ fn paste_table(
     sheet: bool,
     clip: Option<&tableops::TableClip>,
     top_end: Option<usize>,
+    ctl: &Ctl,
 ) -> bool {
     if let Some(cell) = st.cell {
         let result = if let Some(clip) = clip {
@@ -2646,6 +2658,25 @@ fn paste_table(
         }
         // 拒否した貼り付けもここで消費し、通常の文字入力に回さない。
         return true;
+    }
+    // 段落が一つだけの文書では、全選択も段落内の文字選択として届く。
+    if !ctl.sel_empty() && ctl.sel == (0, ctl.len) && ed.blocks.len() == 1
+        && matches!(st.anchor, Anchor::Block(s) if s == ed.blocks[0].src.start)
+        && matches!(ed.blocks[0].kind, BlockKind::Paragraph { .. } | BlockKind::Heading { .. })
+    {
+        if let Some(table) = selected_table_clip(clip, sheet, pasted) {
+            let src = &ed.blocks[0].src;
+            let text = ed.cur_text();
+            // 表示されない参照定義などを巻き込まない。
+            let whole = text.get(..src.start).is_some_and(|s| s.trim().is_empty())
+                && text.get(src.end..).is_some_and(|s| s.trim().is_empty());
+            if let Some(active) = whole.then(|| ed.paste_selected_table(None, &table, range)).flatten() {
+                *st = active;
+            } else {
+                ed.notice = Some("原文や選択範囲の外の内容を保てないため、貼り付けませんでした".to_string());
+            }
+            return true;
+        }
     }
     if let Some(clip) = clip {
         let applied = top_end.is_some_and(|pos| {
@@ -3691,7 +3722,7 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
                     if paste_blocks(ed, &mut st, &mut range, md, &ctl) {
                         structural = true;
                     }
-                } else if paste_table(ed, &mut st, &mut range, &p, input.sheet, input.clip, top_end) {
+                } else if paste_table(ed, &mut st, &mut range, &p, input.sheet, input.clip, top_end, &ctl) {
                     structural = true;
                 }
             }
@@ -7517,6 +7548,66 @@ short
             h.settle();
             assert_eq!(h.text, src);
             assert!(out.notice.is_some() && h.commits.is_empty());
+        }
+    }
+
+    #[test]
+    fn review8_excel_all() {
+        for eol in ["\n", "\r\n"] {
+            for cols in 2..=5 {
+                let row = vec!["A|B"; cols].join("\t");
+                let data = vec!["C:\\work\\"; cols].join("\t");
+                let tsv = format!("{row}\r\n{data}\r\n");
+                for src in ["First\n\nLast\n", "Only\n", "# Title\n"] {
+                    let mut h = H::new(&src.replace('\n', eol));
+                    h.click_block(0);
+                    h.key(Key::A, CTRL);
+                    h.key(Key::A, CTRL);
+                    h.sheet = true;
+                    h.frame(vec![Event::Paste(tsv.clone())], None);
+                    h.settle();
+                    let grid = tableops::tsv_table(&tsv).unwrap();
+                    assert_eq!(h.text, tableops::table_markdown(&grid, "", eol), "{src:?}");
+                    assert!(matches!(&parse(&h.text).blocks[..], [b] if matches!(&b.kind,
+                        BlockKind::Table { cells, .. } if cells.len() == 2 && cells.iter().all(|r| r.len() == cols))));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review8_excel_selection_boundaries() {
+        let mut h = H::new("前\n\nAa\n\nBb\n\n後\n");
+        select_from_second(&mut h, 5);
+        h.sheet = true;
+        h.frame(vec![Event::Paste(" A \tB\r\n\"x\r\ny\"\t\r\n".into())], None);
+        h.settle();
+        assert_eq!(h.text, "前\n\n| A | B |\n| --- | --- |\n| x<br>y |   |\n\n後\n");
+
+        let src = "Only\n\n[ref]: https://example.com\n";
+        let mut h = H::new(src);
+        h.click_block(0);
+        h.key(Key::A, CTRL);
+        h.sheet = true;
+        let out = h.frame(vec![Event::Paste("A\tB".into())], None);
+        h.settle();
+        assert_eq!(h.text, src);
+        assert!(out.notice.is_some() && h.commits.is_empty());
+    }
+
+    #[test]
+    fn review8_single_table_all() {
+        let md = "A|B\n---|---:\n**a**|b|保留";
+        for src in ["Only", "**Only**\n", "# Title\n"] {
+            for times in 1..=2 {
+                let mut h = H::new(src);
+                h.click_block(0);
+                for _ in 0..times { h.key(Key::A, CTRL); }
+                h.clip = tableops::TableClip::from_markdown(md);
+                h.frame(vec![Event::Paste("A\tB\na\tb".into())], None);
+                h.settle();
+                assert_eq!(h.text, md, "{src:?}");
+            }
         }
     }
 
