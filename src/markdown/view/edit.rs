@@ -5867,8 +5867,7 @@ mod tests {
                 find: None,
                 hits: Vec::new(),
             };
-            h.frame(vec![], None);
-            h.frame(vec![], None);
+            h.settle_frames(2);
             h
         }
 
@@ -5942,10 +5941,15 @@ mod tests {
             out
         }
 
-        fn settle(&mut self) {
-            for _ in 0..3 {
+        fn settle_frames(&mut self, frames: usize) {
+            math::settled_frames(frames, || {
                 self.frame(vec![], None);
-            }
+                ((), math_pending(&self.ctx) == 0)
+            });
+        }
+
+        fn settle(&mut self) {
+            self.settle_frames(3);
         }
 
         fn ptr(&self, x: f32, y: f32, pressed: Option<bool>) -> Vec<Event> {

@@ -2084,6 +2084,48 @@ pub fn error_label(
     resp.on_hover_text(err)
 }
 
+/// 待ちがなくなった後も指定回数だけ描き、組み直した結果が反映されたフレームを返す。
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn settled_frames<T>(required: usize, mut frame: impl FnMut() -> (T, bool)) -> T {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut calm = 0;
+    loop {
+        let (result, ready) = frame();
+        assert!(Instant::now() < deadline, "数式の組版・描画が 30 秒以内に落ち着きませんでした");
+        if ready {
+            calm += 1;
+            if calm >= required {
+                return result;
+            }
+        } else {
+            calm = 0;
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+}
+
+#[cfg(test)]
+impl MathCache {
+    #[track_caller]
+    pub(crate) fn settled_frame<T>(&mut self, ctx: &egui::Context, mut draw: impl FnMut(&mut Self) -> T) -> T {
+        settled_frames(2, || {
+            let mut result = None;
+            let _ = ctx.run(Default::default(), |ctx| {
+                self.begin_frame(ctx);
+                result = Some(draw(self));
+            });
+            (result.unwrap(), self.pending() == 0)
+        })
+    }
+
+    /// このテストのフレームだけ、短い数式も別スレッドへ送る。
+    pub(crate) fn exhaust_budgets(&mut self) {
+        self.layout_spent = LAYOUT_BUDGET;
+        self.sync_spent = SYNC_BUDGET;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2199,30 +2241,40 @@ mod tests {
     }
 
     #[test]
+    fn short_formulas_wait_for_layout_and_paint_after_budget_exhaustion() {
+        let ctx = egui::Context::default();
+        let mut cache = MathCache::default();
+        let mut first = None;
+        let (width, failed, ready) = cache.settled_frame(&ctx, |cache| {
+            cache.exhaust_budgets();
+            let m = cache.get(&ctx, "x+y", MathMode::Inline, 16.0, egui::Color32::BLACK).unwrap();
+            let bad = cache.get(&ctx, r"\frac{a}", MathMode::Inline, 16.0, egui::Color32::BLACK);
+            cache.paint(&ctx.layer_painter(egui::LayerId::background()), &m, egui::pos2(10.0, 50.0));
+            first.get_or_insert((m.width, bad.is_ok(), cache.pending()));
+            (m.width, bad.is_err(), cache.is_ready(&m))
+        });
+        assert_eq!(first, Some((16.0, true, 2)), "最初はどちらも仮の寸法");
+        assert_eq!(cache.pending(), 0);
+        assert_ne!(width, 16.0);
+        assert!(failed && ready, "解析の失敗と正常な画像の両方が確定する");
+    }
+
+    #[test]
     fn long_formulas_are_laid_out_in_background() {
         // 長い数式は別のスレッドで組み、その間は仮の大きさを返す
         let ctx = egui::Context::default();
         let mut cache = MathCache::default();
         // 文字列は長いが、組むと小さい数式
         let src = format!("x{}", "{}".repeat(1500));
-        let deadline = Instant::now() + Duration::from_secs(30);
         let mut first = None;
-        loop {
-            let mut done = false;
-            run_frame(&ctx, |ctx| {
-                cache.begin_frame(ctx);
-                let painter = ctx.layer_painter(egui::LayerId::background());
-                let m = cache.get(ctx, &src, MathMode::Display, 16.0, egui::Color32::BLACK).unwrap();
-                first.get_or_insert(m.width);
-                cache.paint(&painter, &m, egui::pos2(0.0, 100.0));
-                done = (m.width - 16.0).abs() > 0.01;
-            });
-            if done {
-                break;
-            }
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        let width = cache.settled_frame(&ctx, |cache| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let m = cache.get(&ctx, &src, MathMode::Display, 16.0, egui::Color32::BLACK).unwrap();
+            first.get_or_insert(m.width);
+            cache.paint(&painter, &m, egui::pos2(0.0, 100.0));
+            m.width
+        });
+        assert!((width - 16.0).abs() > 0.01);
         assert_eq!(first, Some(16.0), "最初は仮の大きさ");
     }
 
@@ -2233,7 +2285,6 @@ mod tests {
         let ctx = egui::Context::default();
         let mut cache = MathCache::default();
         let src = format!(r"\def\a{{x}}\a{}", "{}".repeat(10));
-        let deadline = Instant::now() + Duration::from_secs(30);
         for round in 0..3 {
             // 1 フレームだけ頼んで、3 フレーム使わない（取り消される）
             run_frame(&ctx, |ctx| {
@@ -2246,21 +2297,13 @@ mod tests {
                 }
             }
         }
-        loop {
-            let mut ready = false;
-            run_frame(&ctx, |ctx| {
-                cache.begin_frame(ctx);
-                let painter = ctx.layer_painter(egui::LayerId::background());
-                let m = cache.get(ctx, &src, MathMode::Inline, 16.0, egui::Color32::BLACK).unwrap();
-                cache.paint(&painter, &m, egui::pos2(10.0, 100.0));
-                ready = cache.is_ready(&m);
-            });
-            if ready {
-                break;
-            }
-            assert!(Instant::now() < deadline, "描画待ちのまま");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        let ready = cache.settled_frame(&ctx, |cache| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let m = cache.get(&ctx, &src, MathMode::Inline, 16.0, egui::Color32::BLACK).unwrap();
+            cache.paint(&painter, &m, egui::pos2(10.0, 100.0));
+            cache.is_ready(&m)
+        });
+        assert!(ready, "描画待ちのまま");
     }
 
     #[test]
@@ -2357,35 +2400,34 @@ mod tests {
         let ctx = egui::Context::default();
         let mut cache = MathCache::default();
         let src = r"\kern1em x\kern-1em";
-        let mut events = Vec::new();
-        let mut para = egui::Rect::NOTHING;
-        let mut area = egui::Rect::NOTHING;
-        for frame in 0..4 {
-            let input = egui::RawInput { events: std::mem::take(&mut events), ..Default::default() };
+        let draw = |cache: &mut MathCache, events| {
+            let mut para = egui::Rect::NOTHING;
+            let mut area = egui::Rect::NOTHING;
+            let input = egui::RawInput { events, ..Default::default() };
             let _ = ctx.run(input, |ctx| {
                 cache.begin_frame(ctx);
                 egui::CentralPanel::default().show(ctx, |ui| {
                     // 段落が場所として取った範囲（はみ出したインクは含まない）
                     let r = ui.horizontal(|ui| {
-                        inline_paragraph(ui, &mut cache, &format!("a ${src}$"), egui::FontId::proportional(16.0))
+                        inline_paragraph(ui, cache, &format!("a ${src}$"), egui::FontId::proportional(16.0))
                     });
                     para = r.response.rect;
                     area = r.inner.rect;
                 });
             });
-            if frame == 1 {
-                // 段落の場所はインクの右端まで広がる
-                let m = cache.get(&ctx, src, MathMode::Inline, 16.0, egui::Color32::BLACK).unwrap();
-                assert!(m.ink[2] > 4.0, "{:?}", m.ink);
-                assert!((area.right() - para.right()).abs() < 0.5, "{area:?} {para:?}");
-                let p = egui::pos2(area.right() - 2.0, area.center().y);
-                events = vec![
-                    egui::Event::PointerMoved(p),
-                    egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
-                    egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
-                ];
-            }
-        }
+            let m = cache.get(&ctx, src, MathMode::Inline, 16.0, egui::Color32::BLACK).unwrap();
+            ((para, area, m), cache.pending() == 0)
+        };
+        let (para, area, m) = settled_frames(2, || draw(&mut cache, Vec::new()));
+        assert!(m.ink[2] > 4.0, "{:?}", m.ink);
+        assert!((area.right() - para.right()).abs() < 0.5, "{area:?} {para:?}");
+        let p = egui::pos2(area.right() - 2.0, area.center().y);
+        draw(&mut cache, vec![
+            egui::Event::PointerMoved(p),
+            egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+        ]);
+        draw(&mut cache, Vec::new());
         assert_eq!(cache.selected.as_ref().map(|s| s.1.as_str()), Some(format!("${src}$").as_str()));
     }
 
@@ -2408,7 +2450,10 @@ mod tests {
         cache.begin_frame(&ctx);
         assert!(cache.get(&ctx, r"\kern-100em", MathMode::Inline, 16.0, egui::Color32::BLACK).is_err());
         // 中の負のカーンはよい
-        assert!(cache.get(&ctx, r"a\kern-0.1em b", MathMode::Inline, 16.0, egui::Color32::BLACK).is_ok());
+        let valid = cache.settled_frame(&ctx, |cache| {
+            cache.get(&ctx, r"a\kern-0.1em b", MathMode::Inline, 16.0, egui::Color32::BLACK)
+        });
+        assert!(valid.is_ok());
         // 大きさが 0 や NaN の文字は組まない
         assert!(cache.get(&ctx, "x", MathMode::Inline, 0.0, egui::Color32::BLACK).is_err());
         assert!(cache.get(&ctx, "x", MathMode::Inline, f32::NAN, egui::Color32::BLACK).is_err());
@@ -2467,9 +2512,8 @@ mod tests {
         let srcs: Vec<String> = (0..300)
             .map(|i| format!(r"\int_0^{{{i}}} \frac{{x^{i}}}{{\sqrt{{1+x^2}}}}\,dx"))
             .collect();
-        let deadline = Instant::now() + Duration::from_secs(60);
         let mut saw_pending = false;
-        loop {
+        settled_frames(2, || {
             let mut ready = 0;
             run_frame(&ctx, |ctx| {
                 cache.begin_frame(ctx);
@@ -2480,17 +2524,13 @@ mod tests {
                     cache.paint(&painter, &m, egui::pos2(10.0, 100.0));
                     if cache.is_ready(&m) {
                         ready += 1;
-                    } else if cache.pending() > 0 {
-                        saw_pending = true;
                     }
                 }
             });
-            if ready == srcs.len() {
-                break;
-            }
-            assert!(Instant::now() < deadline, "終わらない: {ready}/{}", srcs.len());
-            std::thread::sleep(Duration::from_millis(5));
-        }
+            let pending = cache.pending();
+            saw_pending |= pending > 0;
+            ((), ready == srcs.len() && pending == 0)
+        });
         assert!(saw_pending, "すべてその場で描けてしまい、別のスレッドを試せていない");
         assert_eq!(cache.pending(), 0);
         // キャッシュを捨てると画像化のスレッドも終わる（終わらなければここで止まる）
@@ -2502,15 +2542,22 @@ mod tests {
         // 画面の外に置いた数式は、組版だけして画像は作らない
         let ctx = egui::Context::default();
         let mut cache = MathCache::default();
-        run_frame(&ctx, |ctx| {
-            cache.begin_frame(ctx);
+        let offscreen = cache.settled_frame(&ctx, |cache| {
             let painter = ctx.layer_painter(egui::LayerId::background());
-            let m = cache.get(ctx, r"\frac{a}{b}", MathMode::Inline, 16.0, egui::Color32::BLACK).unwrap();
+            let m = cache.get(&ctx, r"\frac{a}{b}", MathMode::Inline, 16.0, egui::Color32::BLACK).unwrap();
             cache.paint(&painter, &m, egui::pos2(10.0, 50_000.0));
-            assert!(!cache.is_ready(&m));
-            cache.paint(&painter, &m, egui::pos2(10.0, 50.0));
-            assert!(cache.is_ready(&m));
+            m
         });
+        assert!(!cache.is_ready(&offscreen));
+        let mut queued = false;
+        let ready = cache.settled_frame(&ctx, |cache| {
+            cache.exhaust_budgets();
+            let m = cache.get(&ctx, r"\frac{a}{b}", MathMode::Inline, 16.0, egui::Color32::BLACK).unwrap();
+            cache.paint(&ctx.layer_painter(egui::LayerId::background()), &m, egui::pos2(10.0, 50.0));
+            queued |= cache.pending() > 0;
+            cache.is_ready(&m)
+        });
+        assert!(queued && ready);
     }
 
     #[test]
@@ -2519,20 +2566,17 @@ mod tests {
         // 論理ポイントの大きさは、それぞれの拡大率で換算される
         let ctx = egui::Context::default();
         let mut cache = MathCache::default();
-        let mut w1 = 0.0;
-        run_frame(&ctx, |ctx| {
-            cache.begin_frame(ctx);
+        let w1 = cache.settled_frame(&ctx, |cache| {
             assert_eq!(ctx.pixels_per_point(), 1.0);
-            w1 = cache.get(ctx, "x+y", MathMode::Inline, 20.0, egui::Color32::BLACK).unwrap().width;
+            cache.get(&ctx, "x+y", MathMode::Inline, 20.0, egui::Color32::BLACK).unwrap().width
         });
         ctx.set_zoom_factor(1.25);
         run_frame(&ctx, |_| {});
-        run_frame(&ctx, |ctx| {
-            cache.begin_frame(ctx);
+        let w2 = cache.settled_frame(&ctx, |cache| {
             assert_eq!(ctx.pixels_per_point(), 1.25);
-            let w2 = cache.get(ctx, "x+y", MathMode::Inline, 16.0, egui::Color32::BLACK).unwrap().width;
-            assert!((w2 * 1.25 - w1).abs() < 0.01, "{w1} {w2}");
+            cache.get(&ctx, "x+y", MathMode::Inline, 16.0, egui::Color32::BLACK).unwrap().width
         });
+        assert!((w2 * 1.25 - w1).abs() < 0.01, "{w1} {w2}");
     }
 
     #[test]
