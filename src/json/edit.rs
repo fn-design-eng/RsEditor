@@ -209,8 +209,9 @@ pub fn op(doc: &JsonDoc, src: &str, n: u32, op: Op) -> Option<Splice> {
             let e = node.end as usize;
             let after = comma.map_or(e, |c| c + 1);
             // 同じ行にほかの要素や開き括弧があっても、行末コメントの次の行に足す。
-            if line || (end > after && after_eol(src, spaces_after(src, end)) > spaces_after(src, end)) {
-                let end = spaces_after(src, end);
+            let le = spaces_after(src, end);
+            if line || (end > after && after_eol(src, le) > le) {
+                let end = le;
                 let ind = leading_spaces(src, head);
                 let eol = &src[end..after_eol(src, end)];
                 let sep = format!("{eol}{ind}");
@@ -219,14 +220,19 @@ pub fn op(doc: &JsonDoc, src: &str, n: u32, op: Op) -> Option<Splice> {
                 }
                 return Some(Splice { range: e..end, text: format!(",{}{sep}{text}", &src[e..end]), caret: end + 1 + sep.len(), then: Some(then) });
             }
-            // コメントの後ろに区切りがあれば、それを元の要素に残す。
-            // 区切り直後のブロックコメントは、同じ行に次の要素があればその前に残す。
+            let indent = line_indent(src, head);
+            // 同じ行に足すと「値, /* 説明 */ 新しい値」の説明が新しい値に付く。
+            // 元の値に属するブロックだけを区切りの前に置き、末尾カンマも残す。
+            if let Some(c) = comma.filter(|_| end > after && indent.is_none()) {
+                let sep = format!("{}, ", &src[after..end]);
+                return Some(Splice { range: c..end, caret: c + sep.len(), text: format!("{sep}{text},"), then: Some(then) });
+            }
             let (at, suffix) = if comma.is_some() && (before > e || end > after) {
                 (end, ",")
             } else {
                 (before, "")
             };
-            let sep = match line_indent(src, head) {
+            let sep = match indent {
                 Some(ind) => format!("{}{ind}", eol_before(src, head)),
                 None => " ".into(),
             };
@@ -1014,6 +1020,68 @@ mod tests {
         }
     }
 
+    /// 再解析時に要素と一緒に動く原文。区切りのカンマだけは位置によって変わる。
+    fn with_comments(s: &str, n: u32) -> String {
+        let d = doc(s);
+        let ItemComments { start, comma, end, .. } = item_comments(&d, s, n);
+        let mut text = s[start..end].to_owned();
+        if let Some(c) = comma {
+            text.remove(c - start);
+        }
+        text
+    }
+
+    #[test]
+    fn add_after_trailing_comma_blocks() {
+        for (open, value, new, close) in [
+            ("[", "30", "null", "]"),
+            ("{", r#""timeout":30"#, r#""新しいキー": null"#, "}"),
+        ] {
+            for prefix in ["", "/* 前 */\t"] {
+                for before in ["", " /* 設定 */"] {
+                    for space in ["", " ", "\t"] {
+                        for blocks in ["/* 秒 */", "/* 秒 *//* // */", "/* 秒 */\t/* a,b */", "/* 単位\r\n秒 */"] {
+                            for pad in ["", " \t"] {
+                                let s = format!("{open}{prefix}{value}{before},{space}{blocks}{pad}{close}");
+                                let original = format!("{prefix}{value}{before}{space}{blocks}");
+                                for (n, op) in [(1, Op::AddAfter), (0, Op::AddChild)] {
+                                    let (out, rest) = run_op(&s, n, op).unwrap();
+                                    assert_eq!(out, format!("{open}{original}, {new},{pad}{close}"));
+                                    assert!(rest.starts_with(new));
+                                    assert_eq!(with_comments(&out, 1), original);
+                                    assert_eq!(with_comments(&out, 2), new);
+                                    let (up, _) = run_op(&out, 2, Op::MoveUp).unwrap();
+                                    assert_eq!(with_comments(&up, 1), new);
+                                    assert_eq!(with_comments(&up, 2), original);
+                                    assert_eq!(run_op(&up, 1, Op::MoveDown).unwrap().0, out);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn add_keeps_block_owners_across_lines() {
+        for nl in ["\n", "\r\n"] {
+            for indent in ["", "\t", "  "] {
+                for tail in ["", " // 注"] {
+                    let s = format!("[1, /* 回 */{nl}{indent}/* 前 */ 30, /* 秒 */{tail}{nl}]");
+                    for (n, op) in [(2, Op::AddAfter), (0, Op::AddChild)] {
+                        let (out, _) = run_op(&s, n, op).unwrap();
+                        assert_eq!(flat(&out), flat("[1,30,null]"));
+                        assert_eq!(with_comments(&out, 1), "1 /* 回 */");
+                        assert_eq!(with_comments(&out, 2), format!("/* 前 */ 30 /* 秒 */{tail}"));
+                        assert_eq!(with_comments(&out, 3), "null");
+                        assert!(out.contains(&format!("{tail}{nl}{indent}null,{nl}")));
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn mixed_line_values_survive_comments() {
         for lead in ["", "/* 直前 */\t"] {
@@ -1032,6 +1100,12 @@ mod tests {
                         let (out, _) = run_op(&s, n, op).unwrap();
                         assert_eq!(flat(&out), flat(&format!("{{\"a\":{values},\"b\":4}}")), "{s:?} -> {out:?}");
                         assert!(!out.replace("\r\n", "").contains('\n'), "{out:?}");
+                        if matches!(op, Op::AddAfter | Op::AddChild) {
+                            let (added, third) = if op == Op::AddAfter { (4, 5) } else { (5, 4) };
+                            assert_eq!(with_comments(&out, added), "null", "{s:?} -> {out:?}");
+                            assert_eq!(with_comments(&out, 3), with_comments(&s, 3), "{s:?} -> {out:?}");
+                            assert_eq!(with_comments(&out, third), with_comments(&s, 4), "{s:?} -> {out:?}");
+                        }
                         if matches!(op, Op::MoveDown | Op::MoveUp) {
                             let prefix = if sep == ", /* 前 */ " { "/* 前 */ " } else { "" };
                             let (moved, suffix) = if !tail.contains(',') && sep == " // 注\r\n, " {
