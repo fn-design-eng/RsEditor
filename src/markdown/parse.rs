@@ -98,24 +98,24 @@ fn options() -> Options {
 
 /// ソースの入力支援用。カーソル行までをプレビューと同じ設定で解析する。
 pub(crate) fn in_code_fence(text: &str, line_start: usize) -> bool {
-    fence_context(text, line_start, None).is_some()
+    fence_context(text, line_start, false).is_some()
 }
 
-/// 囲みの開始位置と、その親の引用の深さ。Enter のときだけ開きの記号を入力した行も対象にする。
-pub(crate) fn fence_context(text: &str, line_start: usize, enter: Option<usize>) -> Option<(usize, usize)> {
+/// 囲みの開始位置と、その親の引用の深さ。Enter ではカーソルの右側も含め、開きの行全体を対象にする。
+pub(crate) fn fence_context(text: &str, line_start: usize, include_open: bool) -> Option<(usize, usize)> {
     let rest = text.get(line_start..)?;
-    let before = text.get(..enter.unwrap_or(line_start))?;
+    let end = rest.find('\n').map_or(text.len(), |i| line_start + i + 1);
+    let before = &text[..if include_open { end } else { line_start }];
     if !before.contains("~~~") && !before.contains("```") {
         return None;
     }
-    let end = rest.find('\n').map_or(text.len(), |i| line_start + i + 1);
     let mut depth = 0;
     for (event, range) in Parser::new_ext(&text[..end], options()).into_offset_iter() {
         match event {
             Event::Start(Tag::BlockQuote(_)) => depth += 1,
             Event::End(TagEnd::BlockQuote(_)) => depth -= 1,
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) => {
-                let opening = enter.is_some_and(|pos| range.start >= line_start && pos >= range.start + 3);
+                let opening = include_open && range.start >= line_start;
                 let inside = range.start < line_start
                     && (range.end > line_start || (rest.is_empty() && range.end == line_start));
                 if opening || inside {

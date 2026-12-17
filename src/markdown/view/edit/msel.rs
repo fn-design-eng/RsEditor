@@ -397,6 +397,30 @@ impl EdRt<'_> {
         self.land_to(new, landing)
     }
 
+    /// 表の専用形式を使い、選択範囲にできた表の原文と列の寄せを検証してから確定する。
+    fn paste_selected_table(&mut self, m: MSel, clip: &tableops::TableClip) -> Option<Active> {
+        let (_, first, _, last) = self.msel_order(m)?;
+        let text = self.cur_text();
+        let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        let md = clip.markdown("", eol);
+        let (new, _) = replace_span(self, first, last, Some(Ins::Md(&md)), m.all)?;
+        let (start, end) = if m.all {
+            (0, new.len())
+        } else {
+            let lb = ops::find_block(self.blocks, last.leaf)?;
+            (first.leaf, new.len().checked_sub(text.len() - lb.src.end)?)
+        };
+        let doc = crate::markdown::parse(&new);
+        let cell = ops::collect_leaves(&doc.blocks, &|_| true).iter().filter_map(|l| cell_of(l.kind))
+            .find(|c| c.row == 0 && c.col == 0 && (start..end).contains(&c.table))?;
+        let after = tableops::range_clip(&new, cell.table, (0, clip.cells.len().checked_sub(1)?), (0, clip.ncol() - 1))?;
+        if !after.same_table(clip) {
+            return None;
+        }
+        let mut st = Active::blank(Anchor::New(0));
+        land_cell(self, &mut st, &mut None, new, cell, Caret::End).then_some(st)
+    }
+
     /// 選択の Markdown の原文
     fn msel_md(&self, m: MSel) -> Option<String> {
         let text = self.input.text;
@@ -625,10 +649,19 @@ impl EdRt<'_> {
                         a.pending = Some(p);
                         a
                     }),
-                    Do::Paste(t) => match self.input.blocks {
-                        Some(md) => self.msel_replace(m, Some(Ins::Md(md))),
-                        None => self.msel_replace(m, Some(Ins::Plain(&t.replace("\r\n", "\n")))),
-                    },
+                    Do::Paste(t) => {
+                        let result = if let Some(md) = self.input.blocks {
+                            self.msel_replace(m, Some(Ins::Md(md)))
+                        } else if let Some(clip) = self.input.clip {
+                            self.paste_selected_table(m, clip)
+                        } else {
+                            self.msel_replace(m, Some(Ins::Plain(&t.replace("\r\n", "\n"))))
+                        };
+                        if result.is_none() {
+                            self.notice = Some("原文や選択範囲の外の内容を保てないため、貼り付けませんでした".to_string());
+                        }
+                        result
+                    }
                     _ => self.msel_replace(m, None),
                 };
                 if res.is_some() {
@@ -677,11 +710,11 @@ impl EdRt<'_> {
 /// 葉 `first.leaf` の `first.ch` から葉 `last.leaf` の `last.ch` までを消し (`insert` があれば、その Markdown に置き換え)、
 /// 書き換えた全文と、編集を続ける場所を返す。前後の残りは、前の葉の種類 (見出しの段階)・入れ物でつなぐ
 pub(super) fn replace_span(ed: &EdRt, first: MPos, last: MPos, insert: Option<Ins>, all: bool) -> Option<(String, Landing)> {
-    let insert = match insert {
-        Some(Ins::Md(md)) if all => return Some(document_paste(md, ed.base_dir.as_deref())),
-        Some(Ins::Md(md)) => Some(Ins::Md(fragment(md))),
-        other => other,
-    };
+    if let Some(Ins::Md(md)) = insert {
+        if all {
+            return Some(document_paste(md, ed.base_dir.as_deref()));
+        }
+    }
     let text = ed.cur_text().to_string();
     let doc = crate::markdown::parse(&text);
     if !all {
@@ -737,7 +770,13 @@ fn replace_around_footnotes(
             let md: Vec<String> = t.lines().filter(|l| !l.trim().is_empty()).map(|l| md_of(None, &RichText::plain(l), &fconv)).collect();
             extra = Some(md.join("\n\n"));
         }
-        Some(Ins::Md(m)) => extra = Some(trim_md(m)),
+        Some(Ins::Md(m)) => {
+            // 残す脚注や定義をコード本文に取り込まない。
+            if open_code_body(m).is_some() {
+                return None;
+            }
+            extra = Some(trim_md(m));
+        }
         None => {}
     }
     let cut = if left.is_empty() { ops::line_start(text, fb.src.start) } else { fb.src.start };
@@ -837,7 +876,8 @@ fn replace_span_in(
     let nl = |s: &str| if crlf { s.replace('\n', "\r\n") } else { s.to_string() };
     let pref = if all { String::new() } else { ops::prefix_for(&text, fb.src.start) };
     let start = if all { 0 } else { fb.src.start };
-    let lend = if all { text.trim_end_matches(['\r', '\n']).len() } else { ops::trimmed_end(&text, &lb.src) };
+    let mut lend = if all { text.trim_end_matches(['\r', '\n']).len() } else { ops::trimmed_end(&text, &lb.src) };
+    let mut open_body = None;
     let (ins, ins_rich) = match insert {
         Some(Ins::Plain(t)) if t.contains('\n') => {
             // 改行のある書式なしの文字は、行ごとの段落にする (見出しに入れて改行が消えないように)
@@ -847,7 +887,15 @@ fn replace_span_in(
         }
         Some(Ins::Plain(t)) => (None, Some(RichText::plain(t))),
         Some(Ins::Md(s)) => {
-            let md = trim_md(s);
+            let (md, open) = trimmed_markdown(s);
+            if open.is_some() {
+                open_body = open;
+                // 閉じていないコードでは、文書末尾の改行はすべてコピー元のものにする。
+                if !right.is_empty() || !text[lend..].trim_matches(['\r', '\n']).is_empty() {
+                    return None;
+                }
+                lend = text.len();
+            }
             // 貼り付けるものが段落 1 つなら、書式つきの文字として間に入れる
             let d = crate::markdown::parse(&md);
             let r = match d.blocks.as_slice() {
@@ -892,7 +940,12 @@ fn replace_span_in(
             (md_of(flevel, &merged, &fconv), At::Caret(left.char_len() + mid.char_len()))
         }
     };
-    let body_p = nl(&ops::with_prefix(&body, &pref));
+    // 終端改行の後ろには引用符・リストの字下げを足さない。
+    let body_p = if let Some(content) = body.strip_suffix('\n') {
+        nl(&format!("{}\n", ops::with_prefix(content, &pref)))
+    } else {
+        nl(&ops::with_prefix(&body, &pref))
+    };
     let end = start + body_p.len();
     let build = |sep: &str| format!("{}{}{}{}", &text[..start], body_p, sep, &text[lend..]);
     let mut new = build("");
@@ -908,6 +961,9 @@ fn replace_span_in(
             let blank = if !p.is_empty() && next_line.starts_with(p) { p } else { "" };
             new = build(&format!("{eol}{blank}"));
         }
+    }
+    if open_body.is_some() && open_code_body(&new) != open_body {
+        return None;
     }
     let landing = match at {
         At::Caret(c) => Landing::Block { start, caret: Caret::Index(c) },
@@ -949,15 +1005,22 @@ pub(super) fn document_paste(md: &str, base: Option<&std::path::Path>) -> (Strin
     (md.to_string(), land_before(md, md.len(), base))
 }
 
-/// 文書の一部として挿入するときは、貼り付け先が補う終端改行を 1 個だけ除く。
-pub(super) fn fragment(md: &str) -> &str {
-    md.strip_suffix("\r\n").or_else(|| md.strip_suffix('\n')).unwrap_or(md)
-}
-
 /// 貼り付ける Markdown の前後の改行を除く。ただし最後が閉じていないコードブロックなら、後ろの改行 (コードの空行) は残す
 pub(super) fn trim_md(md: &str) -> String {
+    trimmed_markdown(md).0
+}
+
+pub(super) fn trimmed_markdown(md: &str) -> (String, Option<String>) {
     let t = md.replace("\r\n", "\n");
     let t = t.trim_start_matches('\n');
+    match open_code_body(t) {
+        Some(body) => (t.to_string(), Some(body)),
+        None => (t.trim_end_matches('\n').to_string(), None),
+    }
+}
+
+/// 貼り付けの前後で、最後の囲みが閉じていないことと、コード本文が同じことを確かめる。
+pub(super) fn open_code_body(t: &str) -> Option<String> {
     // 文書の最後のブロック (引用・リストの中なら、その最後の子) まで下りる
     let d = crate::markdown::parse(t);
     let mut last = d.blocks.last();
@@ -972,14 +1035,13 @@ pub(super) fn trim_md(md: &str) -> String {
             break;
         }
     }
-    let open_code = last.is_some_and(|b| {
-        if !matches!(b.kind, BlockKind::Code { .. }) || b.src.end < t.trim_end_matches('\n').len() {
-            return false;
-        }
-        let shape = ops::code_shape(t, &b.src);
-        shape.fenced && !shape.closed
-    });
-    if open_code { t.to_string() } else { t.trim_end_matches('\n').to_string() }
+    let b = last?;
+    let BlockKind::Code { text, .. } = &b.kind else { return None };
+    if b.src.end < t.trim_end_matches(['\r', '\n']).len() {
+        return None;
+    }
+    let shape = ops::code_shape(t, &b.src);
+    (shape.fenced && !shape.closed).then(|| text.replace("\r\n", "\n"))
 }
 
 /// 位置 `end` より前で最後の段落・見出しの末尾 (なければ、そこに空の段落)
