@@ -24,6 +24,9 @@ pub const PAGES: &[(&str, &str)] = &[
     ("文字コードと改行コード", include_str!("../help/encoding.md")),
     ("検索と置換", include_str!("../help/search.md")),
     ("表示の設定", include_str!("../help/view.md")),
+    ("Markdown", include_str!("../help/markdown.md")),
+    ("Markdown の書き方", include_str!("../help/markdown_syntax.md")),
+    ("JSON", include_str!("../help/json.md")),
     ("自動退避と復元", include_str!("../help/recovery.md")),
     ("キー操作の一覧", include_str!("../help/keys.md")),
     ("困ったときは", include_str!("../help/trouble.md")),
@@ -56,6 +59,9 @@ pub enum Block {
     Table { header: Vec<Vec<Span>>, rows: Vec<Vec<Vec<Span>>> },
     /// 画像 (1 行だけの `![説明](images/名前.png)`)。path は `HELP_IMAGES` の名前
     Image { path: String, alt: String },
+    /// 書き方の見本 (バッククォート 4 つで囲んだ行の中身)。左にソース、右にプレビューで描く。
+    /// 検索の対象にはしない
+    Sample(String),
 }
 
 /// 1 行だけの `![説明](パス)` を (パス, 説明) にする
@@ -151,6 +157,9 @@ fn is_table_sep(t: &str) -> bool {
     })
 }
 
+/// 見本の囲み (コードブロックの 3 つの `` ` `` を見本の中に書けるよう、4 つ)
+const SAMPLE_FENCE: &str = "````";
+
 /// 簡単な Markdown を、ブロックの並びにする
 pub fn parse(md: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
@@ -161,12 +170,25 @@ pub fn parse(md: &str) -> Vec<Block> {
             para.clear();
         }
     }
-    let lines: Vec<&str> = md.lines().map(str::trim_end).collect();
+    let raw: Vec<&str> = md.lines().collect();
+    let lines: Vec<&str> = raw.iter().map(|l| l.trim_end()).collect();
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
         i += 1;
         let t = line.trim_start();
+        // 見本 (バッククォート 4 つ以上の囲み。中身は書いたまま (行末の空白も) 取る。閉じが無ければ最後まで)
+        if t.starts_with(SAMPLE_FENCE) {
+            end_para(&mut para, &mut blocks);
+            let mut body: Vec<&str> = Vec::new();
+            while i < raw.len() && !raw[i].trim().starts_with(SAMPLE_FENCE) {
+                body.push(raw[i]);
+                i += 1;
+            }
+            i += 1; // 閉じの行
+            blocks.push(Block::Sample(body.join("\n")));
+            continue;
+        }
         if t.is_empty() {
             end_para(&mut para, &mut blocks);
             continue;
@@ -227,6 +249,17 @@ pub fn parse(md: &str) -> Vec<Block> {
 
 /// ブロックの並びを描く (折り返しは窓の幅に合わせる)
 fn render(ui: &mut egui::Ui, blocks: &[Block], hl: &Highlight<'_>, scroll_to: &mut Option<usize>) {
+    render_range(ui, blocks, 0..blocks.len(), hl, scroll_to);
+}
+
+/// `render` の、ブロックの一部 (`range`) だけを描く版。ブロックの番号は、`blocks` の中のまま
+fn render_range(
+    ui: &mut egui::Ui,
+    blocks: &[Block],
+    range: std::ops::Range<usize>,
+    hl: &Highlight<'_>,
+    scroll_to: &mut Option<usize>,
+) {
     let body = egui::TextStyle::Body.resolve(ui.style()).size;
     let normal = ui.visuals().text_color();
     let strong = ui.visuals().strong_text_color();
@@ -257,9 +290,10 @@ fn render(ui: &mut egui::Ui, blocks: &[Block], hl: &Highlight<'_>, scroll_to: &m
         job
     };
     let mut table_no = 0usize;
-    for (bi, b) in blocks.iter().enumerate() {
+    for (bi, b) in blocks.iter().enumerate().take(range.end).skip(range.start) {
         let top = ui.cursor().top();
         match b {
+            Block::Sample(src) => render_sample(ui, src, bi),
             Block::Table { header, rows } => {
                 render_table(ui, &job, hl, bi, header, rows, table_no, body, scroll_to);
                 table_no += 1;
@@ -297,10 +331,272 @@ fn render(ui: &mut egui::Ui, blocks: &[Block], hl: &Highlight<'_>, scroll_to: &m
             *scroll_to = None;
             let bottom = ui.cursor().top().max(top);
             let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=bottom);
-            ui.scroll_to_rect(rect, Some(egui::Align::Center));
+            request_scroll(ui, rect);
             ui.ctx().request_repaint();
         }
     }
+}
+
+/// 本文のスクロールで中央へ見せたい矩形 (`show_usage` が、本文を描き終えた後に外側のスクロールで動かす)
+fn scroll_target_id() -> egui::Id {
+    egui::Id::new("help_scroll_target")
+}
+
+/// 見本のプレビューの高さが変わった印 (そのフレームの、見本より下の位置は古い高さのものなので、
+/// 移動をもう一度行う)
+fn layout_changed_id() -> egui::Id {
+    egui::Id::new("help_layout_changed")
+}
+
+/// 選んだ一致の位置 (最後に描いたもの。テストで画面内に来ているかを見る)
+#[cfg(test)]
+fn selected_rect_id() -> egui::Id {
+    egui::Id::new("help_selected_rect")
+}
+
+/// 見本のプレビューの (内容の高さ, 表示の高さ) の記録 (テストで見る)
+#[cfg(test)]
+fn sample_stats_id() -> egui::Id {
+    egui::Id::new("help_sample_stats")
+}
+
+/// 見本の各行の (左の欄の矩形, 右のプレビューの矩形, 行の上端, 行の下端) の記録 (テストで見る)
+#[cfg(test)]
+fn sample_rects_id() -> egui::Id {
+    egui::Id::new("help_sample_rects")
+}
+
+/// 本文のスクロールの見える範囲 (テストで見る)
+#[cfg(test)]
+fn body_rect_id() -> egui::Id {
+    egui::Id::new("help_body_rect")
+}
+
+/// `rect` を中央に見せたいと記録する。その場で `ui.scroll_to_rect` を呼ぶと、これを描いた後に閉じる
+/// 内側のスクロール (見本のプレビュー・表の横スクロール) に要求を取られるので、`show_usage` が本文を
+/// 描き終えてから頼む
+fn request_scroll(ui: &egui::Ui, rect: egui::Rect) {
+    ui.data_mut(|d| d.insert_temp(scroll_target_id(), rect));
+}
+
+/// 見本の 1 行 (表の 1 行: 1 つの記法の、ソースとそれを読んだ結果)
+struct SampleRow {
+    /// 注記 (プレビューの下に小さく出す。無ければ空)
+    note: String,
+    src: String,
+    doc: crate::markdown::MdDoc,
+}
+
+/// 見本の行の区切りの印 (この文字だけの行。印の行は、左のソースにも出さない)
+const SAMPLE_ROW_MARK: &str = "%%%";
+
+/// 見本のソースを、表の行ごとに分ける。区切りの印 (`%%%` だけの行) が 1 つでもあれば、印だけで区切る
+/// (空行を含む書き方 (脚注の参照と定義、コードブロックの中の空行など) を 1 行にまとめられる)。
+/// 印が無ければ、空行で区切る。前後の空行は取り除き、中身のない行は作らない
+#[cfg(test)]
+fn split_sample_rows(src: &str) -> Vec<String> {
+    split_sample_rows_notes(src).into_iter().map(|(r, _)| r).collect()
+}
+
+/// 行の注記の印 (行の先頭が `%% ` の行。続く文が注記。その行のプレビューの下に小さな文字で出す。
+/// ソース・コピー・読み取り (parse) には含めない。行の数も変えない)
+const SAMPLE_NOTE_MARK: &str = "%% ";
+
+/// `split_sample_rows` の、注記つきの版 (行のソース, 注記。注記が無ければ空)
+fn split_sample_rows_notes(src: &str) -> Vec<(String, String)> {
+    let explicit = src.lines().any(|l| l.trim() == SAMPLE_ROW_MARK);
+    let is_sep = |l: &str| if explicit { l.trim() == SAMPLE_ROW_MARK } else { l.trim().is_empty() };
+    let mut rows = Vec::new();
+    let mut cur: Vec<&str> = Vec::new();
+    let flush = |cur: &mut Vec<&str>, rows: &mut Vec<(String, String)>| {
+        // 注記の行は、ソースから外す
+        let note: Vec<&str> = cur.iter().filter_map(|l| l.strip_prefix(SAMPLE_NOTE_MARK)).map(str::trim).collect();
+        let note = note.join(" ");
+        cur.retain(|l| !l.starts_with(SAMPLE_NOTE_MARK));
+        // 前後の空白だけの行は、空行と同じに除く
+        let from = cur.iter().position(|l| !l.trim().is_empty());
+        let to = cur.iter().rposition(|l| !l.trim().is_empty());
+        if let (Some(from), Some(to)) = (from, to) {
+            rows.push((cur[from..=to].join("\n"), note));
+        }
+        cur.clear();
+    };
+    for l in src.lines() {
+        if is_sep(l) {
+            flush(&mut cur, &mut rows);
+        } else {
+            cur.push(l);
+        }
+    }
+    flush(&mut cur, &mut rows);
+    rows
+}
+
+/// 見本を行ごとに読んだ結果 (本文は変わらないので、ソースごとに最初の 1 回だけ読む)
+fn sample_rows(src: &str) -> Arc<Vec<SampleRow>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<Vec<SampleRow>>>>> = OnceLock::new();
+    let mut m = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    m.entry(src.to_owned())
+        .or_insert_with(|| {
+            Arc::new(
+                split_sample_rows_notes(src)
+                    .into_iter()
+                    .map(|(r, note)| SampleRow { doc: crate::markdown::parse(&r), src: r, note })
+                    .collect(),
+            )
+        })
+        .clone()
+}
+
+/// 一致への移動の出し直しの上限 (フレーム数)
+const REARM_MAX_FRAMES: u32 = 600;
+
+/// 見本を左右に並べる最小の幅 (これより狭いときは、各行の中で上下に並べる)
+const SAMPLE_SIDE_BY_SIDE_MIN: f32 = 560.0;
+/// 見本のプレビュー (1 行分) の高さの上限 (これを超える行は、プレビューの中でスクロールする)
+const SAMPLE_PREVIEW_MAX_H: f32 = 560.0;
+/// 見本の表の、セルの上下の余白 (プレビューの余白に合わせて、左右の 1 行目の高さをそろえる)
+const SAMPLE_CELL_PAD: f32 = 12.0;
+
+/// 書き方の見本。表の形で、1 つの記法ごとに 1 行、左にソース (等幅。選んでコピーできる読み取り専用の欄)、
+/// 右にそのプレビュー (アプリ本体の Markdown のプレビューと同じ描画。読み取り専用で、リンクなどを押しても
+/// 何も起きない) を並べる。行の高さは左右の高い方。幅が狭いときは、各行の中で上下に並べる
+fn render_sample(ui: &mut egui::Ui, src: &str, bi: usize) {
+    // 行と行の間・欄と欄の間に隙間を作らない (罫線で区切る)
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+        render_sample_table(ui, src, bi);
+    });
+}
+
+fn render_sample_table(ui: &mut egui::Ui, src: &str, bi: usize) {
+    let rows = sample_rows(src);
+    let size = egui::TextStyle::Body.resolve(ui.style()).size;
+    let avail = ui.available_width();
+    let side = avail >= SAMPLE_SIDE_BY_SIDE_MIN;
+    let wl = if side { (avail / 2.0).floor() } else { avail };
+    let wr = if side { avail - wl } else { avail };
+    let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+    let weak = ui.visuals().weak_text_color();
+    ui.label(egui::RichText::new("ソースは選んでコピーできます。").small().color(weak));
+    ui.add_space(2.0);
+    let table_top = ui.cursor().top();
+    let x0 = ui.cursor().left();
+    let paint_h = |ui: &egui::Ui, y: f32| ui.painter().hline(x0..=x0 + avail, y, stroke);
+    paint_h(ui, table_top);
+    // 見出しの行 (横並びのときだけ。上下に並べるときは、行ごとに「書き方」「見え方」を出さない)
+    if side {
+        ui.horizontal_top(|ui| {
+            for (w, t) in [(wl, "書き方 (ソース)"), (wr, "見え方 (プレビュー)")] {
+                ui.allocate_ui_with_layout(egui::vec2(w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_width(w);
+                    ui.add_space(3.0);
+                    ui.label(egui::RichText::new(t).small().color(weak));
+                    ui.add_space(3.0);
+                });
+            }
+        });
+        paint_h(ui, ui.cursor().top());
+    }
+    for (k, row) in rows.iter().enumerate() {
+        let id = ui.id().with(("help_sample", bi, k));
+        let top = ui.cursor().top();
+        let (lrect, rrect);
+        if side {
+            let r = ui.horizontal_top(|ui| {
+                let l = sample_source(ui, &row.src, wl, id);
+                let r = sample_right(ui, row, wr, id, size);
+                (l, r)
+            });
+            (lrect, rrect) = r.inner;
+        } else {
+            lrect = sample_source(ui, &row.src, wl, id);
+            rrect = sample_right(ui, row, wr, id, size);
+        }
+        let bottom = ui.cursor().top();
+        #[cfg(test)]
+        ui.data_mut(|d| {
+            d.get_temp_mut_or_insert_with::<HashMap<egui::Id, (egui::Rect, egui::Rect, f32, f32)>>(sample_rects_id(), Default::default)
+                .insert(id, (lrect, rrect, top, bottom));
+        });
+        let _ = (lrect, rrect);
+        paint_h(ui, bottom);
+        if side {
+            ui.painter().vline(x0 + wl, top..=bottom, stroke);
+        }
+    }
+    // 表の左右の罫線
+    let table_bottom = ui.cursor().top();
+    ui.painter().vline(x0, table_top..=table_bottom, stroke);
+    ui.painter().vline(x0 + avail, table_top..=table_bottom, stroke);
+    ui.add_space(10.0);
+}
+
+/// 見本の行のソース (幅 `w`。中身に合わせた高さで、欄の中ではスクロールしない)。欄の矩形を返す
+fn sample_source(ui: &mut egui::Ui, src: &str, w: f32, id: egui::Id) -> egui::Rect {
+    ui.allocate_ui_with_layout(egui::vec2(w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+        // `&str` を渡すと、編集できない (選択とコピーだけできる) 欄になる
+        let mut text: &str = src;
+        let _ = ui.add(
+            egui::TextEdit::multiline(&mut text)
+                .id(id.with("src"))
+                .font(egui::TextStyle::Monospace)
+                .frame(false)
+                .margin(egui::Margin { left: 8.0, right: 8.0, top: SAMPLE_CELL_PAD, bottom: SAMPLE_CELL_PAD })
+                .desired_width(w)
+                .desired_rows(1),
+        );
+    })
+    .response
+    .rect
+}
+
+/// 見本の行の右の欄: プレビューと、その下の注記 (あれば。小さな灰色の文字)。欄の矩形を返す
+fn sample_right(ui: &mut egui::Ui, row: &SampleRow, w: f32, id: egui::Id, size: f32) -> egui::Rect {
+    ui.allocate_ui_with_layout(egui::vec2(w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+        sample_preview(ui, &row.doc, w, id, size);
+        if !row.note.is_empty() {
+            let weak = ui.visuals().weak_text_color();
+            egui::Frame::none().inner_margin(egui::Margin { left: 12.0, right: 12.0, top: 0.0, bottom: 6.0 }).show(ui, |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(&row.note).small().color(weak)).wrap());
+            });
+        }
+    })
+    .response
+    .rect
+}
+
+/// 見本の行のプレビュー (幅 `w`)。`show_edit` は自分で縦スクロールを持つので、前に描いたときの
+/// 内容の高さを覚えておき、その高さの枠に入れる (ページのスクロールと二重にならない)。枠の矩形を返す
+fn sample_preview(ui: &mut egui::Ui, doc: &crate::markdown::MdDoc, w: f32, id: egui::Id, size: f32) -> egui::Rect {
+    use crate::markdown::view::{show_edit, EditIn, ViewOpts};
+    let hid = id.with("h");
+    let known: Option<f32> = ui.data(|d| d.get_temp(hid));
+    let h = known.unwrap_or(60.0).clamp(40.0, SAMPLE_PREVIEW_MAX_H);
+    ui.allocate_ui_with_layout(egui::vec2(w, h), egui::Layout::top_down(egui::Align::Min), |ui| {
+        let opts = ViewOpts { font_size: size, base_dir: None, scroll_to: None, set_scroll_y: None, find: None };
+        // 編集なし (`EditIn::default()` は読み取り専用)。リンクなどの出力は使わない
+        let out = show_edit(ui, doc, &opts, &EditIn::default(), id.with("view"));
+        #[cfg(test)]
+        ui.data_mut(|d| {
+            d.get_temp_mut_or_insert_with::<HashMap<egui::Id, (f32, f32)>>(sample_stats_id(), Default::default)
+                .insert(id, (out.content_h, out.view_h));
+        });
+        let want = out.content_h.clamp(40.0, SAMPLE_PREVIEW_MAX_H);
+        // 足りずにスクロールの帯が出ているときは広げ、余るときは縮める
+        // (帯の分だけ折り返しが増えた高さで縮めると、行き来してしまうので、帯の出ていないときだけ縮める)
+        let overflow = out.content_h > out.view_h + 0.5;
+        let new = if overflow { want.max(h) } else { want };
+        if known.is_none_or(|k| (new - k).abs() > 0.5) {
+            ui.data_mut(|d| {
+                d.insert_temp(hid, new);
+                d.insert_temp(layout_changed_id(), true);
+            });
+            ui.ctx().request_repaint();
+        }
+    })
+    .response
+    .rect
 }
 
 /// 強調を付けた文字列を描く。検索の一覧から選んだ一致がこの文字列にあり、スクロールの要求
@@ -321,18 +617,19 @@ fn add_hl_label(
     job.wrap.max_width = ui.available_width();
     let galley = ui.fonts(|f| f.layout_job(job));
     let resp = ui.add(egui::Label::new(galley.clone()).wrap());
-    if *scroll != Some(block) {
-        return;
-    }
     if let Some((b, u, start)) = hl.selected {
         if b == block && u == unit {
             let idx = start + prefix.chars().count();
             // 折り返しの直後から始まる一致が、前の行の末尾になるのを避ける
             let r = galley.pos_from_ccursor(egui::text::CCursor { index: idx, prefer_next_row: true });
             let rect = r.translate(resp.rect.min.to_vec2());
-            ui.scroll_to_rect(rect, Some(egui::Align::Center));
-            ui.ctx().request_repaint();
-            *scroll = None;
+            #[cfg(test)]
+            ui.data_mut(|d| d.insert_temp(selected_rect_id(), rect));
+            if *scroll == Some(block) {
+                request_scroll(ui, rect);
+                ui.ctx().request_repaint();
+                *scroll = None;
+            }
         }
     }
 }
@@ -561,6 +858,8 @@ fn block_units(b: &Block) -> Vec<String> {
             .map(|c| spans_text(c))
             .collect(),
         Block::Image { alt, .. } => vec![alt.clone()],
+        // 見本のソースは、検索の対象にしない (一致の場所へ強調を付けられないため)
+        Block::Sample(_) => Vec::new(),
     }
 }
 
@@ -579,7 +878,12 @@ struct SearchUnit {
 fn build_index(pages: &[&[Block]]) -> Vec<SearchUnit> {
     let mut out = Vec::new();
     for (page, blocks) in pages.iter().enumerate() {
+        // タブのページの `##` 見出し (タブの名前) は本文に描かないので、検索の対象にしない
+        let tab_heads: Vec<usize> = page_tabs(page).map(|t| t.tabs.iter().map(|(_, r)| r.start).collect()).unwrap_or_default();
         for (block, b) in blocks.iter().enumerate() {
+            if tab_heads.contains(&block) {
+                continue;
+            }
             for (unit, t) in block_units(b).into_iter().enumerate() {
                 if t.is_empty() {
                     continue;
@@ -746,6 +1050,64 @@ fn highlight_job(
 }
 
 // ---------------------------------------------------------------------------
+// ページの中のタブ
+// ---------------------------------------------------------------------------
+
+/// タブで切り替えて見せるページの題。`##` の見出しごとに 1 つのタブにする
+/// (最初の `##` より前の見出しと説明は、どのタブでも上に出す)
+const TABBED_PAGE_TITLE: &str = "Markdown の書き方";
+
+/// タブに分けたページ (ブロックの番号は、ページ全体の中のもの)
+#[derive(Debug, PartialEq, Eq)]
+struct PageTabs {
+    /// 最初の `##` より前のブロック
+    head: std::ops::Range<usize>,
+    /// タブ (名前, ブロックの範囲。範囲の最初は `##` の見出し自身)
+    tabs: Vec<(String, std::ops::Range<usize>)>,
+}
+
+/// ブロックの並びを、レベル 2 の見出しごとのタブに分ける
+fn split_tabs(blocks: &[Block]) -> PageTabs {
+    let starts: Vec<usize> = blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| matches!(b, Block::Heading(2, _)))
+        .map(|(i, _)| i)
+        .collect();
+    let head = 0..starts.first().copied().unwrap_or(blocks.len());
+    let tabs = starts
+        .iter()
+        .enumerate()
+        .map(|(k, &s)| {
+            let end = starts.get(k + 1).copied().unwrap_or(blocks.len());
+            let name = match &blocks[s] {
+                Block::Heading(_, spans) => spans_text(spans),
+                _ => String::new(),
+            };
+            (name, s..end)
+        })
+        .collect();
+    PageTabs { head, tabs }
+}
+
+/// `page` (`PAGES` の添字) がタブのページなら、そのタブ
+fn page_tabs(page: usize) -> Option<&'static PageTabs> {
+    static TABS: OnceLock<Option<(usize, PageTabs)>> = OnceLock::new();
+    let (p, t) = TABS
+        .get_or_init(|| {
+            let i = PAGES.iter().position(|(n, _)| *n == TABBED_PAGE_TITLE)?;
+            Some((i, split_tabs(parsed_page(i))))
+        })
+        .as_ref()?;
+    (*p == page && !t.tabs.is_empty()).then_some(t)
+}
+
+/// タブのページで、ブロックの入っているタブの番号 (タブのページでない・どのタブにも入らないなら `None`)
+fn tab_of_block(page: usize, block: usize) -> Option<usize> {
+    page_tabs(page)?.tabs.iter().position(|(_, r)| r.contains(&block))
+}
+
+// ---------------------------------------------------------------------------
 // 窓
 // ---------------------------------------------------------------------------
 
@@ -776,6 +1138,8 @@ pub struct HelpState {
     pub usage_sel: usize,
     /// ライセンスで見せている文書
     pub license_tab: LicenseTab,
+    /// タブのページ (Markdown の書き方) で見せているタブの番号。ウィンドウを開き直すと最初に戻る
+    pub syntax_tab: usize,
     /// 前に出す (最小化を戻してフォーカスする) 要求。ホストが宣言のときに消費する
     pub focus_request: bool,
     /// 検索の欄の文字
@@ -798,6 +1162,8 @@ pub struct HelpState {
     ime_composing: bool,
     /// 一覧のスクロール位置を先頭へ戻す要求 (検索の語が変わった直後の 1 回だけ)
     reset_hits_scroll: bool,
+    /// 一致への移動を出し直した回数 (新しく移動を頼むたびに 0 に戻す。上限を超えたら出し直さない)
+    rearm_frames: u32,
     /// 一覧の各行の高さ (前に描いたときのもの。0 は未測定。画面外の行は描かずに、この高さだけ空ける)
     hit_heights: Vec<f32>,
     /// `hit_heights` を測ったときの (幅, 文字の大きさ)
@@ -811,6 +1177,7 @@ impl Default for HelpState {
             page: HelpPage::Usage,
             usage_sel: 0,
             license_tab: LicenseTab::Own,
+            syntax_tab: 0,
             focus_request: false,
             search: String::new(),
             search_done: String::new(),
@@ -822,6 +1189,7 @@ impl Default for HelpState {
             focus_search: false,
             ime_composing: false,
             reset_hits_scroll: false,
+            rearm_frames: 0,
             hit_heights: Vec::new(),
             hit_metrics: (0.0, 0.0),
         }
@@ -877,6 +1245,19 @@ impl HelpState {
             self.clear_search();
         }
         self.page = page;
+        if !self.open {
+            self.syntax_tab = 0;
+            // 開き直したとき、選んでいる一致があれば、そのタブへ戻して、一致へ移る要求も出し直す
+            // (検索語・選んだ一致・ページは残るので、表示を合わせる)
+            if let Some(h) = self.sel_hit.and_then(|i| self.hits.get(i)).filter(|h| page == HelpPage::Usage && h.page == self.usage_sel) {
+                let block = h.block;
+                if let Some(t) = tab_of_block(self.usage_sel, block) {
+                    self.syntax_tab = t;
+                }
+                self.scroll_to = Some(block);
+                self.rearm_frames = 0;
+            }
+        }
         self.focus_request = self.open;
         self.open = true;
     }
@@ -1051,8 +1432,13 @@ fn show_hits(ui: &mut egui::Ui, st: &mut HelpState) {
         let (page, block) = (h.page, h.block);
         st.page = HelpPage::Usage;
         st.usage_sel = page;
+        // 一致がタブの中にあるときは、そのタブへ切り替える
+        if let Some(t) = tab_of_block(page, block) {
+            st.syntax_tab = t;
+        }
         st.sel_hit = Some(i);
         st.scroll_to = Some(block);
+        st.rearm_frames = 0;
     }
 }
 
@@ -1091,17 +1477,75 @@ fn show_usage(ui: &mut egui::Ui, st: &mut HelpState) {
         .and_then(|i| st.hits.get(i))
         .filter(|h| h.page == sel)
         .map(|h| (h.block, h.unit, h.start));
-    let mut scroll_to = st.scroll_to.take();
+    let requested = st.scroll_to.take();
+    let mut scroll_to = requested;
     let hl = Highlight::new(&st.query_norm, selected);
-    egui::ScrollArea::vertical()
-        .id_salt(("help_body", sel))
+    let tabs = page_tabs(sel);
+    // タブ (ライセンスのページと同じ並べ方。本文のスクロールの外に置いて、動かさない)
+    let mut tab = 0;
+    if let Some(t) = tabs {
+        st.syntax_tab = st.syntax_tab.min(t.tabs.len() - 1);
+        ui.horizontal_wrapped(|ui| {
+            for (i, (name, _)) in t.tabs.iter().enumerate() {
+                ui.selectable_value(&mut st.syntax_tab, i, name);
+            }
+        });
+        ui.separator();
+        tab = st.syntax_tab;
+    }
+    ui.data_mut(|d| {
+        d.remove::<egui::Rect>(scroll_target_id());
+        d.remove::<bool>(layout_changed_id());
+    });
+    // 利用者が本文を動かした (ホイール・ドラッグ・スクロールバー・タッチ) フレームでは、一致への移動を
+    // やめて、これからの再移動も取り消す (動かした直後に検索の位置へ引き戻さない)
+    let mut user_moved = false;
+    let _shown = egui::ScrollArea::vertical()
+        .id_salt(("help_body", sel, tab))
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // 表の状態 (列の幅など) がページの間で混ざらないよう、ページごとに id を分ける
-            ui.push_id(("help_page", sel), |ui| {
-                ui.vertical(|ui| render(ui, parsed_page(sel), &hl, &mut scroll_to));
+            user_moved = ui.input(|i| {
+                i.pointer.hover_pos().is_some_and(|p| ui.clip_rect().contains(p))
+                    && (i.raw_scroll_delta != egui::Vec2::ZERO || i.smooth_scroll_delta != egui::Vec2::ZERO || i.pointer.any_down())
             });
+            // 表の状態 (列の幅など) がページ・タブの間で混ざらないよう、ページ・タブごとに id を分ける
+            ui.push_id(("help_page", sel, tab), |ui| {
+                ui.vertical(|ui| match tabs {
+                    Some(t) => {
+                        render_range(ui, parsed_page(sel), t.head.clone(), &hl, &mut scroll_to);
+                        // タブの名前が見出しの代わり (見出し自身は描かない)
+                        let r = t.tabs[tab].1.clone();
+                        render_range(ui, parsed_page(sel), r.start + 1..r.end, &hl, &mut scroll_to);
+                    }
+                    None => render(ui, parsed_page(sel), &hl, &mut scroll_to),
+                });
+            });
+            // 一致への移動は、本文を描き終えた後 (内側のスクロール・表の横スクロールがすべて閉じた後) に、
+            // この外側のスクロールへ頼む。egui 自身の移動なので、慣性の速度は止まり、利用者がホイール・
+            // ドラッグ・スクロールバーを操作すれば、その時点で移動の続きは取り消される
+            if let Some(r) = ui.data(|d| d.get_temp::<egui::Rect>(scroll_target_id())).filter(|_| !user_moved) {
+                ui.scroll_to_rect_animation(r, Some(egui::Align::Center), egui::style::ScrollAnimation::none());
+                ui.ctx().request_repaint();
+            }
         });
+    #[cfg(test)]
+    ui.data_mut(|d| d.insert_temp(body_rect_id(), _shown.inner_rect));
+    // 見本のプレビューの高さが変わったフレーム、または数式の組版の待ちが残っているフレーム (結果が届くと高さが
+    // 変わる) は、見本より下の位置が古いので、次のフレームでもう一度動かす。利用者が動かしたら、やめる
+    // 数式の待ちを見るのは、移動先より上に見本がある (見本を描くので、待ちの回収も行われる) ときだけ。
+    // 見本の無いページでは、本体の待ちが残っていても出し直さない。出し直しは回数にも上限を付ける
+    let sample_above = requested.is_some_and(|b| {
+        tabs.is_some_and(|t| {
+            let from = t.tabs[tab].1.start;
+            parsed_page(sel)[from..b.max(from)].iter().any(|x| matches!(x, Block::Sample(_)))
+        })
+    });
+    let unsettled = ui.data(|d| d.get_temp::<bool>(layout_changed_id())).unwrap_or(false)
+        || (sample_above && crate::markdown::view::math_pending(ui.ctx()) > 0);
+    if requested.is_some() && unsettled && !user_moved && st.rearm_frames < REARM_MAX_FRAMES {
+        st.rearm_frames += 1;
+        st.scroll_to = requested;
+    }
 }
 
 fn show_licenses(ui: &mut egui::Ui, ctx: &egui::Context, st: &mut HelpState) {
@@ -1366,6 +1810,483 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sample_fence_keeps_source_as_written() {
+        let b = parse("前\n\n````markdown\n# 見出し\n\n```rust\nfn a() {}\n```\n行末の空白  \n````\n\n後");
+        assert_eq!(b.len(), 3, "{b:?}");
+        assert!(matches!(&b[0], Block::Para(s) if text(s) == "前"));
+        assert_eq!(b[1], Block::Sample("# 見出し\n\n```rust\nfn a() {}\n```\n行末の空白  ".into()));
+        assert!(matches!(&b[2], Block::Para(s) if text(s) == "後"));
+        // 閉じが無ければ最後まで見本
+        assert!(matches!(&parse("````\nあ\nい")[0], Block::Sample(s) if s == "あ\nい"));
+        // 見本は検索の対象にしない
+        assert!(block_units(&b[1]).is_empty());
+    }
+
+    fn syntax_page() -> usize {
+        PAGES.iter().position(|(n, _)| *n == TABBED_PAGE_TITLE).unwrap()
+    }
+
+    #[test]
+    fn syntax_page_is_split_into_six_tabs() {
+        let p = syntax_page();
+        let t = page_tabs(p).expect("タブのページ");
+        let names: Vec<&str> = t.tabs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["書式", "見出し・リスト", "コード・表", "数式", "化学式", "その他"]);
+        let blocks = parsed_page(p);
+        // タブの範囲は、見出しより前の部分とあわせて、すべてのブロックをちょうど 1 回ずつ覆う
+        assert_eq!(t.head.start, 0);
+        let mut next = t.head.end;
+        for (_, r) in &t.tabs {
+            assert_eq!(r.start, next);
+            assert!(matches!(blocks[r.start], Block::Heading(2, _)));
+            next = r.end;
+        }
+        assert_eq!(next, blocks.len());
+        // ほかのページはタブにならない
+        assert!((0..PAGES.len()).filter(|&i| i != p).all(|i| page_tabs(i).is_none()));
+        // どのタブにも、見出しのすぐ後に見本がある
+        for (name, r) in &t.tabs {
+            assert!(matches!(blocks[r.start + 1], Block::Sample(_)) || name == "その他" && matches!(blocks[r.start + 2], Block::Sample(_)), "{name}");
+        }
+    }
+
+    #[test]
+    fn search_hits_know_their_tab() {
+        let p = syntax_page();
+        let t = page_tabs(p).unwrap();
+        let (hits, _) = search_in(search_index(), "行列", MAX_HITS);
+        let h = hits.iter().find(|h| h.page == p).expect("数式の表に行列がある");
+        assert_eq!(t.tabs[tab_of_block(p, h.block).unwrap()].0, "数式");
+        let (hits, _) = search_in(search_index(), "脚注の参照", MAX_HITS);
+        let h = hits.iter().find(|h| h.page == p).unwrap();
+        assert_eq!(t.tabs[tab_of_block(p, h.block).unwrap()].0, "その他");
+        // このページの一致は、必ずどれかのタブか、タブの前の説明に入る
+        let (hits, _) = search_in(search_index(), "を", MAX_HITS);
+        for h in hits.iter().filter(|h| h.page == p) {
+            assert!(tab_of_block(p, h.block).is_some() || t.head.contains(&h.block));
+        }
+        // 見本のソースだけにある文字は、検索に出ない
+        let (hits, _) = search_in(search_index(), "println", MAX_HITS);
+        assert!(hits.iter().all(|h| h.page != p));
+    }
+
+    /// 見本の Markdown を読んで、数式・化学式が組めること
+    #[test]
+    fn samples_parse_and_math_lays_out() {
+        use crate::markdown::{BlockKind, Inline};
+        fn inl(v: &[Inline], out: &mut Vec<(String, bool)>) {
+            for i in v {
+                if let Inline::Math { tex, display, .. } = i {
+                    out.push((tex.clone(), *display));
+                }
+            }
+        }
+        fn walk(bs: &[crate::markdown::Block], out: &mut Vec<(String, bool)>) {
+            for b in bs {
+                match &b.kind {
+                    BlockKind::Math { tex } => out.push((tex.clone(), true)),
+                    BlockKind::Paragraph { inlines } | BlockKind::Heading { inlines, .. } => inl(inlines, out),
+                    BlockKind::Quote { blocks } | BlockKind::Footnote { blocks, .. } => walk(blocks, out),
+                    BlockKind::List { items, .. } => items.iter().for_each(|it| walk(&it.blocks, out)),
+                    _ => {}
+                }
+            }
+        }
+        let p = syntax_page();
+        let t = page_tabs(p).unwrap();
+        let mut maths = std::collections::HashMap::new();
+        let mut samples = 0;
+        for (name, r) in &t.tabs {
+            for b in &parsed_page(p)[r.clone()] {
+                if let Block::Sample(src) = b {
+                    samples += 1;
+                    let rows = sample_rows(src);
+                    assert!(!rows.is_empty(), "{name}");
+                    let mut m = Vec::new();
+                    for row in rows.iter() {
+                        assert!(!row.doc.blocks.is_empty(), "{name}: {}", row.src);
+                        walk(&row.doc.blocks, &mut m);
+                    }
+                    maths.insert(name.clone(), m);
+                }
+            }
+        }
+        assert_eq!(samples, 6);
+        assert!(maths["数式"].len() >= 7, "{:?}", maths["数式"]);
+        assert!(maths["化学式"].len() >= 6, "{:?}", maths["化学式"]);
+        for (name, ms) in &maths {
+            for (tex, display) in ms {
+                let mode = if *display { crate::math::MathMode::Display } else { crate::math::MathMode::Inline };
+                crate::math::layout_math(tex, mode, egui::Color32::WHITE).unwrap_or_else(|e| panic!("{name}: {tex}: {e}"));
+            }
+        }
+    }
+
+    /// タブのページを、どのタブも (見本のプレビューを含めて) 描ける。プレビューの高さが測れて、落ち着く
+    #[test]
+    fn syntax_tabs_render_with_previews() {
+        let p = syntax_page();
+        let t = page_tabs(p).unwrap();
+        for dark in [true, false] {
+            for (name, r) in &t.tabs {
+                let ctx = egui::Context::default();
+                ctx.set_fonts(crate::build_font_definitions());
+                ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+                let blocks = parsed_page(p);
+                let hl = Highlight::new(&[], None);
+                let mut heights = Vec::new();
+                for _ in 0..8 {
+                    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                let mut sc = None;
+                                render_range(ui, blocks, r.start + 1..r.end, &hl, &mut sc);
+                                heights.push(ui.min_rect().height());
+                            });
+                        });
+                    });
+                }
+                let last = *heights.last().unwrap();
+                assert!(last > 100.0, "{name}: {last}");
+                // 最後の 2 回で高さが変わらない (行き来しない)
+                assert!((last - heights[heights.len() - 2]).abs() < 1.0, "{name}: {heights:?}");
+            }
+        }
+    }
+
+    /// タブの名前になる `##` の見出しは、描かないので検索に出ない
+    #[test]
+    fn tab_headings_are_not_searchable() {
+        let p = syntax_page();
+        let t = page_tabs(p).unwrap();
+        let heads: Vec<usize> = t.tabs.iter().map(|(_, r)| r.start).collect();
+        let (hits, _) = search_in(search_index(), "その他", MAX_HITS);
+        assert!(hits.iter().all(|h| h.page != p || !heads.contains(&h.block)));
+    }
+
+    /// 検索で選んだ一致 (見本より下の表の中) へ、初めて開くタブでも移れる。
+    /// プレビューの高さが測り直されて下の位置が動いても、数フレーム後には一致が見える範囲にある
+    #[test]
+    fn selected_hit_below_a_sample_ends_up_visible() {
+        let p = syntax_page();
+        for (word, tab_name) in [("同位体", "化学式"), ("行列", "数式"), ("言語名", "コード・表"), ("記号をそのまま", "書式"), ("入れ子", "見出し・リスト")] {
+            let mut st = HelpState { search: word.into(), usage_sel: p, ..Default::default() };
+            refresh_search(&mut st);
+            let i = st.hits.iter().position(|h| h.page == p).expect(word);
+            let block = st.hits[i].block;
+            st.syntax_tab = tab_of_block(p, block).unwrap();
+            assert_eq!(page_tabs(p).unwrap().tabs[st.syntax_tab].0, tab_name);
+            st.sel_hit = Some(i);
+            st.scroll_to = Some(block);
+            let ctx = egui::Context::default();
+            ctx.set_fonts(crate::build_font_definitions());
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 420.0));
+            // 数式の組版 (別のスレッド) が終わり、移動の要求が出し直されなくなるまで描く
+            let mut calm = 0;
+            for _ in 0..600 {
+                std::thread::sleep(std::time::Duration::from_millis(3));
+                let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                let _ = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| show_usage(ui, &mut st));
+                });
+                calm = if st.scroll_to.is_none() && crate::markdown::view::math_pending(&ctx) == 0 { calm + 1 } else { 0 };
+                if calm >= 5 {
+                    break;
+                }
+            }
+            assert!(calm >= 5, "{word}: 落ち着かない");
+            let r: egui::Rect = ctx.data(|d| d.get_temp(selected_rect_id())).expect(word);
+            // 画面全体ではなく、本文のスクロールの見える範囲 (タブの帯の裏に隠れていないこと) で見る
+            let body: egui::Rect = ctx.data(|d| d.get_temp(body_rect_id())).expect(word);
+            assert!(body.top() > 0.0, "タブの帯が本文の上にある: {body:?}");
+            assert!(r.top() >= body.top() && r.bottom() <= body.bottom(), "{word}: {r:?} / {body:?}");
+            assert_eq!(st.scroll_to, None, "{word}");
+        }
+    }
+
+    /// 閉じて開き直したとき、選んでいた一致のタブへ戻り、その一致への移動の要求も出し直す
+    #[test]
+    fn reopen_restores_tab_of_selected_hit() {
+        let p = syntax_page();
+        let mut st = HelpState { search: "同位体".into(), usage_sel: p, ..Default::default() };
+        refresh_search(&mut st);
+        let i = st.hits.iter().position(|h| h.page == p).unwrap();
+        let block = st.hits[i].block;
+        st.open_page(HelpPage::Usage);
+        st.syntax_tab = tab_of_block(p, block).unwrap();
+        assert_ne!(st.syntax_tab, 0);
+        st.sel_hit = Some(i);
+        st.scroll_to = None;
+        st.open = false; // 閉じた
+        st.open_page(HelpPage::Usage);
+        assert_eq!(st.syntax_tab, tab_of_block(p, block).unwrap());
+        assert_eq!(st.scroll_to, Some(block));
+        // 選んだ一致が無ければ、最初のタブ
+        st.sel_hit = None;
+        st.scroll_to = None;
+        st.open = false;
+        st.open_page(HelpPage::Usage);
+        assert_eq!((st.syntax_tab, st.scroll_to), (0, None));
+    }
+
+    /// 幅を変えても (上下・左右の並びの境目を含めて)、見本のプレビューの高さが落ち着き、
+    /// 内容が表示の高さに収まる (上限未満なら、プレビューの中でスクロールしない)
+    #[test]
+    fn sample_preview_heights_settle_at_any_width() {
+        let p = syntax_page();
+        let t = page_tabs(p).unwrap();
+        for w in [400.0, 559.0, 560.0, 561.0, 800.0] {
+            for (name, r) in &t.tabs {
+                let ctx = egui::Context::default();
+                ctx.set_fonts(crate::build_font_definitions());
+                let blocks = parsed_page(p);
+                let hl = Highlight::new(&[], None);
+                let mut stats: Vec<Vec<(f32, f32)>> = Vec::new();
+                let mut pending: Vec<usize> = Vec::new();
+                // 数式は別のスレッドで組むので、結果が届くまでは高さが変わる。5 回続けて同じ高さになるまで
+                // 描く (行き来していると、上限の回数でも落ち着かず、失敗する)
+                let same = |a: &Vec<(f32, f32)>, b: &Vec<(f32, f32)>| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x.0 - y.0).abs() < 0.5 && (x.1 - y.1).abs() < 0.5);
+                for _ in 0..600 {
+                    // 数式の組版の待ちが残っている間は、落ち着いたと見なさない
+                    if pending.last() == Some(&0) && stats.len() >= 6 && (stats.len() - 5..stats.len()).all(|k| same(&stats[k], &stats[k - 1]) && pending[k] == 0) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(3));
+                    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
+                    let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                    // 記録は毎フレーム消してから描く (見本が描かれなくなっても、前の記録で通らないように)
+                    ctx.data_mut(|d| d.remove::<HashMap<egui::Id, (f32, f32)>>(sample_stats_id()));
+                    let _ = ctx.run(raw, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                // 使える幅を、ちょうど w にする
+                                ui.allocate_ui_with_layout(egui::vec2(w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                                    let mut sc = None;
+                                    render_range(ui, blocks, r.start + 1..r.end, &hl, &mut sc);
+                                });
+                            });
+                        });
+                    });
+                    let m: HashMap<egui::Id, (f32, f32)> = ctx.data(|d| d.get_temp(sample_stats_id())).unwrap_or_default();
+                    let mut v: Vec<_> = m.into_iter().collect();
+                    v.sort_by_key(|(k, _)| format!("{k:?}"));
+                    stats.push(v.into_iter().map(|(_, x)| x).collect());
+                    pending.push(crate::markdown::view::math_pending(&ctx));
+                }
+                let n = stats.len();
+                assert!(n < 600, "{name} @{w}: 高さが落ち着かない (数式の待ち {:?})", pending.last());
+                assert_eq!(pending[n - 1], 0, "{name} @{w}: 数式の組版の待ちが残っている");
+                let (last, prev) = (&stats[n - 1], &stats[n - 2]);
+                assert!(!last.is_empty(), "{name} @{w}: 見本が描かれていない");
+                assert_eq!(last.len(), prev.len());
+                for (a, b) in last.iter().zip(prev) {
+                    assert!((a.0 - b.0).abs() < 0.5 && (a.1 - b.1).abs() < 0.5, "{name} @{w}: 行き来している {prev:?} -> {last:?}");
+                    if a.0 < SAMPLE_PREVIEW_MAX_H {
+                        assert!(a.0 <= a.1 + 0.5, "{name} @{w}: 内容 {} が表示 {} に収まらない", a.0, a.1);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sample_rows_split_by_blank_lines_or_marks() {
+        // 印が無ければ空行で区切る (前後の空行・続く空行は行を作らない)
+        assert_eq!(split_sample_rows("\n\na\nb\n\n\nc\n"), ["a\nb", "c"]);
+        // 印があれば、印だけで区切る (空行は行の中に残る。印の行は出ない)
+        assert_eq!(split_sample_rows("a\n\nb\n%%%\nc\n %%% \n\n"), ["a\n\nb", "c"]);
+        // 注記の行 (`%% 文`) は、ソースにも行の数にも入らず、注記になる
+        assert_eq!(split_sample_rows("a\n%% 注記\n\nb"), ["a", "b"]);
+        assert_eq!(split_sample_rows_notes("a\n%% 注記 1\n%% 注記 2\n%%%\nb\n\nc"), [("a".to_string(), "注記 1 注記 2".to_string()), ("b\n\nc".to_string(), String::new())]);
+        // 注記だけの行は作らない。`%%%` は注記ではなく区切り
+        assert!(split_sample_rows("%% 注記だけ").is_empty());
+        let r = sample_rows("[x](u)\n%% 開きません\n\n*y*");
+        assert_eq!(r.len(), 2);
+        assert_eq!((r[0].src.as_str(), r[0].note.as_str()), ("[x](u)", "開きません"));
+        assert!(!r[0].src.contains("%%") && r[1].note.is_empty());
+        // 前後の空白だけの行も、空行と同じに除く
+        assert_eq!(split_sample_rows("  \n\t\na\n \n%%%\n \nb\n  \n%%%"), ["a", "b"]);
+        // 印の行しかなくても、中身のない行は作らない
+        assert!(split_sample_rows("%%%\n%%%").is_empty());
+        // 実際の見本: どの行にも印は残らず、脚注は参照と定義が 1 行
+        let p = syntax_page();
+        for b in parsed_page(p) {
+            if let Block::Sample(src) = b {
+                for r in sample_rows(src).iter() {
+                    assert!(!r.src.contains(SAMPLE_ROW_MARK) && !r.src.trim().is_empty());
+                }
+            }
+        }
+        let foot = parsed_page(p).iter().find_map(|b| match b {
+            Block::Sample(s) if s.contains("[^1]:") => Some(s.clone()),
+            _ => None,
+        });
+        let rows = sample_rows(&foot.unwrap());
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].src.contains("[^1]:") && rows[0].src.contains("脚注の参照[^1]"));
+    }
+
+    /// 見本の無いページの一致へ移ったときは、数式の待ちが残っていても、数フレームで出し直しが止まる
+    #[test]
+    fn hit_scroll_on_page_without_samples_stops_rearming() {
+        let p = PAGES.iter().position(|(n, _)| *n == "JSON").unwrap();
+        let mut st = HelpState { search: "ツリー".into(), usage_sel: p, ..Default::default() };
+        refresh_search(&mut st);
+        let i = st.hits.iter().position(|h| h.page == p).unwrap();
+        st.sel_hit = Some(i);
+        st.scroll_to = Some(st.hits[i].block);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::build_font_definitions());
+        // 本体のプレビューが数式の組版を頼んだまま、待ちが残っている状態にする
+        // (同期で組む上限 `SYNC_MAX_SRC` (2,000 バイト) を超える式は、別のスレッドで組む)
+        let doc = crate::markdown::parse(&format!("${}$", "x+".repeat(1500)));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let opts = crate::markdown::view::ViewOpts { font_size: 14.0, base_dir: None, scroll_to: None, set_scroll_y: None, find: None };
+                crate::markdown::view::show_edit(ui, &doc, &opts, &crate::markdown::view::EditIn::default(), egui::Id::new("x"));
+            });
+        });
+        assert!(crate::markdown::view::math_pending(&ctx) > 0, "待ちが残っていない (試験の前提)");
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 420.0));
+        let mut frames = 0;
+        while st.scroll_to.is_some() && frames < 20 {
+            let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| show_usage(ui, &mut st));
+            });
+            frames += 1;
+        }
+        assert!(st.scroll_to.is_none(), "出し直しが止まらない");
+    }
+
+    /// 利用者が本文をホイールで動かしたフレームでは、見本の高さが変わっても、移動の要求を出し直さない
+    /// (引き戻さない)。動かしていなければ、出し直す
+    #[test]
+    fn user_scroll_cancels_rearming_of_hit_scroll() {
+        let p = syntax_page();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 420.0));
+        for wheel in [false, true] {
+            let mut st = HelpState { search: "同位体".into(), usage_sel: p, ..Default::default() };
+            refresh_search(&mut st);
+            let i = st.hits.iter().position(|h| h.page == p).unwrap();
+            let block = st.hits[i].block;
+            st.syntax_tab = tab_of_block(p, block).unwrap();
+            st.sel_hit = Some(i);
+            st.scroll_to = Some(block);
+            let ctx = egui::Context::default();
+            ctx.set_fonts(crate::build_font_definitions());
+            let mut events = vec![egui::Event::PointerMoved(egui::pos2(500.0, 200.0))];
+            if wheel {
+                events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -40.0),
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            // 1 フレーム目は、見本の高さが初めて測られて変わるフレーム
+            let raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| show_usage(ui, &mut st));
+            });
+            assert_eq!(st.scroll_to.is_some(), !wheel, "wheel={wheel}");
+        }
+    }
+
+    /// 見本は表の形: 同じ行の左右の上端がそろい、行の高さは左右の高い方。行は上から順に隙間なく並ぶ
+    #[test]
+    fn sample_rows_align_left_and_right() {
+        let p = syntax_page();
+        let t = page_tabs(p).unwrap();
+        for w in [800.0, 560.0] {
+            for (name, r) in &t.tabs {
+                let ctx = egui::Context::default();
+                ctx.set_fonts(crate::build_font_definitions());
+                let blocks = parsed_page(p);
+                let hl = Highlight::new(&[], None);
+                for _ in 0..60 {
+                    std::thread::sleep(std::time::Duration::from_millis(3));
+                    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
+                    let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                    let _ = ctx.run(raw, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                ui.allocate_ui_with_layout(egui::vec2(w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                                    let mut sc = None;
+                                    render_range(ui, blocks, r.start + 1..r.end, &hl, &mut sc);
+                                });
+                            });
+                        });
+                    });
+                }
+                let m: HashMap<egui::Id, (egui::Rect, egui::Rect, f32, f32)> = ctx.data(|d| d.get_temp(sample_rects_id())).unwrap_or_default();
+                let mut rows: Vec<_> = m.values().copied().collect();
+                rows.sort_by(|a, b| a.2.total_cmp(&b.2));
+                let expected: usize = blocks[r.clone()]
+                    .iter()
+                    .map(|b| if let Block::Sample(src) = b { sample_rows(src).len() } else { 0 })
+                    .sum();
+                assert!(expected > 0, "{name}");
+                assert_eq!(rows.len(), expected, "{name} @{w}: 記録の行数が見本の行数と違う");
+                for (l, rr, top, bottom) in &rows {
+                    assert!((l.right() - rr.left()).abs() < 0.5, "{name} @{w}: 左右の列の境界が合わない {l:?} {rr:?}");
+                    assert!((l.top() - top).abs() < 0.5 && (rr.top() - top).abs() < 0.5, "{name} @{w}: 上端がそろっていない {l:?} {rr:?} {top}");
+                    let want = l.height().max(rr.height());
+                    assert!((bottom - top - want).abs() < 0.5, "{name} @{w}: 行の高さ {} が高い方 {want} でない", bottom - top);
+                }
+                // 次の行は、前の行の下端から始まる (罫線 1 本の幅だけは見ない)
+                for pair in rows.windows(2) {
+                    assert!((pair[1].2 - pair[0].3).abs() < 0.5, "{name} @{w}: 行の間に隙間がある {pair:?}");
+                }
+            }
+        }
+    }
+
+    /// v2 のキー操作が一覧にあり、v2 の新しいページがあって、固有の語で検索するとそのページが出る
+    #[test]
+    fn v2_keys_and_pages_are_in_help() {
+        let keys = PAGES.iter().find(|(n, _)| *n == "キー操作の一覧").unwrap().1;
+        // 節ごとに確かめる (Ctrl+K のように、節で用途が違うキーがあるので、全体では見ない)
+        let section = |name: &str| -> &str {
+            let head = format!("## {name}");
+            let from = keys.find(&head).unwrap_or_else(|| panic!("{name} の節がありません"));
+            let rest = &keys[from + head.len()..];
+            &rest[..rest.find("\n## ").unwrap_or(rest.len())]
+        };
+        for (sec, ks) in [
+            ("ファイル・タブ", &["`Ctrl+E`"][..]),
+            ("編集", &["`Ctrl+K`"]),
+            ("Markdown のプレビュー", &["`Ctrl+B`", "`Ctrl+K`", "`Ctrl+0`", "`Ctrl+1` から `Ctrl+6`"]),
+            ("JSON のツリー", &["`F2`", "`Alt+↑`", "`Alt+↓`"]),
+        ] {
+            let body = section(sec);
+            for k in ks {
+                assert!(body.contains(k), "「{sec}」の節に {k} がありません");
+            }
+        }
+        // 用途が違う: 編集の節の Ctrl+K はソースの行の削除、プレビューの節の Ctrl+K はリンク
+        assert!(section("編集").contains("行の終わりまで消す"));
+        assert!(section("Markdown のプレビュー").lines().any(|l| l.contains("`Ctrl+K`") && l.contains("リンク")));
+        for (page, word) in [("Markdown", "書式の帯"), ("JSON", "ツリー"), ("Markdown の書き方", "化学式")] {
+            let i = PAGES.iter().position(|(n, _)| *n == page).unwrap_or_else(|| panic!("{page} のページがありません"));
+            let (hits, truncated) = search_in(search_index(), word, usize::MAX);
+            assert!(!truncated);
+            assert!(hits.iter().any(|h| h.page == i), "「{word}」で {page} のページが出ません");
+        }
+    }
+
+    #[test]
+    fn open_page_resets_syntax_tab_only_when_opening() {
+        let mut st = HelpState::default();
+        st.open_page(HelpPage::Usage);
+        st.syntax_tab = 3;
+        st.open_page(HelpPage::Usage); // 開いたまま: そのまま
+        assert_eq!(st.syntax_tab, 3);
+        st.open = false;
+        st.open_page(HelpPage::Usage);
+        assert_eq!(st.syntax_tab, 0);
+    }
+
     /// 埋め込んだページの表は、どの行も見出しと同じ列数 (セルの中の `|` で列がずれていない)
     #[test]
     fn page_tables_have_consistent_columns() {
@@ -1374,8 +2295,18 @@ mod tests {
             // 表の何行目か (0 が見出し、1 が区切りの行)
             let mut row = 0;
             let mut tables = 0;
+            // 見本の囲み (バッククォート 4 つ) の中は、見本のソースなので調べない
+            let mut in_sample = false;
             for (no, line) in body.lines().enumerate() {
                 let t = line.trim();
+                if t.starts_with(SAMPLE_FENCE) {
+                    in_sample = !in_sample;
+                    cols = None;
+                    continue;
+                }
+                if in_sample {
+                    continue;
+                }
                 let at = format!("{name} の {} 行目", no + 1);
                 if t.starts_with('|') {
                     // 行末の `|` の書き忘れ
