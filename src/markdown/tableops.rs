@@ -76,31 +76,61 @@ fn lines(text: &str, src: &Range<usize>) -> Vec<Line> {
     out
 }
 
-/// 行のセルの範囲 (区切りの `|` の間。絶対位置)。`\|` は区切りにしない
+/// 行頭の外枠を除く区切りの位置。pulldown-cmark はバックスラッシュの連続数が偶数でも直後の縦線を本文に含める。
+fn separators(s: &str) -> impl Iterator<Item = usize> + '_ {
+    let b = s.as_bytes();
+    (1..b.len()).filter(move |&i| b[i] == b'|' && b[i - 1] != b'\\')
+}
+
+/// 行のセルの範囲 (区切りの縦線の間。絶対位置)
 fn split(text: &str, l: &Line) -> Vec<Range<usize>> {
     let s = &text[l.start..l.end];
-    let b = s.as_bytes();
     let mut cells = Vec::new();
-    let mut cell_start = usize::from(b.first() == Some(&b'|'));
-    // pulldown-cmark は直前がバックスラッシュなら、連続数が偶数でも縦線を本文に含める。
-    for k in cell_start..b.len() {
-        if b[k] == b'|' && (k == 0 || b[k - 1] != b'\\') {
-            cells.push(cell_start..k);
-            cell_start = k + 1;
+    let mut start = usize::from(s.starts_with('|'));
+    for k in separators(s) {
+        cells.push(l.start + start..l.start + k);
+        start = k + 1;
+    }
+    if cells.is_empty() || !s[start..].trim_matches([' ', '\t']).is_empty() {
+        cells.push(l.start + start..l.end);
+    }
+    cells
+}
+
+/// 表示列に続く縦線から行末まで。余分な列がいくつあっても、全列の範囲を確保しない。
+fn row_tail(s: &str, width: usize) -> &str {
+    let end = s.trim_end_matches([' ', '\t']).len();
+    let mut start = end;
+    for (i, k) in separators(s).enumerate() {
+        if i + 1 == width || k + 1 == end {
+            start = k;
+            break;
         }
     }
-    if cell_start <= b.len() && (!s[cell_start..].trim().is_empty() || cells.is_empty()) {
-        cells.push(cell_start..b.len());
-    }
-    cells.into_iter().map(|r| l.start + r.start..l.start + r.end).collect()
+    &s[start..]
+}
+
+pub(super) fn row_tails<'a>(text: &'a str, table: &Block) -> Vec<&'a str> {
+    let width = ncol_of(table);
+    lines(text, &table.src).iter().map(|l| row_tail(&text[l.start..l.end], width)).collect()
+}
+
+/// 非表示列と元の行末を保つ。外枠のない最終セルを消すと直前の区切りが行末になる。
+pub(super) fn tails_preserved(before: &[&str], after: &[&str]) -> bool {
+    before.len() == after.len() && before.iter().zip(after).all(|(&old, &new)| {
+        old == new || (!old.starts_with('|') && new.strip_suffix(old)
+            .is_some_and(|extra| extra == "|" || extra.trim_matches([' ', '\t']).is_empty()))
+    })
 }
 
 /// 行末にセルを足すとき、末尾のバックスラッシュが区切りを本文に取り込まないようにする。
-fn append_cells(line: &str, cell: &str, count: usize) -> String {
-    let tail = line.trim_end_matches([' ', '\t']);
+fn append_cells(text: &str, line: &Line, cell: &str, count: usize) -> (Range<usize>, String) {
+    // 末尾の空白を新しい空セルに取り込まない。
+    let tail = text[line.start..line.end].trim_end_matches([' ', '\t']);
     let closed = tail.strip_suffix('|').is_some_and(|s| !s.ends_with('\\'));
-    let lead = if closed { "" } else if line.ends_with('\\') { " |" } else { "|" };
-    format!("{lead}{}", format!("{cell}|").repeat(count))
+    let lead = if closed { "" } else if tail.ends_with('\\') { " |" } else { "|" };
+    let at = line.start + tail.len();
+    (at..at, format!("{lead}{}", format!("{cell}|").repeat(count)))
 }
 
 /// 表の行 `row` (見出しが 0) の、原文の行の番号
@@ -184,7 +214,7 @@ pub fn apply(text: &str, table: &Block, row: usize, col: usize, cmd: TableCmd) -
                     let open = k > 0 || text[l.start..].starts_with('|');
                     edits.push((at..at, if open { format!("{cell}|") } else { format!("|{cell}|") }));
                 } else if k == spans.len() {
-                    edits.push((l.end..l.end, append_cells(&text[l.start..l.end], cell, 1)));
+                    edits.push(append_cells(text, l, cell, 1));
                 }
             }
             Some((splice(text, edits), (row, k)))
@@ -283,17 +313,18 @@ pub fn apply_range(
 pub fn clear_cells(text: &str, table_start: usize, rows: (usize, usize), cols: (usize, usize)) -> Option<String> {
     let doc = super::parse(text);
     let t = find_table(&doc.blocks, table_start)?;
-    let mut edits = Vec::new();
+    let mut items = Vec::new();
     for r in rows.0.min(rows.1)..=rows.0.max(rows.1) {
         for c in cols.0.min(cols.1)..=cols.0.max(cols.1) {
             if cell_block(t, r, c).is_some_and(|cb| !cb.src.is_empty()) {
-                if let Some((rg, w, _)) = cell_edit(text, t, r, c, "") {
-                    edits.push((rg, w));
-                }
+                items.push(((r, c), ""));
             }
         }
     }
-    (!edits.is_empty()).then(|| splice(text, edits))
+    if items.is_empty() {
+        return None;
+    }
+    edit_cells(text, doc, table_start, items.into_iter()).map(|(new, _)| new)
 }
 
 /// 表のセル ((行, 列), 中身の原文) をまとめて書き換える。対象がないか、変わらなければ `None`。
@@ -337,7 +368,7 @@ fn edit_cells<'a>(
     let after = find_table(&parsed.blocks, table_start)?;
     let BlockKind::Table { cells, aligns, .. } = &t.kind else { return None };
     let BlockKind::Table { cells: result, aligns: next, .. } = &after.kind else { return None };
-    if aligns != next || cells.len() != result.len() {
+    if aligns != next || cells.len() != result.len() || !tails_preserved(&row_tails(&text, t), &row_tails(&new, after)) {
         return None;
     }
     for (row, (before, after)) in cells.iter().zip(result).enumerate() {
@@ -381,7 +412,7 @@ fn pad_rows(text: &str, table: &Block, need: &[(usize, usize)]) -> Option<Option
             continue;
         }
         padded_rows.push((row, col));
-        edits.push((l.end..l.end, append_cells(&text[l.start..l.end], "   ", col + 1 - n)));
+        edits.push(append_cells(text, l, "   ", col + 1 - n));
     }
     if edits.is_empty() {
         return Some(None);
@@ -392,7 +423,11 @@ fn pad_rows(text: &str, table: &Block, need: &[(usize, usize)]) -> Option<Option
     let after = find_table(&doc.blocks, table.src.start)?;
     let BlockKind::Table { head, rows, .. } = &table.kind else { return None };
     let BlockKind::Table { head: new_head, rows: new_rows, .. } = &after.kind else { return None };
-    if head != new_head || rows != new_rows {
+    let tails = row_tails(text, table);
+    let new_tails = row_tails(&padded, after);
+    if head != new_head || rows != new_rows || tails.len() != new_tails.len()
+        || tails.iter().zip(new_tails).any(|(old, new)| !new.ends_with(old))
+    {
         return None;
     }
     let ls = lines(&padded, &after.src);
@@ -471,15 +506,20 @@ pub fn write_cell(text: &str, inner: Range<usize>, body: &str) -> (String, Range
     (new, start..start + body.len())
 }
 
+/// 縦線の手前で終わる置換・入力に共通の区切り保護。
+pub(super) fn protect_separator(text: &str, end: usize, value: &mut String) {
+    if value.ends_with('\\') && text[end..].starts_with('|') {
+        value.push(' ');
+    }
+}
+
 /// セルの中身を `body` にするために書き換える (範囲, 入れる文字列, 文字列の中の `body` の開始位置)。
 /// 空のセルに書くときは、区切りの `|` までの空白を `" body "` の形にそろえる
-fn cell_splice(text: &str, inner: Range<usize>, body: &str) -> (Range<usize>, String, usize) {
+pub(super) fn cell_splice(text: &str, inner: Range<usize>, body: &str) -> (Range<usize>, String, usize) {
     let (s, e) = (inner.start.min(text.len()), inner.end.min(text.len()));
     if s != e || body.is_empty() {
         let mut value = body.to_string();
-        if body.ends_with('\\') && text[e..].starts_with('|') {
-            value.push(' ');
-        }
+        protect_separator(text, e, &mut value);
         return (s..e, value, 0);
     }
     let line_end = text[s..].find('\n').map_or(text.len(), |i| s + i);
@@ -771,7 +811,7 @@ pub fn fill_cells(text: &str, table_start: usize, row: usize, col: usize, grid: 
     if h == 0 || w == 0 {
         return None;
     }
-    // 拡張するのは見出し・区切りと新しい行だけ。既存の本文行は書き込み先に限り edit_cells で補う。
+    // 既存の本文行は非表示列を保護し、書き込み先の不足分だけを edit_cells で補う。
     let doc = super::parse(text);
     let t = find_table(&doc.blocks, table_start)?;
     let ls = lines(text, &t.src);
@@ -781,7 +821,15 @@ pub fn fill_cells(text: &str, table_start: usize, row: usize, col: usize, grid: 
     let mut edits = Vec::new();
     if width > ncol {
         for (l, cell) in [(ls.first()?, "   "), (ls.get(1)?, " --- ")] {
-            edits.push((l.end..l.end, append_cells(&text[l.start..l.end], cell, width - ncol)));
+            edits.push(append_cells(text, l, cell, width - ncol));
+        }
+        // 非表示列の直前に空欄を挿入し、貼り付け対象外の行も含めて元の末尾を右へ送る。
+        for line in ls.iter().skip(2) {
+            let tail = row_tail(&text[line.start..line.end], ncol);
+            if tail.strip_prefix('|').is_some_and(|s| !s.trim_matches([' ', '\t']).is_empty()) {
+                let at = line.end - tail.len();
+                edits.push((at..at, "|   ".repeat(width - ncol)));
+            }
         }
     }
     let nrows = ls.len().checked_sub(1)?;
@@ -801,9 +849,17 @@ pub fn fill_cells(text: &str, table_start: usize, row: usize, col: usize, grid: 
         if ncol_of(after) != width || result.len() != nrows.max(height) {
             return None;
         }
+        let tails = row_tails(text, t);
+        let new_tails = row_tails(&expanded, after);
+        if tails.get(2..) != new_tails.get(2..tails.len())
+            || result.iter().any(|row| row.iter().skip(ncol).any(|c| !c.src.is_empty()))
+        {
+            return None;
+        }
         for (r, line) in cells.iter().enumerate() {
             for (c, old) in line.iter().enumerate() {
-                if old.kind != cell_block(after, r, c)?.kind {
+                let new = cell_block(after, r, c)?;
+                if old.kind != new.kind || text[old.src.clone()] != expanded[new.src.clone()] {
                     return None;
                 }
             }
@@ -1146,6 +1202,69 @@ mod tests {
         assert_eq!(cell_texts(&new)[1], ["A", r"B\\|C", "X"]);
         let (new, _) = fill(src, 0, 1, 2, &parse_tsv("X\nY")).unwrap();
         assert_eq!(cell_texts(&new)[1], ["A", r"B\\|C", "X"]);
+    }
+
+    #[test]
+    fn review3_last_cell_without_outer_pipe() {
+        for tail in ["", " ", " \t"] {
+            let src = format!("a|b\n---|---\nx|y{tail}\nu|v|保留");
+            let (new, _) = write_cell_at(&src, 0, 1, 1, "").unwrap();
+            assert_eq!(new, src.replace("x|y", "x|"));
+            let (new, _) = write_cell_at(&src, 0, 1, 1, "z ").unwrap();
+            assert_eq!(new, src.replace("x|y", "x|z "));
+        }
+    }
+
+    #[test]
+    fn review3_padding_preserves_line_endings() {
+        for ending in [" \t", "\t", "  "] {
+            for close in ["|", ""] {
+                let src = format!("a|b|c\r\n---|---|---\r\nA|B\\{close}{ending}\r\nD|E|F");
+                let (new, _) = write_cell_at(&src, 0, 1, 2, "X").unwrap();
+                assert!(new.contains(&format!("| X |{ending}\r\nD|E|F")), "{new:?}");
+                assert_eq!(cell_texts(&new)[1][1], format!("B\\{close}"));
+                let src = format!("a|b|c\n---|---|---\nA|B{close}{ending}");
+                let (new, _) = fill(&src, 0, 1, 2, &parse_tsv("Y")).unwrap();
+                assert!(new.ends_with(&format!("| Y |{ending}")), "{new:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn review3_hidden_columns_survive_table_edits() {
+        for width in 2..=4 {
+            for outer in ["", "|"] {
+                for ws in ["", " ", "\t"] {
+                    for n in 0..=4 {
+                        for eol in ["\n", "\r\n"] {
+                            let head = format!("{outer}h{}{}", "|h".repeat(width - 1), outer);
+                            let rule = format!("{outer}---{}{}", "|---".repeat(width - 1), outer);
+                            let left = format!("{outer}A{}{}{}", "|x".repeat(width - 2), "\\".repeat(n), ws);
+                            let left = if n > 0 && ws.is_empty() { format!("{left}|中") } else { left };
+                            let tail = format!("|{ws}保留{ws}||末尾\\|値{outer} \t");
+                            let row = format!("{left}|{ws}10{ws}{tail}");
+                            let other = row.replace("10", "20").replace("保留", "発注済");
+                            let src = [head, rule, row.clone(), other.clone()].join(eol);
+                            let at = width - 1;
+                            let (direct, _) = write_cell_at(&src, 0, 1, at, "15").unwrap();
+                            assert_eq!(direct, src.replacen("10", "15", 1));
+                            let styled = write_cells(&src, 0, &[((1, at), "**10**".into()), ((2, at), "**20**".into())]).unwrap();
+                            assert_eq!(styled, src.replace("10", "**10**").replace("20", "**20**"));
+                            for extra in 1..=2 {
+                                let grid = vec![vec!["M".to_string(); extra + 1]];
+                                let (new, _) = fill(&src, 0, 1, at, &grid).unwrap();
+                                let rows = cell_texts(&new);
+                                assert_eq!(rows[1][at..], grid[0], "{src:?}");
+                                assert!(rows[2][width..].iter().all(String::is_empty), "{new:?}");
+                                let lines: Vec<_> = new.split(eol).collect();
+                                assert!(lines[2].ends_with(&tail), "{new:?}");
+                                assert!(lines[3].ends_with(&tail.replace("保留", "発注済")), "{new:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

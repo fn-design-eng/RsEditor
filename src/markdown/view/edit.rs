@@ -646,6 +646,15 @@ impl Active {
         }
     }
 
+    /// 見出しへの変換では、書き戻す前に編集欄も 1 行にそろえる。
+    fn set_level(&mut self, level: Option<u8>) {
+        self.level = level;
+        if level.is_some() && self.rich.text.contains('\n') {
+            flatten_heading(&mut self.rich.text);
+            self.buf = to_buf(&self.rich);
+        }
+    }
+
     fn from_block(b: &Block, text: &str, caret: Caret) -> Option<Active> {
         let src = slice(text, &b.src).to_string();
         let prefix = ops::prefix_for(text, b.src.start.min(text.len()));
@@ -662,10 +671,10 @@ impl Active {
         }
         let (level, rich) = block_rich(b)?;
         a.caret = Some(resolve_caret(caret, rich.char_len()));
-        a.level = level;
         a.buf = to_buf(&rich);
         a.conv = Conventions::detect(&src);
         a.rich = rich;
+        a.set_level(level);
         a.last_src = src;
         Some(a)
     }
@@ -677,7 +686,7 @@ impl Active {
 
     fn phantom(pos: usize, level: Option<u8>) -> Active {
         let mut a = Active::blank(Anchor::New(pos));
-        a.level = level;
+        a.set_level(level);
         a
     }
 
@@ -712,7 +721,7 @@ impl Active {
             self.caret = Some(old_caret.min(rich.char_len()));
             self.buf = to_buf(&rich);
             self.rich = rich;
-            self.level = level;
+            self.set_level(level);
             self.conv = Conventions::detect(now);
             self.last_src = now.to_string();
             self.typing_style = None;
@@ -2312,7 +2321,10 @@ fn range_format(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>
             Some((at, tableops::cell_markdown(&rt.to_markdown(&conv))))
         })
         .collect();
-    let Some(new) = tableops::write_cells(&text, sel.table, &items) else { return false };
+    let Some(new) = tableops::write_cells(&text, sel.table, &items) else {
+        ed.notice = Some("表のほかのセルや原文を保てないため、書式の変更を反映しませんでした".to_string());
+        return false;
+    };
     land_range(ed, st, range, new, sel)
 }
 
@@ -2388,6 +2400,17 @@ fn cell_leaf(ed: &EdRt, table: usize, row: usize, col: usize) -> Option<usize> {
     ed.leaves.iter().position(|l| l.editable && cell_of(l.kind) == Some(CellAt { table, row, col }))
 }
 
+fn clear_range(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, sel: TSel) -> bool {
+    let changed = tableops::clear_cells(ed.cur_text(), sel.table, sel.rows(), sel.cols())
+        .is_some_and(|new| land_range(ed, st, range, new, sel));
+    if !changed && ed.leaves.iter().any(|l| {
+        !l.src.is_empty() && cell_of(l.kind).is_some_and(|c| c.table == sel.table && sel.contains(c.row, c.col))
+    }) {
+        ed.notice = Some("表のほかのセルや原文を保てないため、セルの内容を消去しませんでした".to_string());
+    }
+    changed
+}
+
 /// 表のセルの編集中の、範囲の選択のキー (Shift+矢印で範囲を広げる。範囲があるときの Delete・コピー・切り取りなど)。
 /// 扱ったキーは入力から取り除く。原文を書き換えたら true
 fn range_keys(ctx: &egui::Context, ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, cell: CellAt, ctl: &Ctl) -> bool {
@@ -2450,9 +2473,7 @@ fn range_keys(ctx: &egui::Context, ed: &mut EdRt, st: &mut Active, range: &mut O
                         changed = true;
                         break;
                     }
-                    if let Some(new) = tableops::clear_cells(ed.cur_text(), s.table, s.rows(), s.cols()) {
-                        changed |= land_range(ed, st, range, new, s);
-                    }
+                    changed |= clear_range(ed, st, range, s);
                 }
             }
             K::Copy { cut } => {
@@ -2464,9 +2485,7 @@ fn range_keys(ctx: &egui::Context, ed: &mut EdRt, st: &mut Active, range: &mut O
                             changed = true;
                             break;
                         }
-                        if let Some(new) = tableops::clear_cells(ed.cur_text(), s.table, s.rows(), s.cols()) {
-                            changed |= land_range(ed, st, range, new, s);
-                        }
+                        changed |= clear_range(ed, st, range, s);
                     }
                 }
             }
@@ -2795,10 +2814,7 @@ fn apply_format(st: &mut Active, cmd: FormatCmd, ctl: &Ctl) -> bool {
         FormatCmd::Heading(n) => {
             let new = if n == 0 { None } else { Some(n.min(6)) };
             if st.level != new {
-                st.level = new;
-                if new.is_some() {
-                    flatten_heading(&mut st.rich.text);
-                }
+                st.set_level(new);
                 return true;
             }
             false
@@ -3227,8 +3243,8 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
         let ed = cx.ed.as_ref().expect("ed");
         (ed.te_id, ed.input)
     };
-    if matches!(at, At::Leaf { .. }) {
-        st.level = level;
+    if matches!(at, At::Leaf { .. }) && st.level != level {
+        st.set_level(level);
     }
     let composing = input.composing;
     let mut range: Option<Range<usize>> = match &at {
@@ -5054,16 +5070,15 @@ fn autoformat_space(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usi
                 }
                 let (new, p) = rich::remove_block_source(&before, rg);
                 land(ed, st, range, new, Landing::Phantom { pos: p }) && {
-                    st.level = Some(n);
+                    st.set_level(Some(n));
                     true
                 }
             } else {
                 st.rich = rest;
-                st.level = Some(n);
                 st.buf = to_buf(&st.rich);
+                st.set_level(Some(n));
                 st.caret = Some(0);
-                sync_to_source(ed, st, range, CommitKind::Point);
-                true
+                sync_to_source(ed, st, range, CommitKind::Point)
             }
         }
         AutoKind::Bullet | AutoKind::Numbered if !first_in_item => {
@@ -5191,7 +5206,7 @@ fn auto_redo(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>) -
     let ok = land(ed, st, range, r.after.clone(), r.landing);
     if ok {
         ed.commit_kind = Some(CommitKind::Redo);
-        st.level = r.level;
+        st.set_level(r.level);
         st.quote_new = r.quote_new;
         st.auto_undo = Some(r.undo);
         st.focus_req = true;
@@ -7311,6 +7326,23 @@ short
         assert_eq!(h.text, "# 見出し\n\nx\n");
         h.type_text("y");
         assert_eq!(h.text, "# 見出し\n\nx\n\ny\n");
+    }
+
+    #[test]
+    fn review3_auto_heading_flattens_breaks() {
+        for marks in ["#", "##", "######"] {
+            for br in ["\\\n", "  \n"] {
+                let mut h = H::new(&format!("前半{br}後半\n"));
+                h.click_block(0);
+                h.caret_at(0);
+                h.type_text(marks);
+                h.type_text(if marks == "##" { "　" } else { " " });
+                assert_eq!(h.text, format!("{marks} 前半 後半\n"));
+                let st = h.ctx.data(|d| d.get_temp::<Option<Active>>(egui::Id::new("t").with("md_edit_state"))).flatten().unwrap();
+                assert_eq!(st.rich.text, "前半 後半");
+                assert_eq!(st.buf, st.rich.text);
+            }
+        }
     }
 
     #[test]
