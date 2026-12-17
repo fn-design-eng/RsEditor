@@ -2367,6 +2367,41 @@ fn range_tsv(text: &str, sel: TSel) -> Option<String> {
     Some(rows.join("\r\n"))
 }
 
+/// 表だけを除いた構造と、実際に行を取り除いた後の解析結果を照合する。
+/// 表と一緒に空になる入れ物だけを除き、他の段落や子項目の所属は変えない。
+fn table_cut_preserves_others(ed: &EdRt, table: usize, removed: &Range<usize>, new: &str) -> bool {
+    fn omit(blocks: &mut Vec<Block>, table: usize, removed: &Range<usize>) {
+        blocks.retain_mut(|b| {
+            if !b.src.contains(&table) {
+                return true;
+            }
+            match &mut b.kind {
+                BlockKind::Table { .. } => b.src.start != table,
+                BlockKind::Quote { blocks } => {
+                    omit(blocks, table, removed);
+                    !blocks.is_empty()
+                }
+                BlockKind::List { items, .. } => {
+                    items.retain_mut(|item| {
+                        if !item.src.contains(&table) {
+                            return true;
+                        }
+                        omit(&mut item.blocks, table, removed);
+                        !item.blocks.is_empty() || !removed.contains(&item.src.start)
+                    });
+                    !items.is_empty()
+                }
+                _ => true,
+            }
+        });
+    }
+    let mut expected = ed.blocks.to_vec();
+    omit(&mut expected, table, removed);
+    let after = crate::markdown::parse(new);
+    expected.iter().map(|b| msel::shape(&b.kind)).eq(after.blocks.iter().map(|b| msel::shape(&b.kind)))
+        && crate::markdown::parse::ref_defs(ed.cur_text()) == crate::markdown::parse::ref_defs(new)
+}
+
 /// 表のセルの範囲のコピー (タブ区切り・HTML・Markdown)
 fn table_copy(ed: &EdRt, sel: TSel, cut: bool) -> Option<(TableCopy, Option<Range<usize>>)> {
     let text = ed.cur_text();
@@ -2539,13 +2574,17 @@ fn range_keys(ctx: &egui::Context, ed: &mut EdRt, st: &mut Active, range: &mut O
                         }.to_string());
                         continue;
                     };
-                    ed.copy = Some(copy);
                     if cut {
                         // 表のすべてを切り取ったら、表を消す (一部なら中身を消す)
                         if let Some(r) = remove {
                             let mut new = ed.cur_text().to_string();
                             let raw = Arc::from(&new[r.clone()]);
                             new.replace_range(r.clone(), "");
+                            if !table_cut_preserves_others(ed, s.table, &r, &new) {
+                                ed.notice = Some("表の外の段落やリストの構造が変わるため、切り取りませんでした".to_string());
+                                continue;
+                            }
+                            ed.copy = Some(copy);
                             finish_table_removal(ed, st, range, new, r.start);
                             st.table_cut = Some(TableCut { pos: r.start, table: s.table, raw });
                             changed = true;
@@ -2553,6 +2592,7 @@ fn range_keys(ctx: &egui::Context, ed: &mut EdRt, st: &mut Active, range: &mut O
                         }
                         changed |= clear_range(ed, st, range, s);
                     }
+                    ed.copy = Some(copy);
                 }
             }
             K::Collapse => st.tsel = None,
@@ -4002,21 +4042,44 @@ fn paste_blocks(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>
         Anchor::Block(s) if st.code.is_none() => {
             msel::replace_span(ed, MPos { leaf: s, ch: ctl.sel.0 }, MPos { leaf: s, ch: ctl.sel.1 }, Some(msel::Ins::Md(md)), false)
         }
-        Anchor::New(pos) => {
-            let md = msel::trim_md(msel::fragment(md));
-            let (new, r) = rich::insert_block_source(&text, pos, &md);
-            let l = msel::land_before(&new, r.end, base.as_deref());
-            Some((new, l))
-        }
-        Anchor::NewIn { pos, .. } if st.ghost.is_none() => {
-            let md = msel::trim_md(msel::fragment(md));
-            let (new, r) = ops::insert_in_container(&text, pos, &st.prefix, &md);
-            let l = msel::land_before(&new, r.end, base.as_deref());
-            Some((new, l))
-        }
-        _ => None,
+        Anchor::New(pos) => paste_at_slot(&text, pos, None, md, base.as_deref()),
+        Anchor::NewIn { pos, .. } if st.ghost.is_none() => paste_at_slot(&text, pos, Some(&st.prefix), md, base.as_deref()),
+        _ => return false,
     };
-    apply_res(ed, st, range, res)
+    if !apply_res(ed, st, range, res) {
+        // 拒否した貼り付けを、通常の文字入力として処理し直さない。
+        ed.notice = Some("原文や前後の段落を保てないため、貼り付けませんでした".to_string());
+    }
+    true
+}
+
+/// 空の段落に貼る。閉じていないコードでは自動挿入される終端改行をコピー元に合わせる。
+fn paste_at_slot(text: &str, pos: usize, prefix: Option<&str>, md: &str, base: Option<&std::path::Path>) -> Option<(String, Landing)> {
+    let (md, open) = msel::trimmed_markdown(md);
+    let body = md.strip_suffix('\n').unwrap_or(&md);
+    let (mut new, r) = match prefix {
+        Some(p) => ops::insert_in_container(text, pos, p, body),
+        None => rich::insert_block_source(text, pos, body),
+    };
+    if open.is_some() {
+        if !text.get(pos..)?.trim_matches(['\r', '\n']).is_empty() {
+            return None;
+        }
+        // insert_block_source の範囲には終端の改行も含まれる。入れ物内の挿入範囲は本文だけ。
+        let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        new.truncate(r.end);
+        if prefix.is_none() {
+            new.truncate(new.strip_suffix(eol)?.len());
+        }
+        if md.ends_with('\n') {
+            new.push_str(eol);
+        }
+        if msel::open_code_body(&new) != open {
+            return None;
+        }
+    }
+    let landing = msel::land_before(&new, r.end.min(new.len()), base);
+    Some((new, landing))
 }
 
 /// 段落・見出しでないブロックが複数の段落の選択の間にあれば、色を重ねる
@@ -7387,6 +7450,95 @@ short
     }
 
     #[test]
+    fn review7_cut_keeps_item_membership() {
+        for (prev, first, cont) in [
+            ("- 前", "- ", "  "), ("1. 前", "2. ", "   "), ("前", "10. ", "    "),
+            ("> - 前", "> - ", ">   "), ("- 前", "  - ", "    "), ("前", "- > ", "  > "),
+        ] {
+            for eol in ["\n", "\r\n"] {
+                for tail in ["補足", "- 子項目", "補足\n\n続き"] {
+                    let gap = format!("\n{}\n", cont.trim_end());
+                    let tail = tail.replace("\n\n", &format!("{gap}{cont}"));
+                    let src = format!("{prev}\n\n{first}名前 | 数量\n{cont}---|---\n{cont}A | 10{gap}{cont}{tail}\n").replace('\n', eol);
+                    let mut h = H::new(&src);
+                    h.click_block(0);
+                    h.key(Key::End, Modifiers::NONE);
+                    h.key(Key::ArrowRight, Modifiers::NONE);
+                    h.key(Key::End, Modifiers::NONE);
+                    h.key(Key::ArrowRight, SHIFT);
+                    h.key(Key::ArrowDown, SHIFT);
+                    let out = h.frame(vec![Event::Cut], None);
+                    assert_eq!(h.text, src);
+                    assert!(out.notice.is_some() && out.table_copy.is_none() && h.commits.is_empty(), "{src:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review7_safe_table_cut_in_item() {
+        for (head, cont) in [("- 前", "  "), ("10. 前", "    "), ("> - 前", ">   "), ("> 前", "> ")] {
+            for eol in ["\n", "\r\n"] {
+                let gap = format!("\n{}\n", cont.trim_end());
+                for tail in ["", "補足"] {
+                    let rest = if tail.is_empty() { String::new() } else { format!("{cont}{tail}\n") };
+                    let src = format!("{head}{gap}{cont}名前 | 数量\n{cont}---|---\n{cont}A | 10\n{rest}");
+                    let src = src.replace(&format!("10\n{cont}補足"), &format!("10{gap}{cont}補足")).replace('\n', eol);
+                    let (h, _) = cut_table_after_text(&src);
+                    assert!(h.text.contains("前") && h.text.contains(tail), "{src:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review7_table_paste_selection() {
+        let md = "名前|数量\n---|---:\n**商品**|10|保留";
+        let mut h = H::new("前\n\nAa\n\nBb\n\n後\n");
+        select_from_second(&mut h, 5);
+        h.clip = tableops::TableClip::from_markdown(md);
+        h.frame(vec![Event::Paste("名前\t数量\n商品\t10".into())], None);
+        h.settle();
+        assert_eq!(h.text, format!("前\n\n{md}\n\n後\n"));
+    }
+
+    #[test]
+    fn review7_open_code_does_not_swallow_text() {
+        for src in ["Before\n\nAfter\n", "Before tail\n"] {
+            let mut h = H::new(src);
+            h.click_block(0);
+            h.caret_at(6);
+            h.blocks_clip = Some("~~~\nx\n\n".to_string());
+            let out = h.frame(vec![Event::Paste("x".into())], None);
+            h.settle();
+            assert_eq!(h.text, src);
+            assert!(out.notice.is_some() && h.commits.is_empty());
+        }
+    }
+
+    #[test]
+    fn review7_table_paste_all() {
+        for eol in ["\n", "\r\n"] {
+            for width in 2..=4 {
+                for tail in ["", "|保留", "|隠し列 \t"] {
+                    let row = vec!["**A**"; width].join("|");
+                    let sep = vec![":---:"; width].join("|");
+                    let md = format!("{row}{eol}{sep}{eol}{row}{tail}");
+                    let mut h = H::new(&format!("First{eol}{eol}Last{eol}"));
+                    h.click_block(0);
+                    h.key(Key::A, CTRL);
+                    h.key(Key::A, CTRL);
+                    h.clip = tableops::TableClip::from_markdown(&md);
+                    h.frame(vec![Event::Paste("A\tA\r\nA\tA".into())], None);
+                    h.settle();
+                    assert_eq!(h.text, md);
+                    assert!(matches!(parse(&h.text).blocks[0].kind, BlockKind::Table { .. }));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn review6_table_cut_spacing() {
         cut_and_restore_table("First\n\n  名前 | 数量\n  --- | ---\n  A | 10\n\n\nLast\n");
         for indent in ["", " ", "  ", "   "] {
@@ -8554,6 +8706,46 @@ short
         h.frame(vec![Event::Paste("x".into())], None);
         h.settle();
         assert_eq!(h.text, src, "cut={cut}");
+    }
+
+    #[test]
+    fn review7_open_code_in_empty_slot() {
+        for eol in ["\n", "\r\n"] {
+            for dest in [0, 1, 3] {
+                for n in [0, 1, 3] {
+                    let md = format!("~~~\nabc{}", "\n".repeat(n));
+                    let left = format!("First{eol}{eol}Before");
+                    let src = format!("{left}{}", eol.repeat(dest));
+                    let (new, _) = paste_at_slot(&src, left.len(), None, &md, None).unwrap();
+                    assert_eq!(new, format!("{left}{eol}{eol}{}", md.replace('\n', eol)));
+                    let src = format!("- First{eol}{eol}  Before{}", eol.repeat(dest));
+                    let pos = src.trim_end().len();
+                    let (new, _) = paste_at_slot(&src, pos, Some("  "), &md, None).unwrap();
+                    assert_eq!(msel::open_code_body(&new), msel::open_code_body(&md));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review7_paste_open_code_endings() {
+        for eol in ["\n", "\r\n"] {
+            for tail in ["~~~\nabc", "```rs\nabc\n```\t", "- ~~~\n  abc"] {
+                for count in [3, 0, 1] {
+                    let md = format!("Aa\n\n{tail}{}", "\n".repeat(count)).replace('\n', eol);
+                    for dest in [0, 1, 2, 4] {
+                        let mut h = H::new(&format!("Before{}", eol.repeat(dest)));
+                        h.click_block(0);
+                        h.key(Key::End, Modifiers::NONE);
+                        h.blocks_clip = Some(md.clone());
+                        h.frame(vec![Event::Paste("x".into())], None);
+                        h.settle();
+                        let nl = if dest == 0 { "\n" } else { eol };
+                        assert_eq!(h.text, format!("Before{nl}{nl}{}", md.replace("\r\n", "\n").replace('\n', nl)));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

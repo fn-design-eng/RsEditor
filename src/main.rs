@@ -1406,15 +1406,31 @@ fn md_table_paste_clip(text: &str, a: usize, b: usize, clip: &markdown::tableops
 }
 
 /// 囲みの親の引用符と字下げだけを写す。コード本文の引用符・リストの印は続けない。
-fn md_code_indent(text: &str, line_start: usize, caret: usize, open: usize, depth: usize, fullwidth: bool) -> Option<MdEdit> {
+fn md_code_indent(text: &str, line_start: usize, line_end: usize, caret: usize, open: usize, depth: usize, fullwidth: bool) -> Option<MdEdit> {
     // 開きの行のリスト記号は同じ幅の空白にする。
     if open >= line_start {
+        // 開きの記号より手前では、リスト記号や引用符を分断せず行全体を下へ送る。
+        if caret <= open {
+            return Some(MdEdit::ReplaceLine(line_start..caret, format!("\n{}", &text[line_start..caret])));
+        }
         return Some(MdEdit::Newline(markdown::blockops::prefix_for(text, open)));
     }
+    let whole = text[line_start..line_end].trim_end_matches('\r');
     let line = &text[line_start..caret];
-    let mut rest = line;
+    let mut rest = whole;
     for _ in 0..depth {
         rest = rest.trim_start_matches([' ', '\t']).strip_prefix('>')?;
+    }
+    let quoted = whole.len() - rest.len();
+    let indent = quoted + line_indent(rest, rest.len(), fullwidth).len();
+    // 引用符の手前で分けるときは、左の空行にも引用符が必要。右側の原文はそのまま残す。
+    if line.len() < quoted {
+        let missing = &whole[line.len()..quoted];
+        return Some(MdEdit::ReplaceLine(caret..caret, format!("{missing}\n{line}")));
+    }
+    if line.len() <= indent && line.len() < whole.len() {
+        // 右に残る字下げは重ねず、左へ移った分だけ戻す。
+        return Some(MdEdit::Newline(line.to_string()));
     }
     // 空行で省略された親の字下げは、開きの行から復元する。
     if rest.trim_matches([' ', '\t']).is_empty() {
@@ -1423,11 +1439,11 @@ fn md_code_indent(text: &str, line_start: usize, caret: usize, open: usize, dept
             return Some(MdEdit::Newline(prefix));
         }
     }
-    if depth == 0 {
-        return None; // 引用のない本文は通常の字下げを使う
+    if line.len() < whole.len() {
+        return Some(MdEdit::Newline(markdown::blockops::prefix_for(text, open)));
     }
-    let end = line.len() - rest.len() + line_indent(rest, rest.len(), fullwidth).len();
-    Some(MdEdit::Newline(line[..end].to_string()))
+    // 行末で新しく書き始めるときは、これまでどおりコード本文の字下げも継続する。
+    (depth > 0).then(|| MdEdit::Newline(whole[..indent].to_string()))
 }
 
 /// Markdown の文書で、キャレット (`caret`。バイト) のある行で Enter を押したときの書き換え。
@@ -1439,8 +1455,8 @@ fn md_enter_edit(text: &str, caret: usize, shift: bool, fullwidth: bool) -> Opti
     let caret = caret.min(text.len());
     let line_start = text[..caret].rfind('\n').map_or(0, |p| p + 1);
     let line_end = text[caret..].find('\n').map_or(text.len(), |p| caret + p);
-    if let Some((open, depth)) = markdown::parse::fence_context(text, line_start, Some(caret)) {
-        return md_code_indent(text, line_start, caret, open, depth, fullwidth);
+    if let Some((open, depth)) = markdown::parse::fence_context(text, line_start, true) {
+        return md_code_indent(text, line_start, line_end, caret, open, depth, fullwidth);
     }
     if shift {
         let (n, pre) = md_line_prefix(&text[line_start..caret]);
@@ -15616,6 +15632,71 @@ mod undo_tests {
         assert_eq!(md_parse_line("- **今日**").prefix_len, 2);
         // (位置はバイト。行の終わりで Enter)
         assert!(md_enter_edit("- **今日**の一日", "- **今日**の一日".len(), false, false).is_some());
+    }
+
+    #[test]
+    fn review7_split_opening_prefix() {
+        for head in ["- ", "10. ", "> ", "> - ", "- > ", "> > 1. "] {
+            for eol in ["\n", "\r\n"] {
+                for shift in [false, true] {
+                    let src = format!("{head}~~~rust{eol}{}abc", markdown::blockops::prefix_for(head, head.len()));
+                    for pos in 0..=head.len() {
+                        let mut out = src.clone();
+                        match md_enter_edit(&src, pos, shift, false) {
+                            Some(MdEdit::ReplaceLine(r, s)) => out.replace_range(r, &s.replace('\n', eol)),
+                            Some(MdEdit::Newline(s)) => out.insert_str(pos, &format!("{eol}{s}")),
+                            None => out.insert_str(pos, &format!("{eol}{}", line_indent(&src, pos, false))),
+                        }
+                        assert!(out.ends_with(&src), "{out:?} pos={pos}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review7_insert_blank_before_quoted_code() {
+        for key in [enter(), shift_enter()] {
+            for (head, prefix, blank) in [("> - ", ">   ", ">"), ("- > ", "  > ", "  >"), ("> > 1. ", "> >    ", "> >")] {
+                let first = format!("{head}~~~\n");
+                let rest = format!("{prefix}abc\n{prefix}~~~");
+                let mut h = Harness::with_indent(&format!("{first}{rest}"));
+                h.markdown = true;
+                h.select(first.len(), first.len());
+                h.frame(0.05, vec![key.clone()]);
+                assert_eq!(h.text, format!("{first}{blank}\n{rest}"));
+            }
+        }
+    }
+
+    #[test]
+    fn review7_code_split_positions() {
+        for (head, prefix) in [("- ", "  "), ("10. ", "    "), ("> ", "> "), ("> - ", ">   "), ("- > ", "  > "), ("> > 1. ", "> >    ")] {
+            for eol in ["\n", "\r\n"] {
+                for shift in [false, true] {
+                    for body in ["abc", "  abc", "\tabc", "~~~", "", "   "] {
+                        let first = format!("{head}~~~{eol}");
+                        let line = format!("{prefix}{body}");
+                        let src = format!("{first}{line}{eol}{prefix}~~~");
+                        for col in 0..=line.len() {
+                            let pos = first.len() + col;
+                            let indent = match md_enter_edit(&src, pos, shift, false) {
+                                Some(MdEdit::Newline(s)) => s,
+                                Some(MdEdit::ReplaceLine(_, s)) => s.split_once('\n').unwrap().1.to_string(),
+                                None => line_indent(&src, pos, false).to_string(),
+                            };
+                            let ws = line.trim_end_matches([' ', '\t']).len();
+                            let lead = line.len() - line.trim_start_matches([' ', '\t', '>']).len();
+                            if col <= lead {
+                                assert_eq!(format!("{indent}{}", &line[col..]), line, "{src:?} col={col}");
+                            } else if col < ws {
+                                assert_eq!(indent, prefix, "{src:?} col={col}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
