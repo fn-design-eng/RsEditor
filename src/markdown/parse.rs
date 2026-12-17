@@ -98,21 +98,39 @@ fn options() -> Options {
 
 /// ソースの入力支援用。カーソル行までをプレビューと同じ設定で解析する。
 pub(crate) fn in_code_fence(text: &str, line_start: usize) -> bool {
-    let Some(rest) = text.get(line_start..) else { return false };
+    fence_quote_depth(text, line_start).is_some()
+}
+
+/// 囲みを含む引用の深さ。コード本文中の引用符は数えない。
+pub(crate) fn fence_quote_depth(text: &str, line_start: usize) -> Option<usize> {
+    let rest = text.get(line_start..)?;
     let before = &text[..line_start];
     if !before.contains("~~~") && !before.contains("```") {
-        return false;
+        return None;
     }
     let end = rest.find('\n').map_or(text.len(), |i| line_start + i + 1);
-    Parser::new_ext(&text[..end], options()).into_offset_iter().any(|(event, range)| {
-        matches!(event, Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))))
-            && range.start < line_start
-            && (range.end > line_start || (rest.is_empty() && range.end == line_start))
-    })
+    let mut depth = 0;
+    for (event, range) in Parser::new_ext(&text[..end], options()).into_offset_iter() {
+        match event {
+            Event::Start(Tag::BlockQuote(_)) => depth += 1,
+            Event::End(TagEnd::BlockQuote(_)) => depth -= 1,
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) if range.start < line_start
+                && (range.end > line_start || (rest.is_empty() && range.end == line_start)) => return Some(depth),
+            _ => {}
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FENCE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// 引用やリストの字下げを含む行で、囲みの候補がコード本文に含まれていないことを確かめる。
 pub(super) fn closes_code(text: &str, src: &Range<usize>, at: usize) -> bool {
+    #[cfg(test)]
+    FENCE_SCANS.with(|n| n.set(n.get() + 1));
     let mut inside = false;
     for (event, range) in Parser::new_ext(text, options()).into_offset_iter() {
         match event {
@@ -189,13 +207,44 @@ fn parse_inner(text: &str, mut remaining: Option<usize>) -> Option<MdDoc> {
     Some(doc)
 }
 
+/// 囲みごとの原文範囲とコード本文の末尾。置換で各ブロックの閉じを調べるときに共有する。
+#[derive(Default)]
+pub(super) struct Fences(Vec<(Range<usize>, usize)>);
+
+impl Fences {
+    pub(super) fn closes(&self, src: &Range<usize>, at: usize) -> bool {
+        let i = self.0.partition_point(|(r, _)| r.start < src.start);
+        self.0.get(i).is_some_and(|(r, end)| r == src && at >= *end)
+    }
+}
+
 /// 本文に見える文字のうち、原文にそのまま書いてある所 (原文のバイト範囲。昇順で、隣り合う所はつなぐ)。
 /// プレビューの置換で、原文の一致が見える文字かどうかを見分けるのに使う
 /// (リンクの行き先・記法の記号・エスケープ・文字参照・画像の代わりの文字・数式は入らない)
-pub fn literal_spans(text: &str) -> Vec<Range<usize>> {
+pub(super) fn literal_spans(text: &str) -> (Vec<Range<usize>>, Fences) {
+    #[cfg(test)]
+    FENCE_SCANS.with(|n| n.set(n.get() + 1));
+    let mut fences = Fences::default();
+    let mut current = None;
     let mut out: Vec<Range<usize>> = Vec::new();
     let mut img = 0usize;
     for (ev, range) in Parser::new_ext(text, options()).into_offset_iter() {
+        match &ev {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) => {
+                current = Some((range.clone(), range.start));
+            }
+            Event::Text(_) => {
+                if let Some((_, end)) = &mut current {
+                    *end = range.end;
+                }
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some(fence) = current.take() {
+                    fences.0.push(fence);
+                }
+            }
+            _ => {}
+        }
         match ev {
             Event::Start(Tag::Image { .. }) => img += 1,
             Event::End(TagEnd::Image) => img = img.saturating_sub(1),
@@ -212,7 +261,7 @@ pub fn literal_spans(text: &str) -> Vec<Range<usize>> {
             _ => {}
         }
     }
-    out
+    (out, fences)
 }
 
 /// tight なリストの項目の文字は、最初の行内要素の範囲から段落の範囲を作るので、
