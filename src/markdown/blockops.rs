@@ -1662,7 +1662,7 @@ mod tests {
                         let rg = code_src(&src);
                         let BlockKind::Code { text, .. } = &find_block(&doc.blocks, rg.start).unwrap().kind else { panic!() };
                         let at = src.find("- item").unwrap() - pre.len();
-                        assert_eq!(crate::md_in_code_fence(&src, at), text.contains("- item"), "{src:?}");
+                        assert_eq!(crate::markdown::parse::code_context(&src, at).is_some(), text.contains("- item"), "{src:?}");
                     }
                 }
             }
