@@ -657,11 +657,11 @@ pub fn parse_tsv(s: &str) -> Vec<Vec<String>> {
 
 /// 貼り付けた文字列が、表 (2 列以上か 2 行以上の TSV) として扱えるか。表なら読んだ結果
 pub fn tsv_table(s: &str) -> Option<Vec<Vec<String>>> {
-    if !s.contains('\t') {
+    if !s.contains(['\t', '\n']) {
         return None;
     }
     let g = parse_tsv(s);
-    (g.iter().any(|r| r.len() >= 2)).then_some(g)
+    (g.len() >= 2 || g.iter().any(|r| r.len() >= 2)).then_some(g)
 }
 
 /// TSV の値を、セルの中身の原文にする (前後の空白を除き、改行は `<br>`、`|` は `\|`)
