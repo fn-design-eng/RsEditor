@@ -60,10 +60,8 @@ fn lines(text: &str, src: &Range<usize>) -> Vec<Line> {
     while pos < end {
         let le = text[pos..end].find('\n').map_or(end, |i| pos + i);
         let full_start = if first { text[..pos].rfind('\n').map_or(0, |i| i + 1) } else { pos };
-        let content = text[pos..le].trim_end_matches('\r');
-        if content.trim().is_empty() {
-            break;
-        }
+        // 表の終端は解析器の範囲に従う。全角空白だけの本文行も飛ばさない。
+        let content = text[pos..le].strip_suffix('\r').unwrap_or(&text[pos..le]);
         let start = if first {
             pos
         } else {
@@ -694,7 +692,7 @@ impl TableClip {
         let doc = super::parse(md);
         doc.blocks.iter().find_map(|b| match &b.kind {
             BlockKind::Table { aligns, cells, .. } => Some(TableClip {
-                source: Some(clip_lines(md, b)),
+                source: Some(clip_lines(md, b)?),
                 aligns: aligns.clone(),
                 cells: cells.iter().map(|r| r.iter().map(|c| md.get(c.src.clone()).unwrap_or("").to_string()).collect()).collect(),
             }),
@@ -751,11 +749,16 @@ impl TableClip {
     }
 }
 
-fn clip_lines(text: &str, table: &Block) -> Vec<String> {
+fn clip_lines(text: &str, table: &Block) -> Option<Vec<String>> {
+    let BlockKind::Table { cells, .. } = &table.kind else { return None };
+    let rows = lines(text, &table.src);
+    if rows.len() != cells.len() + 1 {
+        return None;
+    }
     let prefix = super::blockops::prefix_for(text, table.src.start);
-    lines(text, &table.src).iter().map(|l| {
+    Some(rows.iter().map(|l| {
         text[l.full_start..l.end].strip_prefix(&prefix).unwrap_or(&text[l.start..l.end]).to_string()
-    }).collect()
+    }).collect())
 }
 
 /// 表の範囲の写し (ないセルは空)
@@ -769,7 +772,7 @@ pub fn range_clip(text: &str, table_start: usize, rows: (usize, usize), cols: (u
         .collect();
     let aligns = (c0..=c1).map(|c| aligns.get(c).copied().unwrap_or(Align::None)).collect();
     let whole = matches!(&t.kind, BlockKind::Table { cells, .. } if r0 == 0 && r1 + 1 == cells.len() && c0 == 0 && c1 + 1 == ncol_of(t));
-    Some(TableClip { aligns, cells, source: whole.then(|| clip_lines(text, t)) })
+    Some(TableClip { aligns, cells, source: if whole { Some(clip_lines(text, t)?) } else { None } })
 }
 
 /// 非表示部分を持つ表の貼り付け。貼り付け先にも保護が必要な原文があれば上書きしない。
@@ -788,7 +791,7 @@ pub(super) fn replace_whole(text: &str, start: usize, clip: &TableClip) -> Optio
     let new = splice(text, vec![(start..end, clip.markdown("", eol_of(text)))]);
     let parsed = super::parse(&new);
     let after = find_table(&parsed.blocks, start)?;
-    if clip.source.as_ref()? != &clip_lines(&new, after) {
+    if clip.source.as_ref()? != &clip_lines(&new, after)? {
         return None;
     }
     Some(new)
@@ -1331,6 +1334,35 @@ mod tests {
                                 let lines: Vec<_> = new.split(eol).collect();
                                 assert!(lines[2].ends_with(&tail), "{new:?}");
                                 assert!(lines[3].ends_with(&tail.replace("保留", "発注済")), "{new:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review5_clip_covers_parser_rows() {
+        for eol in ["\n", "\r\n"] {
+            for (head, cont) in [("", ""), ("> ", "> "), ("- ", "  "), ("> - ", ">   ")] {
+                for width in 2..=4 {
+                    let header = vec!["h"; width].join("|");
+                    let sep = vec!["---"; width].join("|");
+                    for space in ["　", "\u{a0}", " \u{2003}", "　\t", " ", "\t", ""] {
+                        for slashes in 0..=3 {
+                            let tail = format!("{}|{}保留", vec!["値"; width].join("|"), "\\".repeat(slashes));
+                            let raw = [&header[..], &sep, "a|b", space, &tail];
+                            let text = format!("{head}{}", raw.join(&format!("{eol}{cont}")));
+                            let doc = super::super::parse(&text);
+                            let t = find_table(&doc.blocks, head.len()).unwrap_or_else(|| panic!("{text:?}"));
+                            let BlockKind::Table { cells, .. } = &t.kind else { unreachable!() };
+                            let clip = range_clip(&text, head.len(), (0, cells.len()-1), (0, width-1)).unwrap();
+                            let md = clip.markdown("", eol);
+                            assert_eq!(md, raw[..cells.len()+1].join(eol), "{text:?}");
+                            assert_eq!(TableClip::from_markdown(&md).as_ref(), Some(&clip), "{text:?}");
+                            if !space.trim_matches([' ', '\t']).is_empty() {
+                                assert!(md.ends_with(&tail) && clip.needs_source(), "{text:?}");
                             }
                         }
                     }

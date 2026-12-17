@@ -1405,17 +1405,34 @@ fn md_table_paste_clip(text: &str, a: usize, b: usize, clip: &markdown::tableops
     Some(out)
 }
 
+/// 囲みの親の引用符と字下げだけを写す。コード本文の引用符・リストの印は続けない。
+fn md_code_indent(line: &str, depth: usize, fullwidth: bool) -> Option<MdEdit> {
+    if depth == 0 {
+        return None;
+    }
+    let mut rest = line;
+    for _ in 0..depth {
+        rest = rest.trim_start_matches([' ', '\t']).strip_prefix('>')?;
+    }
+    let end = line.len() - rest.len() + line_indent(rest, rest.len(), fullwidth).len();
+    Some(MdEdit::Newline(line[..end].to_string()))
+}
+
 /// Markdown の文書で、キャレット (`caret`。バイト) のある行で Enter を押したときの書き換え。
 /// - 強制改行 (行末の空白 2 つ以上・`\`) の行: 同じ段落の続きの位置から始める (印は付けない)
 /// - リスト・引用の行: 同じ要素で次の行を始める (番号は 1 つ進め、タスクは未完了で)
 /// - 空の項目 (行頭の要素だけで、キャレットが行末): 1 つ上の階層へ戻す (改行はしない)
 /// どれでもなければ `None` (今までどおり、行頭の空白を写す)
-fn md_enter_edit(text: &str, caret: usize) -> Option<MdEdit> {
+fn md_enter_edit(text: &str, caret: usize, shift: bool, fullwidth: bool) -> Option<MdEdit> {
     let caret = caret.min(text.len());
     let line_start = text[..caret].rfind('\n').map_or(0, |p| p + 1);
     let line_end = text[caret..].find('\n').map_or(text.len(), |p| caret + p);
-    if md_in_code_fence(text, line_start) {
-        return None;
+    if let Some(depth) = markdown::parse::fence_quote_depth(text, line_start) {
+        return md_code_indent(&text[line_start..caret], depth, fullwidth);
+    }
+    if shift {
+        let (n, pre) = md_line_prefix(&text[line_start..caret]);
+        return (n > 0).then_some(MdEdit::Newline(pre));
     }
     let line_full = text[line_start..line_end].trim_end_matches('\r');
     let cur = md_parse_line(line_full);
@@ -1559,13 +1576,7 @@ fn apply_auto_indent(
     // Shift+Enter は、印を付けずに同じ段落の続きの位置から始める
     let enter_edit = |shift: bool| -> MdEdit {
         if markdown {
-            if shift {
-                let ls = text[..caret].rfind('\n').map_or(0, |p| p + 1);
-                let (n, pre) = md_line_prefix(&text[ls..caret]);
-                if n > 0 && !md_in_code_fence(text, ls) {
-                    return MdEdit::Newline(pre);
-                }
-            } else if let Some(e) = md_enter_edit(text, caret) {
+            if let Some(e) = md_enter_edit(text, caret, shift, fullwidth) {
                 if sel_empty || matches!(e, MdEdit::Newline(_)) {
                     return e;
                 }
@@ -15592,12 +15603,42 @@ mod undo_tests {
         assert_eq!(md_parse_line("- [ ] 今日").marker.unwrap().task.as_deref(), Some("[ ] "));
         assert_eq!(md_parse_line("- **今日**").prefix_len, 2);
         // (位置はバイト。行の終わりで Enter)
-        assert!(md_enter_edit("- **今日**の一日", "- **今日**の一日".len()).is_some());
+        assert!(md_enter_edit("- **今日**の一日", "- **今日**の一日".len(), false, false).is_some());
+    }
+
+    #[test]
+    fn review5_quote_code_enter() {
+        for eol in ["\n", "\r\n"] {
+            for (open, prefix) in [("> - ", ">   "), ("> ", "> "), ("- > ", "  > "), ("> > 1. ", "> >    ")] {
+                for body in ["abc", "- item", "1. item", "> literal", "\tcode"] {
+                    let src = format!("{open}~~~{eol}{prefix}{body}{eol}{prefix}~~~");
+                    let pos = src.find(body).unwrap() + body.len();
+                    let Some(MdEdit::Newline(indent)) = md_enter_edit(&src, pos, false, false) else { panic!("{src:?}") };
+                    let ws = if body.starts_with('\t') { "\t" } else { "" };
+                    let mut out = src.clone();
+                    out.insert_str(pos, &format!("{eol}{indent}def"));
+                    assert_eq!(out, format!("{open}~~~{eol}{prefix}{body}{eol}{prefix}{ws}def{eol}{prefix}~~~"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review5_source_enter_keeps_quote() {
+        for key in [enter(), shift_enter()] {
+            let mut h = Harness::with_indent("> - ~~~\n>   abc\n>   ~~~");
+            h.markdown = true;
+            let n = "> - ~~~\n>   abc".len();
+            h.select(n, n);
+            h.frame(0.05, vec![key]);
+            h.frame(0.05, vec![egui::Event::Text("def".into())]);
+            assert_eq!(h.text, "> - ~~~\n>   abc\n>   def\n>   ~~~");
+        }
     }
 
     #[test]
     fn md_enter_and_backspace_rules() {
-        let nl = |t: &str| md_enter_edit(t, t.len());
+        let nl = |t: &str| md_enter_edit(t, t.len(), false, false);
         let line = |s: &str| Some(MdEdit::Newline(s.to_string()));
         // 同じ要素で続ける (番号は進め、タスクは未完了に)
         assert_eq!(nl("- a"), line("- "));
@@ -15623,7 +15664,7 @@ mod undo_tests {
         assert_eq!(nl("```\n- a"), None, "コードブロックの中");
         assert_eq!(nl("```\nx\n```\n- a"), line("- "), "閉じたコードブロックの後");
         // 行頭の要素の中にキャレットがあるときは今までどおり
-        assert_eq!(md_enter_edit("- a", 1), None);
+        assert_eq!(md_enter_edit("- a", 1, false, false), None);
         // 空の項目: 一番上は印を消し、入れ子は親の次の項目へ戻す
         let rep = |r: std::ops::Range<usize>, s: &str| Some(MdEdit::ReplaceLine(r, s.to_string()));
         assert_eq!(nl("- "), rep(0..2, ""));

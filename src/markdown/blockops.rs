@@ -988,6 +988,10 @@ pub struct CodeShape {
 
 /// コードブロック (`src`) の構造を調べる
 pub fn code_shape(text: &str, src: &Range<usize>) -> CodeShape {
+    code_shape_with(text, src, |at| super::parse::closes_code(text, src, at))
+}
+
+pub(super) fn code_shape_with(text: &str, src: &Range<usize>, closes: impl FnOnce(usize) -> bool) -> CodeShape {
     let end = src.end.min(text.len());
     let start = src.start.min(end);
     let s = &text[start..end];
@@ -1015,7 +1019,7 @@ pub fn code_shape(text: &str, src: &Range<usize>) -> CodeShape {
         let last = line.trim_end_matches([' ', '\t', '\r']);
         let at = end - line.len();
         // 字下げ・引用・リスト・末尾の空白を独自に判定せず、本文に含まれる候補をすべて除く。
-        if last.len() >= run && last.bytes().all(|b| b == fc as u8) && super::parse::closes_code(text, src, at) {
+        if last.len() >= run && last.bytes().all(|b| b == fc as u8) && closes(at) {
             closed = true;
             region_end = last_ls;
             close = at..at + last.len();
@@ -1050,12 +1054,13 @@ pub fn code_region_text(shape: &CodeShape, prefix: &str, buf: &str, crlf: bool) 
 /// コードブロックの中身 (と、囲みなら情報文字列) を書き換える。返すのは、新しい全文と、書き換えたあとのブロックの範囲。
 /// 囲みコードでは、フェンスの行はそのまま (情報文字列を除く)
 pub fn write_code(text: &str, src: &Range<usize>, prefix: &str, buf: &str, info: Option<&str>) -> (String, Range<usize>) {
-    write_code_window(text, src, 0..text.len(), prefix, buf, info)
+    write_code_window(text, src, 0..text.len(), prefix, buf, info, code_shape(text, src))
 }
 
 /// 囲みは親のリスト・引用を含む全文で判定し、書き換えは指定された行の範囲だけで行う。
-pub fn write_code_window(full: &str, source: &Range<usize>, window: Range<usize>, prefix: &str, buf: &str, info: Option<&str>) -> (String, Range<usize>) {
-    let mut shape = code_shape(full, source);
+pub(super) fn write_code_window(
+    full: &str, source: &Range<usize>, window: Range<usize>, prefix: &str, buf: &str, info: Option<&str>, mut shape: CodeShape,
+) -> (String, Range<usize>) {
     let local = |r: &Range<usize>| r.start - window.start..r.end - window.start;
     let src = &local(source);
     shape.region = local(&shape.region);

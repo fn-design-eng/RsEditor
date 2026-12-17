@@ -962,26 +962,8 @@ pub(super) fn trim_md(md: &str) -> String {
         if !matches!(b.kind, BlockKind::Code { .. }) || b.src.end < t.trim_end_matches('\n').len() {
             return false;
         }
-        // 開きのフェンス (` か ~ を 3 つ以上)。字下げのコードならフェンスなし (後ろの空行はコードに入らない)
-        let src = &t[b.src.start..b.src.end.min(t.len())];
-        let first = src.lines().next().unwrap_or("").trim_start();
-        let Some(c) = first.chars().next().filter(|c| *c == '`' || *c == '~') else { return false };
-        let n = first.chars().take_while(|x| *x == c).count();
-        if n < 3 {
-            return false;
-        }
-        // 閉じのフェンス: 開きと同じ文字だけが、開きと同じ数以上並ぶ行 (最初の行は除く)
-        // (行頭の字下げは空白 3 つまで。フェンスの後ろは空白・タブだけ)
-        let closed = src.lines().skip(1).any(|l| {
-            let ind = l.len() - l.trim_start_matches(' ').len();
-            if ind > 3 {
-                return false;
-            }
-            let rest = &l[ind..];
-            let run = rest.chars().take_while(|x| *x == c).count();
-            run >= n && rest[run * c.len_utf8()..].trim_matches([' ', '\t']).is_empty()
-        });
-        !closed
+        let shape = ops::code_shape(t, &b.src);
+        shape.fenced && !shape.closed
     });
     if open_code { t.to_string() } else { t.trim_end_matches('\n').to_string() }
 }
