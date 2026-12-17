@@ -3154,7 +3154,7 @@ checksum = "3cd14fd5e3b777a7422cca79358c57a8f6e3a703d9ac187448d0daf220c2407f"
 
 [[package]]
 name = "rs_editor"
-version = "2.0.0-dev226"
+version = "2.0.0-dev227"
 dependencies = [
  "chardetng",
  "eframe",
