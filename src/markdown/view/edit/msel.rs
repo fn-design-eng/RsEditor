@@ -662,7 +662,7 @@ impl EdRt<'_> {
                     Do::Paste(t) => {
                         let result = if let Some(md) = self.input.blocks {
                             self.msel_replace(m, Some(Ins::Md(md)))
-                        } else if let Some(clip) = selected_table_clip(self.input.clip, self.input.sheet, &t) {
+                        } else if let Some(clip) = selected_table_clip(self.input.clip, self.input.paste_kind == tableops::PasteKind::Table, &t) {
                             self.paste_selected_table(Some(m), &clip, &mut None)
                         } else {
                             self.msel_replace(m, Some(Ins::Plain(&t.replace("\r\n", "\n"))))
