@@ -1936,7 +1936,7 @@ mod tests {
                 let blocks = parsed_page(p);
                 let hl = Highlight::new(&[], None);
                 let mut heights = Vec::new();
-                for _ in 0..8 {
+                crate::math::settled_frames(8, || {
                     let _ = ctx.run(egui::RawInput::default(), |ctx| {
                         egui::CentralPanel::default().show(ctx, |ui| {
                             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1946,7 +1946,8 @@ mod tests {
                             });
                         });
                     });
-                }
+                    ((), crate::markdown::view::math_pending(&ctx) == 0)
+                });
                 let last = *heights.last().unwrap();
                 assert!(last > 100.0, "{name}: {last}");
                 // 最後の 2 回で高さが変わらない (行き来しない)
@@ -1983,19 +1984,13 @@ mod tests {
             ctx.set_fonts(crate::build_font_definitions());
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 420.0));
             // 数式の組版 (別のスレッド) が終わり、移動の要求が出し直されなくなるまで描く
-            let mut calm = 0;
-            for _ in 0..600 {
-                std::thread::sleep(std::time::Duration::from_millis(3));
+            crate::math::settled_frames(5, || {
                 let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
                 let _ = ctx.run(raw, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| show_usage(ui, &mut st));
                 });
-                calm = if st.scroll_to.is_none() && crate::markdown::view::math_pending(&ctx) == 0 { calm + 1 } else { 0 };
-                if calm >= 5 {
-                    break;
-                }
-            }
-            assert!(calm >= 5, "{word}: 落ち着かない");
+                ((), st.scroll_to.is_none() && crate::markdown::view::math_pending(&ctx) == 0)
+            });
             let r: egui::Rect = ctx.data(|d| d.get_temp(selected_rect_id())).expect(word);
             // 画面全体ではなく、本文のスクロールの見える範囲 (タブの帯の裏に隠れていないこと) で見る
             let body: egui::Rect = ctx.data(|d| d.get_temp(body_rect_id())).expect(word);
@@ -2042,17 +2037,10 @@ mod tests {
                 ctx.set_fonts(crate::build_font_definitions());
                 let blocks = parsed_page(p);
                 let hl = Highlight::new(&[], None);
-                let mut stats: Vec<Vec<(f32, f32)>> = Vec::new();
-                let mut pending: Vec<usize> = Vec::new();
-                // 数式は別のスレッドで組むので、結果が届くまでは高さが変わる。5 回続けて同じ高さになるまで
-                // 描く (行き来していると、上限の回数でも落ち着かず、失敗する)
+                let mut prev = Vec::new();
+                // 別スレッドの仕事がなく、5 回続けて同じ高さになるまで描く。
                 let same = |a: &Vec<(f32, f32)>, b: &Vec<(f32, f32)>| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x.0 - y.0).abs() < 0.5 && (x.1 - y.1).abs() < 0.5);
-                for _ in 0..600 {
-                    // 数式の組版の待ちが残っている間は、落ち着いたと見なさない
-                    if pending.last() == Some(&0) && stats.len() >= 6 && (stats.len() - 5..stats.len()).all(|k| same(&stats[k], &stats[k - 1]) && pending[k] == 0) {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(3));
+                let (last, prev) = crate::math::settled_frames(5, || {
                     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
                     let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
                     // 記録は毎フレーム消してから描く (見本が描かれなくなっても、前の記録で通らないように)
@@ -2071,16 +2059,14 @@ mod tests {
                     let m: HashMap<egui::Id, (f32, f32)> = ctx.data(|d| d.get_temp(sample_stats_id())).unwrap_or_default();
                     let mut v: Vec<_> = m.into_iter().collect();
                     v.sort_by_key(|(k, _)| format!("{k:?}"));
-                    stats.push(v.into_iter().map(|(_, x)| x).collect());
-                    pending.push(crate::markdown::view::math_pending(&ctx));
-                }
-                let n = stats.len();
-                assert!(n < 600, "{name} @{w}: 高さが落ち着かない (数式の待ち {:?})", pending.last());
-                assert_eq!(pending[n - 1], 0, "{name} @{w}: 数式の組版の待ちが残っている");
-                let (last, prev) = (&stats[n - 1], &stats[n - 2]);
+                    let current: Vec<_> = v.into_iter().map(|(_, x)| x).collect();
+                    let ready = crate::markdown::view::math_pending(&ctx) == 0 && same(&current, &prev);
+                    let previous = std::mem::replace(&mut prev, current.clone());
+                    ((current, previous), ready)
+                });
                 assert!(!last.is_empty(), "{name} @{w}: 見本が描かれていない");
                 assert_eq!(last.len(), prev.len());
-                for (a, b) in last.iter().zip(prev) {
+                for (a, b) in last.iter().zip(&prev) {
                     assert!((a.0 - b.0).abs() < 0.5 && (a.1 - b.1).abs() < 0.5, "{name} @{w}: 行き来している {prev:?} -> {last:?}");
                     if a.0 < SAMPLE_PREVIEW_MAX_H {
                         assert!(a.0 <= a.1 + 0.5, "{name} @{w}: 内容 {} が表示 {} に収まらない", a.0, a.1);
@@ -2204,8 +2190,8 @@ mod tests {
                 ctx.set_fonts(crate::build_font_definitions());
                 let blocks = parsed_page(p);
                 let hl = Highlight::new(&[], None);
-                for _ in 0..60 {
-                    std::thread::sleep(std::time::Duration::from_millis(3));
+                crate::math::settled_frames(6, || {
+                    ctx.data_mut(|d| d.remove::<HashMap<egui::Id, (egui::Rect, egui::Rect, f32, f32)>>(sample_rects_id()));
                     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
                     let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
                     let _ = ctx.run(raw, |ctx| {
@@ -2218,7 +2204,8 @@ mod tests {
                             });
                         });
                     });
-                }
+                    ((), crate::markdown::view::math_pending(&ctx) == 0)
+                });
                 let m: HashMap<egui::Id, (egui::Rect, egui::Rect, f32, f32)> = ctx.data(|d| d.get_temp(sample_rects_id())).unwrap_or_default();
                 let mut rows: Vec<_> = m.values().copied().collect();
                 rows.sort_by(|a, b| a.2.total_cmp(&b.2));
