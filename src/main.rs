@@ -1406,13 +1406,25 @@ fn md_table_paste_clip(text: &str, a: usize, b: usize, clip: &markdown::tableops
 }
 
 /// 囲みの親の引用符と字下げだけを写す。コード本文の引用符・リストの印は続けない。
-fn md_code_indent(line: &str, depth: usize, fullwidth: bool) -> Option<MdEdit> {
-    if depth == 0 {
-        return None;
+fn md_code_indent(text: &str, line_start: usize, caret: usize, open: usize, depth: usize, fullwidth: bool) -> Option<MdEdit> {
+    // 開きの行のリスト記号は同じ幅の空白にする。
+    if open >= line_start {
+        return Some(MdEdit::Newline(markdown::blockops::prefix_for(text, open)));
     }
+    let line = &text[line_start..caret];
     let mut rest = line;
     for _ in 0..depth {
         rest = rest.trim_start_matches([' ', '\t']).strip_prefix('>')?;
+    }
+    // 空行で省略された親の字下げは、開きの行から復元する。
+    if rest.trim_matches([' ', '\t']).is_empty() {
+        let prefix = markdown::blockops::prefix_for(text, open);
+        if !line.starts_with(&prefix) {
+            return Some(MdEdit::Newline(prefix));
+        }
+    }
+    if depth == 0 {
+        return None; // 引用のない本文は通常の字下げを使う
     }
     let end = line.len() - rest.len() + line_indent(rest, rest.len(), fullwidth).len();
     Some(MdEdit::Newline(line[..end].to_string()))
@@ -1427,8 +1439,8 @@ fn md_enter_edit(text: &str, caret: usize, shift: bool, fullwidth: bool) -> Opti
     let caret = caret.min(text.len());
     let line_start = text[..caret].rfind('\n').map_or(0, |p| p + 1);
     let line_end = text[caret..].find('\n').map_or(text.len(), |p| caret + p);
-    if let Some(depth) = markdown::parse::fence_quote_depth(text, line_start) {
-        return md_code_indent(&text[line_start..caret], depth, fullwidth);
+    if let Some((open, depth)) = markdown::parse::fence_context(text, line_start, Some(caret)) {
+        return md_code_indent(text, line_start, caret, open, depth, fullwidth);
     }
     if shift {
         let (n, pre) = md_line_prefix(&text[line_start..caret]);
@@ -15604,6 +15616,58 @@ mod undo_tests {
         assert_eq!(md_parse_line("- **今日**").prefix_len, 2);
         // (位置はバイト。行の終わりで Enter)
         assert!(md_enter_edit("- **今日**の一日", "- **今日**の一日".len(), false, false).is_some());
+    }
+
+    #[test]
+    fn review6_fence_enter_matrix() {
+        for (open, prefix) in [
+            ("> - ", ">   "), ("- ", "  "), ("1. ", "   "), ("> 12) ", ">     "),
+            ("- > ", "  > "), ("> > 1. ", "> >    "), ("- - ", "    "), ("- > 1. ", "  >    "),
+            ("> ", "> "), ("- 値\n\n  ", "  "), ("-\t", " \t"),
+        ] {
+            for mark in ["~~~", "```"] {
+                for eol in ["\n", "\r\n"] {
+                    for shift in [false, true] {
+                        let start = format!("{open}{mark}rust").replace('\n', eol);
+                        let blank = prefix.trim_end();
+                        for (line, expected, closed) in [
+                            (start.clone(), prefix, false),
+                            (format!("{start}{eol}{prefix}abc{eol}{blank}"), prefix, false),
+                            (format!("{start}{eol}{prefix}- xyz"), prefix, false),
+                            (format!("{start}{eol}{prefix}{mark}"), prefix, true),
+                        ] {
+                            let pos = line.len();
+                            let src = format!("{line}{eol}{prefix}end{eol}{prefix}{mark}");
+                            let indent = match md_enter_edit(&src, pos, shift, false) {
+                                Some(MdEdit::Newline(s)) => s,
+                                None => line_indent(&src, pos, false).to_string(),
+                                _ => panic!("{line:?}"),
+                            };
+                            assert_eq!(indent, expected, "{line:?}, shift={shift}");
+                            let mut out = src.clone();
+                            out.insert_str(pos, &format!("{eol}{indent}NEW"));
+                            let doc = markdown::parse(&out);
+                            let at = out.find(mark).unwrap();
+                            let b = markdown::blockops::find_block(&doc.blocks, at).unwrap();
+                            let markdown::BlockKind::Code { text, .. } = &b.kind else { panic!("{out:?}") };
+                            assert_eq!(text.contains("NEW"), !closed, "{out:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review6_enter_on_short_blank() {
+        for (src, want) in [("> - ~~~\n>   abc\n>", ">   "), ("1. ~~~\n   abc\n", "   ")] {
+            let mut h = Harness::with_indent(src);
+            h.markdown = true;
+            h.select(src.len(), src.len());
+            h.frame(0.05, vec![enter()]);
+            h.frame(0.05, vec![egui::Event::Text("def".into())]);
+            assert_eq!(h.text, format!("{src}\n{want}def"));
+        }
     }
 
     #[test]

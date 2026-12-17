@@ -558,17 +558,21 @@ fn cell_splice(text: &str, inner: Range<usize>, body: &str) -> (Range<usize>, St
 
 /// 開始位置が `start` の表を探す (引用・リストの中も)
 pub fn find_table(blocks: &[Block], start: usize) -> Option<&Block> {
+    lookup_table(blocks, Some(start))
+}
+
+fn lookup_table(blocks: &[Block], start: Option<usize>) -> Option<&Block> {
     for b in blocks {
         match &b.kind {
-            BlockKind::Table { .. } if b.src.start == start => return Some(b),
+            BlockKind::Table { .. } if start.is_none_or(|pos| b.src.start == pos) => return Some(b),
             BlockKind::Quote { blocks } | BlockKind::Footnote { blocks, .. } => {
-                if let Some(t) = find_table(blocks, start) {
+                if let Some(t) = lookup_table(blocks, start) {
                     return Some(t);
                 }
             }
             BlockKind::List { items, .. } => {
                 for it in items {
-                    if let Some(t) = find_table(&it.blocks, start) {
+                    if let Some(t) = lookup_table(&it.blocks, start) {
                         return Some(t);
                     }
                 }
@@ -679,33 +683,58 @@ pub struct TableClip {
     pub cells: Vec<Vec<String>>,
     /// 表全体のコピーだけ、行末や非表示列を含む行の原文を持つ。
     pub(super) source: Option<Vec<String>>,
+    /// 専用形式から読み戻した原文。元の位置への貼り戻しだけで使う。
+    pub(super) original: Option<String>,
 }
 
 impl TableClip {
     /// TSV の値から (セルの中身の原文にする)
     pub fn from_tsv(grid: &[Vec<String>]) -> TableClip {
-        TableClip { source: None, aligns: Vec::new(), cells: grid.iter().map(|r| r.iter().map(|v| tsv_cell(v)).collect()).collect() }
+        TableClip { original: None, source: None, aligns: Vec::new(), cells: grid.iter().map(|r| r.iter().map(|v| tsv_cell(v)).collect()).collect() }
     }
 
     /// Markdown の表 (最初の表) から
     pub fn from_markdown(md: &str) -> Option<TableClip> {
-        let doc = super::parse(md);
-        doc.blocks.iter().find_map(|b| match &b.kind {
-            BlockKind::Table { aligns, cells, .. } => Some(TableClip {
-                source: Some(clip_lines(md, b)?),
+        fn read(text: &str) -> Option<TableClip> {
+            let doc = super::parse(text);
+            let b = lookup_table(&doc.blocks, None)?;
+            let BlockKind::Table { aligns, cells, .. } = &b.kind else { return None };
+            Some(TableClip {
+                original: None,
+                source: Some(clip_lines(text, b)?),
                 aligns: aligns.clone(),
-                cells: cells.iter().map(|r| r.iter().map(|c| md.get(c.src.clone()).unwrap_or("").to_string()).collect()).collect(),
-            }),
-            _ => None,
+                cells: cells.iter().map(|r| r.iter().map(|c| text.get(c.src.clone()).unwrap_or("").to_string()).collect()).collect(),
+            })
+        }
+        let mut clip = read(md).or_else(|| {
+            // リストの続きの行だけを切り出すと、深い字下げがコードとして読まれることがある。
+            let first = md.lines().next()?;
+            let prefix = &first[..first.len() - first.trim_start_matches([' ', '\t', '>']).len()];
+            if prefix.is_empty() {
+                return None;
+            }
+            let body = md.lines().map(|line| line.strip_prefix(prefix).unwrap_or(line)).collect::<Vec<_>>().join("\n");
+            read(&body)
+        })?;
+        clip.original = Some(md.to_string());
+        Some(clip)
+    }
+
+    /// 行の接頭辞と改行は貼り付け先に依存する。セル・寄せ・非表示部分を含む各行を照合する。
+    pub(super) fn same_table(&self, other: &Self) -> bool {
+        self.cells == other.cells && self.aligns == other.aligns && self.source == other.source
+    }
+
+    pub(super) fn has_hidden_columns(&self) -> bool {
+        self.source.as_ref().is_some_and(|lines| {
+            let width = self.ncol();
+            lines.iter().any(|s| !hidden_tail(row_tail(s, width)).is_empty())
         })
     }
 
     /// 表示セルだけのコピーでは失われる非表示列・行末の空白があるか。
     pub(super) fn needs_source(&self) -> bool {
-        self.source.as_ref().is_some_and(|lines| {
-            let width = self.ncol();
-            lines.iter().any(|s| s.ends_with([' ', '\t']) || !hidden_tail(row_tail(s, width)).is_empty())
-        })
+        self.has_hidden_columns() || self.source.as_ref().is_some_and(|lines| lines.iter().any(|s| s.ends_with([' ', '\t'])))
     }
 
     /// 列の数
@@ -772,7 +801,7 @@ pub fn range_clip(text: &str, table_start: usize, rows: (usize, usize), cols: (u
         .collect();
     let aligns = (c0..=c1).map(|c| aligns.get(c).copied().unwrap_or(Align::None)).collect();
     let whole = matches!(&t.kind, BlockKind::Table { cells, .. } if r0 == 0 && r1 + 1 == cells.len() && c0 == 0 && c1 + 1 == ncol_of(t));
-    Some(TableClip { aligns, cells, source: if whole { Some(clip_lines(text, t)?) } else { None } })
+    Some(TableClip { original: None, aligns, cells, source: if whole { Some(clip_lines(text, t)?) } else { None } })
 }
 
 /// 非表示部分を持つ表の貼り付け。貼り付け先にも保護が必要な原文があれば上書きしない。
@@ -1221,7 +1250,7 @@ mod tests {
         assert_eq!(c.cells, vec![vec!["a", "**b**"], vec!["1", "x<br>y"], vec!["`c\\|d`", ""]]);
         let md = c.markdown("", "\n");
         assert_eq!(md, t.trim_end_matches('\n'), "表全体は区切り行と省略セルも原文を保つ");
-        assert_eq!(TableClip::from_markdown(&md).unwrap(), c, "Markdown から読み戻せる");
+        assert!(TableClip::from_markdown(&md).unwrap().same_table(&c), "Markdown から読み戻せる");
         let h = range_html(t, 0, (0, 1), (0, 1)).unwrap();
         assert_eq!(
             h,
@@ -1360,7 +1389,7 @@ mod tests {
                             let clip = range_clip(&text, head.len(), (0, cells.len()-1), (0, width-1)).unwrap();
                             let md = clip.markdown("", eol);
                             assert_eq!(md, raw[..cells.len()+1].join(eol), "{text:?}");
-                            assert_eq!(TableClip::from_markdown(&md).as_ref(), Some(&clip), "{text:?}");
+                            assert!(TableClip::from_markdown(&md).unwrap().same_table(&clip), "{text:?}");
                             if !space.trim_matches([' ', '\t']).is_empty() {
                                 assert!(md.ends_with(&tail) && clip.needs_source(), "{text:?}");
                             }

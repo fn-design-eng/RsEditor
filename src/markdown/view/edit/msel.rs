@@ -401,9 +401,8 @@ impl EdRt<'_> {
     fn msel_md(&self, m: MSel) -> Option<String> {
         let text = self.input.text;
         if m.all {
-            // 原文のまま (行末の空白・タブも残す。文書の最後の改行だけ除く)
-            let t = text.replace("\r\n", "\n");
-            return Some(t.strip_suffix('\n').unwrap_or(&t).to_string());
+            // 全文の専用形式は、改行の種類・末尾の改行の有無を含む原文そのもの。
+            return Some(text.to_string());
         }
         let (_, f, _, l) = self.msel_order(m)?;
         let fb = ops::find_block(self.blocks, f.leaf)?;
@@ -678,6 +677,11 @@ impl EdRt<'_> {
 /// 葉 `first.leaf` の `first.ch` から葉 `last.leaf` の `last.ch` までを消し (`insert` があれば、その Markdown に置き換え)、
 /// 書き換えた全文と、編集を続ける場所を返す。前後の残りは、前の葉の種類 (見出しの段階)・入れ物でつなぐ
 pub(super) fn replace_span(ed: &EdRt, first: MPos, last: MPos, insert: Option<Ins>, all: bool) -> Option<(String, Landing)> {
+    let insert = match insert {
+        Some(Ins::Md(md)) if all => return Some(document_paste(md, ed.base_dir.as_deref())),
+        Some(Ins::Md(md)) => Some(Ins::Md(fragment(md))),
+        other => other,
+    };
     let text = ed.cur_text().to_string();
     let doc = crate::markdown::parse(&text);
     if !all {
@@ -938,6 +942,16 @@ pub(super) fn remove_lines(text: &str, src: &Range<usize>) -> (String, usize) {
         le = (ops::line_end(text, le) + 1).min(text.len());
     }
     (format!("{}{}", &text[..ls], &text[le..]), ls)
+}
+
+/// 全文の置換と、切り取り後に空になった文書への貼り付けは、前後に改行を補わない。
+pub(super) fn document_paste(md: &str, base: Option<&std::path::Path>) -> (String, Landing) {
+    (md.to_string(), land_before(md, md.len(), base))
+}
+
+/// 文書の一部として挿入するときは、貼り付け先が補う終端改行を 1 個だけ除く。
+pub(super) fn fragment(md: &str) -> &str {
+    md.strip_suffix("\r\n").or_else(|| md.strip_suffix('\n')).unwrap_or(md)
 }
 
 /// 貼り付ける Markdown の前後の改行を除く。ただし最後が閉じていないコードブロックなら、後ろの改行 (コードの空行) は残す
