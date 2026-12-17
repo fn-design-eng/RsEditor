@@ -219,10 +219,19 @@ struct CodeAct {
     synced: String,
 }
 
+/// 表を切り取った直後の空の段落でだけ、同じ原文を同じ場所へ戻せるようにする。
+#[derive(Clone)]
+struct TableCut {
+    pos: usize,
+    table: usize,
+    raw: Arc<str>,
+}
+
 /// 編集中の状態 (`Context` の一時データに持つ)
 #[derive(Clone)]
 struct Active {
     anchor: Anchor,
+    table_cut: Option<TableCut>,
     /// 見出しの段階 (段落なら `None`)
     level: Option<u8>,
     rich: RichText,
@@ -614,6 +623,7 @@ impl Active {
     fn blank(anchor: Anchor) -> Active {
         Active {
             anchor,
+            table_cut: None,
             level: None,
             rich: RichText::default(),
             buf: String::new(),
@@ -2361,13 +2371,13 @@ fn range_tsv(text: &str, sel: TSel) -> Option<String> {
 fn table_copy(ed: &EdRt, sel: TSel, cut: bool) -> Option<(TableCopy, Option<Range<usize>>)> {
     let text = ed.cur_text();
     let clip = tableops::range_clip(text, sel.table, sel.rows(), sel.cols())?;
-    // 専用形式の書き込みが失敗して表示セルだけの TSV になる場合にも、元の表を失わない。
-    if cut && (clip.needs_source() || clip.source.is_some() != is_whole(ed, sel)) {
+    // 専用形式を書けず TSV だけになった場合に失われる非表示列があれば、切り取らない。
+    if cut && (clip.has_hidden_columns() || clip.source.is_some() != is_whole(ed, sel)) {
         return None;
     }
-    // 表全体は削除する範囲そのものを専用形式に入れる。親の記号まで消す入れ子は切り取らない。
+    // 表全体は削除する範囲そのものを専用形式に入れる。直前の空行は文書に残す。
     let remove = if cut && clip.source.is_some() {
-        let table = ed.blocks.iter().find(|b| b.src.start == sel.table && matches!(b.kind, BlockKind::Table { .. }))?;
+        let table = tableops::find_table(ed.blocks, sel.table)?;
         let start = ops::line_start(text, table.src.start);
         let end = text.len() - text.get(table.src.end..)?.trim_start_matches(['\r', '\n']).len();
         Some(start..end)
@@ -2384,7 +2394,7 @@ fn table_copy(ed: &EdRt, sel: TSel, cut: bool) -> Option<(TableCopy, Option<Rang
         }
         None => clip.markdown("", "\r\n"),
     };
-    if md.contains('\0') || (clip.source.is_some() && tableops::TableClip::from_markdown(&md).as_ref() != Some(&clip)) {
+    if md.contains('\0') || (clip.source.is_some() && !tableops::TableClip::from_markdown(&md)?.same_table(&clip)) {
         return None;
     }
     let copy = TableCopy {
@@ -2424,7 +2434,7 @@ fn finish_table_removal(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range
 fn insert_table(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, rows: usize, cols: usize, pos: Option<usize>) -> bool {
     let Some(pos) = pos else { return false };
     let eol = if ed.cur_text().contains("\r\n") { "\r\n" } else { "\n" };
-    let clip = tableops::TableClip { source: None, aligns: Vec::new(), cells: vec![vec![String::new(); cols.max(1)]; rows.max(1)] };
+    let clip = tableops::TableClip { original: None, source: None, aligns: Vec::new(), cells: vec![vec![String::new(); cols.max(1)]; rows.max(1)] };
     let (new, r) = rich::insert_block_source(ed.cur_text(), pos, &clip.markdown("", eol));
     land_cell(ed, st, range, new, CellAt { table: r.start, row: 0, col: 0 }, Caret::End)
 }
@@ -2534,8 +2544,10 @@ fn range_keys(ctx: &egui::Context, ed: &mut EdRt, st: &mut Active, range: &mut O
                         // 表のすべてを切り取ったら、表を消す (一部なら中身を消す)
                         if let Some(r) = remove {
                             let mut new = ed.cur_text().to_string();
+                            let raw = Arc::from(&new[r.clone()]);
                             new.replace_range(r.clone(), "");
                             finish_table_removal(ed, st, range, new, r.start);
+                            st.table_cut = Some(TableCut { pos: r.start, table: s.table, raw });
                             changed = true;
                             break;
                         }
@@ -2597,6 +2609,16 @@ fn paste_table(
     }
     if let Some(clip) = clip {
         let applied = top_end.is_some_and(|pos| {
+            // 元の位置なら、通常の挿入で空行を増減せず、親の記号と字下げも含めて戻す。
+            if let Some(cut) = &st.table_cut {
+                if cut.pos == pos && matches!(st.anchor, Anchor::New(_)) && clip.original.as_deref() == Some(&*cut.raw) {
+                    let mut new = ed.cur_text().to_string();
+                    new.insert_str(pos, &cut.raw);
+                    let cell = CellAt { table: cut.table, row: 0, col: 0 };
+                    let restored = tableops::range_clip(&new, cell.table, (0, clip.cells.len().saturating_sub(1)), (0, clip.ncol() - 1));
+                    return restored.is_some_and(|t| t.same_table(clip)) && land_cell(ed, st, range, new, cell, Caret::End);
+                }
+            }
             let eol = if ed.cur_text().contains("\r\n") { "\r\n" } else { "\n" };
             let (new, r) = rich::insert_block_source(ed.cur_text(), pos, &clip.markdown("", eol));
             land_cell(ed, st, range, new, CellAt { table: r.start, row: 0, col: 0 }, Caret::End)
@@ -3973,19 +3995,22 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
 fn paste_blocks(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, md: &str, ctl: &Ctl) -> bool {
     let text = ed.cur_text().to_string();
     let base = ed.base_dir.clone();
-    let md = msel::trim_md(md);
-    let md = md.as_str();
+    if text.is_empty() && matches!(st.anchor, Anchor::New(0)) {
+        return apply_res(ed, st, range, Some(msel::document_paste(md, base.as_deref())));
+    }
     let res = match st.anchor {
         Anchor::Block(s) if st.code.is_none() => {
             msel::replace_span(ed, MPos { leaf: s, ch: ctl.sel.0 }, MPos { leaf: s, ch: ctl.sel.1 }, Some(msel::Ins::Md(md)), false)
         }
         Anchor::New(pos) => {
-            let (new, r) = rich::insert_block_source(&text, pos, md);
+            let md = msel::trim_md(msel::fragment(md));
+            let (new, r) = rich::insert_block_source(&text, pos, &md);
             let l = msel::land_before(&new, r.end, base.as_deref());
             Some((new, l))
         }
         Anchor::NewIn { pos, .. } if st.ghost.is_none() => {
-            let (new, r) = ops::insert_in_container(&text, pos, &st.prefix, md);
+            let md = msel::trim_md(msel::fragment(md));
+            let (new, r) = ops::insert_in_container(&text, pos, &st.prefix, &md);
             let l = msel::land_before(&new, r.end, base.as_deref());
             Some((new, l))
         }
@@ -6820,7 +6845,7 @@ short
         assert!(h.info.is_none(), "2 回目は文書全体");
         h.frame(vec![Event::Copy], None);
         let c = h.bcopy.clone().expect("copy");
-        assert_eq!(c.md, doc.trim_end());
+        assert_eq!(c.md, doc);
         assert!(c.html.contains("<h1>") && c.html.contains("<table>"), "{}", c.html);
         assert!(c.plain.contains("Title") && c.plain.contains("Some bold text"), "{}", c.plain);
         h.frame(vec![Event::Cut], None);
@@ -7334,6 +7359,82 @@ short
                 assert_eq!(h.frame(vec![Event::Copy], None).table_copy.unwrap().md, table.replace('\n', "\r\n"));
             }
         }
+    }
+
+    fn cut_table_after_text(src: &str) -> (H, TableCopy) {
+        let mut h = H::new(src);
+        h.click_block(0);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::ArrowRight, Modifiers::NONE);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::ArrowRight, SHIFT);
+        h.key(Key::ArrowDown, SHIFT);
+        assert!(h.info.is_some_and(|i| i.sel_cols == 2), "{src:?}");
+        let out = h.frame(vec![Event::Cut], None);
+        let copy = out.table_copy.unwrap_or_else(|| panic!("{src:?} {:?}", out.notice));
+        h.settle();
+        assert!(!h.text.contains("数量"), "{src:?}");
+        (h, copy)
+    }
+
+    fn cut_and_restore_table(src: &str) {
+        let (mut h, copy) = cut_table_after_text(src);
+        h.clip = Some(tableops::TableClip::from_markdown(&copy.md).unwrap());
+        h.frame(vec![Event::Paste(copy.tsv)], None);
+        h.settle();
+        assert_eq!(h.text, src);
+        assert!(h.info.is_some_and(|i| i.cell && i.cell_head));
+    }
+
+    #[test]
+    fn review6_table_cut_spacing() {
+        cut_and_restore_table("First\n\n  名前 | 数量\n  --- | ---\n  A | 10\n\n\nLast\n");
+        for indent in ["", " ", "  ", "   "] {
+            for eol in ["\n", "\r\n"] {
+                for (before, after) in [(2, 2), (3, 4), (4, 0), (2, 1)] {
+                    let end = if after > 1 { "Last\n" } else { "" };
+                    let src = format!("First{}{indent}| 名前 | 数量 |\n{indent}|:---|---:|\n{indent}| A\\|B | 10 |{}{end}",
+                        "\n".repeat(before), "\n".repeat(after));
+                    cut_and_restore_table(&src.replace('\n', eol));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review6_table_cut_nested() {
+        for (first, next) in [("> ", "> "), ("- ", "  "), ("> - ", ">   "), ("- > ", "  > "), ("1. ", "   "), ("> > ", "> > ")] {
+            for eol in ["\n", "\r\n"] {
+                for gap in ["\n\n", "\n\n\n\n"] {
+                    let src = format!("First{gap}{first}名前 | 数量\n{next}---|---\n{next}A | 10{gap}Last\n");
+                    cut_and_restore_table(&src.replace('\n', eol));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review6_table_cut_continuations() {
+        for eol in ["\n", "\r\n"] {
+            for (before, prefix) in [("- First\n\n", "    "), ("1. First\n\n", "     "), ("> - First\n>\n", ">     ")] {
+                let src = format!("{before}{prefix}名前 | 数量\n{prefix}---|---\n{prefix}A | 10\n\nLast\n");
+                cut_and_restore_table(&src.replace('\n', eol));
+            }
+        }
+    }
+
+    #[test]
+    fn review6_table_cut_then_different_clip() {
+        let (mut h, _) = cut_table_after_text("First\n\n  名前 | 数量\n  --- | ---\n  A | 10\n\n\nLast\n");
+        h.clip = tableops::TableClip::from_markdown("x|y\n---|---\n1|2");
+        h.frame(vec![Event::Paste("x\ty\r\n1\t2".into())], None);
+        h.settle();
+        assert_eq!(h.text, "First\n\nx|y\n---|---\n1|2\n\nLast\n");
+    }
+
+    #[test]
+    fn review6_table_cut_line_ends() {
+        cut_and_restore_table("First\n\n  名前 | 数量  \n  --- | ---\n  A | 10 \t\n\nLast\n");
     }
 
     #[test]
@@ -8129,7 +8230,7 @@ short
         h.key(Key::A, CTRL);
         assert!(h.info.is_none());
         h.frame(vec![Event::Copy], None);
-        assert_eq!(h.bcopy.as_ref().map(|c| c.md.as_str()), Some("---\n\nAa"));
+        assert_eq!(h.bcopy.as_ref().map(|c| c.md.as_str()), Some("---\n\nAa\n"));
         h.key(Key::Delete, Modifiers::NONE);
         assert_eq!(h.text, "");
     }
@@ -8238,7 +8339,7 @@ short
         h.key(Key::A, CTRL);
         h.key(Key::A, CTRL);
         h.frame(vec![Event::Copy], None);
-        assert_eq!(h.bcopy.as_ref().map(|c| c.md.as_str()), Some("Aa\n\n```\nabc  "));
+        assert_eq!(h.bcopy.as_ref().map(|c| c.md.as_str()), Some("Aa\n\n```\nabc  \n"));
     }
 
     // ---- dev32: 3 回目のレビューの指摘の回帰テスト ----
@@ -8434,6 +8535,56 @@ short
                     let closed = suffix.trim_matches(' ').is_empty();
                     let expected = if closed { md.trim_end_matches('\n') } else { &md };
                     assert_eq!(msel::trim_md(&md.replace('\n', "\r\n")), expected, "{md:?}");
+                }
+            }
+        }
+    }
+
+    fn whole_document_roundtrip(src: &str, cut: bool) {
+        let mut h = H::new(src);
+        h.click_block(0);
+        h.key(Key::A, CTRL);
+        h.key(Key::A, CTRL);
+        h.frame(vec![if cut { Event::Cut } else { Event::Copy }], None);
+        h.settle();
+        if cut {
+            assert_eq!(h.text, "");
+        }
+        h.blocks_clip = Some(h.bcopy.as_ref().unwrap().md.clone());
+        h.frame(vec![Event::Paste("x".into())], None);
+        h.settle();
+        assert_eq!(h.text, src, "cut={cut}");
+    }
+
+    #[test]
+    fn review6_paste_open_code_after_paragraph() {
+        for eol in ["\n", "\r\n"] {
+            let mut h = H::new(&format!("Before{eol}"));
+            h.click_block(0);
+            h.key(Key::End, Modifiers::NONE);
+            let md = "Aa\n\n~~~\nabc\n\n\n".replace('\n', eol);
+            h.blocks_clip = Some(md.clone());
+            h.frame(vec![Event::Paste("x".into())], None);
+            h.settle();
+            assert_eq!(h.text, format!("Before{eol}{eol}{md}"));
+        }
+    }
+
+    #[test]
+    fn review6_copy_paste_selected_document() {
+        whole_document_roundtrip("Aa\n\n~~~\nabc\n\n\n", false);
+    }
+
+    #[test]
+    fn review6_cut_paste_endings() {
+        for last in ["~~~\nabc", "~~~\nabc\n~~~\t", "```rs\nabc\n```　", "- ~~~\n  abc",
+                     "> - ~~~\n>   abc\n>", "~~~\nabc\n~~~", "Bb  ", "# 見出し"] {
+            for eol in ["\n", "\r\n"] {
+                for n in [0, 1, 3] {
+                    let src = format!("Aa\n\n{last}{}", "\n".repeat(n)).replace('\n', eol);
+                    for cut in [true, false] {
+                        whole_document_roundtrip(&src, cut);
+                    }
                 }
             }
         }
