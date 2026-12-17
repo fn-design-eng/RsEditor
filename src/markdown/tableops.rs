@@ -655,6 +655,15 @@ pub fn parse_tsv(s: &str) -> Vec<Vec<String>> {
     rows
 }
 
+/// 表と確認できたもの、文章を含むもの、形式の情報がない文字列を区別する。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PasteKind {
+    Table,
+    Text,
+    #[default]
+    Plain,
+}
+
 /// 貼り付けた文字列が、表 (2 列以上か 2 行以上の TSV) として扱えるか。表なら読んだ結果
 pub fn tsv_table(s: &str) -> Option<Vec<Vec<String>>> {
     if !s.contains(['\t', '\n']) {
