@@ -96,25 +96,20 @@ fn options() -> Options {
     Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_MATH | Options::ENABLE_FOOTNOTES
 }
 
-/// ソースの入力支援用。カーソル行までをプレビューと同じ設定で解析する。
-pub(crate) fn in_code_fence(text: &str, line_start: usize) -> bool {
-    code_context(text, line_start, false).is_some()
-}
-
 pub(crate) struct CodeContext {
     /// パーサーが認識したコードの開始位置と、親の引用の深さ。
     pub start: usize,
     pub quotes: usize,
 }
 
-/// Enter は開きの行・字下げコードも含める。囲みの内側だけを調べる呼び出しとは区別する。
-pub(crate) fn code_context(text: &str, line_start: usize, enter: bool) -> Option<CodeContext> {
+/// ソースの改行、BackSpace、表の貼り付けで同じ範囲をコードとして扱う。
+pub(crate) fn code_context(text: &str, line_start: usize) -> Option<CodeContext> {
     let rest = text.get(line_start..)?;
     let end = rest.find('\n').map_or(text.len(), |i| line_start + i + 1);
     let line = &text[line_start..end];
-    let before = &text[..if enter { end } else { line_start }];
-    let blank = enter && line.trim_matches([' ', '\t', '>', '\r', '\n']).is_empty();
-    if !(enter && (blank || line.contains("    ") || line.contains('\t')))
+    let before = &text[..end];
+    let blank = line.trim_matches([' ', '\t', '>', '\r', '\n']).is_empty();
+    if !blank && !line.contains("    ") && !line.contains('\t')
         && !before.contains("~~~") && !before.contains("```")
     {
         return None;
@@ -132,7 +127,7 @@ pub(crate) fn code_context(text: &str, line_start: usize, enter: bool) -> Option
             Event::Start(Tag::CodeBlock(kind)) => {
                 let fenced = matches!(kind, CodeBlockKind::Fenced(_));
                 let overlaps = range.end > line_start || (fenced && rest.is_empty() && range.end == line_start);
-                if overlaps && (enter || (fenced && range.start < line_start)) {
+                if overlaps {
                     return Some(CodeContext { start: range.start, quotes });
                 }
             }

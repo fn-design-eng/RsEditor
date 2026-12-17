@@ -150,8 +150,8 @@ pub struct EditIn<'a> {
     pub composing: bool,
     pub segs: &'a [crate::ime::Segment],
     pub format_cmd: Option<FormatCmd>,
-    /// このフレームの貼り付けが、表計算ソフト (Excel など) からのものか (表の外での貼り付けを表にする)
-    pub sheet: bool,
+    /// このフレームで貼り付ける内容の種類
+    pub paste_kind: tableops::PasteKind,
     /// このフレームの貼り付けが、RsEditor でコピーした表 (の一部) か。そうならその写し
     pub clip: Option<&'a tableops::TableClip>,
     /// このフレームの貼り付けが、RsEditor でコピーした段落か。そうならその Markdown の原文
@@ -2624,11 +2624,13 @@ fn paste_table(
     st: &mut Active,
     range: &mut Option<Range<usize>>,
     pasted: &str,
-    sheet: bool,
+    paste_kind: tableops::PasteKind,
     clip: Option<&tableops::TableClip>,
     top_end: Option<usize>,
     ctl: &Ctl,
 ) -> bool {
+    use tableops::PasteKind;
+    let sheet = paste_kind == PasteKind::Table;
     if let Some(cell) = st.cell {
         let result = if let Some(clip) = clip {
             if clip.needs_source() {
@@ -2644,11 +2646,16 @@ fn paste_table(
             }
             tableops::fill_cells(ed.cur_text(), cell.table, cell.row, cell.col, &clip.cells)
         } else {
-            let p = pasted.strip_suffix('\n').map(|p| p.strip_suffix('\r').unwrap_or(p)).unwrap_or(pasted);
-            if !p.contains('\t') && !p.contains('\n') {
+            if paste_kind == PasteKind::Text || ed.input.blocks.is_some() {
                 return false;
             }
-            tableops::fill(ed.cur_text(), cell.table, cell.row, cell.col, &tableops::parse_tsv(pasted))
+            let Some(grid) = tableops::tsv_table(pasted) else { return false };
+            // 形式のない TSV は、複数列がそろう場合だけ従来どおりセルに流し込む。
+            let width = grid.first().map_or(0, Vec::len);
+            if !sheet && (width < 2 || grid.iter().any(|row| row.len() != width)) {
+                return false;
+            }
+            tableops::fill(ed.cur_text(), cell.table, cell.row, cell.col, &grid)
         };
         let applied = result.is_some_and(|(new, _)| {
             shape_of(&new) == shape_of(ed.cur_text()) && land_cell(ed, st, range, new, cell, Caret::End)
@@ -3722,7 +3729,7 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
                     if paste_blocks(ed, &mut st, &mut range, md, &ctl) {
                         structural = true;
                     }
-                } else if paste_table(ed, &mut st, &mut range, &p, input.sheet, input.clip, top_end, &ctl) {
+                } else if paste_table(ed, &mut st, &mut range, &p, input.paste_kind, input.clip, top_end, &ctl) {
                     structural = true;
                 }
             }
@@ -5842,8 +5849,7 @@ mod tests {
         composing: bool,
         /// 描く別の入力欄 (ソースの編集欄の代わり)。あれば画面の下に出す
         other: Option<egui::Id>,
-        /// 貼り付けが表計算ソフトからのものとして扱う
-        sheet: bool,
+        paste_kind: tableops::PasteKind,
         /// 押している修飾キー
         mods: Modifiers,
         /// 最後にコピーした文字列 (表の範囲のコピーのタブ区切り)
@@ -5885,7 +5891,7 @@ mod tests {
                 t: 0.0,
                 composing: false,
                 other: None,
-                sheet: false,
+                paste_kind: tableops::PasteKind::Plain,
                 mods: Modifiers::NONE,
                 copied: String::new(),
                 copy: None,
@@ -5920,7 +5926,7 @@ mod tests {
                 composing: self.composing,
                 segs: &[],
                 format_cmd: fmt,
-                sheet: self.sheet,
+                paste_kind: self.paste_kind,
                 clip: self.clip.as_ref(),
                 blocks: self.blocks_clip.as_deref(),
                 autoformat: !self.no_auto,
@@ -6546,7 +6552,7 @@ short
         assert!(h.text.contains("| 1 | xZ | y |"), "{}", h.text);
         // 表の外: 表計算ソフトからの貼り付けなら、段落の後ろに表を入れて、その最初のセルへ
         let mut h = H::new("Para\n\nEnd\n");
-        h.sheet = true;
+        h.paste_kind = tableops::PasteKind::Table;
         h.click_block(0);
         h.frame(vec![Event::Paste("h1\th2\n1\t2\n".into())], None);
         h.settle();
@@ -7552,6 +7558,48 @@ short
     }
 
     #[test]
+    fn review10_cell_paste() {
+        let table = "<table><tr><td>A</td><td>B</td></tr><tr><td>x</td><td>y</td></tr></table>";
+        let mixed = format!("<p>前</p>{table}<p>後</p>");
+        for (kind, text, html, fill) in [
+            ("HTML", "前\nA\tB\nx\ty\n後", mixed.as_str(), false),
+            ("HTML", "前\t説明\nA\tB\nx\ty\n後\t補足", mixed.as_str(), false),
+            ("HTML", "前\t説明\n後\t補足", "<p>前</p><p>後</p>", false),
+            ("文字", "前\n後", "", false),
+            ("文字", "前\nA\tB\n後", "", false),
+            ("HTML", "A\tB\nx\ty", table, true),
+            ("Excel", "A\tB\nx\ty", "", true),
+            ("専用", "A\tB\nx\ty", "", true),
+            ("TSV", "A\tB\nx\ty", "", true),
+        ] {
+            for eol in ["\n", "\r\n"] {
+                let mut h = enter_table3();
+                h.key(Key::End, Modifiers::NONE);
+                let pasted = text.replace('\n', eol);
+                h.paste_kind = if kind == "Excel" {
+                    tableops::PasteKind::Table
+                } else {
+                    crate::html_paste_kind((kind == "HTML").then_some(html), &pasted)
+                };
+                if kind == "専用" {
+                    h.clip = tableops::TableClip::from_markdown("A|B\n---|---\nx|y");
+                }
+                // 実際の raw_input_hook と同じ改行の正規化を通す。
+                let mut events = vec![Event::Paste(pasted)];
+                crate::normalize_text_events(&mut events);
+                h.frame(events, None);
+                h.settle();
+                let want = if fill {
+                    TABLE3.replace("1 | 2", "A | B").replace("4 | 5", "x | y")
+                } else {
+                    TABLE3.replace("| 1 |", &format!("| 1{} |", text.replace('\n', "<br>")))
+                };
+                assert_eq!(h.text, want, "{kind} {text:?} {eol:?}");
+            }
+        }
+    }
+
+    #[test]
     fn review9_paste_matrix() {
         let table = "<table><tr><td>A</td><td>B</td></tr><tr><td>1</td><td>2</td></tr></table>";
         let mixed = format!("<p>前</p>{table}<p>後</p>");
@@ -7577,7 +7625,11 @@ short
                     "途中" => { h.click_block(0); h.caret_at(2); }
                     _ => { h.click_block(0); h.key(Key::A, CTRL); h.key(Key::A, CTRL); }
                 }
-                h.sheet = kind == "Excel" || crate::clipboard_html_table(html, text);
+                h.paste_kind = if kind == "Excel" {
+                    tableops::PasteKind::Table
+                } else {
+                    crate::html_paste_kind((kind == "HTML").then_some(html), text)
+                };
                 if kind == "専用" {
                     h.clip = tableops::TableClip::from_markdown("A|B\n---|---:\n1|2|保留");
                 }
@@ -7614,7 +7666,7 @@ short
                     h.click_block(0);
                     h.key(Key::A, CTRL);
                     h.key(Key::A, CTRL);
-                    h.sheet = true;
+                    h.paste_kind = tableops::PasteKind::Table;
                     h.frame(vec![Event::Paste(tsv.clone())], None);
                     h.settle();
                     let grid = tableops::tsv_table(&tsv).unwrap();
@@ -7630,7 +7682,7 @@ short
     fn review8_excel_selection_boundaries() {
         let mut h = H::new("前\n\nAa\n\nBb\n\n後\n");
         select_from_second(&mut h, 5);
-        h.sheet = true;
+        h.paste_kind = tableops::PasteKind::Table;
         h.frame(vec![Event::Paste(" A \tB\r\n\"x\r\ny\"\t\r\n".into())], None);
         h.settle();
         assert_eq!(h.text, "前\n\n| A | B |\n| --- | --- |\n| x<br>y |   |\n\n後\n");
@@ -7639,7 +7691,7 @@ short
         let mut h = H::new(src);
         h.click_block(0);
         h.key(Key::A, CTRL);
-        h.sheet = true;
+        h.paste_kind = tableops::PasteKind::Table;
         let out = h.frame(vec![Event::Paste("A\tB".into())], None);
         h.settle();
         assert_eq!(h.text, src);
