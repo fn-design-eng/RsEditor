@@ -1171,7 +1171,23 @@ fn clipboard_is_spreadsheet() -> bool {
             let f = RegisterClipboardFormatW(w.as_ptr());
             f != 0 && IsClipboardFormatAvailable(f) != 0
         }
-    })
+    }) || clipboard_private("HTML Format").is_some_and(|html| clipboard_html_table(&html))
+}
+
+/// Excel の専用形式がなくても、TSV に HTML の表が添付されていれば表として扱う。
+/// セルの値には従来どおり貼り付けイベントの TSV を使う。
+#[cfg(any(windows, test))]
+fn clipboard_html_table(html: &str) -> bool {
+    let mut table = false;
+    for tag in html.split('<').skip(1) {
+        let name = tag.split(|c: char| c.is_ascii_whitespace() || c == '>').next().unwrap_or("");
+        if name.eq_ignore_ascii_case("table") || name.eq_ignore_ascii_case("/table") {
+            table = !name.starts_with('/');
+        } else if table && (name.eq_ignore_ascii_case("td") || name.eq_ignore_ascii_case("th")) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(not(windows))]
@@ -1405,29 +1421,43 @@ fn md_table_paste_clip(text: &str, a: usize, b: usize, clip: &markdown::tableops
     Some(out)
 }
 
-/// 囲みの親の引用符と字下げだけを写す。コード本文の引用符・リストの印は続けない。
-fn md_code_indent(text: &str, line_start: usize, line_end: usize, caret: usize, open: usize, depth: usize, fullwidth: bool) -> Option<MdEdit> {
-    // 開きの行のリスト記号は同じ幅の空白にする。
-    if open >= line_start {
-        // 開きの記号より手前では、リスト記号や引用符を分断せず行全体を下へ送る。
-        if caret <= open {
-            return Some(MdEdit::ReplaceLine(line_start..caret, format!("\n{}", &text[line_start..caret])));
-        }
-        return Some(MdEdit::Newline(markdown::blockops::prefix_for(text, open)));
-    }
+/// 引用符の途中で分ける場合、左の空行に不足する引用符を足し、右の行頭も復元する。
+fn md_split_quote(whole: &str, left: &str, quoted: usize, caret: usize) -> Option<MdEdit> {
+    (left.len() < quoted).then(|| {
+        let missing = &whole[left.len()..quoted];
+        MdEdit::ReplaceLine(caret..caret, format!("{missing}\n{left}"))
+    })
+}
+
+/// 親の引用符と字下げに、カーソルの左にあるコード自身の字下げを加える。
+fn md_code_indent(text: &str, line_start: usize, line_end: usize, caret: usize, ctx: markdown::parse::FenceContext, fullwidth: bool) -> Option<MdEdit> {
     let whole = text[line_start..line_end].trim_end_matches('\r');
     let line = &text[line_start..caret];
+    let open = ctx.open;
+    if open >= line_start {
+        let prefix = markdown::blockops::prefix_for(text, open);
+        let mark = text.as_bytes()[open];
+        let width = text.as_bytes()[open..].iter().take_while(|&&c| c == mark).count();
+        // 親の印や囲みを分断せず行全体を下へ送る。既存の引用だけは空行にも残す。
+        if caret < open + width {
+            let blank = prefix.match_indices('>').take(ctx.quotes).last().map_or("", |(i, _)| &prefix[..=i]);
+            if blank.is_empty() && line.is_empty() {
+                // 改行だけの Text はソース編集欄で無視されるので Enter のまま渡す。
+                return Some(MdEdit::Newline(String::new()));
+            }
+            return Some(MdEdit::ReplaceLine(line_start..caret, format!("{blank}\n{line}")));
+        }
+        return Some(MdEdit::Newline(prefix));
+    }
     let mut rest = whole;
-    for _ in 0..depth {
+    for _ in 0..ctx.quotes {
         rest = rest.trim_start_matches([' ', '\t']).strip_prefix('>')?;
     }
     let quoted = whole.len() - rest.len();
-    let indent = quoted + line_indent(rest, rest.len(), fullwidth).len();
-    // 引用符の手前で分けるときは、左の空行にも引用符が必要。右側の原文はそのまま残す。
-    if line.len() < quoted {
-        let missing = &whole[line.len()..quoted];
-        return Some(MdEdit::ReplaceLine(caret..caret, format!("{missing}\n{line}")));
+    if let Some(edit) = md_split_quote(whole, line, quoted, caret) {
+        return Some(edit);
     }
+    let indent = quoted + line_indent(rest, rest.len(), fullwidth).len();
     if line.len() <= indent && line.len() < whole.len() {
         // 右に残る字下げは重ねず、左へ移った分だけ戻す。
         return Some(MdEdit::Newline(line.to_string()));
@@ -1439,11 +1469,16 @@ fn md_code_indent(text: &str, line_start: usize, line_end: usize, caret: usize, 
             return Some(MdEdit::Newline(prefix));
         }
     }
-    if line.len() < whole.len() {
-        return Some(MdEdit::Newline(markdown::blockops::prefix_for(text, open)));
+    if ctx.closing && line.len() > indent {
+        // 閉じの記号の途中でも囲みを壊さない。
+        let mark = text.as_bytes()[open];
+        let width = whole.as_bytes()[indent..].iter().take_while(|&&c| c == mark).count();
+        if line.len() < indent + width {
+            return Some(MdEdit::ReplaceLine(line_start + indent..caret, format!("\n{line}")));
+        }
     }
-    // 行末で新しく書き始めるときは、これまでどおりコード本文の字下げも継続する。
-    (depth > 0).then(|| MdEdit::Newline(whole[..indent].to_string()))
+    // 親のリストの字下げも、コード自身の空白・タブも行頭のまま写す。
+    (indent > 0).then(|| MdEdit::Newline(whole[..indent].to_string()))
 }
 
 /// Markdown の文書で、キャレット (`caret`。バイト) のある行で Enter を押したときの書き換え。
@@ -1455,15 +1490,28 @@ fn md_enter_edit(text: &str, caret: usize, shift: bool, fullwidth: bool) -> Opti
     let caret = caret.min(text.len());
     let line_start = text[..caret].rfind('\n').map_or(0, |p| p + 1);
     let line_end = text[caret..].find('\n').map_or(text.len(), |p| caret + p);
-    if let Some((open, depth)) = markdown::parse::fence_context(text, line_start, true) {
-        return md_code_indent(text, line_start, line_end, caret, open, depth, fullwidth);
-    }
-    if shift {
-        let (n, pre) = md_line_prefix(&text[line_start..caret]);
-        return (n > 0).then_some(MdEdit::Newline(pre));
+    if let Some(ctx) = markdown::parse::fence_context(text, line_start, true) {
+        return md_code_indent(text, line_start, line_end, caret, ctx, fullwidth);
     }
     let line_full = text[line_start..line_end].trim_end_matches('\r');
     let cur = md_parse_line(line_full);
+    let left = &text[line_start..caret];
+    if left.len() < cur.quotes.len() && line_start > 0 {
+        // 囲みの直後など、前の行から続く引用を途中で切らない。
+        let prev = text[..line_start - 1].rsplit('\n').next().unwrap_or("");
+        let depth = md_parse_line(prev).depth();
+        let quoted = cur.quotes.match_indices('>').take(depth).last().map_or(0, |(i, _)| i + 1);
+        if let Some(edit) = md_split_quote(line_full, left, quoted, caret) {
+            return Some(edit);
+        }
+    }
+    if left.len() < cur.prefix_len && cur.marker.is_none() && left.contains('>') {
+        return Some(MdEdit::Newline(left.to_string()));
+    }
+    if shift {
+        let (n, pre) = md_line_prefix(left);
+        return (n > 0).then_some(MdEdit::Newline(pre));
+    }
     if caret < line_start + cur.prefix_len {
         return None; // 行頭の要素の中では、今までどおり
     }
@@ -12587,7 +12635,8 @@ impl Ctl<'_> {
         let focus = std::mem::take(&mut self.w.focus_preview);
         // 貼り付けがあるフレームだけ、クリップボードが表計算ソフトのものかを調べる
         let pasting = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
-        let sheet = pasting && clipboard_is_spreadsheet();
+        let sheet = pasting && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(t) if t.contains('\t'))))
+            && clipboard_is_spreadsheet();
         // RsEditor でコピーした表の貼り付け
         let clip = if pasting { clipboard_table() } else { None };
         // RsEditor でコピーした段落の貼り付け
@@ -15634,6 +15683,142 @@ mod undo_tests {
         assert!(md_enter_edit("- **今日**の一日", "- **今日**の一日".len(), false, false).is_some());
     }
 
+    fn review8_split(marked: &str, shift: bool) -> String {
+        let caret = marked.find('|').unwrap();
+        let mut src = marked.replacen('|', "", 1);
+        let eol = if src.contains("\r\n") { "\r\n" } else { "\n" };
+        match md_enter_edit(&src, caret, shift, false) {
+            Some(MdEdit::ReplaceLine(r, s)) => {
+                assert_ne!(s, "\n", "改行だけの文字入力は無視される");
+                src.replace_range(r, &s.replace('\n', eol));
+            }
+            edit => {
+                let indent = match edit {
+                    Some(MdEdit::Newline(s)) => s,
+                    _ => line_indent(&src, caret, false).to_string(),
+                };
+                src.insert_str(caret, &format!("{eol}{indent}"));
+            }
+        }
+        src
+    }
+
+    #[test]
+    fn review8_quoted_opening() {
+        let src = "> - 説明\n>\n>   |~~~\n>   abc\n>   ~~~";
+        assert_eq!(review8_split(src, false), "> - 説明\n>\n>\n>   ~~~\n>   abc\n>   ~~~");
+    }
+
+    #[test]
+    fn review8_code_examples() {
+        assert_eq!(md_enter_edit("> ~~~\n> 　ab", "> ~~~\n> 　a".len(), false, true), Some(MdEdit::Newline("> 　".into())));
+        for (src, want) in [
+            ("~~~\n  a|bc", "~~~\n  a\n  bc"),
+            ("~~~\n    a| b", "~~~\n    a\n     b"),
+            ("~~~\n\ta|b", "~~~\n\ta\n\tb"),
+            ("~~~\n|  abc", "~~~\n\n  abc"),
+            ("~~~\n | abc", "~~~\n \n  abc"),
+            ("~~~\n  |abc", "~~~\n  \n  abc"),
+            ("~~~\n  abc|", "~~~\n  abc\n  "),
+            ("~~~\n  あ|い", "~~~\n  あ\n  い"),
+            ("~~~\n- a|b", "~~~\n- a\nb"),
+            ("~~~\n  > a|b", "~~~\n  > a\n  b"),
+            ("- ~~~\n    a|b", "- ~~~\n    a\n    b"),
+            ("10. ~~~\n    \ta|b", "10. ~~~\n    \ta\n    \tb"),
+            ("> ~~~\n>   a|b", "> ~~~\n>   a\n>   b"),
+            ("> - ~~~\n>     a|b", "> - ~~~\n>     a\n>     b"),
+            ("- > ~~~\n  >   a|b", "- > ~~~\n  >   a\n  >   b"),
+            ("> > ~~~\n>| >  a", "> > ~~~\n> >\n> >  a"),
+            ("|~~~", "\n~~~"),
+            ("> - |~~~", "\n> - ~~~"),
+            ("- ~~~|", "- ~~~\n  "),
+            ("- ~~~\n|", "- ~~~\n\n  "),
+            ("> ~~~\n>|", "> ~~~\n>\n> "),
+            ("~~~\n~~~|", "~~~\n~~~\n"),
+            ("> ~~~\n> |~~~", "> ~~~\n> \n> ~~~"),
+            ("abc|def", "abc\ndef"),
+        ] {
+            for shift in [false, true] {
+                assert_eq!(review8_split(src, shift), want, "{src:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn review8_split_matrix() {
+        // 原文とは別に、解析したコードの親 (引用・リストの種類と項目番号) と本文を調べる。
+        fn codes(blocks: &[markdown::Block], path: &str, out: &mut Vec<(String, String)>) {
+            use markdown::BlockKind;
+            for b in blocks {
+                match &b.kind {
+                    BlockKind::Quote { blocks } => codes(blocks, &format!("{path}>"), out),
+                    BlockKind::List { ordered, items, .. } => {
+                        for (i, item) in items.iter().enumerate() {
+                            let mark = if *ordered { '#' } else { '-' };
+                            codes(&item.blocks, &format!("{path}{mark}{i}"), out);
+                        }
+                    }
+                    BlockKind::Code { text, .. } => out.push((path.to_string(), text.clone())),
+                    _ => {}
+                }
+            }
+        }
+        for (head, parent, path) in [
+            ("", "", ""), ("> ", "> ", ">"), ("- ", "  ", "-0"), ("10. ", "    ", "#0"),
+            ("> - ", ">   ", ">-0"), ("- > ", "  > ", "-0>"), ("> > 1. ", "> >    ", ">>#0"),
+            ("- - ", "    ", "-0-0"), ("- > 1. ", "  >    ", "-0>#0"),
+        ] {
+            let blank = parent.trim_end();
+            for fence in ["~~~", "```"] {
+                for body in ["ab", "  ab", "    ab", "\tab", "", "  "] {
+                    let rows = [fence, body, fence, "end"];
+                    let lines = rows.map(|s| format!("{parent}{s}"));
+                    let src = format!("{head}start\n{blank}\n{}", lines.join("\n"));
+                    for (i, line) in lines.iter().enumerate() {
+                        for col in 0..=line.len() {
+                            let mut marked = lines.clone();
+                            marked[i].insert(col, '|');
+                            let marked = format!("{head}start\n{blank}\n{}", marked.join("\n"));
+                            let at = col.saturating_sub(parent.len());
+                            let mut want = lines.clone();
+                            let mut code = format!("{body}\n");
+                            if i == 0 && col < line.len() {
+                                want[i] = format!("{blank}\n{line}");
+                            } else if i == 2 && col < line.len() {
+                                let n = col.clamp(blank.len(), parent.len());
+                                want[i] = format!("{}\n{line}", &parent[..n]);
+                                code.push('\n');
+                            } else if col < parent.len() {
+                                want[i] = format!("{}\n{line}", &parent[..col.max(blank.len())]);
+                                if i == 1 { code.insert(0, '\n'); }
+                            } else {
+                                let pad = if i == 1 { body.len() - body.trim_start().len() } else { 0 };
+                                let indent = &rows[i][..at.min(pad)];
+                                want[i] = format!("{}\n{parent}{indent}{}", &line[..col], &line[col..]);
+                                if i == 1 {
+                                    code.insert_str(at, &format!("\n{indent}"));
+                                } else if i == 0 {
+                                    code.insert(0, '\n');
+                                }
+                            }
+                            let want = format!("{head}start\n{blank}\n{}", want.join("\n"));
+                            for eol in ["\n", "\r\n"] {
+                                for shift in [false, true] {
+                                    let got = review8_split(&marked.replace('\n', eol), shift);
+                                    assert_eq!(got, want.replace('\n', eol), "{marked:?} shift={shift}");
+                                    assert_eq!(got.matches('\n').count(), src.matches('\n').count() + 1);
+                                    let mut parsed = Vec::new();
+                                    codes(&markdown::parse(&got).blocks, "", &mut parsed);
+                                    assert_eq!(parsed, [(path.to_string(), code.clone())], "{marked:?} -> {got:?}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn review7_split_opening_prefix() {
         for head in ["- ", "10. ", "> ", "> - ", "- > ", "> > 1. "] {
@@ -15687,10 +15872,10 @@ mod undo_tests {
                             };
                             let ws = line.trim_end_matches([' ', '\t']).len();
                             let lead = line.len() - line.trim_start_matches([' ', '\t', '>']).len();
-                            if col <= lead {
+                            if col <= lead || (body == "~~~" && col < ws) {
                                 assert_eq!(format!("{indent}{}", &line[col..]), line, "{src:?} col={col}");
                             } else if col < ws {
-                                assert_eq!(indent, prefix, "{src:?} col={col}");
+                                assert_eq!(indent, &line[..lead], "{src:?} col={col}");
                             }
                         }
                     }
@@ -15850,6 +16035,14 @@ mod undo_tests {
     }
 
     /// 表計算ソフトからの貼り付けを、ソースでは表の原文にする (前後に空行、引用の中は `>` 付き)
+    #[test]
+    fn review8_html_table() {
+        assert!(clipboard_html_table("Version:1.0\r\n<TABLE width=100><tr><TD>a</TD><td>b</td></tr></TABLE>"));
+        assert!(clipboard_html_table("<table>\n<tr><th>A</th><th>B</th></tr></table>"));
+        assert!(!clipboard_html_table("<pre>a\tb</pre>"));
+        assert!(!clipboard_html_table("<tableau><td>"));
+    }
+
     #[test]
     fn md_table_paste_rules() {
         let tsv = "名前\t値\r\nx\t1\r\n";
@@ -31962,6 +32155,19 @@ x");
         // Ctrl+A → 削除
         frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::A), key_ev(Key::Delete, Modifiers::NONE)]);
         assert_eq!(app[0].text, "");
+    }
+
+    #[test]
+    fn review8_opening_at_start() {
+        let t = Tmp::new();
+        for mods in [Modifiers::NONE, Modifiers::SHIFT] {
+            let src = "~~~rust\nabc\n~~~";
+            let (ctx, mut app, mut clock) = lines_app_named(&t, "code.md", src, 0);
+            frame_hooked(&ctx, &mut app, &mut clock, vec![key_ev(Key::Enter, mods)]);
+            assert_eq!(app[0].text, format!("\n{src}"));
+            frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+            assert_eq!(app[0].text, src);
+        }
     }
 
     /// 自動インデント付きの Enter と、Shift+Tab
