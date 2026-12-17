@@ -98,13 +98,13 @@ fn options() -> Options {
 
 /// ソースの入力支援用。カーソル行までをプレビューと同じ設定で解析する。
 pub(crate) fn in_code_fence(text: &str, line_start: usize) -> bool {
-    fence_quote_depth(text, line_start).is_some()
+    fence_context(text, line_start, None).is_some()
 }
 
-/// 囲みを含む引用の深さ。コード本文中の引用符は数えない。
-pub(crate) fn fence_quote_depth(text: &str, line_start: usize) -> Option<usize> {
+/// 囲みの開始位置と、その親の引用の深さ。Enter のときだけ開きの記号を入力した行も対象にする。
+pub(crate) fn fence_context(text: &str, line_start: usize, enter: Option<usize>) -> Option<(usize, usize)> {
     let rest = text.get(line_start..)?;
-    let before = &text[..line_start];
+    let before = text.get(..enter.unwrap_or(line_start))?;
     if !before.contains("~~~") && !before.contains("```") {
         return None;
     }
@@ -114,8 +114,14 @@ pub(crate) fn fence_quote_depth(text: &str, line_start: usize) -> Option<usize> 
         match event {
             Event::Start(Tag::BlockQuote(_)) => depth += 1,
             Event::End(TagEnd::BlockQuote(_)) => depth -= 1,
-            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) if range.start < line_start
-                && (range.end > line_start || (rest.is_empty() && range.end == line_start)) => return Some(depth),
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) => {
+                let opening = enter.is_some_and(|pos| range.start >= line_start && pos >= range.start + 3);
+                let inside = range.start < line_start
+                    && (range.end > line_start || (rest.is_empty() && range.end == line_start));
+                if opening || inside {
+                    return Some((range.start, depth));
+                }
+            }
             _ => {}
         }
     }
