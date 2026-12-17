@@ -1014,11 +1014,8 @@ pub fn code_shape(text: &str, src: &Range<usize>) -> CodeShape {
         let line = text[last_ls..end].trim_start_matches(['>', ' ', '\t']);
         let last = line.trim_end_matches([' ', '\t', '\r']);
         let at = end - line.len();
-        let indent = &text[last_ls..at];
-        // 通常の閉じは半角空白 3 個まで。引用・リストの接頭辞やタブは解析器の本文範囲で区別する。
-        if last.len() >= run && last.bytes().all(|b| b == fc as u8)
-            && ((indent.len() <= 3 && indent.bytes().all(|b| b == b' ')) || super::parse::closes_code(text, src, at))
-        {
+        // 字下げ・引用・リスト・末尾の空白を独自に判定せず、本文に含まれる候補をすべて除く。
+        if last.len() >= run && last.bytes().all(|b| b == fc as u8) && super::parse::closes_code(text, src, at) {
             closed = true;
             region_end = last_ls;
             close = at..at + last.len();
@@ -1636,6 +1633,30 @@ mod tests {
         let src = code_src(t);
         let (out, _) = write_code(t, &src, "", "a", None);
         assert_eq!(out, "```\na\n");
+    }
+
+    #[test]
+    fn review3_fence_matches_parsed_body() {
+        for (first, prefix) in [("", ""), ("> ", "> "), ("- ", "  "), ("> - ", ">   ")] {
+            for fence in ["~~~", "```"] {
+                for indent in ["", " ", "   ", "    ", "\t", "　"] {
+                    for tail in ["\t", "", " ", "  ", " \t", "　"] {
+                        for eol in ["", "\n", "\r\n"] {
+                            let src = format!("{first}{fence}md\n{prefix}old\n{prefix}{indent}{fence}{tail}{eol}");
+                            let rg = code_src(&src);
+                            let doc = parse(&src);
+                            let BlockKind::Code { text, .. } = &find_block(&doc.blocks, rg.start).unwrap().kind else { panic!() };
+                            let body = text.strip_suffix('\n').unwrap_or(text).replace("old", "new");
+                            assert_eq!(code_shape(&src, &rg).closed, !body.contains(fence), "{src:?}");
+                            let (new, _) = write_code(&src, &rg, prefix, &body, None);
+                            let result = parse(&new);
+                            let BlockKind::Code { text, .. } = &find_block(&result.blocks, rg.start).unwrap().kind else { panic!() };
+                            assert_eq!(text.strip_suffix('\n').unwrap_or(text), body, "{src:?} => {new:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
