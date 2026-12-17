@@ -320,7 +320,11 @@ fn literal(text: &str, spans: &[Range<usize>], job: &Job, matcher: &Matcher, rep
         let i = spans.partition_point(|r| r.end < b);
         if spans.get(i).is_some_and(|r| r.start <= a && b <= r.end) {
             if job.ordinals.get(selected) == Some(&ordinal) {
-                occ.push((a..b, repl.to_string()));
+                let mut value = repl.to_string();
+                if job.kind == Kind::Cell && b == src.end {
+                    tableops::protect_separator(text, b, &mut value);
+                }
+                occ.push((a..b, value));
                 selected += 1;
             }
             ordinal += 1;
@@ -401,7 +405,12 @@ fn rewrite(text: &str, job: &Job, repl: &str, limit: usize) -> Result<Option<Vec
                 } else {
                     tableops::cell_markdown(&rt.to_markdown(&conv))
                 };
-                tableops::write_cell(win, s, &body).0
+                // 本文の外の区切りを見て空白を補う。同じ行の他セルは複製しない。
+                let (range, value, _) = tableops::cell_splice(text, s0..e0, &body);
+                if range != (s0..e0) {
+                    return Ok(None);
+                }
+                value
             }
         }
     };
@@ -423,7 +432,7 @@ fn rewrite(text: &str, job: &Job, repl: &str, limit: usize) -> Result<Option<Vec
 }
 
 /// ブロックの構造 (入れ物と葉の種類の並び)。書き換えで、ほかのブロックの構造が変わっていないかを見る
-fn shape(blocks: &[Block], out: &mut Vec<u8>) {
+fn shape<'a>(text: &'a str, blocks: &[Block], out: &mut Vec<u8>, tails: &mut Vec<&'a str>) {
     for b in blocks {
         match &b.kind {
             BlockKind::Heading { level, .. } => out.push(b'0' + level),
@@ -431,19 +440,20 @@ fn shape(blocks: &[Block], out: &mut Vec<u8>) {
             BlockKind::Code { .. } => out.push(b'c'),
             BlockKind::Quote { blocks } => {
                 out.push(b'q');
-                shape(blocks, out);
+                shape(text, blocks, out, tails);
                 out.push(b')');
             }
             BlockKind::List { ordered, items, .. } => {
                 out.push(if *ordered { b'o' } else { b'l' });
                 for it in items {
                     out.push(b'i');
-                    shape(&it.blocks, out);
+                    shape(text, &it.blocks, out, tails);
                     out.push(b')');
                 }
                 out.push(b')');
             }
             BlockKind::Table { cells, .. } => {
+                tails.extend(tableops::row_tails(text, b));
                 out.push(b't');
                 for row in cells {
                     out.push(b'r');
@@ -456,7 +466,7 @@ fn shape(blocks: &[Block], out: &mut Vec<u8>) {
             BlockKind::Html { .. } => out.push(b'h'),
             BlockKind::Footnote { blocks, .. } => {
                 out.push(b'f');
-                shape(blocks, out);
+                shape(text, blocks, out, tails);
                 out.push(b')');
             }
         }
@@ -660,7 +670,8 @@ pub fn replace_hits(text: &str, doc: &MdDoc, targets: &[(HitKey, Range<usize>)],
     }
     let spans = crate::markdown::parse::literal_spans(text);
     let mut old_shape = Vec::new();
-    shape(&doc.blocks, &mut old_shape);
+    let mut old_tails = Vec::new();
+    shape(text, &doc.blocks, &mut old_shape, &mut old_tails);
     // 確かめて、だめな葉の書き換え方を替えながら繰り返す (葉ごとに高々 2 回替わるので終わる)
     // 文書全体の照合で毎回 1 葉だけ失敗する場合も、葉数に比例する回数の再解析はしない。
     let mut remaining_work = retry_budget(base_cost, limit);
@@ -751,8 +762,21 @@ pub fn replace_hits(text: &str, doc: &MdDoc, targets: &[(HitKey, Range<usize>)],
         }
         if bad.is_empty() {
             let mut new_shape = Vec::new();
-            shape(&nd.blocks, &mut new_shape);
-            if new_shape != old_shape {
+            let mut new_tails = Vec::new();
+            shape(&out, &nd.blocks, &mut new_shape, &mut new_tails);
+            // 補完セルは同じ開始位置を共有する。再解析後も行・列の順に照合する。
+            let mut next = nls.iter();
+            let intact = old_tails.is_empty() || visit_leaves(&doc.blocks, &mut |old| {
+                let Some(new) = next.next() else { return false };
+                if old.kind != Kind::Cell {
+                    return true;
+                }
+                let src = &old.b.src;
+                let i = all.partition_point(|((r, _), _)| r.start < src.start);
+                let changed = all.get(i).is_some_and(|(_, ji)| jobs[*ji].src == *src);
+                changed || (old.b.kind == new.b.kind && text[src.clone()] == out[new.b.src.clone()])
+            });
+            if new_shape != old_shape || !tableops::tails_preserved(&old_tails, &new_tails) || !intact {
                 // どの葉のせいか分からないので、すべての葉の書き換え方を替える
                 bad = (0..jobs.len()).filter(|&ji| jobs[ji].how != How::Skip).collect();
             }
@@ -1081,6 +1105,30 @@ mod tests {
         let r = all(src, "abc", "XY");
         assert_eq!(r.text, "- one XY\n- two\n\n> q XY\n\n```\nXY();\n```\n\n| h | XY |\n|---|---|\n| XY | x |\n");
         assert_eq!((r.done, r.failed), (5, 0));
+    }
+
+    #[test]
+    fn review3_rewrite_cell_keeps_hidden_suffix() {
+        let src = "> | h | h |\n> |---|---|\n> |a**b**c|y|保留\\|値 \t\n";
+        let result = all(src, "abc", "z\\");
+        assert_eq!((result.done, result.failed), (1, 0));
+        assert!(result.text.ends_with(" |y|保留\\|値 \t\n"), "{:?}", result.text);
+    }
+
+    #[test]
+    fn review3_replace_cell_before_pipe() {
+        for ws in ["", " ", "\t"] {
+            let src = format!("名前|パス|備考\r\n---|---|---\r\nA|C:\\work{ws}|使用中|非表示 \t\r\nB|D:\\work{ws}|保管中|work");
+            let doc = crate::markdown::parse(&src);
+            let hits = find_all(&doc, "work", false);
+            assert_eq!(hits.len(), 2);
+            for count in 1..=2 {
+                let r = replace_hits(&src, &doc, &hits[..count], "work", false, "work\\", usize::MAX);
+                assert_eq!((r.done, r.failed), (count, 0), "{:?}", r.text);
+                let pad = if ws.is_empty() { " " } else { "" };
+                assert_eq!(r.text, src.replacen("work", &format!("work\\{pad}"), count));
+            }
+        }
     }
 
     #[test]
