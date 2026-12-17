@@ -96,6 +96,21 @@ fn options() -> Options {
     Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_MATH | Options::ENABLE_FOOTNOTES
 }
 
+/// ソースの入力支援用。カーソル行までをプレビューと同じ設定で解析する。
+pub(crate) fn in_code_fence(text: &str, line_start: usize) -> bool {
+    let Some(rest) = text.get(line_start..) else { return false };
+    let before = &text[..line_start];
+    if !before.contains("~~~") && !before.contains("```") {
+        return false;
+    }
+    let end = rest.find('\n').map_or(text.len(), |i| line_start + i + 1);
+    Parser::new_ext(&text[..end], options()).into_offset_iter().any(|(event, range)| {
+        matches!(event, Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))))
+            && range.start < line_start
+            && (range.end > line_start || (rest.is_empty() && range.end == line_start))
+    })
+}
+
 /// 引用やリストの字下げを含む行で、囲みの候補がコード本文に含まれていないことを確かめる。
 pub(super) fn closes_code(text: &str, src: &Range<usize>, at: usize) -> bool {
     let mut inside = false;

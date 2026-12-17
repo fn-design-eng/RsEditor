@@ -1050,7 +1050,18 @@ pub fn code_region_text(shape: &CodeShape, prefix: &str, buf: &str, crlf: bool) 
 /// コードブロックの中身 (と、囲みなら情報文字列) を書き換える。返すのは、新しい全文と、書き換えたあとのブロックの範囲。
 /// 囲みコードでは、フェンスの行はそのまま (情報文字列を除く)
 pub fn write_code(text: &str, src: &Range<usize>, prefix: &str, buf: &str, info: Option<&str>) -> (String, Range<usize>) {
-    let shape = code_shape(text, src);
+    write_code_window(text, src, 0..text.len(), prefix, buf, info)
+}
+
+/// 囲みは親のリスト・引用を含む全文で判定し、書き換えは指定された行の範囲だけで行う。
+pub fn write_code_window(full: &str, source: &Range<usize>, window: Range<usize>, prefix: &str, buf: &str, info: Option<&str>) -> (String, Range<usize>) {
+    let mut shape = code_shape(full, source);
+    let local = |r: &Range<usize>| r.start - window.start..r.end - window.start;
+    let src = &local(source);
+    shape.region = local(&shape.region);
+    shape.close = local(&shape.close);
+    shape.info = local(&shape.info);
+    let text = &full[window];
     let crlf = block_is_crlf(text, src);
     let mut region = code_region_text(&shape, prefix, buf, crlf);
     // 開きのフェンスの行が改行で終わっていないときは、中身の前に改行を足す
@@ -1633,6 +1644,24 @@ mod tests {
         let src = code_src(t);
         let (out, _) = write_code(t, &src, "", "a", None);
         assert_eq!(out, "```\na\n");
+    }
+
+    #[test]
+    fn review4_source_fence_matches_preview() {
+        for (open, pre) in [("", ""), ("> ", "> "), ("- ", "  "), ("> - ", ">   ")] {
+            for mark in ["~~~", "```"] {
+                for indent in ["", "   ", "    ", "\t", "　"] {
+                    for tail in ["\t", "", " ", "　", " \t"] {
+                        let src = format!("{open}{mark}text\n{pre}sample\n{pre}{indent}{mark}{tail}\n{pre}- item\n{pre}{mark}");
+                        let doc = parse(&src);
+                        let rg = code_src(&src);
+                        let BlockKind::Code { text, .. } = &find_block(&doc.blocks, rg.start).unwrap().kind else { panic!() };
+                        let at = src.find("- item").unwrap() - pre.len();
+                        assert_eq!(crate::md_in_code_fence(&src, at), text.contains("- item"), "{src:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
