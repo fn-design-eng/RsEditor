@@ -555,6 +555,12 @@ struct MathHolder {
 
 type SharedMath = std::sync::Arc<std::sync::Mutex<MathHolder>>;
 
+/// 数式の組版の待ち件数 (別のスレッドで組んでいる最中の数)。ヘルプが、結果が出そろって見本の高さが
+/// 落ち着くまで、検索の移動をやり直すのに使う (読むだけ)
+pub fn math_pending(ctx: &egui::Context) -> usize {
+    math_cache(ctx).lock().unwrap_or_else(|e| e.into_inner()).cache.pending()
+}
+
 fn math_cache(ctx: &egui::Context) -> SharedMath {
     // `ctx.data_mut` のロックの中で別のロックを取らないよう、先に取り出す
     ctx.data_mut(|d| {
