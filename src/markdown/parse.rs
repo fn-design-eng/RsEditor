@@ -98,45 +98,44 @@ fn options() -> Options {
 
 /// ソースの入力支援用。カーソル行までをプレビューと同じ設定で解析する。
 pub(crate) fn in_code_fence(text: &str, line_start: usize) -> bool {
-    fence_context(text, line_start, false).is_some()
+    code_context(text, line_start, false).is_some()
 }
 
-pub(crate) struct FenceContext {
-    pub open: usize,
-    /// 前の行から続いている引用の深さ。開きの行で始まる引用は含めない。
+pub(crate) struct CodeContext {
+    /// パーサーが認識したコードの開始位置と、親の引用の深さ。
+    pub start: usize,
     pub quotes: usize,
-    pub closing: bool,
 }
 
-/// Enter ではカーソルの右側も含め、開きの行全体を対象にする。
-pub(crate) fn fence_context(text: &str, line_start: usize, include_open: bool) -> Option<FenceContext> {
+/// Enter は開きの行・字下げコードも含める。囲みの内側だけを調べる呼び出しとは区別する。
+pub(crate) fn code_context(text: &str, line_start: usize, enter: bool) -> Option<CodeContext> {
     let rest = text.get(line_start..)?;
     let end = rest.find('\n').map_or(text.len(), |i| line_start + i + 1);
-    let before = &text[..if include_open { end } else { line_start }];
-    if !before.contains("~~~") && !before.contains("```") {
+    let line = &text[line_start..end];
+    let before = &text[..if enter { end } else { line_start }];
+    let blank = enter && line.trim_matches([' ', '\t', '>', '\r', '\n']).is_empty();
+    if !(enter && (blank || line.contains("    ") || line.contains('\t')))
+        && !before.contains("~~~") && !before.contains("```")
+    {
         return None;
     }
+    // 字下げコードの途中の空行は、後続行がないと末尾の空白として解析から除かれる。
+    let input = if blank { text } else { &text[..end] };
     let mut quotes = 0;
-    let mut current = None;
-    for (event, range) in Parser::new_ext(&text[..end], options()).into_offset_iter() {
+    for (event, range) in Parser::new_ext(input, options()).into_offset_iter() {
+        if range.start >= end {
+            break;
+        }
         match event {
-            Event::Start(Tag::BlockQuote(_)) if range.start < line_start => quotes += 1,
-            Event::End(TagEnd::BlockQuote(_)) if range.start < line_start => quotes -= 1,
-            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) => {
-                let opening = include_open && range.start >= line_start;
-                let inside = range.start < line_start
-                    && (range.end > line_start || (rest.is_empty() && range.end == line_start));
-                if opening || inside {
-                    current = Some(FenceContext { open: range.start, quotes, closing: !opening });
+            Event::Start(Tag::BlockQuote(_)) => quotes += 1,
+            Event::End(TagEnd::BlockQuote(_)) => quotes -= 1,
+            Event::Start(Tag::CodeBlock(kind)) => {
+                let fenced = matches!(kind, CodeBlockKind::Fenced(_));
+                let overlaps = range.end > line_start || (fenced && rest.is_empty() && range.end == line_start);
+                if overlaps && (enter || (fenced && range.start < line_start)) {
+                    return Some(CodeContext { start: range.start, quotes });
                 }
             }
-            // 閉じの行には本文のイベントが来ない。囲みらしい本文とは区別する。
-            Event::Text(_) if range.end > line_start => {
-                if let Some(ctx) = &mut current {
-                    ctx.closing = false;
-                }
-            }
-            Event::End(TagEnd::CodeBlock) if current.is_some() => return current,
             _ => {}
         }
     }

@@ -7552,6 +7552,57 @@ short
     }
 
     #[test]
+    fn review9_paste_matrix() {
+        let table = "<table><tr><td>A</td><td>B</td></tr><tr><td>1</td><td>2</td></tr></table>";
+        let mixed = format!("<p>前</p>{table}<p>後</p>");
+        for (kind, text, html, cols) in [
+            ("Excel", "名前\r\nりんご\r\nみかん\r\n", "", 1),
+            ("Excel", "A\tB\r\n1\t2\r\n", "", 2),
+            ("専用", "A\tB\n1\t2", "", 2),
+            ("HTML", "A\tB\n1\t2", table, 2),
+            ("HTML", "名前\nりんご\nみかん", "<table><tr><th>名前</th></tr><tr><td>りんご</td></tr><tr><td>みかん</td></tr></table>", 1),
+            ("HTML", "前\nA\tB\n1\t2\n後", mixed.as_str(), 0),
+            ("HTML", "前\n後", "<p>前</p><p>後</p>", 0),
+            ("文字", "前\nA\tB\n後", "", 0),
+        ] {
+            for dest in ["全選択", "範囲", "途中", "空"] {
+                let mut h = match dest {
+                    "空" => H::new(""),
+                    "範囲" => H::new("先頭\n\nAa\n\nBb\n\n末尾\n"),
+                    _ => H::new("First\n\nLast\n"),
+                };
+                match dest {
+                    "空" => { h.focus = true; h.frame(vec![], None); }
+                    "範囲" => select_from_second(&mut h, 5),
+                    "途中" => { h.click_block(0); h.caret_at(2); }
+                    _ => { h.click_block(0); h.key(Key::A, CTRL); h.key(Key::A, CTRL); }
+                }
+                h.sheet = kind == "Excel" || crate::clipboard_html_table(html, text);
+                if kind == "専用" {
+                    h.clip = tableops::TableClip::from_markdown("A|B\n---|---:\n1|2|保留");
+                }
+                h.frame(vec![Event::Paste(text.into())], None);
+                h.settle();
+                let doc = parse(&h.text);
+                let tables: Vec<_> = doc.blocks.iter().filter_map(|b| match &b.kind {
+                    BlockKind::Table { cells, .. } => Some(cells),
+                    _ => None,
+                }).collect();
+                assert_eq!(tables.len(), usize::from(cols > 0), "{kind} {dest} {:?}", h.text);
+                if cols > 0 {
+                    assert!(tables[0].iter().all(|r| r.len() == cols));
+                    assert_eq!(tables[0].len(), if cols == 1 { 3 } else { 2 });
+                    if kind == "専用" { assert!(h.text.contains("1|2|保留")); }
+                    if cols == 1 { assert!(h.text.contains("| りんご |\n| みかん |")); }
+                } else {
+                    assert!(h.text.contains('前') && h.text.contains('後'), "{dest} {:?}", h.text);
+                }
+                if dest == "範囲" { assert!(h.text.starts_with("先頭") && h.text.contains("末尾")); }
+            }
+        }
+    }
+
+    #[test]
     fn review8_excel_all() {
         for eol in ["\n", "\r\n"] {
             for cols in 2..=5 {
