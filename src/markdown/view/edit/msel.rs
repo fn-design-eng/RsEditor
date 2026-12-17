@@ -398,27 +398,37 @@ impl EdRt<'_> {
     }
 
     /// 表の専用形式を使い、選択範囲にできた表の原文と列の寄せを検証してから確定する。
-    fn paste_selected_table(&mut self, m: MSel, clip: &tableops::TableClip) -> Option<Active> {
-        let (_, first, _, last) = self.msel_order(m)?;
+    pub(super) fn paste_selected_table(
+        &mut self, selection: Option<MSel>, clip: &tableops::TableClip, range: &mut Option<Range<usize>>,
+    ) -> Option<Active> {
         let text = self.cur_text();
         let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
         let md = clip.markdown("", eol);
-        let (new, _) = replace_span(self, first, last, Some(Ins::Md(&md)), m.all)?;
-        let (start, end) = if m.all {
-            (0, new.len())
-        } else {
+        let (new, start, end) = if let Some(m) = selection.filter(|m| !m.all) {
+            let (_, first, _, last) = self.msel_order(m)?;
+            let (new, _) = replace_span(self, first, last, Some(Ins::Md(&md)), false)?;
             let lb = ops::find_block(self.blocks, last.leaf)?;
-            (first.leaf, new.len().checked_sub(text.len() - lb.src.end)?)
+            let end = new.len().checked_sub(text.len() - lb.src.end)?;
+            (new, first.leaf, end)
+        } else {
+            let end = md.len();
+            (md, 0, end)
         };
         let doc = crate::markdown::parse(&new);
         let cell = ops::collect_leaves(&doc.blocks, &|_| true).iter().filter_map(|l| cell_of(l.kind))
             .find(|c| c.row == 0 && c.col == 0 && (start..end).contains(&c.table))?;
         let after = tableops::range_clip(&new, cell.table, (0, clip.cells.len().checked_sub(1)?), (0, clip.ncol() - 1))?;
-        if !after.same_table(clip) {
+        // 表計算ソフトの写しには原文・寄せがない。生成した全行がそのまま一つの表になったかを照合する。
+        let preserved = if clip.source.is_some() {
+            after.same_table(clip)
+        } else {
+            after.source.is_some() && after.markdown("", eol) == clip.markdown("", eol)
+        };
+        if !preserved {
             return None;
         }
         let mut st = Active::blank(Anchor::New(0));
-        land_cell(self, &mut st, &mut None, new, cell, Caret::End).then_some(st)
+        land_cell(self, &mut st, range, new, cell, Caret::End).then_some(st)
     }
 
     /// 選択の Markdown の原文
@@ -652,8 +662,8 @@ impl EdRt<'_> {
                     Do::Paste(t) => {
                         let result = if let Some(md) = self.input.blocks {
                             self.msel_replace(m, Some(Ins::Md(md)))
-                        } else if let Some(clip) = self.input.clip {
-                            self.paste_selected_table(m, clip)
+                        } else if let Some(clip) = selected_table_clip(self.input.clip, self.input.sheet, &t) {
+                            self.paste_selected_table(Some(m), &clip, &mut None)
                         } else {
                             self.msel_replace(m, Some(Ins::Plain(&t.replace("\r\n", "\n"))))
                         };
