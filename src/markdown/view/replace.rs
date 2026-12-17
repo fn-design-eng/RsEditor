@@ -343,7 +343,7 @@ fn literal(text: &str, spans: &[Range<usize>], job: &Job, matcher: &Matcher, rep
 
 /// ブロックを書き直す (プレビューの編集と同じ書き戻し)。差し替えは、ブロックのある行だけを書き直して、
 /// 変わった所だけにする
-fn rewrite(text: &str, job: &Job, repl: &str, limit: usize) -> Result<Option<Vec<Splice>>, ()> {
+fn rewrite(text: &str, job: &Job, repl: &str, limit: usize, fences: &crate::markdown::parse::Fences) -> Result<Option<Vec<Splice>>, ()> {
     let len = text.len();
     let (s0, e0) = (job.src.start.min(len), job.src.end.min(len));
     // 表セルは非空なら本文範囲だけ差し替え、同じ行の別セルを複製しない
@@ -374,7 +374,8 @@ fn rewrite(text: &str, job: &Job, repl: &str, limit: usize) -> Result<Option<Vec
                 return Err(());
             }
             let buf = replaced(&job.t, &job.targets, repl);
-            ops::write_code_window(text, &job.src, w0..w1, &prefix, &buf, None).0
+            let shape = ops::code_shape_with(text, &job.src, |at| fences.closes(&job.src, at));
+            ops::write_code_window(text, &job.src, w0..w1, &prefix, &buf, None, shape).0
         }
         Kind::Rich(_) | Kind::Cell { .. } => {
             let rt = expected_rt(job, repl);
@@ -674,7 +675,7 @@ pub fn replace_hits(text: &str, doc: &MdDoc, targets: &[(HitKey, Range<usize>)],
     if jobs.is_empty() {
         return Replaced { text: text.to_string(), done: same, failed, edit: None, too_large: false };
     }
-    let spans = crate::markdown::parse::literal_spans(text);
+    let (spans, fences) = crate::markdown::parse::literal_spans(text);
     let mut old_shape = Vec::new();
     let mut old_tails = Vec::new();
     shape(text, &doc.blocks, &mut old_shape, &mut old_tails);
@@ -694,7 +695,7 @@ pub fn replace_hits(text: &str, doc: &MdDoc, targets: &[(HitKey, Range<usize>)],
             let sp = loop {
                 let r = match job.how {
                     How::Literal => Ok(literal(text, &spans, job, &matcher, &repl)),
-                    How::Rewrite => rewrite(text, job, &repl, limit),
+                    How::Rewrite => rewrite(text, job, &repl, limit, &fences),
                     How::Skip => break Vec::new(),
                 };
                 match r {
@@ -829,6 +830,20 @@ mod tests {
         let doc = crate::markdown::parse(text);
         let hits = find_all(&doc, q, false);
         replace_hits(text, &doc, &hits, q, false, repl, usize::MAX)
+    }
+
+    #[test]
+    fn review5_batch_fences() {
+        use crate::markdown::parse::FENCE_SCANS;
+        for prefix in ["", "> "] {
+            let src = format!("{prefix}~~~\n{prefix}old\n{prefix}~~~\n\n").repeat(150);
+            FENCE_SCANS.with(|n| n.set(0));
+            let r = all(&src, "old", "~~~");
+            assert_eq!(r.done, 150);
+            assert_eq!(r.text, format!("{prefix}~~~~\n{prefix}~~~\n{prefix}~~~~\n\n").repeat(150));
+            let scans = FENCE_SCANS.with(|n| n.get());
+            assert!(scans <= 1, "{scans}");
+        }
     }
 
     /// リンクの行き先 (参照・自動リンク) は変えない: 見た目の文字だけを替えて、行き先は元のまま書き直す
