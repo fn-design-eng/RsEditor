@@ -7670,6 +7670,43 @@ short
     }
 
     #[test]
+    fn review18_preview_blocks() {
+        for (body, want) in [
+            ("前\n\n- Aa\n- Bb\n\n後\n", "前\n\n| 新 | 表 |\n| --- | --- |\n\n後\n"),
+            ("前\n\n> Aa\n>\n> ***\n>\n> Bb\n\n後\n", "前\n\n> | 新 | 表 |\n> | --- | --- |\n\n後\n"),
+        ] {
+            let mut h = H::new(body);
+            select_from_second(&mut h,5);
+            h.paste_kind = tableops::PasteKind::Table;
+            h.frame(vec![Event::Paste("新\t表".into())],None);
+            h.settle();
+            assert_eq!(h.text, want);
+        }
+    }
+
+    #[test]
+    fn review18_preview_shrink() {
+        for dest in ["コード","セル","全選択","段落"] {
+            let mut h = match dest {
+                "コード" => H::new("~~~\nabc\n~~~\n"),
+                "セル" => enter_table3(),
+                _ => H::new("First\n\nLast\n"),
+            };
+            if dest != "セル" {h.click_block(0);}
+            if dest == "セル" {h.paste_kind = tableops::PasteKind::Table;}
+            h.frame(vec![Event::Paste("x".repeat(800))],None);
+            h.settle_frames(12);
+            h.key(Key::A,CTRL);
+            if dest=="全選択" {h.key(Key::A,CTRL);}
+            h.frame(vec![Event::Paste("短".into())],None);
+            h.settle_frames(12);
+            assert!(h.text.contains("短"),"{dest}");
+            let r=h.cursor_rect.unwrap();
+            assert!(h.ctx.screen_rect().contains(r.center()),"{dest} {r:?}");
+        }
+    }
+
+    #[test]
     fn review16_preview_scroll() {
         for dest in ["コード","セル","全選択","段落"] {
             for value in ["x".to_string(), "x".repeat(800), vec!["x";70].join("\n")] {

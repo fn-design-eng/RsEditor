@@ -13216,7 +13216,7 @@ impl Ctl<'_> {
         let font = egui::FontId::monospace(self.sh.font_size);
         let show_ln = self.sh.show_line_numbers;
         let mut scroll_req = self.w.scroll_req.take();
-        let mut follow_cell = false;
+        let mut follow_paste = false;
         // 検索バーが開いていて検索語があるときだけ一致を強調する
         let find_on = self.w.find.open && !self.w.find.query.is_empty()
             && !(self.find_in_preview() && self.w.find.preview_query_too_large());
@@ -13236,8 +13236,10 @@ impl Ctl<'_> {
                 }
                 // セルは編集欄より先に書き戻す。同じ値を貼り直してもキャレットは動く。
                 scroll_req = None;
-                follow_cell = true;
+                follow_paste = true;
                 ui.ctx().request_repaint();
+            } else {
+                follow_paste = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
             }
         }
         // 自動インデント付きの改行 (egui の TextEdit が処理する前に Enter を取り除いて挿入する)
@@ -13260,7 +13262,7 @@ impl Ctl<'_> {
         }
         // 行数は版が変わったときだけ数え直す
         let (_, line_count) = d.stats();
-        self.source_editor_lines(ui, font, show_ln, scroll_req, follow_cell, find_on, composing, line_count);
+        self.source_editor_lines(ui, font, show_ln, scroll_req, follow_paste, find_on, composing, line_count);
     }
 
     /// ソースの編集欄 (新しい編集欄 `srcedit`: 見えている行だけを扱う。設定「新しい編集欄を使う」のとき)。
@@ -13272,7 +13274,7 @@ impl Ctl<'_> {
         font: egui::FontId,
         show_ln: bool,
         scroll_req: Option<(u64, usize)>,
-        follow_cell: bool,
+        follow_paste: bool,
         find_on: bool,
         composing: bool,
         line_count: usize,
@@ -13284,7 +13286,7 @@ impl Ctl<'_> {
         let is_md = self.docs[self.w.active].is_md();
         let doc_id = self.docs[self.w.active].id;
         // 分割のスクロール位置の同期 (一致箇所へのスクロールの要求があるときは、そちらを優先する)
-        let src_set = self.w.md_sync.take_src_set(doc_id).filter(|_| !follow_cell && scroll_req.is_none_or(|(r, _)| r != doc_id));
+        let src_set = self.w.md_sync.take_src_set(doc_id).filter(|_| !follow_paste && scroll_req.is_none_or(|(r, _)| r != doc_id));
         let d = &mut self.docs[self.w.active];
         let id = editor_id(d.id);
         let rev = d.rev;
@@ -13329,22 +13331,30 @@ impl Ctl<'_> {
                     scroll_to_char: scroll_req.filter(|(r, _)| *r == doc_id).map(|(_, c)| c),
                     set_offset_y: src_set,
                 };
+                // 外からセルを書き戻すと編集欄の follow が立たない。通常の入力と同じ
+                // ScrollArea にキャレットの矩形を渡す。折り返しの実測で位置が変わる間は再確認する。
+                let key = id.with("md_paste_follow");
+                // 同じ矩形が続いたら位置が確定。移動直後の古い矩形で二重に送らない。
+                let pending = ui.data_mut(|d| d.remove_temp::<Option<(egui::Rect, u8, u8)>>(key).flatten());
+                let focused = is_md && ui.memory(|m| m.has_focus(id));
+                let pending = pending.filter(|_| focused && !follow_paste && scroll_req.is_none() && !composing
+                    && ui.input(|i| i.raw_scroll_delta == egui::Vec2::ZERO &&
+                        !i.events.iter().any(|e| moves_caret(e, false) || mutates_text(e))));
+                let spacing = ui.spacing().item_spacing;
+                if let Some((rect, 1, _)) = pending {
+                    // 欄外の余白は付けず、表示範囲内なら移動しない。
+                    ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                    ui.scroll_to_rect_animation(rect, None, egui::style::ScrollAnimation::none());
+                }
                 let out = srcedit::show(ui, text, src_index, rev, &params);
-                if follow_cell {
-                    // 編集欄が報告する実際のキャレットと、表示範囲に収めた候補窓の基準位置。
-                    // 変換中の貼り付けはここに来ない。画面外にはみ出した分だけ移動する。
-                    if let Some(ime) = ui.ctx().output(|o| o.ime) {
-                        let mut delta = ime.cursor_rect.min - (ime.rect.min + egui::vec2(0.0, IME_AREA_GAP));
-                        if delta.x > 0.0 {
-                            delta.x += ime.cursor_rect.width();
-                        }
-                        if delta != egui::Vec2::ZERO {
-                            let scroll = ui.make_persistent_id(egui::Id::new(params.scroll_id));
-                            if let Some(mut state) = egui::scroll_area::State::load(ui.ctx(), scroll) {
-                                state.offset += delta;
-                                state.store(ui.ctx(), scroll);
-                                ui.ctx().request_repaint();
-                            }
+                ui.spacing_mut().item_spacing = spacing;
+                let left: u8 = if focused && follow_paste { 16 } else { pending.map_or(0, |(_, _, n)| n - 1) };
+                if left > 0 {
+                    if let Some(rect) = ui.ctx().output(|o| o.ime.map(|ime| ime.cursor_rect)) {
+                        let stable = pending.filter(|(r, ..)| *r == rect).map_or(0, |(_, frames, _)| frames + 1);
+                        if stable < 4 {
+                            ui.data_mut(|d| d.insert_temp(key, Some((rect, stable, left))));
+                            ui.ctx().request_repaint();
                         }
                     }
                 }
@@ -33147,6 +33157,70 @@ x");
     fn sel_of(ctx: &egui::Context, app: &TestApp) -> Option<(usize, usize)> {
         editor_sel(ctx, editor_id(app[0].id))
     }
+
+    fn review18_cell_scroll(wrap:bool) {
+        let t = Tmp::new();
+        let body = if wrap { "H | I\n---|---\nx | y\n".to_owned() }
+            else {format!("H | I\n---|---\n{} | {}\n","a".repeat(120),"b".repeat(400))};
+        let start=body.rfind(" | ").unwrap()+3;
+        let end=body.len()-1;
+        let (ctx,mut app,mut clock)=lines_app_named(&t,"cell.md",&body,end);
+        app.core.sh.wrap=wrap;
+        if !wrap {
+            app.scroll_req=Some((app[0].id,end));
+            for _ in 0..20 {frame_hooked(&ctx,&mut app,&mut clock,vec![]);}
+        }
+        set_editor_sel(&ctx,editor_id(app[0].id),start,end);
+        let raw=if wrap {vec![format!("{}\t末","abcdefghijklmnopqrstuvwxyz ".repeat(5));90].join("\n")} else {"x".to_owned()};
+        frame_hooked(&ctx,&mut app,&mut clock,vec![egui::Event::Paste(raw)]);
+        for _ in 0..22 {frame_hooked(&ctx,&mut app,&mut clock,vec![]);}
+        let ime=frame_hooked(&ctx,&mut app,&mut clock,vec![]).platform_output.ime.unwrap();
+        assert!((ime.cursor_rect.min-(ime.rect.min+egui::vec2(0.0,IME_AREA_GAP))).length()<2.0,"{ime:?}");
+    }
+
+    #[test]
+    fn review18_scroll_routes() {
+        let t = Tmp::new();
+        for wrap in [false, true] {
+            for (doc, active) in [("~~~\n#\n~~~",true),("H|I\n---|---\na|#",true),("#",true),("a#b",false)] {
+                for (old,raw) in [("x".into(),"短".into()), ("x".into(),"x".repeat(700)),
+                    ("x".into(),vec!["x\ty";70].join("\n")), ("x".repeat(700),"短".into())] {
+                    let body = doc.replace('#', &old);
+                    let a=doc.find('#').unwrap();
+                    let b=a+old.len();
+                    let (ctx,mut app,mut clock)=lines_app_named(&t,"route.md",&body,b);
+                    app.core.sh.wrap=wrap;
+                    if old.len()>10 {
+                        app.scroll_req=Some((app[0].id,b));
+                        for _ in 0..15 {frame_hooked(&ctx,&mut app,&mut clock,vec![]);}
+                    }
+                    set_editor_sel(&ctx,editor_id(app[0].id),if active {a} else {b},b);
+                    // テストを実際のクリップボードから独立させ、表計算の形式を渡す。
+                    clock += 0.05;
+                    let mut input = egui::RawInput {
+                        time: Some(clock),
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(800.0,600.0))),
+                        events: vec![egui::Event::Paste(raw.clone())],
+                        ..Default::default()
+                    };
+                    app.hook(&ctx,&mut input);
+                    app.md_html_content = Some(paste::classify(paste::Formats { sheet:true, text:Some(raw.clone()), ..Default::default() }));
+                    let _ = ctx.run(input, |ctx| app.update_ui(ctx,0));
+                    if doc=="#" || !active {assert!(app[0].text.contains("---"),"{doc}");}
+                    for _ in 0..16 {frame_hooked(&ctx,&mut app,&mut clock,vec![]);}
+                    let ime=frame_hooked(&ctx,&mut app,&mut clock,vec![]).platform_output.ime.unwrap();
+                    assert!((ime.cursor_rect.min-(ime.rect.min+egui::vec2(0.0,IME_AREA_GAP))).length()<2.0,
+                        "{doc} {wrap} {} {ime:?}",raw.len());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review18_wrap() { review18_cell_scroll(true); }
+
+    #[test]
+    fn review18_shrink() { review18_cell_scroll(false); }
 
     #[test]
     fn review17_visible_scroll() {
