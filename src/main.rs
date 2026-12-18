@@ -1315,11 +1315,28 @@ mod md_html_paste {
     use windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_INSERT, VK_MENU, VK_SHIFT, VK_V};
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_KEYDOWN, WM_NCDESTROY};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_KEYDOWN, WM_NCDESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK};
 
     // ウィンドウ・文書・押した時点の内容。ウィンドウ手続きからエディタのロックは取らない。
+    struct Pending {
+        hwnd: isize,
+        doc: u64,
+        html: String,
+        // HTML だけのとき egui-winit は Paste もキー押下も渡さない。
+        // 押下後、次の描画までに届いた入力を末尾から照合して挿入位置を求める。
+        later: usize,
+    }
+
     thread_local! {
-        static PENDING: RefCell<Vec<(isize, u64, String)>> = const { RefCell::new(Vec::new()) };
+        static PENDING: RefCell<Vec<Pending>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn later_input(hwnd: isize) {
+        PENDING.with(|p| {
+            for pending in p.borrow_mut().iter_mut().filter(|p| p.hwnd == hwnd) {
+                pending.later += 1;
+            }
+        });
     }
 
     pub(super) fn shortcut(msg: u32, key: u16, repeat: bool, ctrl: bool, shift: bool, alt: bool) -> bool {
@@ -1328,7 +1345,7 @@ mod md_html_paste {
 
     pub(super) fn press(hwnd: isize, doc: u64, read_html: impl FnOnce() -> Option<String>) {
         if let Some(html) = read_html() {
-            PENDING.with(|p| p.borrow_mut().push((hwnd, doc, html)));
+            PENDING.with(|p| p.borrow_mut().push(Pending { hwnd, doc, html, later: 0 }));
         }
     }
 
@@ -1336,10 +1353,15 @@ mod md_html_paste {
     pub(super) fn handle_key(hwnd: isize, doc: u64, key: u16, repeat: bool, modifiers: (bool,bool,bool),
                              has_text: impl FnOnce() -> bool, html: impl FnOnce() -> Option<String>) -> bool {
         let (ctrl,shift,alt) = modifiers;
-        if !shortcut(WM_KEYDOWN, key, false, ctrl, shift, alt) { return false; }
+        if !shortcut(WM_KEYDOWN, key, false, ctrl, shift, alt) {
+            later_input(hwnd);
+            return false;
+        }
         // リピートは egui-winit が通常の Paste を作る前に止める。キーを離すと次の押下は初回に戻る。
         if repeat { return true; }
-        if !has_text() {
+        if has_text() {
+            later_input(hwnd);
+        } else {
             press(hwnd, doc, html);
         }
         false
@@ -1354,10 +1376,14 @@ mod md_html_paste {
                           || unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 }, || super::clipboard_private("HTML Format")) {
                 return 0;
             }
+        } else if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP)
+            || (msg == WM_KEYDOWN && !matches!(wp as u16, VK_SHIFT | VK_CONTROL | VK_MENU | 0x5B | 0x5C | 0xA0..=0xA5))
+        {
+            later_input(hwnd);
         } else if msg == WM_NCDESTROY {
             // SAFETY: 登録時と同じウィンドウ・関数・識別子で解除する。
             unsafe { RemoveWindowSubclass(hwnd, Some(window_proc), id); }
-            PENDING.with(|p| p.borrow_mut().retain(|(w, _, _)| *w != hwnd));
+            PENDING.with(|p| p.borrow_mut().retain(|item| item.hwnd != hwnd));
         }
         // SAFETY: 元のメッセージを変更せず、通常のキー入力・コピー・貼り付け処理へ渡す。
         unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
@@ -1377,40 +1403,50 @@ mod md_html_paste {
         }
     }
 
-    pub(super) fn take(hwnd: isize, doc: Option<u64>, events: &mut Vec<eframe::egui::Event>) -> Option<super::paste::Content> {
-        use eframe::egui::Event;
+    pub(super) fn take_all(hwnd: isize, doc: Option<u64>, events: &mut Vec<eframe::egui::Event>) -> std::collections::VecDeque<super::paste::Content> {
+        use eframe::egui::{Event, PointerButton};
         use super::paste::{self, Content};
-        PENDING.with(|p| {
-            let mut pending = p.borrow_mut();
-            let mut captured = None;
-            pending.retain_mut(|(w, d, s)| {
-                if *w != hwnd {
-                    return true;
+        let mut clips = std::collections::VecDeque::new();
+        PENDING.with(|p| p.borrow_mut().retain_mut(|item| {
+            if item.hwnd != hwnd { return true; }
+            if Some(item.doc) != doc { return false; }
+            let content = paste::classify(paste::Formats { html: Some(std::mem::take(&mut item.html)), ..Default::default() });
+            if !matches!(&content, Content::Text {value, ..} if value.is_empty()) {
+                let mut at = events.len();
+                if item.later > 0 {
+                    for (i, event) in events.iter().enumerate().rev() {
+                        if matches!(event, Event::Key { pressed:true,.. } | Event::PointerButton {button:PointerButton::Primary,..}
+                            | Event::Copy | Event::Cut) || matches!(event,Event::Paste(s) if !s.is_empty()) {
+                            at = i;
+                            item.later -= 1;
+                            if item.later == 0 { break; }
+                        }
+                    }
                 }
-                if Some(*d) != doc { return false; }
-                if captured.is_some() { return true; }
-                let content = paste::classify(paste::Formats { html: Some(std::mem::take(s)), ..Default::default() });
-                if !matches!(&content, Content::Text {value, ..} if value.is_empty()) {
-                    // 押下時の内容を保持し、後からクリップボードが変わっても取り直さない。
-                    events.insert(0, Event::Paste(String::new()));
-                    captured = Some(content);
-                }
-                false
-            });
-            captured
-        })
+                events.insert(at, Event::Paste(String::new()));
+                clips.push_back(content);
+            }
+            false
+        }));
+        clips
+    }
+
+    #[cfg(test)]
+    pub(super) fn take(hwnd: isize, doc: Option<u64>, events: &mut Vec<eframe::egui::Event>) -> Option<super::paste::Content> {
+        take_all(hwnd,doc,events).pop_front()
     }
 }
 
 /// 貼り付け先の原文範囲を確定してから、通常の編集と同じ履歴に載せる。
-fn md_paste_table_in_source(ctx: &egui::Context, id: egui::Id, text: &mut String, status: &mut String, captured: Option<&paste::Content>) -> bool {
+fn md_paste_table_in_source(ctx: &egui::Context, id: egui::Id, text: &mut String, status: &mut String, captured: Option<&paste::Content>) -> Option<(bool, usize)> {
     if !ctx.memory(|m| m.has_focus(id)) || !ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))) {
-        return false;
+        return None;
     }
     // 同じフレームで押し直された場合も、直前の貼り付け後の位置から続ける。
     // 履歴の記録中に入力状態のロックを持たない。
     let mut events = ctx.input_mut(|i| std::mem::take(&mut i.events));
     let mut changed = false;
+    let mut follow = None;
     events.retain_mut(|e| {
         let egui::Event::Paste(raw) = e else { return true };
         let Some((start, end)) = editor_sel(ctx, id) else { return true };
@@ -1428,14 +1464,16 @@ fn md_paste_table_in_source(ctx: &egui::Context, id: egui::Id, text: &mut String
                     changed = true;
                 } else {
                     *status = "取り消しの履歴を用意できないため、貼り付けませんでした".into();
+                    return false;
                 }
+                follow = Some(pos);
             }
             None => *status = "原文や選択範囲の外の内容を保てないため、貼り付けませんでした".into(),
         }
         false
     });
     ctx.input_mut(|i| i.events = events);
-    changed
+    follow.map(|pos| (changed, pos))
 }
 
 #[cfg(test)]
@@ -1791,6 +1829,17 @@ fn replace_event(e: &egui::Event, with: String) -> egui::Event {
 fn is_auto_indent_enter(e: &egui::Event) -> bool {
     matches!(e, egui::Event::Key { key: Key::Enter, pressed: true, modifiers, .. }
         if !modifiers.ctrl && !modifiers.alt && !modifiers.command && !modifiers.mac_cmd)
+}
+
+/// Markdown の貼り付け先は描画前に決めるため、前後の移動・編集とは別の描画で処理する。
+fn md_paste_split(events: &[egui::Event], dragging: bool) -> Option<usize> {
+    let at = events.iter().position(|e| matches!(e, egui::Event::Paste(_)))?;
+    let affects = |e: &egui::Event| moves_caret(e, dragging) || mutates_text(e) || matches!(e, egui::Event::Copy);
+    if events[..at].iter().any(affects) {
+        Some(at)
+    } else {
+        events[at+1..].iter().any(affects).then_some(at+1)
+    }
 }
 
 /// 自動インデントのために次のフレームへ持ち越す入力の位置を、入力の列 (フレームの最初の
@@ -3446,6 +3495,8 @@ struct WinUi {
     #[cfg(windows)]
     md_html_paste_target: Option<u64>,
     md_html_content: Option<paste::Content>,
+    // 持ち越した Paste と同じ順。処理時にクリップボードを読み直さない。
+    md_deferred_clips: std::collections::VecDeque<paste::Content>,
     /// プレビューで続けて打った文字を履歴で 1 つにまとめるための記録 (文書の id, 打った後の版, 時刻)
     md_typing: Option<(u64, u64, f64)>,
     /// 分割表示のスクロール位置の同期の状態
@@ -3739,6 +3790,7 @@ impl WinUi {
             #[cfg(windows)]
             md_html_paste_target: None,
             md_html_content: None,
+            md_deferred_clips: Default::default(),
             md_typing: None,
             md_sync: Default::default(),
             md_src_color: None,
@@ -13163,7 +13215,7 @@ impl Ctl<'_> {
     fn source_editor(&mut self, ui: &mut egui::Ui) {
         let font = egui::FontId::monospace(self.sh.font_size);
         let show_ln = self.sh.show_line_numbers;
-        let scroll_req = self.w.scroll_req.take();
+        let mut scroll_req = self.w.scroll_req.take();
         // 検索バーが開いていて検索語があるときだけ一致を強調する
         let find_on = self.w.find.open && !self.w.find.query.is_empty()
             && !(self.find_in_preview() && self.w.find.preview_query_too_large());
@@ -13174,13 +13226,17 @@ impl Ctl<'_> {
         let d = &mut self.docs[self.w.active];
         let id = editor_id(d.id);
         // プレビューと共通の規則で、ソース欄へ挿入する原文と置換範囲を決める
-        if !composing && d.is_md()
-            && md_paste_table_in_source(ui.ctx(), id, &mut d.text, &mut self.w.status, self.w.md_html_content.as_ref())
-        {
-            d.edited();
-            d.last_edit_at = Some(ui.input(|i| i.time));
-            d.update_dirty();
-            ui.ctx().request_repaint();
+        if !composing && d.is_md() {
+            if let Some((changed, caret)) = md_paste_table_in_source(ui.ctx(), id, &mut d.text, &mut self.w.status, self.w.md_html_content.as_ref()) {
+                if changed {
+                    d.edited();
+                    d.last_edit_at = Some(ui.input(|i| i.time));
+                    d.update_dirty();
+                }
+                // セルは編集欄より先に書き戻す。同じ値を貼り直してもキャレットは動く。
+                scroll_req = Some((d.id, caret));
+                ui.ctx().request_repaint();
+            }
         }
         // 自動インデント付きの改行 (egui の TextEdit が処理する前に Enter を取り除いて挿入する)
         if auto_indent && !composing {
@@ -13678,14 +13734,18 @@ impl Ctl<'_> {
             });
             ctx.request_repaint_of(self.w.viewport);
         }
+        let markdown = self.docs.get(self.w.active).is_some_and(|d| d.is_md()) && !self.w.ime_guard.composing;
         #[cfg(windows)]
-        let html_pasted = {
-            let doc = self.docs.get(self.w.active)
-                .filter(|d| !self.w.ime_guard.composing && d.is_md() && self.w.md_html_paste_target == Some(d.id));
-            self.w.md_html_content = md_html_paste::take(self.w.hwnd, doc.map(|d| d.id), &mut raw_input.events);
-            self.w.md_html_content.is_some()
+        let mut html = {
+            let doc = self.docs.get(self.w.active).filter(|d| markdown && self.w.md_html_paste_target == Some(d.id));
+            md_html_paste::take_all(self.w.hwnd, doc.map(|d| d.id), &mut raw_input.events)
         };
+        #[cfg(not(windows))]
+        let mut html = std::collections::VecDeque::new();
         normalize_text_events(&mut raw_input.events);
+        self.w.md_html_content = None;
+        let mut clips = std::mem::take(&mut self.w.md_deferred_clips);
+        let mut prior_pastes = 0;
         // このフレームで届いた入力はすべて未整理 (`ImeGuard` を通していない)。持ち越した入力のうち、
         // タブの操作の区切りで持ち越した分 (`deferred_raw`) も未整理。それ以外 (自動インデントなどで
         // 持ち越した分) は、届いたときに整理済み
@@ -13706,6 +13766,7 @@ impl Ctl<'_> {
                 }
                 let carried = std::mem::take(&mut self.w.deferred_marks);
                 self.w.esc_marks.splice(0..0, carried);
+                prior_pastes = deferred.iter().filter(|e| matches!(e, egui::Event::Paste(_))).count();
                 raw_tail += self.w.deferred_raw.min(deferred.len());
                 raw_input.events.splice(0..0, deferred);
             }
@@ -13723,10 +13784,14 @@ impl Ctl<'_> {
                 && self.w.tab_title_rects.iter().any(|(_, r)| r.contains(p))
         };
         let tab_at = tab_gesture_split(&raw_input.events, self.w.tab_down.is_some(), in_tab);
-        // HTML の貼り付けを先に元の編集欄で確定し、同じフレームのクリックは次へ送る。
-        #[cfg(windows)]
-        let tab_at = if html_pasted {
-            raw_input.events.iter().position(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. })).or(tab_at)
+        clips.truncate(prior_pastes);
+        let tab_at = if markdown {
+            for raw in raw_input.events.iter().filter_map(|e| match e { egui::Event::Paste(t) => Some(t), _ => None }).skip(clips.len()) {
+                let captured = if raw.is_empty() { html.pop_front() } else { None };
+                clips.push_back(captured.unwrap_or_else(|| md_clipboard(raw, None)));
+            }
+            let split = md_paste_split(&raw_input.events, self.w.pointer_down);
+            tab_at.into_iter().chain(split).min()
         } else {
             tab_at
         };
@@ -13826,6 +13891,14 @@ impl Ctl<'_> {
             self.w.deferred_events = Some((carry_addr, all));
             self.w.deferred_raw = tab_tail_raw;
             ctx.request_repaint_of(self.w.viewport);
+        }
+        if markdown {
+            if raw_input.events.iter().any(|e| matches!(e, egui::Event::Paste(_))) {
+                self.w.md_html_content = clips.pop_front();
+            }
+            if self.w.deferred_events.is_some() {
+                self.w.md_deferred_clips = clips;
+            }
         }
         // 戻した入力・これから処理する入力は、このフレームの描画 (`update_ui`) が終わるまで宙に浮く。
         // その間に、フレームの前の `pump` がタブを動かすと、入力が別の文書へ届く。
@@ -16429,7 +16502,7 @@ mod undo_tests {
         set_editor_sel(&ctx, ed(), pos, pos);
         let clip = paste::classify(paste::Formats { text: Some("字".into()), ..Default::default() });
         ctx.input_mut(|i| i.events.extend([egui::Event::Paste("字".into()),egui::Event::Paste("字".into())]));
-        assert!(md_paste_table_in_source(&ctx, ed(), &mut text, &mut String::new(), Some(&clip)));
+        assert!(matches!(md_paste_table_in_source(&ctx, ed(), &mut text, &mut String::new(), Some(&clip)), Some((true,_))));
         assert!(text.ends_with("| 字字1 | 2 |"));
         assert_eq!(editor_sel(&ctx, ed()), Some((pos+2,pos+2)));
         assert!(srcedit::history(&ctx, ed()).lock().undo(&mut text).is_some());
@@ -16886,10 +16959,15 @@ mod undo_tests {
                     let src = format!("{head}{tail}").replace('\n', eol);
                     let margin = if head.is_empty() && !tail.is_empty() { eol.repeat(2) } else { String::new() };
                     let line = if src.contains("\r\n") { eol } else { "\n" };
-                    let table = md.replace('\n',line);
+                    // 全文でも親付きの単一ブロックなら C の親と字下げを保つ。
+                    let nested = head.starts_with("> - ") && tail.is_empty();
+                    let prefix = if nested { "> - " } else { "" };
+                    let cont = if nested { ">   " } else { "" };
+                    let table = format!("{prefix}{}",md.replace('\n',&format!("{line}{cont}")));
                     assert_eq!(md_table_paste_clip(&src, 0, src.len(), &clip), Some(format!("{margin}{table}")), "{src:?}");
                     for tsv in ["a\nb\n", "\"a\tb\"\tc\n\"x\"\"y\"\tz"] {
-                        let want = markdown::tableops::table_markdown(&markdown::tableops::parse_tsv(tsv), "", line);
+                        let body = markdown::tableops::table_markdown(&markdown::tableops::parse_tsv(tsv), "", "\n");
+                        let want = format!("{prefix}{}",body.replace('\n',&format!("{line}{cont}")));
                         assert_eq!(md_table_paste(&src, 0, src.len(), tsv), Some(format!("{margin}{want}")));
                     }
                 }
@@ -33047,6 +33125,70 @@ x");
 
     fn sel_of(ctx: &egui::Context, app: &TestApp) -> Option<(usize, usize)> {
         editor_sel(ctx, editor_id(app[0].id))
+    }
+
+    #[test]
+    fn review16_source_scroll() {
+        let t = Tmp::new();
+        for (body,at) in [("| H | I |\n|---|---|\n| x | y |","x"),("~~~\nx\n~~~","x"),("abc","abc"),("abc","b")] {
+            for raw in ["短".to_string(),"長".repeat(600),vec!["a\tb";70].join("\n")] {
+                let start = body.find(at).unwrap();
+                let (ctx,mut app,mut clock) = lines_app_named(&t,"scroll.md",body,start);
+                app.core.sh.wrap = false;
+                set_editor_sel(&ctx, editor_id(app[0].id),start,start+at.len());
+                frame_hooked(&ctx,&mut app,&mut clock,vec![egui::Event::Paste(raw)]);
+                let mut out = frame_hooked(&ctx,&mut app,&mut clock,vec![]);
+                for _ in 0..12 { out = frame_hooked(&ctx,&mut app,&mut clock,vec![]); }
+                let r = out.platform_output.ime.unwrap().cursor_rect;
+                assert!(ctx.screen_rect().contains(r.center()),"{body:?} {r:?} {:?}",sel_of(&ctx,&app));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn review16_html_order() {
+        let t = Tmp::new();
+        let body = "H | I\n---|---\nabc | def\nxyz | uvw\n";
+        for first in [true,false] {
+            let (ctx,mut app,mut clock) = lines_app_named(&t,"html.md",body,body.find("bc").unwrap());
+            app.md_html_paste_target = Some(app[0].id);
+            md_html_paste::press(0,app[0].id,|| Some("<td>新</td>".into()));
+            if first { md_html_paste::later_input(0); }
+            frame_hooked(&ctx,&mut app,&mut clock,vec![key_ev(Key::ArrowDown,Modifiers::NONE)]);
+            for _ in 0..4 {frame_hooked(&ctx,&mut app,&mut clock,vec![]);}
+            assert_eq!(app[0].text,body.replace(if first {"abc"} else {"xyz"},"新"));
+        }
+    }
+
+    #[test]
+    fn review16_input_order() {
+        let t = Tmp::new();
+        let body = "H | I\n---|---\nabc | def\nxyz | uvw\n";
+        let pos = egui::pos2(115.0,130.0);
+        let click = |pressed| egui::Event::PointerButton {pos,button:egui::PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+        for movement in [vec![key_ev(Key::ArrowRight,Modifiers::NONE)],vec![key_ev(Key::ArrowDown,Modifiers::NONE)],
+            vec![key_ev(Key::Home,Modifiers::NONE)],vec![key_ev(Key::End,Modifiers::NONE)],vec![ctrl_key(Key::A)],
+            vec![egui::Event::PointerMoved(pos),click(true),click(false)],vec![ctrl_key(Key::Tab)]] {
+            for reverse in [false,true] {
+                let run = |together| {
+                    let (ctx,mut app,mut clock) = lines_app_named(&t,"order.md",body,body.find("bc").unwrap());
+                    if matches!(movement[0],egui::Event::Key{key:Key::Tab,..}) {
+                        open(&mut app,&t.file("next.md",b"next"));
+                        app.active=0;
+                        app.focus_editor=true;
+                        for _ in 0..3 {frame_hooked(&ctx,&mut app,&mut clock,vec![]);}
+                    }
+                    let mut actions = [movement.clone(),vec![egui::Event::Paste("X".into())]];
+                    if reverse { actions.reverse(); }
+                    if together {frame_hooked(&ctx,&mut app,&mut clock,actions.concat());}
+                    else {for ev in actions {frame_hooked(&ctx,&mut app,&mut clock,ev);}}
+                    for _ in 0..4 {frame_hooked(&ctx,&mut app,&mut clock,vec![]);}
+                    (app[0].text.clone(),sel_of(&ctx,&app),app[app.active].text.clone())
+                };
+                assert_eq!(run(true),run(false),"{movement:?} {reverse}");
+            }
+        }
     }
 
     /// 打った文字が入り、続けて打った分は 1 回の Ctrl+Z で戻り、Ctrl+Y で進む
