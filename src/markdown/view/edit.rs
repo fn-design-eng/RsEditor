@@ -10,6 +10,7 @@
 //!   その時点の原文を解析し直して `blockops` の関数で書き換え、書き換えた原文から編集の状態を作り直す
 
 use super::*;
+use crate::markdown::paste::{self, Action as PasteAction, Destination};
 use crate::markdown::blockops::{self as ops, Caret, Landing, Leaf, LeafKind};
 use crate::markdown::tableops::{self, TableCmd};
 use crate::markdown::rich::{
@@ -150,12 +151,7 @@ pub struct EditIn<'a> {
     pub composing: bool,
     pub segs: &'a [crate::ime::Segment],
     pub format_cmd: Option<FormatCmd>,
-    /// このフレームで貼り付ける内容の種類
-    pub paste_kind: tableops::PasteKind,
-    /// このフレームの貼り付けが、RsEditor でコピーした表 (の一部) か。そうならその写し
-    pub clip: Option<&'a tableops::TableClip>,
-    /// このフレームの貼り付けが、RsEditor でコピーした段落か。そうならその Markdown の原文
-    pub blocks: Option<&'a str>,
+    pub(crate) paste: Option<&'a paste::Content>,
     /// 行頭に打った記法 (`# `・`- `・`1. `・`> `、Enter での ``` と `---`) をすぐブロックに変える
     pub autoformat: bool,
     /// 編集欄へのフォーカスの指示 (ソースの欄を出していないとき)。何も編集していない空の文書なら、
@@ -526,6 +522,7 @@ fn block_menu(ui: &mut egui::Ui, l: &Leaf, img: Option<usize>) -> Option<MenuCmd
 /// 描画中の編集の状態 (`Cx` が持つ)
 pub(super) struct EdRt<'a> {
     input: &'a EditIn<'a>,
+    paste: Option<PasteAction>,
     blocks: &'a [Block],
     base_dir: Option<std::path::PathBuf>,
     /// 編集できる葉 (文書の順)
@@ -1224,43 +1221,31 @@ fn paint_labels(ui: &egui::Ui, galley: &Galley, origin: egui::Pos2, labels: &[La
 // 開始・終了
 // ---------------------------------------------------------------------------
 
-impl EditIn<'_> {
-    /// 複数段落の選択・単一の編集欄・コードのどれでも、1 セルを再度 TSV として読まない。
-    pub(super) fn decode_single_cell(&mut self, ctx: &egui::Context, salt: egui::Id) {
-        if self.clip.is_some() || self.blocks.is_some() {
-            return;
-        }
-        let te = salt.with("md_edit_te");
-        let (editing, multi) = ctx.memory(|m| (m.has_focus(te), m.has_focus(salt.with("md_edit_state").with("msel"))));
-        let focused = editing || multi;
-        if !focused && !(self.focus && self.text.trim().is_empty()) {
-            return;
-        }
-        if !ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))) {
-            return;
-        }
-        if self.paste_kind != tableops::PasteKind::Table {
-            // 形式のない空文字で選択を消さない。複数列の TSV は従来どおり後段で扱う。
-            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(s) if s.is_empty())));
-            return;
-        }
-        // 複数段落の選択は空文字での置換を直接処理する。
-        // セル範囲の選択中は、その前の文字選択が編集欄に残ることがある。
-        let selected = editing && (ctx.data(|d| d.get_temp::<Option<Active>>(salt.with("md_edit_state")))
-            .flatten().is_some_and(|st| st.tsel.is_some())
-            || TextEditState::load(ctx, te).and_then(|s| s.cursor.char_range())
-                .is_some_and(|r| r.primary.index != r.secondary.index));
-        ctx.input_mut(|i| {
-            for event in &mut i.events {
-                if let egui::Event::Paste(s) = event {
-                    if let Some(value) = self.paste_kind.single_value(s) {
-                        *event = crate::md_value_event(value, selected);
-                        self.paste_kind = tableops::PasteKind::Text;
-                    }
-                }
-            }
-        });
+/// 編集中の状態から貼り付け先を特定する。コードの編集欄は本文だけなので全選択でも A。
+fn preview_paste(ctx: &egui::Context, te: egui::Id, key: egui::Id, input: &EditIn, st: Option<&Active>, multi: Option<MSel>) -> Option<PasteAction> {
+    let content = input.paste?;
+    if !ctx.memory(|m| m.has_focus(te) || m.has_focus(key.with("msel"))) && !(input.focus && input.text.trim().is_empty()) {
+        return None;
     }
+    let dest = match st {
+        Some(s) if s.code.is_some() => Destination::Code,
+        Some(s) if s.cell.is_some() => Destination::Cell,
+        Some(s) if !s.buf.is_empty() && TextEditState::load(ctx, te).and_then(|s| s.cursor.char_range())
+            .is_some_and(|r| { let [a,b] = r.sorted(); a.index == 0 && b.index == s.buf.chars().count() }) => Destination::Whole,
+        _ if multi.is_some() => Destination::Whole,
+        _ => Destination::Insert,
+    };
+    let plan = paste::decide(content, dest);
+    if let PasteAction::Text(t) = &plan {
+        ctx.input_mut(|i| i.events.retain_mut(|e| {
+            if let egui::Event::Paste(s) = e {
+                if t.is_empty() { return false; }
+                s.clone_from(t);
+            }
+            true
+        }));
+    }
+    Some(plan)
 }
 
 impl<'a> EdRt<'a> {
@@ -1370,6 +1355,7 @@ impl<'a> EdRt<'a> {
             .flatten()
             .filter(|m| st.is_none() && (m.all || m.anchor.leaf != m.focus.leaf) && text_leaf(m.anchor.leaf) && text_leaf(m.focus.leaf));
         EdRt {
+            paste: preview_paste(ctx, te_id, key, input, st.as_ref(), msel),
             input,
             blocks: &doc.blocks,
             base_dir,
@@ -2548,7 +2534,7 @@ fn range_keys(ctx: &egui::Context, ed: &mut EdRt, st: &mut Active, range: &mut O
         Collapse,
     }
     let multi = st.tsel.is_some();
-    let paste_whole = st.tsel.is_some_and(|s| is_whole(ed, s)) && ed.input.clip.is_some_and(|c| c.needs_source());
+    let paste_whole = st.tsel.is_some_and(|s| is_whole(ed, s)) && matches!(&ed.paste, Some(PasteAction::Fill(c)) if c.needs_source());
     let mut ks = Vec::new();
     ctx.input_mut(|i| {
         i.events.retain(|e| {
@@ -2571,6 +2557,7 @@ fn range_keys(ctx: &egui::Context, ed: &mut EdRt, st: &mut Active, range: &mut O
                 }
                 Event::Copy if multi => (Some(K::Copy { cut: false }), true),
                 Event::Cut if multi => (Some(K::Copy { cut: true }), true),
+                Event::Paste(_) if multi && matches!(ed.paste, Some(PasteAction::Clear)) => (Some(K::Clear { back: false }), true),
                 Event::Paste(_) if paste_whole => (None, false),
                 Event::Text(_) | Event::Paste(_) if multi => (Some(K::Collapse), false),
                 _ => (None, false),
@@ -2643,35 +2630,19 @@ fn range_keys(ctx: &egui::Context, ed: &mut EdRt, st: &mut Active, range: &mut O
     changed
 }
 
-/// 選択を表で置き換えるときは、原文を持つ専用形式を優先する。
-fn selected_table_clip<'a>(
-    clip: Option<&'a tableops::TableClip>, sheet: bool, pasted: &str,
-) -> Option<std::borrow::Cow<'a, tableops::TableClip>> {
-    use std::borrow::Cow;
-    clip.map(Cow::Borrowed).or_else(|| {
-        let grid = sheet.then(|| tableops::tsv_table(pasted))??;
-        Some(Cow::Owned(tableops::TableClip::from_tsv(&grid)))
-    })
-}
-
-/// 表の貼り付け。セルの中なら、タブ・改行で区切った値を、そのセルから右下へ流し込む (足りない行・列は足す)。
-/// 表の外 (最上位の段落・空の段落) で、表計算ソフトからの貼り付け (`sheet`) なら、段落の後ろに表を入れる。
-/// 書き換えたら true (貼り付けの入力は捨てる)
-#[allow(clippy::too_many_arguments)]
-fn paste_table(
-    ed: &mut EdRt,
-    st: &mut Active,
-    range: &mut Option<Range<usize>>,
-    pasted: &str,
-    paste_kind: tableops::PasteKind,
-    clip: Option<&tableops::TableClip>,
-    top_end: Option<usize>,
-    ctl: &Ctl,
-) -> bool {
-    use tableops::PasteKind;
-    let sheet = paste_kind == PasteKind::Table;
-    if let Some(cell) = st.cell {
-        let result = if let Some(clip) = clip {
+/// 貼り方は共通の規則で決定済み。ここでは書き戻しと再解析だけを行う。
+fn apply_paste(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, top_end: Option<usize>, ctl: &Ctl) -> bool {
+    let Some(action) = ed.paste.take() else { return false };
+    match action {
+        PasteAction::Text(_) => false,
+        PasteAction::Document(md) => paste_blocks(ed, st, range, &md, ctl),
+        PasteAction::Clear => {
+            let Some(c) = st.cell else { return false };
+            clear_range(ed, st, range, TSel { table: c.table, anchor: (c.row,c.col), focus: (c.row,c.col) });
+            true
+        }
+        PasteAction::Fill(ref clip) => {
+            let Some(cell) = st.cell else { return false };
             if clip.needs_source() {
                 // セル単位では写せない原文は、表全体を選んだときだけまとめて差し替える。
                 let applied = st.tsel.filter(|s| is_whole(ed, *s))
@@ -2683,78 +2654,53 @@ fn paste_table(
                 }
                 return true;
             }
-            tableops::fill_cells(ed.cur_text(), cell.table, cell.row, cell.col, &clip.cells)
-        } else {
-            if paste_kind == PasteKind::Text || ed.input.blocks.is_some() {
-                return false;
+            let result = tableops::fill_cells(ed.cur_text(), cell.table, cell.row, cell.col, &clip.cells);
+            let applied = result.is_some_and(|(new, _)| {
+                shape_of(&new) == shape_of(ed.cur_text()) && land_cell(ed, st, range, new, cell, Caret::End)
+            });
+            if !applied {
+                ed.notice = Some("表のほかのセルや文書の構造が変わるおそれがあるため、貼り付けませんでした".to_string());
             }
-            let Some(grid) = tableops::tsv_table(pasted) else { return false };
-            // 形式のない TSV は、複数列がそろう場合だけ従来どおりセルに流し込む。
-            let width = grid.first().map_or(0, Vec::len);
-            // 先頭列が空白だけの行は、タブ字下げの文章と区別できないので流し込まない。
-            if !sheet && (width < 2 || grid.iter().any(|row| row.len() != width || row[0].trim().is_empty())) {
-                return false;
-            }
-            tableops::fill(ed.cur_text(), cell.table, cell.row, cell.col, &grid)
-        };
-        let applied = result.is_some_and(|(new, _)| {
-            shape_of(&new) == shape_of(ed.cur_text()) && land_cell(ed, st, range, new, cell, Caret::End)
-        });
-        if !applied {
-            ed.notice = Some("表のほかのセルや文書の構造が変わるおそれがあるため、貼り付けませんでした".to_string());
+            // 拒否した貼り付けもここで消費し、通常の文字入力に回さない。
+            return true;
         }
-        // 拒否した貼り付けもここで消費し、通常の文字入力に回さない。
-        return true;
-    }
-    // 段落が一つだけの文書では、全選択も段落内の文字選択として届く。
-    if !ctl.sel_empty() && ctl.sel == (0, ctl.len) && ed.blocks.len() == 1
-        && matches!(st.anchor, Anchor::Block(s) if s == ed.blocks[0].src.start)
-        && matches!(ed.blocks[0].kind, BlockKind::Paragraph { .. } | BlockKind::Heading { .. })
-    {
-        if let Some(table) = selected_table_clip(clip, sheet, pasted) {
-            let src = &ed.blocks[0].src;
-            let text = ed.cur_text();
-            // 表示されない参照定義などを巻き込まない。
-            let whole = text.get(..src.start).is_some_and(|s| s.trim().is_empty())
-                && text.get(src.end..).is_some_and(|s| s.trim().is_empty());
-            if let Some(active) = whole.then(|| ed.paste_selected_table(None, &table, range)).flatten() {
+        PasteAction::Replace(ref clip) => {
+            let Anchor::Block(start) = st.anchor else { return false };
+            let single = ed.blocks.len() == 1 && ed.blocks[0].src.start == start
+                && matches!(ed.blocks[0].kind, BlockKind::Paragraph { .. } | BlockKind::Heading { .. });
+            let selection = MSel { anchor: MPos {leaf:start, ch:0}, focus: MPos {leaf:start, ch:ctl.len}, dragging:false, all:false };
+            // 単一段落の全文選択でも非表示の参照定義は消さない。
+            let visible = !single || (ed.cur_text()[..start].trim().is_empty()
+                && ed.cur_text()[ed.blocks[0].src.end..].trim().is_empty());
+            if let Some(active) = visible.then(|| ed.paste_selected_table((!single).then_some(selection), clip, range)).flatten() {
                 *st = active;
             } else {
                 ed.notice = Some("原文や選択範囲の外の内容を保てないため、貼り付けませんでした".to_string());
             }
+            true
+        }
+        PasteAction::Insert(ref clip) => {
+            let applied = top_end.is_some_and(|pos| {
+                // 元の位置なら、通常の挿入で空行を増減せず、親の記号と字下げも含めて戻す。
+                if let Some(cut) = &st.table_cut {
+                    if cut.pos == pos && matches!(st.anchor, Anchor::New(_)) && clip.original.as_deref() == Some(&*cut.raw) {
+                        let mut new = ed.cur_text().to_string();
+                        new.insert_str(pos, &cut.raw);
+                        let cell = CellAt { table: cut.table, row: 0, col: 0 };
+                        let restored = tableops::range_clip(&new, cell.table, (0, clip.cells.len().saturating_sub(1)), (0, clip.ncol() - 1));
+                        return restored.is_some_and(|t| t.same_table(clip)) && land_cell(ed, st, range, new, cell, Caret::End);
+                    }
+                }
+                let eol = if ed.cur_text().contains("\r\n") { "\r\n" } else { "\n" };
+                let (new, r) = rich::insert_block_source(ed.cur_text(), pos, &clip.markdown("", eol));
+                land_cell(ed, st, range, new, CellAt { table: r.start, row: 0, col: 0 }, Caret::End)
+            });
+            if !applied {
+                ed.notice = Some("表の原文を保てないため、貼り付けませんでした".to_string());
+            }
             return true;
         }
     }
-    if let Some(clip) = clip {
-        let applied = top_end.is_some_and(|pos| {
-            // 元の位置なら、通常の挿入で空行を増減せず、親の記号と字下げも含めて戻す。
-            if let Some(cut) = &st.table_cut {
-                if cut.pos == pos && matches!(st.anchor, Anchor::New(_)) && clip.original.as_deref() == Some(&*cut.raw) {
-                    let mut new = ed.cur_text().to_string();
-                    new.insert_str(pos, &cut.raw);
-                    let cell = CellAt { table: cut.table, row: 0, col: 0 };
-                    let restored = tableops::range_clip(&new, cell.table, (0, clip.cells.len().saturating_sub(1)), (0, clip.ncol() - 1));
-                    return restored.is_some_and(|t| t.same_table(clip)) && land_cell(ed, st, range, new, cell, Caret::End);
-                }
-            }
-            let eol = if ed.cur_text().contains("\r\n") { "\r\n" } else { "\n" };
-            let (new, r) = rich::insert_block_source(ed.cur_text(), pos, &clip.markdown("", eol));
-            land_cell(ed, st, range, new, CellAt { table: r.start, row: 0, col: 0 }, Caret::End)
-        });
-        if !applied {
-            ed.notice = Some("表の原文を保てないため、貼り付けませんでした".to_string());
-        }
-        return true;
-    }
-    if !sheet {
-        return false;
-    }
-    let Some(grid) = tableops::tsv_table(pasted) else { return false };
-    let Some(pos) = top_end else { return false };
-    let eol = if ed.cur_text().contains("\r\n") { "\r\n" } else { "\n" };
-    let md = tableops::table_markdown(&grid, "", eol);
-    let (new, r) = rich::insert_block_source(ed.cur_text(), pos, &md);
-    land_cell(ed, st, range, new, CellAt { table: r.start, row: 0, col: 0 }, Caret::End)
 }
 
 /// 表のセルの間の移動。`down`: 下のセルへ (`add` なら、最後の行では行を足す)。
@@ -3756,22 +3702,9 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
         }
         // 表の貼り付け (セルの中では右下へ流し込み、表の外では表計算ソフトからの貼り付けを表にする)
         if !structural && (has_focus || st.had_focus) && st.link_popup.is_none() && st.img_popup.is_none() {
-            let pasted = ctx.input(|i| {
-                i.events.iter().find_map(|e| match e {
-                    egui::Event::Paste(s) => Some(s.clone()),
-                    _ => None,
-                })
-            });
-            if let Some(p) = pasted {
+            if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))) {
                 let ed = cx.ed.as_mut().expect("ed");
-                if let (Some(md), None) = (input.blocks, st.cell) {
-                    // RsEditor でコピーした段落: 書式・ブロックを保って入れる
-                    if paste_blocks(ed, &mut st, &mut range, md, &ctl) {
-                        structural = true;
-                    }
-                } else if paste_table(ed, &mut st, &mut range, &p, input.paste_kind, input.clip, top_end, &ctl) {
-                    structural = true;
-                }
+                structural = apply_paste(ed, &mut st, &mut range, top_end, &ctl);
             }
         }
     }
@@ -5951,6 +5884,10 @@ mod tests {
         fn frame(&mut self, events: Vec<Event>, fmt: Option<FormatCmd>) -> PreviewOutput {
             self.t += 0.05;
             TEST_IMG_RECTS.with(|v| v.borrow_mut().clear());
+            let paste = events.iter().find_map(|e| match e {
+                Event::Paste(raw) => Some(self.paste_kind.content(raw, self.clip.clone(), self.blocks_clip.clone())),
+                _ => None,
+            });
             let raw = egui::RawInput {
                 time: Some(self.t),
                 events,
@@ -5966,9 +5903,7 @@ mod tests {
                 composing: self.composing,
                 segs: &[],
                 format_cmd: fmt,
-                paste_kind: self.paste_kind,
-                clip: self.clip.as_ref(),
-                blocks: self.blocks_clip.as_deref(),
+                paste: paste.as_ref(),
                 autoformat: !self.no_auto,
                 focus,
             };
@@ -7598,6 +7533,53 @@ short
     }
 
     #[test]
+    fn paste_rules_preview_parent() {
+        for (prefix, next) in [("- ", "  "), ("> ", "> "), ("> - ", ">   "), ("- - ", "    ")] {
+            for nl in ["\n", "\r\n"] {
+                let src = format!("前{nl}{nl}{prefix}old{nl}{nl}後{nl}");
+                let mut h = H::new(&src);
+                h.click_block(1);
+                h.key(Key::A, CTRL);
+                h.paste_kind = tableops::PasteKind::Html("<!--表--><td>A</td><td>B</td>".into());
+                let out = h.frame(vec![Event::Paste(String::new())], None);
+                h.settle();
+                assert_eq!(h.text, src.replace("old", &format!("| A | B |{nl}{next}| --- | --- |")), "{src:?} {:?}",out.notice);
+            }
+        }
+    }
+
+    #[test]
+    fn paste_rules_preview_text_and_table() {
+        for dest in ["段落","セル","全選択","複数","コード"] {
+            for (html, raw, want) in [
+                ("<p>前</p><table><tr><td>A</td><td>B</td></tr></table><p>後</p>", "a\tb","a\tb"),
+                ("<p>文字</p>","\"\"","\"\""),
+            ] {
+                let run = |kind| {
+                    let mut h = match dest {
+                        "セル" => enter_table3(),
+                        "コード" => H::new("~~~\nabc\n~~~\n"),
+                        _ => H::new("前\n\nAa\n\nBb\n\n後\n"),
+                    };
+                    match dest {
+                        "セル" => { h.key(Key::A, CTRL); }
+                        "全選択" => { h.click_block(1); h.key(Key::A, CTRL); h.key(Key::A, CTRL); }
+                        "複数" => select_from_second(&mut h,5),
+                        _ => { h.click_block(0); h.caret_at(1); }
+                    }
+                    h.paste_kind = kind;
+                    h.frame(vec![Event::Paste(raw.into())],None);
+                    h.settle();
+                    h.text
+                };
+                let got = run(tableops::PasteKind::Html(html.into()));
+                assert_eq!(got,run(tableops::PasteKind::Text));
+                assert!(got.contains(want),"{dest} {got:?}");
+            }
+        }
+    }
+
+    #[test]
     fn review13_plain_preview() {
         use tableops::PasteKind;
         fn paste(dest: &str, raw: &str, kind: PasteKind) -> String {
@@ -7614,7 +7596,7 @@ short
                 "行" => { h.click_at(15.0, h.table_row_y(2)); }
                 _ => { h.click_at(30.0, h.top + h.blocks[1].1 - 5.0); }
             }
-            h.paste_kind = kind;
+            h.paste_kind = kind.clone();
             h.frame(vec![Event::Paste(raw.to_string())], None);
             h.settle();
             h.text
@@ -7636,11 +7618,35 @@ short
             for value in ["a\nb", "a\"b"] {
                 let html = format!(r#"<td title="a > b">{}</td>"#, value.replace('\n', "<br>"));
                 let raw = crate::html_single_tsv(&html).unwrap();
-                let expected = paste(dest, value, PasteKind::Text);
                 for kind in [PasteKind::Table, crate::html_paste_kind(Some(&html), &raw)] {
+                    let cell = value.replace('\n', "<br>");
+                    let table = format!("| {cell} |\n| --- |");
+                    let expected = match dest {
+                        "コード" => paste(dest, if kind == PasteKind::Table { &raw } else { raw.trim_end() }, PasteKind::Text),
+                        "段落" => format!("First\n\n{table}\n\nLast\n"),
+                        "全選択" => table,
+                        "行" => TABLE3.replace("| 4 |", &format!("| {cell} |")),
+                        "列" => TABLE3.replace("| a |", &format!("| {cell} |")),
+                        _ => TABLE3.replace("| 1 |", &format!("| {cell} |")),
+                    };
                     assert_eq!(paste(dest, &raw, kind), expected, "{dest} {value:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn review14_html_literal_range() {
+        for (html, raw) in [("<td>\"\"</td>", "\"\""), ("<td>&quot;&quot;</td>", "\"\"\r\n"),
+                            ("<td>\"x\"</td>", "\"x\"")] {
+            let mut h = enter_table3();
+            h.key(Key::A, CTRL);
+            h.key(Key::ArrowDown, SHIFT);
+            let text = raw.to_string();
+            h.paste_kind = crate::html_paste_kind(Some(html), &text);
+            h.frame(vec![Event::Paste(text)], None);
+            h.settle();
+            assert_eq!(h.text, TABLE3.replace("| 1 |", &format!("| {} |", raw.trim_end())));
         }
     }
 
@@ -7694,7 +7700,7 @@ short
                     h.key(Key::A, CTRL);
                 }
             }
-            h.paste_kind = kind;
+            h.paste_kind = kind.clone();
             let mut events = vec![Event::Paste(raw.into())];
             crate::normalize_text_events(&mut events);
             h.frame(events, None);
@@ -7706,22 +7712,24 @@ short
             let raw = format!("\"{}\"\r\n", value.replace('"', "\"\""));
             let html = format!("<td>{}</td>", value.replace('\n', "<br>"));
             for dest in ["セル", "段落", "複数", "全選択"] {
-                let want = if value.is_empty() {
-                    match dest {
-                        "セル" => TABLE3.replace("| 1 |", "|  |"),
-                        "段落" => "前\n\na\n\nBb\n\n後\n".to_string(),
-                        "複数" => "前\n\n後\n".to_string(),
-                        _ => String::new(),
-                    }
-                } else {
-                    paste(dest, value, PasteKind::Text)
+                let cell = value.replace('\n', "<br>");
+                let table = if cell.is_empty() { "|   |\n| --- |".to_string() } else { format!("| {cell} |\n| --- |") };
+                let want = match dest {
+                    "セル" => TABLE3.replace("| 1 |", &format!("| {cell} |")),
+                    "段落" => format!("前\n\nAa\n\n{table}\n\nBb\n\n後\n"),
+                    "複数" => format!("前\n\n{table}\n\n後\n"),
+                    _ => table,
                 };
                 let only = crate::html_single_tsv(&html).unwrap();
                 assert_eq!(paste(dest, &only, crate::html_paste_kind(Some(&html), &only)), want, "{dest} {value:?}");
                 // 書式なしの引用符は普通の文字入力と同じ扱い。
-                assert_eq!(paste(dest, &raw, PasteKind::Plain), paste(dest, &raw, PasteKind::Text));
+                if dest == "セル" && value == "a\tb" {
+                    assert_eq!(paste(dest, &raw, PasteKind::Plain), TABLE3.replace("| 1 | 2 |", "| \"a | b\" |"));
+                } else {
+                    assert_eq!(paste(dest, &raw, PasteKind::Plain), paste(dest, &raw, PasteKind::Text));
+                }
                 for kind in [PasteKind::Table, crate::html_paste_kind(Some(&html), &raw)] {
-                    assert_eq!(paste(dest, &raw, kind), want, "{dest} {value:?} {kind:?}");
+                    assert_eq!(paste(dest, &raw, kind.clone()), want, "{dest} {value:?} {kind:?}");
                 }
             }
         }
@@ -7759,7 +7767,7 @@ short
                     h.key(Key::A, CTRL);
                 }
             }
-            h.paste_kind = kind;
+            h.paste_kind = kind.clone();
             let mut events = vec![Event::Paste(text.into())];
             crate::normalize_text_events(&mut events);
             h.frame(events, None);
@@ -7771,12 +7779,16 @@ short
                 let raw = format!("\"{}\"\n", value.replace('"', "\"\"")).replace('\n', eol);
                 for dest in ["セル", "段落", "全選択", "空", "コード", "コードから全選択"] {
                     let got = paste(dest, &raw, tableops::PasteKind::Table);
-                    if dest == "セル" {
-                        assert_eq!(got, TABLE3.replace("| 1 |", &format!("| 1{} |", value.replace('\n', "<br>"))));
-                    } else {
-                        assert_eq!(got, paste(dest, value, tableops::PasteKind::Text), "{dest} {raw:?}");
-                        assert!(!got.contains("Last") || dest == "段落", "{dest} {got:?}");
-                    }
+                    let cell = value.replace('\n', "<br>");
+                    let table = format!("| {cell} |\n| --- |");
+                    let expected = match dest {
+                        "セル" => TABLE3.replace("| 1 |", &format!("| {cell} |")),
+                        "コード" => paste(dest, &raw, tableops::PasteKind::Text),
+                        "段落" => format!("First\n\n{table}\n\nLast\n"),
+                        "空" => format!("{table}\n"),
+                        _ => table,
+                    };
+                    assert_eq!(got, expected, "{dest} {raw:?}");
                 }
             }
         }
@@ -7803,7 +7815,7 @@ short
                     "全選択" => { h.click_block(1); h.key(Key::A, CTRL); h.key(Key::A, CTRL); }
                     _ => {}
                 }
-                h.paste_kind = kind;
+                h.paste_kind = kind.clone();
                 h.frame(vec![Event::Paste(text.into())], None);
                 h.settle();
                 assert!(h.text.contains(first) && h.text.contains(second), "{dest} {:?}", h.text);
@@ -7943,7 +7955,7 @@ short
                     h.paste_kind = tableops::PasteKind::Table;
                     h.frame(vec![Event::Paste(tsv.clone())], None);
                     h.settle();
-                    let grid = tableops::tsv_table(&tsv).unwrap();
+                    let grid = tableops::parse_tsv(&tsv);
                     assert_eq!(h.text, tableops::table_markdown(&grid, "", eol), "{src:?}");
                     assert!(matches!(&parse(&h.text).blocks[..], [b] if matches!(&b.kind,
                         BlockKind::Table { cells, .. } if cells.len() == 2 && cells.iter().all(|r| r.len() == cols))));

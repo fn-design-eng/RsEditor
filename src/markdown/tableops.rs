@@ -507,7 +507,7 @@ pub fn cell_markdown(md: &str) -> String {
 }
 
 /// エスケープされていない `|` を `\|` にする
-fn escape_pipes(s: &str) -> String {
+pub(super) fn escape_pipes(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut bs = 0usize;
     for c in s.chars() {
@@ -655,53 +655,34 @@ pub fn parse_tsv(s: &str) -> Vec<Vec<String>> {
     rows
 }
 
-/// 表と確認できたもの、文章を含むもの、形式の情報がない文字列を区別する。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// 既存の編集テストで OS のクリップボード形式を指定する。
+#[cfg(test)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum PasteKind {
-    Table,
-    Text,
+    Table, Html(String), Text,
     #[default]
     Plain,
 }
 
+#[cfg(test)]
 impl PasteKind {
-    pub fn single_value(self, s: &str) -> Option<String> {
-        // 書式なしの引用符は JSON やコードの一部でもある。表と確認できたときだけ解く。
-        if self == Self::Table { single_tsv_value(s) } else { None }
+    pub fn content(&self, raw: &str, table: Option<TableClip>, document: Option<String>) -> super::paste::Content {
+        super::paste::classify(super::paste::Formats {
+            table, document, text: Some(raw.to_owned()), sheet: matches!(self, Self::Table),
+            html: match self { Self::Html(s) => Some(s.clone()), Self::Text => Some("<p>本文</p>".into()), _ => None },
+        })
     }
 }
 
-/// 表計算ソフトの 1 セルは、区切りと引用符を外した後に通常の文字として挿入する。
-/// 変換の必要がない文字や複数セルは従来の経路に残す。
-pub fn single_tsv_value(s: &str) -> Option<String> {
-    if !s.starts_with('"') {
-        let value = s.strip_suffix('\n')?.trim_end_matches('\r');
-        return (!value.contains(['\t', '\n'])).then(|| value.to_owned());
-    }
-    let mut rows = parse_tsv(s);
-    if rows.len() == 1 && rows[0].len() == 1 {
-        return rows.pop()?.pop();
-    }
-    None
-}
-
-/// 貼り付けた文字列が、表 (2 列以上か 2 行以上の TSV) として扱えるか。表なら読んだ結果
-pub fn tsv_table(s: &str) -> Option<Vec<Vec<String>>> {
-    if !s.contains(['\t', '\n']) {
-        return None;
-    }
-    let g = parse_tsv(s);
-    (g.len() >= 2 || g.iter().any(|r| r.len() >= 2)).then_some(g)
-}
-
-/// TSV の値を、セルの中身の原文にする (前後の空白を除き、改行は `<br>`、`|` は `\|`)
+/// セルの値を原文にする (先頭・末尾を含めて改行は `<br>`、`|` は `\|`)
 pub fn tsv_cell(v: &str) -> String {
     let v = v.replace("\r\n", "\n");
-    let v = v.trim().split('\n').map(str::trim).collect::<Vec<_>>().join("<br>");
+    let v = v.split('\n').map(str::trim).collect::<Vec<_>>().join("<br>");
     escape_pipes(&v)
 }
 
 /// TSV から表の原文を作る (最初の行を見出しにする)。各行の先頭に `prefix` を付け、改行は `eol`。最後の改行は付けない
+#[cfg(test)]
 pub fn table_markdown(grid: &[Vec<String>], prefix: &str, eol: &str) -> String {
     TableClip::from_tsv(grid).markdown(prefix, eol)
 }
@@ -934,6 +915,7 @@ fn inlines_html(inlines: &[Inline]) -> String {
 
 /// TSV の値を、表のセル (`row`, `col`) から右下へ流し込む。足りない行・列は足す。
 /// 書き換えた全文と、流し込んだ最初のセルを返す
+#[cfg(test)]
 pub fn fill(text: &str, table_start: usize, row: usize, col: usize, grid: &[Vec<String>]) -> Option<(String, (usize, usize))> {
     fill_cells(text, table_start, row, col, &TableClip::from_tsv(grid).cells)
 }
@@ -1221,8 +1203,8 @@ mod tests {
         assert_eq!(parse_tsv("a\tb\r\n1\t2\r\n"), vec![vec!["a", "b"], vec!["1", "2"]]);
         assert_eq!(parse_tsv("\"x\ny\"\t\"q\"\"q\"\n3\t"), vec![vec!["x\ny", "q\"q"], vec!["3", ""]]);
         assert_eq!(parse_tsv("\"a\tb"), vec![vec!["\"a", "b"]], "閉じていない引用符は文字のまま");
-        assert!(tsv_table("abc").is_none());
-        assert!(tsv_table("a\tb").is_some());
+        assert_eq!(parse_tsv("abc"), vec![vec!["abc"]]);
+        assert_eq!(parse_tsv("a\tb"), vec![vec!["a", "b"]]);
         let g = parse_tsv("名前\t値\nx|y\t1\n\"改\n行\"\t");
         assert_eq!(table_markdown(&g, "", "\n"), "| 名前 | 値 |\n| --- | --- |\n| x\\|y | 1 |\n| 改<br>行 |   |");
         assert_eq!(cell_texts(&format!("{}\n", table_markdown(&g, "", "\n"))).len(), 3);
