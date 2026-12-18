@@ -16967,12 +16967,13 @@ mod undo_tests {
     #[test]
     fn review12_comments() {
         for n in 1..=4 {
-            for gap in ["<!-- 注 -->", " \t<!--a-->\n<!--b-->　", "<!-- <td> -->\r\n"] {
+            for gap in ["<!-- 注 -->", " \t<!--a-->\n<!--b--> ", " \t<!--a-->\n<!--b-->　", "<!-- <td> -->\r\n"] {
                 let cells = format!("{gap}<td>A</td>").repeat(n);
                 let raw = vec!["A"; n].join("\t");
                 for part in [cells.clone(), format!("{gap}<tr>{cells}</tr>{gap}")] {
                     let html = format!("<!--StartFragment-->{part}<!--EndFragment-->");
-                    assert!(clipboard_html_table(&html, &raw), "{html}");
+                    // コメントの外の全角空白は選択した本文の一部。
+                    assert_eq!(clipboard_html_table(&html, &raw), !gap.contains('　'), "{html}");
                     assert!(!clipboard_html_table(&format!("{part}後"), &raw));
                     assert!(!clipboard_html_table(&format!("<!-- {part}<!--"), &raw));
                 }
