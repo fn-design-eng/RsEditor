@@ -954,7 +954,10 @@ pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Optio
                     let mut caret = ib;
                     if lb > line && text[lb..b].bytes().all(|c| c == b'>' || space(c)) {
                         ib = lb - if text[..lb].ends_with("\r\n") { 2 } else { 1 };
-                        caret = (lb + row_head(lb)).max(b);
+                        // その行から始まるブロック (次の引用の段落など) があれば、その本文の前。
+                        // 同じ段落の続きの行なら、段落を囲む引用の印の後ろ。
+                        let next = all.iter().map(|p| p.start).find(|&s| s >= lb && ops::line_start(text, s) == lb);
+                        caret = next.unwrap_or(lb + row_head(lb)).max(b);
                     }
                     if (ia, ib) != (a, b) {
                         moved = Some((ia, ib, caret));
@@ -1886,6 +1889,24 @@ mod tests {
             let got = try_paste(&src, a, b).expect(&src);
             let doc = crate::markdown::parse(&got);
             assert!(doc.blocks.len() == 1 && got.contains("情報") && got.contains("| 新 |"), "{got:?}");
+        }
+    }
+
+    /// 選択の終わりが次の引用の行の頭なら、貼った後のカーソルはその引用の本文の前 (`>` の後ろ)。
+    #[test]
+    fn review27_caret_before_next_quote() {
+        for nl in ["\n", "\r\n"] {
+            for body in ["通常の段落\n> 引用", "通常の段落\n>> 引用", "> 最初\n> 引用"] {
+                let src = body.replace('\n', nl);
+                let a = src.find("段落").or_else(|| src.find("最初")).unwrap();
+                let lb = src.find(nl).unwrap() + nl.len();
+                for b in [lb, lb + 1] {
+                    let Some(SourcePaste::Cells { new, caret }) = source(&src, a, b, &classify(formats("sheet", "新"))) else {
+                        panic!("{src:?} {b}")
+                    };
+                    assert!(new[caret..].starts_with("引用"), "{src:?} {b} {new:?} {caret}");
+                }
+            }
         }
     }
 
