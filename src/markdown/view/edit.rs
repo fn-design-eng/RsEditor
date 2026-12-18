@@ -7651,6 +7651,22 @@ short
     }
 
     #[test]
+    fn review15_spaces() {
+        for value in [" ", "　", "\t", " 　\t ", ""] {
+            for multi in [true,false] {
+                let mut h = enter_table3();
+                if multi { h.key(Key::ArrowDown, SHIFT); }
+                h.paste_kind = tableops::PasteKind::Table;
+                h.frame(vec![Event::Paste(format!("\"{value}\"\n"))],None);
+                h.settle();
+                let mut want = TABLE3.replace("| 1 |",&format!("| {value} |"));
+                if multi && value.is_empty() { want = want.replace("| 4 |","|  |"); }
+                assert_eq!(h.text,want,"{value:?} {multi}");
+            }
+        }
+    }
+
+    #[test]
     fn review13_empty_range() {
         for method in ["矢印", "文字選択後", "ドラッグ", "行", "列"] {
             let mut h = enter_table3();

@@ -1332,15 +1332,27 @@ mod md_html_paste {
         }
     }
 
+    // 戻り値が true なら標準の貼り付けに渡さない。
+    pub(super) fn handle_key(hwnd: isize, doc: u64, key: u16, repeat: bool, modifiers: (bool,bool,bool),
+                             has_text: impl FnOnce() -> bool, html: impl FnOnce() -> Option<String>) -> bool {
+        let (ctrl,shift,alt) = modifiers;
+        if !shortcut(WM_KEYDOWN, key, false, ctrl, shift, alt) { return false; }
+        // リピートは egui-winit が通常の Paste を作る前に止める。キーを離すと次の押下は初回に戻る。
+        if repeat { return true; }
+        if !has_text() {
+            press(hwnd, doc, html);
+        }
+        false
+    }
+
     unsafe extern "system" fn window_proc(hwnd: isize, msg: u32, wp: usize, lp: isize, id: usize, doc: usize) -> isize {
         const CF_UNICODETEXT: u32 = 13;
         if msg == WM_KEYDOWN && matches!(wp as u16, VK_V | VK_INSERT) {
             // SAFETY: このウィンドウのメッセージを処理中のスレッドで、押下時の状態を読む。
             let down = |vk: u16| unsafe { GetKeyState(vk as i32) < 0 };
-            if shortcut(msg, wp as u16, lp & (1 << 30) != 0, down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU))
-                && unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 }
-            {
-                press(hwnd, doc as u64, || super::clipboard_private("HTML Format"));
+            if handle_key(hwnd, doc as u64, wp as u16, lp & (1 << 30) != 0, (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU)),
+                          || unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 }, || super::clipboard_private("HTML Format")) {
+                return 0;
             }
         } else if msg == WM_NCDESTROY {
             // SAFETY: 登録時と同じウィンドウ・関数・識別子で解除する。
@@ -1391,28 +1403,39 @@ mod md_html_paste {
 }
 
 /// 貼り付け先の原文範囲を確定してから、通常の編集と同じ履歴に載せる。
-fn md_paste_table_in_source(ctx: &egui::Context, id: egui::Id, text: &str, status: &mut String, captured: Option<&paste::Content>) {
+fn md_paste_table_in_source(ctx: &egui::Context, id: egui::Id, text: &mut String, status: &mut String, captured: Option<&paste::Content>) -> bool {
     if !ctx.memory(|m| m.has_focus(id)) || !ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))) {
-        return;
+        return false;
     }
-    let Some(range) = TextEditState::load(ctx, id).and_then(|s| s.cursor.char_range()) else { return };
-    let [r0,r1] = range.sorted();
-    let (a,b) = (search::char_to_byte(text, r0.index), search::char_to_byte(text, r1.index));
-    let mut selection = None;
-    ctx.input_mut(|i| i.events.retain_mut(|e| {
+    // 同じフレームで押し直された場合も、直前の貼り付け後の位置から続ける。
+    // 履歴の記録中に入力状態のロックを持たない。
+    let mut events = ctx.input_mut(|i| std::mem::take(&mut i.events));
+    let mut changed = false;
+    events.retain_mut(|e| {
         let egui::Event::Paste(raw) = e else { return true };
-        let content = md_clipboard(raw, captured);
-        let Some((span, value)) = paste::source(text, a, b, &content) else {
-            *status = "原文や選択範囲の外の内容を保てないため、貼り付けませんでした".into();
-            return false;
-        };
-        *raw = value;
-        if span != (a..b) { selection = Some(span); }
-        true
-    }));
-    if let Some(span) = selection {
-        set_editor_sel(ctx, id, search::byte_to_char(text, span.start), search::byte_to_char(text, span.end));
-    }
+        let Some((start, end)) = editor_sel(ctx, id) else { return true };
+        let (a, b) = (search::char_to_byte(text, start), search::char_to_byte(text, end));
+        match paste::source(text, a, b, &md_clipboard(raw, captured)) {
+            Some(paste::SourcePaste::Input(value)) => {
+                *raw = value;
+                return true;
+            }
+            Some(paste::SourcePaste::Cells { new, caret }) => {
+                let pos = search::byte_to_char(&new, caret);
+                if new == *text {
+                    set_editor_sel(ctx, id, pos, pos);
+                } else if replace_text_with_undo(ctx, id, text, new, (pos, pos)) {
+                    changed = true;
+                } else {
+                    *status = "取り消しの履歴を用意できないため、貼り付けませんでした".into();
+                }
+            }
+            None => *status = "原文や選択範囲の外の内容を保てないため、貼り付けませんでした".into(),
+        }
+        false
+    });
+    ctx.input_mut(|i| i.events = events);
+    changed
 }
 
 #[cfg(test)]
@@ -1435,7 +1458,7 @@ fn clipboard_html_table(html: &str, text: &str) -> bool {
 #[cfg(test)]
 fn md_source_paste(text: &str, a: usize, b: usize, clip: Option<&markdown::tableops::TableClip>,
     kind: markdown::tableops::PasteKind, raw: &str) -> Option<String> {
-    let (_,value) = paste::source(text,a,b,&kind.content(raw,clip.cloned(),None))?;
+    let (_,value) = paste::source_edit(text,a,b,&kind.content(raw,clip.cloned(),None))?;
     (value != raw).then_some(value)
 }
 
@@ -13151,8 +13174,13 @@ impl Ctl<'_> {
         let d = &mut self.docs[self.w.active];
         let id = editor_id(d.id);
         // プレビューと共通の規則で、ソース欄へ挿入する原文と置換範囲を決める
-        if !composing && d.is_md() {
-            md_paste_table_in_source(ui.ctx(), id, &d.text, &mut self.w.status, self.w.md_html_content.as_ref());
+        if !composing && d.is_md()
+            && md_paste_table_in_source(ui.ctx(), id, &mut d.text, &mut self.w.status, self.w.md_html_content.as_ref())
+        {
+            d.edited();
+            d.last_edit_at = Some(ui.input(|i| i.time));
+            d.update_dirty();
+            ui.ctx().request_repaint();
         }
         // 自動インデント付きの改行 (egui の TextEdit が処理する前に Enter を取り除いて挿入する)
         if auto_indent && !composing {
@@ -16345,6 +16373,135 @@ mod undo_tests {
             let got = md_source_paste("ab", 1, 1, private, kind.clone(), pasted);
             let want = if table { format!("\n\n{expected}\n\n") } else { expected.to_string() };
             assert_eq!(got.as_deref().unwrap_or(pasted), want);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn review15_repeat() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+        for (key, mods) in [(VK_V, (true,false,false)), (VK_INSERT, (false,true,false))] {
+            for (text, html) in [(true,false),(true,true),(false,true)] {
+                for repeat in [false,true,true,true,false,true] {
+                    let blocked = md_html_paste::handle_key(15, 1, key, repeat, mods, || text, || html.then(|| "<td>A</td>".into()));
+                    let mut events = Vec::new();
+                    md_html_paste::take(15, Some(1), &mut events);
+                    assert_eq!(events.len() + usize::from(text && !blocked), usize::from(!repeat));
+                }
+            }
+        }
+    }
+
+    fn review15_apply(src: &str, a: usize, b: usize, content: &paste::Content, want: &str, caret: usize, undo_first: bool) {
+        let ctx = egui::Context::default();
+        ctx.memory_mut(|m| m.request_focus(ed()));
+        set_editor_sel(&ctx, ed(), search::byte_to_char(src,a), search::byte_to_char(src,b));
+        let selection = || TextEditState::load(&ctx,ed()).unwrap().cursor.char_range().unwrap();
+        let before = selection();
+        let mut text = src.to_owned();
+        ctx.input_mut(|i| i.events.push(egui::Event::Paste(String::new())));
+        let mut status = String::new();
+        md_paste_table_in_source(&ctx, ed(), &mut text, &mut status, Some(content));
+        assert!(status.is_empty(),"{src:?} {status}");
+        assert!(ctx.input(|i| i.events.is_empty()), "{src:?} {a}..{b}");
+        assert_eq!(text,want,"{src:?} {a}..{b}");
+        let after = selection();
+        let pos = search::byte_to_char(want,caret);
+        if !undo_first { assert_eq!((after.primary.index,after.secondary.index),(pos,pos),"{src:?} {a}..{b}"); }
+        let hist = srcedit::history(&ctx,ed());
+        if want != src {
+            assert_eq!(hist.lock().undo(&mut text),Some(before));
+            assert_eq!(text,src);
+            assert_eq!(hist.lock().redo(&mut text),Some(after));
+            assert_eq!(text,want);
+        } else {
+            assert!(hist.lock().undo(&mut text).is_none());
+        }
+        assert_eq!((after.primary.index,after.secondary.index),(pos,pos));
+    }
+
+    #[test]
+    fn review15_press_again() {
+        let ctx = egui::Context::default();
+        ctx.memory_mut(|m| m.request_focus(ed()));
+        let mut text = "| A | B |\n|---|---|\n| 1 | 2 |".to_string();
+        let pos = text.find('1').unwrap();
+        set_editor_sel(&ctx, ed(), pos, pos);
+        let clip = paste::classify(paste::Formats { text: Some("字".into()), ..Default::default() });
+        ctx.input_mut(|i| i.events.extend([egui::Event::Paste("字".into()),egui::Event::Paste("字".into())]));
+        assert!(md_paste_table_in_source(&ctx, ed(), &mut text, &mut String::new(), Some(&clip)));
+        assert!(text.ends_with("| 字字1 | 2 |"));
+        assert_eq!(editor_sel(&ctx, ed()), Some((pos+2,pos+2)));
+        assert!(srcedit::history(&ctx, ed()).lock().undo(&mut text).is_some());
+        assert!(text.ends_with("| 字1 | 2 |"));
+    }
+
+    #[test]
+    fn review15_caret() {
+        let src = "| H | B |\n|---|---|\n| 商品A | 末 |\n\n後";
+        let a = src.find("商品A").unwrap();
+        for v in ["商品A","製品A","商品B","商品A商品A"] {
+            let clip = paste::classify(paste::Formats {text:Some(v.into()),..Default::default()});
+            review15_apply(src,a,a+"商品A".len(),&clip,&src.replace("商品A",v),a+v.len(),false);
+        }
+    }
+
+    #[test]
+    fn review15_undo() {
+        let src = "| H | B |\n|---|---|\n| 商品A | 末 |\n\n後";
+        let a = src.find("商品A").unwrap();
+        let clip = paste::classify(paste::Formats {sheet:true,text:Some("製品A\t最後".into()),..Default::default()});
+        let want = src.replace("商品A | 末","製品A | 最後");
+        review15_apply(src,a,a,&clip,&want,want.find("最後").unwrap()+"最後".len(),true);
+    }
+
+    #[test]
+    fn review15_expansion_and_escapes() {
+        for slash in 1..=4 {
+            for pad in [" ","\t"," \t "] {
+                let left = format!("| A | B |\n|---|---|\n| a{}|b |", "\\".repeat(slash));
+                let src = format!("{left}{pad}元{pad}|\n\n後");
+                let clip = paste::classify(paste::Formats {text:Some("長い名前\t終\n次\t最後".into()), ..Default::default()});
+                let a = left.len();
+                let paste::SourcePaste::Cells {new,..} = paste::source(&src,a,a,&clip).unwrap() else {panic!()};
+                assert!(new.contains(&format!("a{}|b |{pad}長い名前{pad}|", "\\".repeat(slash))));
+                assert!(new.ends_with("\n\n後"));
+                let caret = new.find("最後").unwrap()+"最後".len();
+                review15_apply(&src,a,a,&clip,&new,caret,false);
+                let s = paste::classify(paste::Formats {text:Some("x|y".into()),..Default::default()});
+                review15_apply(&src,a+pad.len()+"元".len(),a,&s,&src.replace("元","x\\|y"),a+pad.len()+4,false);
+            }
+        }
+    }
+
+    #[test]
+    fn review15_padding() {
+        for (head,prefix) in [("",""),("- ","  "),("> ","> "),("> - ",">   "),("- - ","    ")] {
+            for nl in ["\n","\r\n"] {
+                for v in ["商品A",""] {
+                    let left = format!("{head}| H | B |{nl}{prefix}|---|---|{nl}{prefix}|");
+                    let right = format!("| 末 |{nl}{nl}後");
+                    let src = format!("{left}  {v}  {right}");
+                    for off in (0..=v.len()+4).filter(|i| src.is_char_boundary(left.len()+i)) {
+                        let a = left.len()+off;
+                        for (sheet,html,raw) in [(true,None,"製品A"),(true,None,"製品A\t最後"),(false,Some("<td>製品A</td>"),""),(false,None,"字")] {
+                            let clip = paste::classify(paste::Formats {sheet,html:html.map(str::to_string),text:Some(raw.into()),..Default::default()});
+                            let mut body = v.to_owned();
+                            let plain = !sheet && html.is_none();
+                            let pos = off.saturating_sub(2).min(v.len());
+                            if plain { body.insert_str(pos,raw); } else { body = "製品A".into(); }
+                            let last = raw.contains('\t');
+                            let right = if last {right.replace("末","最後")} else {right.clone()};
+                            let pad = if v.is_empty() {" "} else {"  "};
+                            let want = format!("{left}{pad}{body}{pad}{right}");
+                            let end = if last {want.find("最後").unwrap()+"最後".len()} else {
+                                left.len()+pad.len()+if plain {pos+raw.len()} else {body.len()}
+                            };
+                            review15_apply(&src,a,a,&clip,&want,end,false);
+                        }
+                    }
+                }
+            }
         }
     }
 

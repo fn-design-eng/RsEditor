@@ -189,7 +189,7 @@ pub(crate) fn table_replacement_check(old: &str, old_start: usize) -> impl Fn(&s
             match event {
                 Event::Start(Tag::Table(_)) if r.start == at => {
                     // 空行のない後続の段落などが表に取り込まれていないことも確かめる。
-                    if Some(text[..r.end].trim_end_matches(['\r', '\n']).len()) != table_end {
+                    if table_end.is_some_and(|end| text[..r.end].trim_end_matches(['\r', '\n']).len() != end) {
                         return None;
                     }
                     found = true;

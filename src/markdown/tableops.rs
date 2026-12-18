@@ -95,6 +95,27 @@ fn split(text: &str, l: &Line) -> Vec<Range<usize>> {
     cells
 }
 
+/// 貼り付けの判定は余白を含む。書き戻しには従来どおり各セルの src を使う。
+pub(super) fn paste_cell(text: &str, table: &Block, selection: &Range<usize>) -> Option<(usize, usize, Range<usize>)> {
+    let ls = lines(text, &table.src);
+    let i = ls.iter().position(|l| l.start <= selection.start && selection.end <= l.end)?;
+    if i == 1 { return None; }
+    let row = i.saturating_sub(1);
+    let spans = split(text, &ls[i]);
+    for col in 0..ncol_of(table) {
+        let inner = cell_block(table, row, col)?.src.clone();
+        // 行末の縦線に続く余白は最初の省略セルに割り当てる。
+        let outer = spans.get(col).cloned().unwrap_or_else(|| {
+            let start = spans.last().map_or(inner.start, |s| (s.end + 1).min(inner.start));
+            start..inner.end
+        });
+        if outer.start <= selection.start && selection.end <= outer.end {
+            return Some((row, col, inner));
+        }
+    }
+    None
+}
+
 /// 表示列に続く縦線から行末まで。余分な列がいくつあっても、全列の範囲を確保しない。
 fn row_tail(s: &str, width: usize) -> &str {
     let end = s.trim_end_matches([' ', '\t']).len();
@@ -369,15 +390,18 @@ fn edit_cells<'a>(
     let t = find_table(&doc.blocks, table_start)?;
     let mut edits = Vec::new();
     let mut range = None;
+    // items は原文順。先行するセルで増減したバイト数を、最後に書いた値の位置に反映する。
+    let mut shift = 0isize;
     for (&(row, col), &body) in &items {
         let cb = cell_block(t, row, col)?;
         if text.get(cb.src.clone()) == Some(body) {
-            range = Some(cb.src.clone());
+            range = Some(cb.src.start.checked_add_signed(shift)?..cb.src.end.checked_add_signed(shift)?);
             continue;
         }
         let (rg, w, off) = cell_edit(&text, t, row, col, body)?;
-        let start = rg.start + off;
+        let start = rg.start.checked_add_signed(shift)? + off;
         range = Some(start..start + body.len());
+        shift += w.len() as isize - rg.len() as isize;
         edits.push((rg, w));
     }
     let new = splice(&text, edits);
@@ -403,7 +427,7 @@ fn edit_cells<'a>(
             }
         }
     }
-    Some((new, if items.len() == 1 { range } else { None }))
+    Some((new, range))
 }
 
 /// `need` の (行, 列) のセルが原文に書いてない行 (列が足りない行) の末尾に、そのセルまでの区切りを足す。
@@ -677,7 +701,11 @@ impl PasteKind {
 /// セルの値を原文にする (先頭・末尾を含めて改行は `<br>`、`|` は `\|`)
 pub fn tsv_cell(v: &str) -> String {
     let v = v.replace("\r\n", "\n");
-    let v = v.split('\n').map(str::trim).collect::<Vec<_>>().join("<br>");
+    // 空白だけの値を空セルに変えない。全角空白も本文の一部。
+    let v = v.split('\n').map(|line| {
+        let trimmed = line.trim_matches([' ', '\t']);
+        if line.trim().is_empty() { line } else { trimmed }
+    }).collect::<Vec<_>>().join("<br>");
     escape_pipes(&v)
 }
 
@@ -917,11 +945,11 @@ fn inlines_html(inlines: &[Inline]) -> String {
 /// 書き換えた全文と、流し込んだ最初のセルを返す
 #[cfg(test)]
 pub fn fill(text: &str, table_start: usize, row: usize, col: usize, grid: &[Vec<String>]) -> Option<(String, (usize, usize))> {
-    fill_cells(text, table_start, row, col, &TableClip::from_tsv(grid).cells)
+    fill_cells(text, table_start, row, col, &TableClip::from_tsv(grid).cells).map(|(new, _)| (new, (row, col)))
 }
 
-/// `fill` の、セルの中身の原文を流し込む版
-pub fn fill_cells(text: &str, table_start: usize, row: usize, col: usize, grid: &[Vec<String>]) -> Option<(String, (usize, usize))> {
+/// セルの原文を流し込み、書き換えた全文と最後に書いた値の範囲を返す。
+pub fn fill_cells(text: &str, table_start: usize, row: usize, col: usize, grid: &[Vec<String>]) -> Option<(String, Range<usize>)> {
     let h = grid.len();
     let w = grid.iter().map(|r| r.len()).max().unwrap_or(0);
     if h == 0 || w == 0 {
@@ -987,8 +1015,8 @@ pub fn fill_cells(text: &str, table_start: usize, row: usize, col: usize, grid: 
     let items = grid.iter().enumerate().flat_map(|(i, line)| {
         line.iter().enumerate().map(move |(j, body)| ((row + i, col + j), body.as_str()))
     });
-    let (new, _) = edit_cells(&expanded, doc, table_start, items)?;
-    Some((new, (row, col)))
+    let (new, written) = edit_cells(&expanded, doc, table_start, items)?;
+    Some((new, written?))
 }
 
 #[cfg(test)]
