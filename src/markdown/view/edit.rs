@@ -1227,7 +1227,7 @@ fn paint_labels(ui: &egui::Ui, galley: &Galley, origin: egui::Pos2, labels: &[La
 impl EditIn<'_> {
     /// 複数段落の選択・単一の編集欄・コードのどれでも、1 セルを再度 TSV として読まない。
     pub(super) fn decode_single_cell(&mut self, ctx: &egui::Context, salt: egui::Id) {
-        if self.paste_kind == tableops::PasteKind::Text || self.clip.is_some() || self.blocks.is_some() {
+        if self.clip.is_some() || self.blocks.is_some() {
             return;
         }
         let te = salt.with("md_edit_te");
@@ -1239,9 +1239,17 @@ impl EditIn<'_> {
         if !ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))) {
             return;
         }
+        if self.paste_kind != tableops::PasteKind::Table {
+            // 形式のない空文字で選択を消さない。複数列の TSV は従来どおり後段で扱う。
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(s) if s.is_empty())));
+            return;
+        }
         // 複数段落の選択は空文字での置換を直接処理する。
-        let selected = editing && TextEditState::load(ctx, te).and_then(|s| s.cursor.char_range())
-            .is_some_and(|r| r.primary.index != r.secondary.index);
+        // セル範囲の選択中は、その前の文字選択が編集欄に残ることがある。
+        let selected = editing && (ctx.data(|d| d.get_temp::<Option<Active>>(salt.with("md_edit_state")))
+            .flatten().is_some_and(|st| st.tsel.is_some())
+            || TextEditState::load(ctx, te).and_then(|s| s.cursor.char_range())
+                .is_some_and(|r| r.primary.index != r.secondary.index));
         ctx.input_mut(|i| {
             for event in &mut i.events {
                 if let egui::Event::Paste(s) = event {
@@ -7590,6 +7598,86 @@ short
     }
 
     #[test]
+    fn review13_plain_preview() {
+        use tableops::PasteKind;
+        fn paste(dest: &str, raw: &str, kind: PasteKind) -> String {
+            let mut h = match dest {
+                "コード" => H::new("~~~\nabc\n~~~\n"),
+                "段落" | "全選択" => H::new("First\n\nLast\n"),
+                _ => enter_table3(),
+            };
+            match dest {
+                "コード" | "段落" => { h.click_block(0); h.caret_at(1); }
+                "全選択" => { h.click_block(0); h.key(Key::A, CTRL); h.key(Key::A, CTRL); }
+                "セル" => { h.key(Key::A, CTRL); }
+                "矢印" => { h.key(Key::ArrowDown, SHIFT); }
+                "行" => { h.click_at(15.0, h.table_row_y(2)); }
+                _ => { h.click_at(30.0, h.top + h.blocks[1].1 - 5.0); }
+            }
+            h.paste_kind = kind;
+            h.frame(vec![Event::Paste(raw.to_string())], None);
+            h.settle();
+            h.text
+        }
+        for dest in ["段落", "全選択", "コード", "セル", "矢印", "行", "列"] {
+            for raw in ["\"\"", "\"a\"", "\"a\"\"b\"", "\"引用\"文", r#""a\\b""#, "let x = \"\";", ""] {
+                let got = paste(dest, raw, PasteKind::Plain);
+                assert_eq!(got, paste(dest, raw, PasteKind::Text), "{dest} {raw:?}");
+                if raw.is_empty() {
+                    assert_eq!(got, match dest {
+                        "コード" => "~~~\nabc\n~~~\n",
+                        "段落" | "全選択" => "First\n\nLast\n",
+                        _ => TABLE3,
+                    });
+                } else if !raw.contains('\\') {
+                    assert!(got.contains(raw), "{dest} {raw:?} {got:?}");
+                }
+            }
+            for value in ["a\nb", "a\"b"] {
+                let html = format!(r#"<td title="a > b">{}</td>"#, value.replace('\n', "<br>"));
+                let raw = crate::html_single_tsv(&html).unwrap();
+                let expected = paste(dest, value, PasteKind::Text);
+                for kind in [PasteKind::Table, crate::html_paste_kind(Some(&html), &raw)] {
+                    assert_eq!(paste(dest, &raw, kind), expected, "{dest} {value:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review13_empty_range() {
+        for method in ["矢印", "文字選択後", "ドラッグ", "行", "列"] {
+            let mut h = enter_table3();
+            let (a,b) = (h.table_row_y(1), h.table_row_y(2));
+            let clear = match method {
+                "列" => {
+                    h.click_at(30.0, h.top + h.blocks[1].1 - 5.0);
+                    "a14"
+                }
+                "行" => { h.click_at(15.0, b); "456" }
+                "ドラッグ" => {
+                    for (y, down) in [(a,None),(a,Some(true)),(a+10.0,None),(b,None),(b,Some(false))] {
+                        h.frame(h.ptr(45.0, y, down), None);
+                    }
+                    h.settle();
+                    "14"
+                }
+                _ => {
+                    h.key(if method == "矢印" { Key::End } else { Key::A },
+                          if method == "矢印" { Modifiers::NONE } else { CTRL });
+                    h.key(Key::ArrowDown, SHIFT);
+                    "14"
+                }
+            };
+            h.paste_kind = tableops::PasteKind::Table;
+            h.frame(vec![Event::Paste("\"\"\n".into())], None);
+            h.settle();
+            let want = clear.chars().fold(TABLE3.to_owned(), |s,c| s.replace(&format!("| {c} |"), "|  |"));
+            assert_eq!(h.text, want, "{method}");
+        }
+    }
+
+    #[test]
     fn review12_single_matrix() {
         fn paste(dest: &str, raw: &str, kind: tableops::PasteKind) -> String {
             let mut h = match dest {
@@ -7630,7 +7718,9 @@ short
                 };
                 let only = crate::html_single_tsv(&html).unwrap();
                 assert_eq!(paste(dest, &only, crate::html_paste_kind(Some(&html), &only)), want, "{dest} {value:?}");
-                for kind in [PasteKind::Table, crate::html_paste_kind(Some(&html), &raw), PasteKind::Plain] {
+                // 書式なしの引用符は普通の文字入力と同じ扱い。
+                assert_eq!(paste(dest, &raw, PasteKind::Plain), paste(dest, &raw, PasteKind::Text));
+                for kind in [PasteKind::Table, crate::html_paste_kind(Some(&html), &raw)] {
                     assert_eq!(paste(dest, &raw, kind), want, "{dest} {value:?} {kind:?}");
                 }
             }
