@@ -127,9 +127,9 @@ fn kept_between(blocks: &[Block], text: &str, lo: usize, hi: usize) -> Vec<Range
             continue;
         }
         let seg = &text[s..e];
-        let lead = seg.len() - seg.trim_start().len();
-        let body = seg.trim();
-        if !body.is_empty() {
+        let lead = seg.len() - seg.trim_start_matches(['\r', '\n']).len();
+        let body = seg.trim_matches(['\r', '\n']);
+        if !body.trim().is_empty() {
             out.push(s + lead..s + lead + body.len());
         }
     }
@@ -410,15 +410,19 @@ impl EdRt<'_> {
             let (new, start) = if first.ch == 0 && last.ch == block_rich(lb)?.1.char_len() {
                 // プレビューには項目の記号が含まれないので行頭から判定する。
                 let span = ops::line_start(text, first.leaf)..ops::trimmed_end(text, &lb.src);
-                let value = paste::replace_selection(text, span.clone(), clip)?;
-                (format!("{}{value}{}", &text[..span.start], &text[span.end..]), span.start)
+                let value = paste::replace_selection(text, span.clone(), clip, false)?;
+                let new = format!("{}{value}{}", &text[..span.start], &text[span.end..]);
+                if !outside_same(text, &crate::markdown::parse(text), &new, span.start, lb.src.end) {
+                    return None;
+                }
+                (new, span.start)
             } else {
                 (replace_span(self, first, last, Some(Ins::Md(&md)), false)?.0, first.leaf)
             };
             let end = new.len().checked_sub(text.len() - lb.src.end)?;
             (new, start, end)
         } else {
-            let new = paste::replace_selection(text, 0..text.len(), clip)?;
+            let new = paste::replace_selection(text, 0..text.len(), clip, true)?;
             let end = new.len();
             (new, 0, end)
         };

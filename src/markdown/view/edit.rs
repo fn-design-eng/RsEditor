@@ -7670,6 +7670,51 @@ short
     }
 
     #[test]
+    fn review19_preview_footnote_cell() {
+        for nl in ["\n", "\r\n"] {
+            for marker in ["    ", "\t", "    > ", "      "] {
+                for bars in ["|", ""] {
+                    let src = format!("R[^a]\n\n[^a]: 本文\n\n{marker}{bars}H | I{bars}\n{marker}{bars}---|---{bars}\n{marker}{bars}A | B{bars}\n\n後").replace('\n', nl);
+                    let mut h = H::new(&src);
+                    let bottom = h.frame(vec![], None).footnote_pos[0].2;
+                    h.click_at(91.0, h.top + bottom - 18.0);
+                    assert!(h.info.is_some_and(|i| i.cell && !i.cell_head), "{src:?}");
+                    h.paste_kind = tableops::PasteKind::Table;
+                    h.frame(vec![Event::Paste("新\t値".into())], None);
+                    h.settle();
+                    assert_eq!(h.text, src.replace("A | B", "新 | 値"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review19_preview_keeps_definitions() {
+        for nl in ["\n", "\r\n"] {
+            for keep in [
+                "[^a]: 脚注", "[key]: /keep", "  [key]: /keep  ", "[^a]: 脚注\n\n    - 子",
+                "[^a]: 脚注\n\n    ~~~\n    x\n    ~~~", "[^a]: 脚注\n\n    H | I\n    ---|---\n    a | b",
+                "[key]: /keep\n\n[^a]: 脚注", "[^a]: 脚注\n\n[key]: /keep", "[key]: /keep\n[key]: /later\n  \"題\"",
+            ] {
+                let src = format!("R[^a] [L][key]\n\nAa\n\n{keep}\n\nBb\n\n後").replace('\n', nl);
+                for kind in ["sheet", "html", "native"] {
+                    let mut h = H::new(&src);
+                    select_from_second(&mut h, 5);
+                    match kind {
+                        "sheet" => h.paste_kind = tableops::PasteKind::Table,
+                        "html" => h.paste_kind = tableops::PasteKind::Html("<td>新</td><td>表</td>".into()),
+                        _ => h.clip = Some(tableops::TableClip::from_markdown("| 新 | 表 |\n| --- | --- |").unwrap()),
+                    }
+                    h.frame(vec![Event::Paste("新\t表".into())], None);
+                    h.settle();
+                    let expected = format!("R[^a] [L][key]\n\n| 新 | 表 |\n| --- | --- |\n\n{keep}\n\n後").replace('\n', nl);
+                    assert_eq!(h.text, expected, "{kind} {src:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn review18_preview_blocks() {
         for (body, want) in [
             ("前\n\n- Aa\n- Bb\n\n後\n", "前\n\n| 新 | 表 |\n| --- | --- |\n\n後\n"),

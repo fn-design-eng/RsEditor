@@ -100,9 +100,16 @@ fn table_line_start(text: &str, root: &Block, at: usize, line: &Line) -> usize {
     let mut block = root;
     let mut item = None;
     let mut quoted = false;
+    let mut footnote = None;
     loop {
         let children = match &block.kind {
+            BlockKind::Footnote { blocks, .. } => {
+                item = None;
+                footnote = Some(block.src.start);
+                blocks
+            }
             BlockKind::Quote { blocks } => {
+                footnote = None;
                 item = None;
                 quoted = true;
                 blocks
@@ -120,7 +127,7 @@ fn table_line_start(text: &str, root: &Block, at: usize, line: &Line) -> usize {
     }
     let head = &text[line.full_start..line.start];
     let quote = head.rfind('>').map_or(0, |i| i+1);
-    let Some(mark) = item else {
+    let Some(mark) = item.or(footnote) else {
         return line.full_start + quote + usize::from(quoted && head[quote..].starts_with([' ','\t']));
     };
     // 最初の行の印と字下げは項目の一部。表が項目の途中なら見出し行にも余白があり得る。
@@ -131,7 +138,8 @@ fn table_line_start(text: &str, root: &Block, at: usize, line: &Line) -> usize {
     let pad = text.as_bytes()[end..].iter().take_while(|&&b| matches!(b,b' '|b'\t')).count();
     let origin = super::blockops::line_start(text,mark);
     let cols = |s:&str| s.bytes().fold(0usize,|n,b| if b==b'\t' {n+4-n%4} else {n+1});
-    let target = cols(&text[origin..end+pad.min(4)]);
+    // 脚注の継続行はラベルの長さによらず4桁。残りは先頭セルの余白。
+    let target = if item.is_none() { cols(&text[origin..mark]) + 4 } else { cols(&text[origin..end+pad.min(4)]) };
     let mut n = cols(&head[..quote]);
     let mut offset = quote;
     for b in head[quote..].bytes() {
