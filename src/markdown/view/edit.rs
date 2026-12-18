@@ -7697,6 +7697,25 @@ short
     }
 
     #[test]
+    fn review17_preview_parent() {
+        for (body, want) in [
+            ("- **商品**", "- | 新 | 表 |\n  | --- | --- |"),
+            ("> 1. [資料](url)", "> 1. | 新 | 表 |\n>    | --- | --- |"),
+            ("  本文", "  | 新 | 表 |\n  | --- | --- |"),
+            ("> 本文\n>\n> ***", "> | 新 | 表 |\n> | --- | --- |"),
+        ] {
+            let mut h = H::new(body);
+            h.click_block(0);
+            h.key(Key::A, CTRL);
+            h.key(Key::A, CTRL);
+            h.paste_kind = tableops::PasteKind::Table;
+            h.frame(vec![Event::Paste("新\t表".into())], None);
+            h.settle();
+            assert_eq!(h.text, want, "{body}");
+        }
+    }
+
+    #[test]
     fn review16_preview_parent() {
         for (prefix,next) in [("> ","> "),("- ","  "),("12. ","    "),("> - ",">   "),("- > ","  > ")] {
             let mut h = H::new(&format!("{prefix}old"));
