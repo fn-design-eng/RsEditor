@@ -908,7 +908,8 @@ pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Optio
                         break;
                     }
                 }
-                BlockKind::Paragraph { .. } | BlockKind::Heading { .. } if src.start <= a && tail_end(b) => {
+                // 貼る位置 (選択の始まり) は段落の行の中。選択の終わりだけ、次の行の頭の印の中まで。
+                BlockKind::Paragraph { .. } | BlockKind::Heading { .. } if src.start <= a && tail(a) && tail_end(b) => {
                     // 行の頭の印の長さ (原文のバイト数) と、表の 2 行目以降に書く字下げは分けて渡す。
                     // 脚注のラベルの行では、字下げはラベルの長さによらず 4 桁。段落の 2 行目以降でも同じ字下げ。
                     // 2 行目以降の行の頭の印の長さ。`>` は段落を囲む引用の数まで (それより後ろの `>` は本文の文字)。
@@ -938,19 +939,25 @@ pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Optio
                         let head = row_head(line);
                         // 2 行目以降の行の頭の印の中に入れるときは、印の後ろに入れたのと同じにする
                         // (その行の本文の前の印を二重にしない)。
-                        if a < line + head && b <= line + head {
-                            (ia, ib) = (line + head, line + head);
+                        // 選択の始まりが印の中なら、印は残して印の後ろから選んだのと同じにする。
+                        if a < line + head {
+                            ia = line + head;
+                            ib = ib.max(ia);
                         }
                         head
                     };
-                    // 選択の終わりが後ろの行の頭の印の中なら、印の後ろまで選んだのと同じにする
-                    // (残る印と、表の後ろの本文に書く印を二重にしない)。
+                    // 選択の終わりが後ろの行の頭 (その行の印 `>`・空白の中) なら、その行には手を付けず、
+                    // 前の行の終わりまで選んだのと同じにする (残りの行の印をそのまま残す。引用の外の行を
+                    // 引用に入れたり、印を二重にしたりしない)。
                     let lb = ops::line_start(text, b);
-                    if lb > line && b < lb + row_head(lb) {
-                        ib = lb + row_head(lb);
+                    // 貼った後のカーソル (元の原文の位置): 残りの本文の前 (残す印の後ろ)
+                    let mut caret = ib;
+                    if lb > line && text[lb..b].bytes().all(|c| c == b'>' || space(c)) {
+                        ib = lb - if text[..lb].ends_with("\r\n") { 2 } else { 1 };
+                        caret = (lb + row_head(lb)).max(b);
                     }
                     if (ia, ib) != (a, b) {
-                        moved = Some((ia, ib));
+                        moved = Some((ia, ib, caret));
                     }
                     continuation = Some((head, self::continuation(text, src.start, &part.parents)));
                     break;
@@ -988,7 +995,7 @@ pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Optio
         Action::Insert(_) if task_start => return None,
         Action::Insert(clip) => {
             // 書く範囲を行の頭の印の後ろへずらしたときは、全文を書き換え、カーソルを残りの本文の前に置く。
-            let (ia, ib) = moved.unwrap_or((a, b));
+            let (ia, ib, caret) = moved.unwrap_or((a, b, b));
             let value = crate::md_insert_table(text, ia, ib, &clip, continuation)?.replace('\n', eol);
             let new = format!("{}{value}{}", &text[..ia], &text[ib..]);
             // 書いた後に読み直し、表が 1 つ増えて、ほかが変わっていないことを確かめる。合わなければ貼らない。
@@ -996,7 +1003,7 @@ pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Optio
                 return None;
             }
             if moved.is_some() {
-                return Some(SourcePaste::Cells { new, caret: ia + value.len() });
+                return Some(SourcePaste::Cells { new, caret: ia + value.len() + (caret - ib) });
             }
             value
         }
@@ -1004,22 +1011,26 @@ pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Optio
     Some(SourcePaste::Input(value))
 }
 
-/// 読み直した文書の葉 (段落・見出し・コード・表など) の親
-#[derive(Debug, PartialEq)]
+/// 読み直した文書の葉 (段落・見出し・コード・表など) の親。
+/// 引用とリストは、同じ並びの中で前にいくつ同じ種類があるか (`nth`) で見分ける
+/// (1 つの引用が 2 つに分かれたり、リストが分かれたりすると変わる)。
+#[derive(Clone, Debug, PartialEq)]
 enum Holder {
-    Quote,
+    Quote { nth: usize },
     Footnote(String),
-    Item { ordered: bool, index: usize, task: Option<bool> },
+    Item { nth: usize, ordered: bool, index: usize, task: Option<bool> },
 }
 
 fn leaves<'a>(blocks: &'a [Block], path: &mut Vec<Holder>, out: &mut Vec<(Vec<Holder>, &'a Block)>) {
     if path.len() > 64 {
         return;
     }
+    let (mut quotes, mut lists) = (0, 0);
     for b in blocks {
         match &b.kind {
             BlockKind::Quote { blocks } => {
-                path.push(Holder::Quote);
+                path.push(Holder::Quote { nth: quotes });
+                quotes += 1;
                 leaves(blocks, path, out);
                 path.pop();
             }
@@ -1030,21 +1041,14 @@ fn leaves<'a>(blocks: &'a [Block], path: &mut Vec<Holder>, out: &mut Vec<(Vec<Ho
             }
             BlockKind::List { ordered, items, .. } => {
                 for (index, item) in items.iter().enumerate() {
-                    path.push(Holder::Item { ordered: *ordered, index, task: item.task });
+                    path.push(Holder::Item { nth: lists, ordered: *ordered, index, task: item.task });
                     leaves(&item.blocks, path, out);
                     path.pop();
                 }
+                lists += 1;
             }
-            _ => out.push((path.iter().map(clone_holder).collect(), b)),
+            _ => out.push((path.clone(), b)),
         }
-    }
-}
-
-fn clone_holder(h: &Holder) -> Holder {
-    match h {
-        Holder::Quote => Holder::Quote,
-        Holder::Footnote(l) => Holder::Footnote(l.clone()),
-        Holder::Item { ordered, index, task } => Holder::Item { ordered: *ordered, index: *index, task: *task },
     }
 }
 
@@ -1058,7 +1062,11 @@ fn plain(b: &Block) -> Option<String> {
     for i in inlines {
         match i {
             Inline::Text { text, .. } => s.push_str(text),
-            Inline::Image { alt, .. } => s.push_str(alt),
+            // 代替文字の無い画像もあるので、行き先も数える
+            Inline::Image { alt, url, .. } => {
+                s.push_str(alt);
+                s.push_str(url);
+            }
             Inline::Math { tex, .. } => s.push_str(tex),
             Inline::Html(h) => s.push_str(h),
             Inline::FootnoteRef(l) => s.push_str(l),
@@ -1095,10 +1103,12 @@ fn insert_kept(text: &str, a: usize, b: usize, new: &str, clip: &TableClip) -> b
     let (mut old, mut got) = (Vec::new(), Vec::new());
     leaves(&old_doc.blocks, &mut Vec::new(), &mut old);
     leaves(&new_doc.blocks, &mut Vec::new(), &mut got);
-    // 選択にかかる段落・見出し (末尾の空白を含めて a..b と重なるもの)
+    // 選択にかかる段落・見出し (末尾の空白を含めて a..b と重なるもの。選択の終わりで始まるものは含まない)
     let reach = |blk: &Block| {
-        let end = blk.src.end + (text[blk.src.end..].len() - text[blk.src.end..].trim_start_matches([' ', '\t']).len());
-        plain(blk).is_some() && blk.src.start <= b && a <= end
+        // 段落の原文の範囲は行の終わりの改行を含むことがあるので、その行の中の終わり (後ろの空白まで) で比べる。
+        let te = ops::trimmed_end(text, &blk.src);
+        let end = te + (text[te..].len() - text[te..].trim_start_matches([' ', '\t']).len());
+        plain(blk).is_some() && (blk.src.start < b || blk.src.start <= a) && a <= end
     };
     let i = old.iter().position(|(_, blk)| reach(blk)).unwrap_or_else(|| old.partition_point(|(_, blk)| blk.src.end <= a));
     let j = old.iter().rposition(|(_, blk)| reach(blk)).map_or(i, |j| j + 1);
@@ -1110,31 +1120,33 @@ fn insert_kept(text: &str, a: usize, b: usize, new: &str, clip: &TableClip) -> b
         return false;
     }
     let middle = &got[i..got.len() - tail];
-    // 選択の前・後ろに残る文字。原文を選択の端で切って読み直した段落の文字から求める。
+    // 選択の前・後ろに残る文字。原文を選択の端で切って読み直した段落の文字から求める
+    // (段落より後ろの原文はそのまま付けて読む。後ろにあるリンクや脚注の定義を効かせるため)。
     let cut = |at: usize, blk: &Block| {
-        let doc = super::parse(&text[..at]);
+        let doc = super::parse(&format!("{}\n\n{}", &text[..at], &text[blk.src.end.max(at)..]));
         let mut v = Vec::new();
         leaves(&doc.blocks, &mut Vec::new(), &mut v);
         v.iter().find(|(_, c)| c.src.start == blk.src.start).and_then(|(_, c)| plain(c)).unwrap_or_default()
     };
+    // (前の部分の文字と親, 後ろの部分の文字と親, 表の親)
     let (left, right, holder) = match (old.get(i), j > i) {
         (Some((h, first)), true) => {
-            let last = old[j - 1].1;
+            let (lh, last) = (&old[j - 1].0, old[j - 1].1);
             let Some(all) = plain(last) else { return false };
             let Some(right) = all.strip_prefix(cut(b, last).as_str()).map(str::to_owned) else { return false };
             if plain(first).is_none() {
                 return false;
             }
-            (cut(a, first), right, Some(h))
+            ((cut(a, first), Some(h)), (right, Some(lh)), Some(h))
         }
-        _ => (String::new(), String::new(), None),
+        _ => ((String::new(), None), (String::new(), None), None),
     };
     // 前の部分・表・後ろの部分 (前後の部分は、文字が残るときだけ)
     let mut rest = middle.iter();
-    let piece = |item: Option<&(Vec<Holder>, &Block)>, want: &str| {
-        item.is_some_and(|(h, blk)| Some(h) == holder && plain(blk).as_deref() == Some(want))
+    let piece = |item: Option<&(Vec<Holder>, &Block)>, (want, at): &(String, Option<&Vec<Holder>>)| {
+        item.is_some_and(|(h, blk)| Some(h) == *at && plain(blk).as_deref() == Some(want.as_str()))
     };
-    if !left.is_empty() && !piece(rest.next(), &left) {
+    if !left.0.is_empty() && !piece(rest.next(), &left) {
         return false;
     }
     let table = rest.next().is_some_and(|(h, blk)| {
@@ -1142,7 +1154,7 @@ fn insert_kept(text: &str, a: usize, b: usize, new: &str, clip: &TableClip) -> b
             && matches!(&blk.kind, BlockKind::Table { aligns, cells, .. }
                 if aligns.len() == clip.ncol() && cells.len() == clip.cells.len())
     });
-    table && (right.is_empty() || piece(rest.next(), &right)) && rest.next().is_none()
+    table && (right.0.is_empty() || piece(rest.next(), &right)) && rest.next().is_none()
 }
 
 #[cfg(test)]
@@ -1814,6 +1826,66 @@ mod tests {
                     assert!(got.contains("| 新 |"), "{got:?}");
                 }
             }
+        }
+    }
+
+    /// 後ろに定義のある参照リンク・脚注や、代替文字の無い画像だけの段落の前後にも、表を入れられる。
+    #[test]
+    fn review26_definitions_and_images() {
+        for nl in ["\n", "\r\n"] {
+            for (body, at, want) in [
+                (
+                    "詳細は[資料][ref]をご覧ください。\n\n[ref]: https://example.com/",
+                    "。",
+                    "詳細は[資料][ref]をご覧ください。\n\n| 新 |\n| --- |\n\n[ref]: https://example.com/",
+                ),
+                ("説明文です[^1]。\n\n[^1]: 補足情報", "。", "説明文です[^1]。\n\n| 新 |\n| --- |\n\n[^1]: 補足情報"),
+                ("![](a.png)\n\n後", "\n\n後", "![](a.png)\n\n| 新 |\n| --- |\n\n後"),
+            ] {
+                let src = body.replace('\n', nl);
+                let at = at.replace('\n', nl);
+                let p = src.find(&at).unwrap() + if at.starts_with('。') { at.len() } else { 0 };
+                assert_eq!(try_paste(&src, p, p).as_deref(), Some(want.replace('\n', nl).as_str()), "{src:?}");
+            }
+        }
+    }
+
+    /// 引用の後ろの空行 (印の無い行) に貼った表は、引用の外。
+    #[test]
+    fn review26_after_quote() {
+        for nl in ["\n", "\r\n"] {
+            for (body, want) in [("> 引用文\n", "> 引用文\n| 新 |\n| --- |"), ("> 引用文\n\n通常の本文", "> 引用文\n\n| 新 |\n| --- |\n\n通常の本文")] {
+                let src = body.replace('\n', nl);
+                let p = src.find(nl).unwrap() + nl.len();
+                let got = try_paste(&src, p, p).expect(&src);
+                let doc = crate::markdown::parse(&got);
+                assert!(
+                    matches!(doc.blocks.last().map(|b| &b.kind), Some(BlockKind::Table { .. }) | Some(BlockKind::Paragraph { .. }))
+                        && quote_depth(&doc.blocks) == 1
+                        && doc.blocks.iter().any(|b| matches!(b.kind, BlockKind::Table { .. })),
+                    "{src:?} {got:?} (例: {want:?})"
+                );
+            }
+        }
+    }
+
+    /// 選択の終わりが、引用の外の次の行の頭でも、その行を引用に入れない。引用の 2 行目の印から本文の途中まで選んでも、
+    /// 引用は 1 つのまま。
+    #[test]
+    fn review26_quote_boundary() {
+        for nl in ["\n", "\r\n"] {
+            let src = "> 最初の説明\n# 次の見出し".replace('\n', nl);
+            let a = src.find("説明").unwrap();
+            let b = src.find('#').unwrap();
+            let got = try_paste(&src, a, b).expect(&src);
+            let doc = crate::markdown::parse(&got);
+            assert!(matches!(doc.blocks.last().map(|b| &b.kind), Some(BlockKind::Heading { .. })), "{got:?}");
+            let src = "> 最初の説明\n> 補足情報".replace('\n', nl);
+            let a = src.find(nl).unwrap() + nl.len();
+            let b = src.find("情報").unwrap();
+            let got = try_paste(&src, a, b).expect(&src);
+            let doc = crate::markdown::parse(&got);
+            assert!(doc.blocks.len() == 1 && got.contains("情報") && got.contains("| 新 |"), "{got:?}");
         }
     }
 
