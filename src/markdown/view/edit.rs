@@ -3944,6 +3944,9 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
         let ed = cx.ed.as_mut().expect("ed");
         ed.caret_rect = Some(rect);
         ed.caret_follow |= std::mem::take(&mut st.show_caret) || out.response.changed() || idx != prev_caret_buf;
+        if is_cell && ed.caret_follow {
+            ui.scroll_to_rect(rect.expand(2.0), None);
+        }
     }
     if grew {
         st.show_caret = true;
@@ -4921,6 +4924,19 @@ fn active_code(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, li: usize, id: egui::I
             cx.find_scope(Some(b.src.start));
             cx.find_cut = edit_cut(&out, composing);
             cx.find_galley(ui, code_find_slot, &out.galley, out.galley_pos, &[]);
+            // 貼り付けで行が伸びた直後は、次の描画で新しい幅と高さに合わせて追従する。
+            let follow = std::mem::take(&mut st.show_caret);
+            if follow || out.response.changed() {
+                if let Some(cr) = out.cursor_range {
+                    let rect = out.galley.pos_from_ccursor(cr.primary.ccursor).translate(out.galley_pos.to_vec2());
+                    ui.scroll_to_rect(rect.expand(2.0), None);
+                    if let Some(ed) = cx.ed.as_mut() {
+                        ed.caret_rect = Some(rect);
+                        ed.caret_follow = true;
+                    }
+                }
+            }
+            st.show_caret = out.response.changed() && input.paste.is_some();
             galley_out = Some((out.galley.clone(), out.galley_pos, out.response.has_focus()));
             text_out = Some(out);
         });
@@ -5809,6 +5825,7 @@ mod tests {
 
     /// `show_edit` を、本文の書き換えを反映しながら動かす道具
     struct H {
+        cursor_rect: Option<egui::Rect>,
         ctx: egui::Context,
         text: String,
         doc: MdDoc,
@@ -5852,6 +5869,7 @@ mod tests {
             let ctx = egui::Context::default();
             ctx.set_fonts(crate::build_font_definitions());
             let mut h = H {
+                cursor_rect: None,
                 ctx,
                 text: src.to_string(),
                 doc: parse(src),
@@ -5923,6 +5941,7 @@ mod tests {
                     out = Some(show_edit(ui, doc, &opts, &ein, egui::Id::new("t")));
                 });
             });
+            self.cursor_rect = full.platform_output.ime.map(|ime| ime.cursor_rect);
             if !full.platform_output.copied_text.is_empty() {
                 self.copied = full.platform_output.copied_text.clone();
             }
@@ -7647,6 +7666,47 @@ short
             h.frame(vec![Event::Paste(text)], None);
             h.settle();
             assert_eq!(h.text, TABLE3.replace("| 1 |", &format!("| {} |", raw.trim_end())));
+        }
+    }
+
+    #[test]
+    fn review16_preview_scroll() {
+        for dest in ["コード","セル","全選択","段落"] {
+            for value in ["x".to_string(), "x".repeat(800), vec!["x";70].join("\n")] {
+                let mut h = match dest {
+                    "コード" => H::new("~~~\nabc\n~~~\n"),
+                    "セル" => enter_table3(),
+                    _ => H::new("First\n\nLast\n"),
+                };
+                if dest != "セル" { h.click_block(0); }
+                if dest=="全選択" { h.key(Key::A, CTRL); h.key(Key::A, CTRL); }
+                if dest=="セル" { h.paste_kind = tableops::PasteKind::Table; }
+                let raw = if dest=="セル" { tableops::tsv_quote(&value) } else { value.clone() };
+                h.frame(vec![Event::Paste(raw)],None);
+                h.settle_frames(10);
+                let out = h.frame(vec![],None);
+                assert!(h.text.contains('x'),"{dest}");
+                if value.contains('\n') {
+                    assert!(out.scroll_y > 0.0, "{dest} {}",out.scroll_y);
+                }
+                let cursor = h.cursor_rect.expect("貼り付け後のカーソル");
+                assert!(h.ctx.screen_rect().contains(cursor.center()),"{dest} {} {cursor:?}",value.len());
+                if dest=="コード" && value.len()==800 {assert!(code_scroll(&h).0>0.0);}
+            }
+        }
+    }
+
+    #[test]
+    fn review16_preview_parent() {
+        for (prefix,next) in [("> ","> "),("- ","  "),("12. ","    "),("> - ",">   "),("- > ","  > ")] {
+            let mut h = H::new(&format!("{prefix}old"));
+            h.click_block(0);
+            h.key(Key::A, CTRL);
+            h.key(Key::A, CTRL);
+            h.paste_kind = tableops::PasteKind::Table;
+            h.frame(vec![Event::Paste("新\t表".into())],None);
+            h.settle();
+            assert_eq!(h.text,format!("{prefix}| 新 | 表 |\n{next}| --- | --- |"));
         }
     }
 

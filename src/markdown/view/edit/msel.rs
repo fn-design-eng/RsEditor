@@ -417,7 +417,7 @@ impl EdRt<'_> {
             let end = new.len().checked_sub(text.len() - lb.src.end)?;
             (new, first.leaf, end)
         } else {
-            let new = paste::document_table(text, clip, eol);
+            let new = paste::document_table(text, clip, eol)?;
             let end = new.len();
             (new, 0, end)
         };
