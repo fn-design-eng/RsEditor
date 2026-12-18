@@ -720,8 +720,10 @@ impl Placement {
         // 項目を印ごと置き換えて、表のすぐ次の行に残りの項目が続くときは、空行を挟む形を先に試す。
         // 項目の中に表を作るときは挟まない (リストの項目の間が空くと、リストの読み方が変わる)。
         // 次の行は、表の後ろに残る原文の最初の行 (選択が改行まで含むなら、選択の終わりの行)。
+        // 選択に元からある空行が含まれていれば (表の終わりの行と次の行の間に行がある)、空行は足りている。
         let next = if b > end && text[..b].ends_with('\n') { b } else { ops::line_end(text, end) + 1 };
         let busy = self.items
+            && next == ops::line_end(text, end) + 1
             && next < text.len()
             && !text[next..ops::line_end(text, next)].trim_matches(|c: char| c == '>' || c.is_whitespace()).is_empty();
         let order = if busy {
@@ -872,10 +874,18 @@ pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Optio
                         break;
                     }
                 }
-                BlockKind::Paragraph { .. } | BlockKind::Heading { .. } if src.start <= a && b <= part.end && line <= src.start => {
+                // 本文の末尾の空白 (半角空白・タブ) の中や後ろも、その段落の中。
+                BlockKind::Paragraph { .. } | BlockKind::Heading { .. }
+                    if src.start <= a && (b <= part.end || text[part.end..b].bytes().all(|c| c == b' ' || c == b'\t')) =>
+                {
                     // 行の頭の印の長さ (原文のバイト数) と、表の 2 行目以降に書く字下げは分けて渡す。
-                    // 脚注のラベルの行では、字下げはラベルの長さによらず 4 桁。
-                    continuation = Some((src.start - ops::line_start(text, src.start), self::continuation(text, src.start, &part.parents)));
+                    // 脚注のラベルの行では、字下げはラベルの長さによらず 4 桁。段落の 2 行目以降でも同じ字下げ。
+                    let head = if line <= src.start {
+                        src.start - line
+                    } else {
+                        text[line..a].len() - text[line..a].trim_start_matches(['>', ' ', '\t']).len()
+                    };
+                    continuation = Some((head, self::continuation(text, src.start, &part.parents)));
                     break;
                 }
                 _ => {}
@@ -1227,6 +1237,95 @@ mod tests {
                         format!("{:?}", doc.blocks).contains("Table") && !format!("{:?}", doc.blocks).contains("Code"),
                         "{got:?}"
                     );
+                }
+            }
+        }
+    }
+
+    fn paste_at(src: &str, a: usize, b: usize) -> String {
+        let (span, value) = source_edit(src, a, b, &classify(formats("sheet", "新"))).expect(src);
+        format!("{}{value}{}", &src[..span.start], &src[span.end..])
+    }
+
+    /// 選択に元からある空行が含まれていれば、表と残りの項目の間に空行を足さない。
+    #[test]
+    fn review22_blank_line_selected() {
+        for nl in ["\n", "\r\n"] {
+            for (body, rest, want) in [
+                ("- Aa\n- Bb\n\n- Cc", "- Cc", "| 新 |\n| --- |\n\n- Cc"),
+                ("- Aa\n- Bb\n\n\n- Cc", "- Cc", "| 新 |\n| --- |\n\n\n- Cc"),
+                ("> - Aa\n> - Bb\n>\n> - Cc", "> - Cc", "> | 新 |\n> | --- |\n>\n> - Cc"),
+            ] {
+                let src = body.replace('\n', nl);
+                let a = src.find('-').unwrap();
+                let b = src.find(rest).unwrap();
+                assert_eq!(paste_at(&src, a, b), want.replace('\n', nl), "{src:?}");
+            }
+        }
+    }
+
+    /// 複数の項目の最後が中身の無い項目でも、印の後ろの空白を選ばなくてよい。
+    #[test]
+    fn review22_empty_last_item() {
+        for nl in ["\n", "\r\n"] {
+            for (body, want) in [
+                ("> - Aa\n> - \n> - Cc", "> | 新 |\n> | --- |\n> \n> - Cc"),
+                ("- Aa\n- \n- Cc", "| 新 |\n| --- |\n \n- Cc"),
+            ] {
+                let src = body.replace('\n', nl);
+                let a = src.find('-').unwrap();
+                let b = src.find(&format!("{nl}{}- {nl}", if body.starts_with('>') { "> " } else { "" })).unwrap()
+                    + nl.len()
+                    + if body.starts_with('>') { 3 } else { 1 };
+                assert_eq!(paste_at(&src, a, b), want.replace('\n', nl), "{src:?}");
+            }
+        }
+    }
+
+    /// 段落の 2 行目以降の途中に表を入れても、親 (脚注・リスト・引用) の中に作る。
+    #[test]
+    fn review22_paragraph_later_line() {
+        for nl in ["\n", "\r\n"] {
+            for (body, at, want) in [
+                (
+                    "説明[^note]\n\n[^note]: 最初の説明\n    補足情報の続き\n\n後の文章",
+                    "の続き",
+                    "説明[^note]\n\n[^note]: 最初の説明\n    補足情報\n\n    | 新 |\n    | --- |\n\n    の続き\n\n後の文章",
+                ),
+                (
+                    "説明[^注釈]\n\n> [^注釈]: 最初の説明\n>     補足情報の続き\n\n後",
+                    "の続き",
+                    "説明[^注釈]\n\n> [^注釈]: 最初の説明\n>     補足情報\n>\n>     | 新 |\n>     | --- |\n>\n>     の続き\n\n後",
+                ),
+                ("- 最初\n  続きの行\n\n後", "の行", "- 最初\n  続き\n\n  | 新 |\n  | --- |\n\n  の行\n\n後"),
+                ("> 最初\n> 続きの行\n\n後", "の行", "> 最初\n> 続き\n>\n> | 新 |\n> | --- |\n>\n> の行\n\n後"),
+            ] {
+                let src = body.replace('\n', nl);
+                let p = src.find(at).unwrap();
+                let got = paste_at(&src, p, p);
+                assert_eq!(got, want.replace('\n', nl), "{src:?}");
+            }
+        }
+    }
+
+    /// 脚注の本文の末尾の空白の中・後ろに表を入れても、脚注の中に作る。
+    #[test]
+    fn review22_footnote_trailing_space() {
+        fn in_footnote(blocks: &[Block]) -> bool {
+            blocks.iter().any(|b| match &b.kind {
+                BlockKind::Footnote { blocks, .. } => blocks.iter().any(|c| matches!(c.kind, BlockKind::Table { .. })),
+                BlockKind::Quote { blocks } => in_footnote(blocks),
+                _ => false,
+            })
+        }
+        for nl in ["\n", "\r\n"] {
+            for quote in ["", "> "] {
+                let src = format!("説明[^note]\n\n{quote}[^note]: 補足情報  \n\n後").replace('\n', nl);
+                let end = src.find("情報").unwrap() + "情報".len();
+                for p in [end + 1, end + 2] {
+                    let got = paste_at(&src, p, p);
+                    let doc = crate::markdown::parse(&got);
+                    assert!(in_footnote(&doc.blocks), "{src:?} {p} {got:?}");
                 }
             }
         }

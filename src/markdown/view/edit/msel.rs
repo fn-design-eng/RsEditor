@@ -417,15 +417,11 @@ impl EdRt<'_> {
             let (new, start) = if first.ch == 0 && last.ch == block_rich(lb)?.1.char_len() {
                 // プレビューには項目の記号が含まれないので行頭から判定する。
                 // 脚注のラベル (`[^a]:`) も画面に出ないが、ラベルは本文ではないので、その後ろから判定する。
+                // 段落が行の途中から始まり、その前がラベルで終わるなら、脚注の定義 (リストの項目や引用の中でも)。
                 let ls = ops::line_start(text, first.leaf);
-                let head = &text[ls..first.leaf];
-                let from = match head.find("]:") {
-                    Some(i) if head.trim_start_matches(['>', ' ', '\t']).starts_with("[^") => {
-                        let after = ls + i + 2;
-                        after + (text[after..first.leaf].len() - text[after..first.leaf].trim_start_matches([' ', '\t']).len())
-                    }
-                    _ => ls,
-                };
+                let head = text[ls..first.leaf].trim_end_matches([' ', '\t']);
+                let label = head.ends_with("]:") && head.rfind("[^").is_some_and(|i| !head[i + 2..head.len() - 2].contains(']'));
+                let from = if label { first.leaf } else { ls };
                 let span = from..ops::trimmed_end(text, &lb.src);
                 let value = paste::replace_selection(text, span.clone(), clip, false)?;
                 let new = format!("{}{value}{}", &text[..span.start], &text[span.end..]);
