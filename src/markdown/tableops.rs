@@ -95,13 +95,68 @@ fn split(text: &str, l: &Line) -> Vec<Range<usize>> {
     cells
 }
 
+/// 表を含む最も内側の項目の印を探す。引用の内側では最後の > から数え直す。
+fn table_line_start(text: &str, root: &Block, at: usize, line: &Line) -> usize {
+    let mut block = root;
+    let mut item = None;
+    let mut quoted = false;
+    loop {
+        let children = match &block.kind {
+            BlockKind::Quote { blocks } => {
+                item = None;
+                quoted = true;
+                blocks
+            }
+            BlockKind::List {items,..} => {
+                let Some(parent) = items.iter().find(|p| p.src.contains(&at)) else { return line.start };
+                item = Some(parent.src.start);
+                &parent.blocks
+            }
+            BlockKind::Table {..} => break,
+            _ => return line.start,
+        };
+        let Some(child) = children.iter().find(|c| c.src.contains(&at)) else {return line.start};
+        block = child;
+    }
+    let head = &text[line.full_start..line.start];
+    let quote = head.rfind('>').map_or(0, |i| i+1);
+    let Some(mark) = item else {
+        return line.full_start + quote + usize::from(quoted && head[quote..].starts_with([' ','\t']));
+    };
+    // 最初の行の印と字下げは項目の一部。表が項目の途中なら見出し行にも余白があり得る。
+    if mark >= line.full_start { return line.start; }
+    let rest = &text[mark..];
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let end = mark + digits + 1;
+    let pad = text.as_bytes()[end..].iter().take_while(|&&b| matches!(b,b' '|b'\t')).count();
+    let origin = super::blockops::line_start(text,mark);
+    let cols = |s:&str| s.bytes().fold(0usize,|n,b| if b==b'\t' {n+4-n%4} else {n+1});
+    let target = cols(&text[origin..end+pad.min(4)]);
+    let mut n = cols(&head[..quote]);
+    let mut offset = quote;
+    for b in head[quote..].bytes() {
+        if n>=target {break;}
+        n += if b==b'\t' {4-n%4} else {1};
+        offset+=1;
+    }
+    line.full_start + offset
+}
+
 /// 貼り付けの判定は余白を含む。書き戻しには従来どおり各セルの src を使う。
-pub(super) fn paste_cell(text: &str, table: &Block, selection: &Range<usize>) -> Option<(usize, usize, Range<usize>)> {
+pub(super) fn paste_cell(text: &str, table: &Block, root: &Block, selection: &Range<usize>) -> Option<(usize, usize, Range<usize>)> {
     let ls = lines(text, &table.src);
-    let i = ls.iter().position(|l| l.start <= selection.start && selection.end <= l.end)?;
+    let i = ls.iter().position(|l| l.full_start <= selection.start && selection.end <= l.end)?;
     if i == 1 { return None; }
     let row = i.saturating_sub(1);
-    let spans = split(text, &ls[i]);
+    let line = &ls[i];
+    let mut spans = split(text, line);
+    // 外枠のない行は、親の記号・継続行の字下げの直後から先頭セルの余白。
+    // 解析用の行頭位置は書き戻しにも使うため、ここでの判定だけを広げる。
+    if !text[line.start..line.end].starts_with('|') {
+        if let Some(first) = spans.first_mut() {
+            first.start = table_line_start(text,root,table.src.start,line);
+        }
+    }
     for col in 0..ncol_of(table) {
         let inner = cell_block(table, row, col)?.src.clone();
         // 行末の縦線に続く余白は最初の省略セルに割り当てる。
