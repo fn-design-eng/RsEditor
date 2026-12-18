@@ -133,6 +133,26 @@ pub(crate) enum CodePaste {
     Outside,
 }
 
+fn code_parent_end(text: &str, mut start: usize, kind: CodeBlockKind<'_>) -> usize {
+    if matches!(kind, CodeBlockKind::Indented) {
+        for _ in 0..4 {
+            match text[..start].as_bytes().last() {
+                Some(b' ') => start -= 1,
+                Some(b'\t') => { start -= 1; break; }
+                _ => break,
+            }
+        }
+    }
+    start
+}
+
+pub(crate) fn code_prefix_end(text: &str, start: usize) -> usize {
+    Parser::new_ext(text, options()).into_offset_iter().find_map(|(event, range)| match event {
+        Event::Start(Tag::CodeBlock(kind)) if range.start == start => Some(code_parent_end(text, start, kind)),
+        _ => None,
+    }).unwrap_or(start)
+}
+
 /// 行末の改行は選択しなくてもよい。字下げコードではコード自身の 4 桁を除く。
 pub(crate) fn code_paste(text: &str, a: usize, b: usize) -> CodePaste {
     let ls = text[..a].rfind('\n').map_or(0, |p| p + 1);
@@ -147,16 +167,7 @@ pub(crate) fn code_paste(text: &str, a: usize, b: usize) -> CodePaste {
         }
         if let Event::Start(Tag::CodeBlock(kind)) = ev {
             let line = text[..range.start].rfind('\n').map_or(0, |p| p + 1);
-            let mut start = range.start;
-            if matches!(kind, CodeBlockKind::Indented) {
-                for _ in 0..4 {
-                    match text[..start].as_bytes().last() {
-                        Some(b' ') => start -= 1,
-                        Some(b'\t') => { start -= 1; break; }
-                        _ => break,
-                    }
-                }
-            }
+            let start = code_parent_end(text, range.start, kind);
             let end = text[..range.end].trim_end_matches(['\r', '\n']).len();
             if start < b && a < end {
                 if a > start || b < end {
@@ -195,8 +206,14 @@ pub(crate) fn table_replacement_check(old: &str, old_start: usize) -> impl Fn(&s
                     found = true;
                     tags.push((TagEnd::Table, true));
                 }
-                Event::Start(Tag::CodeBlock(_) | Tag::Paragraph | Tag::Heading { .. }) | Event::Text(_)
-                    if !found && table_end.is_none() && r.start == at => {
+                // tight な項目には Paragraph の開始がない。書式の開始やエスケープを含む
+                // 原文位置で照合し、親の開始・終了は以下で必ず別に数える。
+                Event::Start(Tag::CodeBlock(_) | Tag::Paragraph | Tag::Heading { .. } |
+                    Tag::Strong | Tag::Emphasis | Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. })
+                | Event::Code(_) | Event::InlineHtml(_) | Event::InlineMath(_) | Event::DisplayMath(_)
+                | Event::FootnoteReference(_) | Event::Text(_)
+                    if !found && table_end.is_none() && (r.start == at ||
+                        (r.start == at + 1 && text.as_bytes().get(at) == Some(&b'\\'))) => {
                     found = true;
                     tags.push((TagEnd::Table, true));
                 }
@@ -682,6 +699,8 @@ impl Builder {
             }
             Event::InlineHtml(s) => {
                 if let Some((k, open)) = html_style_tag(&s) {
+                    // tight な項目の範囲は、文字を描かない開始・終了タグも含める。
+                    self.touch(&range);
                     let d = &mut self.html_style[k];
                     *d = if open { *d + 1 } else { d.saturating_sub(1) };
                 } else if self.images.is_empty() {
