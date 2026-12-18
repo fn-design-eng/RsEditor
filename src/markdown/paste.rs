@@ -176,11 +176,85 @@ fn decode_html_cell(value: &str) -> String {
     decoded
 }
 
+/// 属性値の中の空白や「colspan=」は属性名として拾わない。
+fn spans(mut attrs: &str) -> (usize, usize) {
+    let (mut width, mut height) = (1, 1);
+    while !attrs.trim_start().is_empty() {
+        attrs = attrs.trim_start();
+        let n = attrs.find(|c: char| c.is_ascii_whitespace() || c == '=').unwrap_or(attrs.len());
+        let key = &attrs[..n];
+        attrs = attrs[n..].trim_start();
+        let Some(rest) = attrs.strip_prefix('=') else { continue };
+        let rest = rest.trim_start();
+        let value;
+        if let Some(q @ ('\'' | '"')) = rest.chars().next() {
+            let Some((v, tail)) = rest[1..].split_once(q) else { break };
+            value = v;
+            attrs = tail;
+        } else {
+            (value, attrs) = rest.split_at(rest.find(|c: char| c.is_ascii_whitespace()).unwrap_or(rest.len()));
+        }
+        if let Ok(n) = value.trim().parse::<usize>() {
+            if key.eq_ignore_ascii_case("colspan") {
+                width = n.max(1);
+            }
+            if key.eq_ignore_ascii_case("rowspan") {
+                height = n;
+            }
+        }
+    }
+    (width, height)
+}
+
+/// 前の行から続く結合の終了行を列ごとに記録する。重なる結合や過大な展開は文字に戻す。
+fn expand_spans(rows: Grid, spans: &std::collections::BTreeMap<(usize, usize), (usize, usize)>) -> Option<Grid> {
+    if spans.is_empty() {
+        return Some(rows);
+    }
+    let height = rows.len();
+    let mut until = Vec::new();
+    let mut out = Grid::new();
+    let mut budget = 1_000_000usize;
+    for (r, row) in rows.into_iter().enumerate() {
+        let mut line = Vec::new();
+        for (c, value) in row.into_iter().enumerate() {
+            while until.get(line.len()).is_some_and(|&end| end > r) {
+                line.push(String::new());
+            }
+            let (w, h) = spans.get(&(r, c)).copied().unwrap_or((1, 1));
+            let end = line.len().checked_add(w)?;
+            if end > budget || w > 1000 {
+                return None;
+            }
+            until.resize(until.len().max(end), 0);
+            for slot in &mut until[line.len()..end] {
+                if *slot > r {
+                    return None;
+                }
+                *slot = if h == 0 { height } else { r.saturating_add(h).min(height) };
+            }
+            line.push(value);
+            line.resize(end, String::new());
+        }
+        while until.last().is_some_and(|&end| end <= r) {
+            until.pop();
+        }
+        line.resize(until.len(), String::new());
+        budget = budget.checked_sub(line.len())?;
+        out.push(line);
+    }
+    Some(out)
+}
+
 /// 断片を一度走査して表と書式なし文字を作る。表の外に本文があれば文字だけを採用する。
 fn read_html(html: &str) -> (Option<Grid>, String) {
     let fragment = clipboard_fragment(html);
     let mut rest = fragment.unwrap_or(html);
     let mut rows = Grid::new();
+    let mut merges = std::collections::BTreeMap::<(usize, usize), (usize, usize)>::new();
+    let mut group_start = 0;
+    let mut boundary = false;
+    let mut blocks = Vec::new();
     let mut plain = String::new();
     // 段落と行の区切りは次の本文の直前に補い、明示された <br> は末尾も残す。
     let mut separator = false;
@@ -191,7 +265,18 @@ fn read_html(html: &str) -> (Option<Grid>, String) {
     while !rest.is_empty() {
         let (body, tag) = rest.split_once('<').unwrap_or((rest, ""));
         if skip.is_none() && (cell || !body.trim().is_empty()) {
-            let value = decode_html_cell(body);
+            let mut value = decode_html_cell(body);
+            if cell && boundary {
+                if body.trim().is_empty() {
+                    value.clear();
+                } else {
+                    let current = rows.last().unwrap().last().unwrap();
+                    if !current.is_empty() && !current.ends_with('\n') && !value.starts_with('\n') {
+                        value.insert(0, '\n');
+                    }
+                    boundary = false;
+                }
+            }
             if separator && !plain.is_empty() && !plain.ends_with('\n') {
                 plain.push('\n');
             }
@@ -264,6 +349,16 @@ fn read_html(html: &str) -> (Option<Grid>, String) {
         }
         match name {
             "table" if !table && rows.is_empty() => table = true,
+            "thead" | "tbody" | "tfoot" | "/thead" | "/tbody" | "/tfoot" if table && !row => {
+                // rowspan=0 は行グループの最後まで。正の値も次のグループに持ち越さない。
+                for (&(r, _), (_, h)) in merges.range_mut((group_start, 0)..) {
+                    let rest = rows.len() - r;
+                    if *h == 0 || *h > rest {
+                        *h = rest;
+                    }
+                }
+                group_start = rows.len();
+            }
             "/table" if table && !row => table = false,
             "tr" if table && !row => {
                 rows.push(Vec::new());
@@ -274,6 +369,12 @@ fn read_html(html: &str) -> (Option<Grid>, String) {
                 separator = true;
             }
             "td" | "th" if row && !cell => {
+                let size = spans(tag[name.len()..end].trim_end_matches('/'));
+                if size != (1, 1) {
+                    merges.insert((rows.len() - 1, rows.last().unwrap().len()), size);
+                }
+                boundary = false;
+                blocks.clear();
                 let r = rows.last_mut().unwrap();
                 if !r.is_empty() {
                     plain.push('\t');
@@ -283,7 +384,32 @@ fn read_html(html: &str) -> (Option<Grid>, String) {
             }
             "/td" | "/th" if cell => cell = false,
             "table" | "/table" | "tr" | "/tr" | "td" | "th" | "/td" | "/th" => valid = false,
+            "p" | "div" | "li" if cell => {
+                let current = rows.last().unwrap().last().unwrap();
+                boundary |= !current.is_empty();
+                blocks.push(current.len());
+            }
+            "/p" | "/div" | "/li" if cell => {
+                let current = rows.last_mut().unwrap().last_mut().unwrap();
+                if blocks.pop() == Some(current.len()) {
+                    if boundary && !current.is_empty() && !current.ends_with('\n') {
+                        current.push('\n');
+                        plain.push('\n');
+                    }
+                    current.push('\n');
+                    plain.push('\n');
+                }
+                boundary = true;
+            }
             "br" => {
+                if cell && boundary {
+                    let current = rows.last_mut().unwrap().last_mut().unwrap();
+                    if blocks.last() == Some(&current.len()) && !current.is_empty() && !current.ends_with('\n') {
+                        current.push('\n');
+                        plain.push('\n');
+                    }
+                }
+                boundary = false;
                 plain.push('\n');
                 if cell {
                     rows.last_mut().unwrap().last_mut().unwrap().push('\n');
@@ -294,8 +420,12 @@ fn read_html(html: &str) -> (Option<Grid>, String) {
             _ => {}
         }
     }
-    valid &= !cell && table == (implicit > 0) && row == (implicit == 2) && !rows.is_empty() && rows.iter().all(|r| !r.is_empty());
-    (valid.then_some(rows), plain)
+    valid &= !cell && table == (implicit > 0) && row == (implicit == 2) && !rows.is_empty();
+    let grid = valid
+        .then_some(rows)
+        .and_then(|rows| expand_spans(rows, &merges))
+        .filter(|grid| grid.iter().all(|r| !r.is_empty()));
+    (grid, plain)
 }
 
 use super::blockops::{self as ops, LeafKind};
@@ -358,7 +488,13 @@ pub(crate) fn replace_block(
     None
 }
 
-pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Option<(Range<usize>, String)> {
+pub(crate) enum SourcePaste {
+    Input(String),
+    // 編集前の選択とは独立した、書き換えた全文と新しいバイト位置。
+    Cells { new: String, caret: usize },
+}
+
+pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Option<SourcePaste> {
     use super::parse::CodePaste;
     let span = a..b;
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
@@ -367,8 +503,13 @@ pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Optio
     let mut continuation = None;
     let whole = a == 0 && b == text.len();
     let mut dest = if whole { Destination::Whole } else { Destination::Insert };
-    if !whole {
-        match super::parse::code_paste(text, a, b) {
+    // 全文が親付きの表一つだけなら、表全体の選択と同じように親を保つ。
+    if !whole || text.contains('|') {
+        match if whole {
+            CodePaste::Outside
+        } else {
+            super::parse::code_paste(text, a, b)
+        } {
             CodePaste::Text => dest = Destination::Code,
             CodePaste::Whole {
                 prefix_end,
@@ -382,16 +523,34 @@ pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Optio
                 let doc = super::parse(text);
                 let blank = |s: &str| s.trim_matches([' ', '\t', '\r', '\n', '>']).is_empty();
                 let leaves = ops::collect_leaves(&doc.blocks, &|_| true);
+                let mut seen_table = None;
                 for leaf in &leaves {
                     let start = leaf.src.start;
                     let end = ops::trimmed_end(text, &leaf.src);
                     match leaf.kind {
-                        LeafKind::Cell { table, row, col } if start <= a && b <= leaf.src.end => {
-                            dest = Destination::Cell;
-                            cell = Some((table, row, col, leaf.src.clone()));
-                            break;
+                        LeafKind::Cell { table, .. } if seen_table != Some(table) => {
+                            seen_table = Some(table);
+                            if table > b || doc.blocks.get(leaf.top)?.src.end < a {
+                                continue;
+                            }
+                            let t = tableops::find_table(std::slice::from_ref(&doc.blocks[leaf.top]), table)?;
+                            if b < ops::line_start(text, table) || a > t.src.end {
+                                continue;
+                            }
+                            if let Some((row, col, inner)) = tableops::paste_cell(text, t, &span) {
+                                dest = Destination::Cell;
+                                cell = Some((table, row, col, inner));
+                                break;
+                            }
+                            let line = ops::line_start(text, table);
+                            let end = text[..t.src.end].trim_end_matches(['\r', '\n']).len();
+                            if a <= table && b >= end && (a >= line || blank(&text[a..line])) && blank(&text[end..b]) {
+                                dest = Destination::Whole;
+                                block = Some((table, table, end));
+                                break;
+                            }
                         }
-                        LeafKind::Para | LeafKind::Heading(_) if a < b && a <= start && b >= end => {
+                        LeafKind::Para | LeafKind::Heading(_) if !whole && a < b && a <= start && b >= end => {
                             // 先頭のリスト記号は本文に含めず、選択が複数段落なら末尾の段落まで置き換える。
                             let line = ops::line_start(text, start);
                             if a < line && !blank(&text[a..line]) {
@@ -419,19 +578,23 @@ pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Optio
     let value = match action {
         Action::Text(t) if dest == Destination::Cell && !t.is_empty() => {
             let (table, row, col, inner) = cell?;
-            let body = format!("{}{}{}", &text[inner.start..a], cell_text(&t), &text[b..inner.end]);
-            let (new, _) = tableops::write_cell_at(text, table, row, col, &body)?;
-            return Some(diff(text, &new));
+            let left = &text[inner.start..a.clamp(inner.start, inner.end)];
+            let right = &text[b.clamp(inner.start, inner.end)..inner.end];
+            let value = cell_text(&t);
+            let body = format!("{left}{value}{right}");
+            let (new, written) = tableops::write_cell_at(text, table, row, col, &body)?;
+            let caret = written.start + left.len() + value.len();
+            return Some(SourcePaste::Cells { new, caret });
         }
         Action::Text(t) | Action::Document(t) => t,
         Action::Fill(_) | Action::Clear => {
             let (table, row, col, _) = cell?;
-            let new = match action {
-                Action::Fill(clip) if !clip.needs_source() => tableops::fill_cells(text, table, row, col, &clip.cells)?.0,
-                Action::Clear => tableops::clear_cells(text, table, (row, row), (col, col))?,
+            let (new, written) = match action {
+                Action::Fill(clip) if !clip.needs_source() => tableops::fill_cells(text, table, row, col, &clip.cells)?,
+                Action::Clear => tableops::write_cell_at(text, table, row, col, "")?,
                 _ => return None,
             };
-            return Some(diff(text, &new));
+            return Some(SourcePaste::Cells { new, caret: written.end });
         }
         Action::Replace(clip) => match block {
             Some((prefix, old, end)) => replace_block(text, span.clone(), prefix, old, end, &clip)?,
@@ -439,34 +602,15 @@ pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Optio
         },
         Action::Insert(clip) => crate::md_insert_table(text, a, b, &clip, continuation)?.replace('\n', eol),
     };
-    Some((span, value))
+    Some(SourcePaste::Input(value))
 }
 
-fn diff(old: &str, new: &str) -> (Range<usize>, String) {
-    let prefix = old
-        .chars()
-        .zip(new.chars())
-        .take_while(|(a, b)| a == b)
-        .map(|(c, _)| c.len_utf8())
-        .sum::<usize>();
-    let suffix = old[prefix..]
-        .chars()
-        .rev()
-        .zip(new[prefix..].chars().rev())
-        .take_while(|(a, b)| a == b)
-        .map(|(c, _)| c.len_utf8())
-        .sum::<usize>();
-    // 空文字の貼り付けを無視するソース欄でもセル消去を 1 回の置換で行う。
-    let mut end = new.len() - suffix;
-    if end == prefix && old != new {
-        if let Some(next) = new[end..].chars().next() {
-            end += next.len_utf8();
-        } else if let Some(prev) = new[..prefix].chars().next_back() {
-            let start = prefix - prev.len_utf8();
-            return (start..old.len(), new[start..].to_owned());
-        }
+#[cfg(test)]
+pub(crate) fn source_edit(text: &str, a: usize, b: usize, content: &Content) -> Option<(Range<usize>, String)> {
+    match source(text, a, b, content)? {
+        SourcePaste::Input(value) => Some((a..b, value)),
+        SourcePaste::Cells { new, .. } => Some((0..text.len(), new)),
     }
-    (prefix..old.len() - (new.len() - end), new[prefix..end].to_string())
 }
 
 #[cfg(test)]
@@ -583,12 +727,116 @@ mod tests {
                 let right = format!("{nl}{nl}後");
                 let text = format!("{left}{first}一{gap}{cont}二{right}");
                 for a in [left.len(), left.len() + first.len()] {
-                    let (span, out) = source(&text, a, text.len() - right.len(), &classify(formats("html", "<td>値</td>"))).unwrap();
+                    let (span, out) = source_edit(&text, a, text.len() - right.len(), &classify(formats("html", "<td>値</td>"))).unwrap();
                     let got = format!("{}{out}{}", &text[..span.start], &text[span.end..]);
                     assert_eq!(got, format!("{left}{first}| 値 |{nl}{cont}| --- |{right}"));
                 }
             }
         }
+    }
+
+    #[test]
+    fn review15_spans() {
+        for n in 2..=5 {
+            let html = format!("<table><tr><th title='x > y' COLSPAN = '{n}' rowspan=2>A</th><td>B</td></tr><tr><td>C</td></tr></table>");
+            assert_eq!(
+                decide(&classify(formats("html", &html)), Code),
+                Action::Text(format!("A{}B\n{}C", "\t".repeat(n), "\t".repeat(n)))
+            );
+        }
+        for (html, want) in [
+            ("<tr><td colspan=2>A</td><td>B</td></tr>", "A\t\tB"),
+            ("<tr><td>A</td><td rowspan=2>B</td></tr><tr><td>C</td></tr>", "A\tB\nC\t"),
+            ("<tr><td rowspan=2>A</td></tr><tr></tr>", "A\n"),
+            (
+                "<thead><tr><th rowspan=0>A</th></tr></thead><tbody><tr><td>B</td></tr></tbody>",
+                "A\nB",
+            ),
+            (
+                "<tr><td title='colspan=3' colspan=2><p>A</p><p>B</p></td><td>C</td></tr>",
+                "\"A\nB\"\t\tC",
+            ),
+        ] {
+            assert_eq!(decide(&classify(formats("html", html)), Code), Action::Text(want.into()));
+        }
+    }
+
+    #[test]
+    fn review15_paragraphs() {
+        for tag in ["p", "div", "li"] {
+            for (mid, want) in [
+                ("", "A\nB"),
+                ("<br>", "A\nB"),
+                ("<p></p>", "A\n\nB"),
+                ("<p><br></p>", "A\n\nB"),
+                ("<br><br>", "A\n\nB"),
+            ] {
+                let html = format!("<td><{tag}>A</{tag}>{mid}<{tag}>B</{tag}></td>");
+                assert_eq!(read_html(&html).0.unwrap()[0][0], want, "{html}");
+            }
+        }
+    }
+
+    #[test]
+    fn review15_table_parent() {
+        for (marker, cont) in [("- ", "  "), ("12. ", "    "), ("> ", "> "), ("> - ", ">   "), ("- - ", "    ")] {
+            for nl in ["\n", "\r\n"] {
+                let left = format!("前{nl}{nl}");
+                let right = format!("{nl}{nl}後");
+                let body = format!("{marker}| H |{nl}{cont}|---|{nl}{cont}| 古 |");
+                let text = format!("{left}{body}{right}");
+                for a in [left.len() - nl.len(), left.len(), left.len() + marker.len()] {
+                    for b in [left.len() + body.len(), text.len() - "後".len()] {
+                        for (kind, raw, expected) in [
+                            ("sheet", "新", "| 新 |\n| --- |"),
+                            ("html", "<td>新</td>", "| 新 |\n| --- |"),
+                            ("own", "", "A|B\n---|---\nx|y"),
+                            ("plain", "文字", "文字"),
+                        ] {
+                            let (span, out) = source_edit(&text, a, b, &classify(formats(kind, raw))).unwrap();
+                            let got = format!("{}{out}{}", &text[..span.start], &text[span.end..]);
+                            let want = if kind == "plain" {
+                                format!("{}文字{}", &text[..a], &text[b..])
+                            } else {
+                                format!("{left}{marker}{}{right}", expected.replace('\n', &format!("{nl}{cont}")))
+                            };
+                            assert_eq!(got, want, "{text:?} {a}..{b}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review15_table_continuation() {
+        for (head, cont) in [
+            ("- 項目\n\n", "  "),
+            ("10. 項目\n\n", "    "),
+            ("> - 項目\n>\n", ">   "),
+            ("- > 段落\n  >\n", "  > "),
+        ] {
+            for nl in ["\n", "\r\n"] {
+                let left = head.replace('\n', nl);
+                let right = format!("{nl}{}{nl}{cont}補足", cont.trim_end());
+                let body = format!("{cont}| A | B |{nl}{cont}| --- | --- |{nl}{cont}| 1 | 2 |");
+                let src = format!("{left}{body}{right}");
+                for a in [left.len(), left.len() - nl.len()] {
+                    for b in [left.len() + body.len(), src.len() - cont.len() - "補足".len()] {
+                        let (span, out) = source_edit(&src, a, b, &classify(formats("sheet", "新\t表"))).unwrap();
+                        assert_eq!(
+                            format!("{}{out}{}", &src[..span.start], &src[span.end..]),
+                            format!("{left}{cont}| 新 | 表 |{nl}{cont}| --- | --- |{right}")
+                        );
+                    }
+                }
+            }
+        }
+        let src = "> - | H |\n>   |---|\n>   | 古 |";
+        assert_eq!(
+            source_edit(src, 0, src.len(), &classify(formats("sheet", "新"))).unwrap().1,
+            "> - | 新 |\n>   | --- |"
+        );
     }
 
     #[test]
@@ -653,7 +901,7 @@ mod tests {
                             (head.len() + prefix.len(), head.len() + body.len(), Whole),
                             (mid, mid + 1, if block == "old" { Insert } else { Code }),
                         ] {
-                            let (span, out) = source(&text, a, b, &content).unwrap_or_else(|| panic!("{kind} {text:?} {a}..{b}"));
+                            let (span, out) = source_edit(&text, a, b, &content).unwrap_or_else(|| panic!("{kind} {text:?} {a}..{b}"));
                             let got = format!("{}{out}{}", &text[..span.start], &text[span.end..]);
                             if dest == Whole && !rows.is_empty() {
                                 assert_eq!(got, format!("{head}{}{tail}", lines(&md)), "{kind} {text:?}");
@@ -670,7 +918,7 @@ mod tests {
                     }
                     let text = format!("{head}{}{tail}", lines("| h | k |\n| --- | --- |\n| old | keep |\n| z | end |"));
                     let a = text.find("old").unwrap();
-                    let (span, out) = source(&text, a, a + 3, &content).unwrap_or_else(|| panic!("{kind} {text:?}"));
+                    let (span, out) = source_edit(&text, a, a + 3, &content).unwrap_or_else(|| panic!("{kind} {text:?}"));
                     let got = format!("{}{out}{}", &text[..span.start], &text[span.end..]);
                     let mut expect = rows.clone();
                     if kind == "plain" && raw == "a\tb" {
