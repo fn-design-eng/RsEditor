@@ -1041,9 +1041,15 @@ fn caret_after_table(text: &str, b: usize, kept: usize, new: &str, from: usize, 
     }
     match next.kind {
         BlockKind::Paragraph { .. } => {}
-        BlockKind::Heading { .. } if new[start..].starts_with('#') => {
-            let rest = new[start..].trim_start_matches('#');
-            start = new.len() - rest.trim_start_matches([' ', '\t']).len();
+        // `#` の見出し (1〜6 個の `#` の後ろが空白か行の終わり) の印だけ飛ばす。下線の見出しの本文の `#` は文字。
+        BlockKind::Heading { .. }
+            if {
+                let rest = new[start..].trim_start_matches('#');
+                let n = new.len() - start - rest.len();
+                (1..=6).contains(&n) && (rest.is_empty() || rest.starts_with([' ', '\t', '\r', '\n']))
+            } =>
+        {
+            start = new.len() - new[start..].trim_start_matches('#').len();
         }
         BlockKind::Heading { .. } => {}
         _ => return default,
@@ -1052,8 +1058,10 @@ fn caret_after_table(text: &str, b: usize, kept: usize, new: &str, from: usize, 
     // 元の原文で、選択の終わり `b` がそのブロックの行の頭の印 (`>`・`#`・ラベルなど) の中にあったときだけ、
     // 印の後ろへ動かす (選択の終わりとブロックの間に改行や空行があったときは、書いた文字の終わりのまま)。
     // 書いた文字より後ろの原文は、元の原文の `kept` 以降をそのまま残したもの。
+    // 選択の終わりより前のその行の文字も印だけのとき (段落の途中の空白などは本文なので動かさない)。
     let Some(orig) = start.checked_sub(default).map(|d| kept + d) else { return default };
-    if start > default && b <= orig && !text[b..orig].contains('\n') {
+    let mark = |c: char| c.is_whitespace() || c.is_ascii_digit() || ">-*+.)#[^]:".contains(c);
+    if start > default && b <= orig && !text[b..orig].contains('\n') && text[ops::line_start(text, b)..b].chars().all(mark) {
         start
     } else {
         default
@@ -1982,6 +1990,28 @@ mod tests {
                 };
                 assert!(new[caret..].starts_with(want), "{src:?} {a} {b} {new:?} {caret}");
             }
+        }
+    }
+
+    /// 段落の途中 (空白の前) に貼ったときや、下線の見出しの本文が `#` で始まるときは、カーソルを飛ばさない。
+    #[test]
+    fn review29_caret_stays() {
+        for nl in ["\n", "\r\n"] {
+            let src = "前の文 後の文".to_owned();
+            let p = src.find(' ').unwrap();
+            match source(&src, p, p, &classify(formats("sheet", "新"))).expect(&src) {
+                SourcePaste::Cells { new, caret } => assert!(new[caret..].starts_with(" 後"), "{new:?} {caret}"),
+                SourcePaste::Input(value) => assert!(value.contains("| 新 |"), "{value:?}"),
+            }
+            let src = "通常の段落\n#タグ\n---".replace('\n', nl);
+            let b = src.find('#').unwrap();
+            if let Some(SourcePaste::Cells { new, caret }) = source(&src, 0, b, &classify(formats("sheet", "新"))) {
+                assert!(!new[..caret].ends_with('#'), "{new:?} {caret}");
+            }
+            let src = "通常の段落\n## 見出し".replace('\n', nl);
+            let b = src.find('#').unwrap();
+            let Some(SourcePaste::Cells { new, caret }) = source(&src, 0, b, &classify(formats("sheet", "新"))) else { panic!() };
+            assert!(new[caret..].starts_with("見出し"), "{new:?} {caret}");
         }
     }
 
