@@ -600,30 +600,29 @@ struct Placement {
 fn continuation(text: &str, start: usize, parents: &[usize]) -> String {
     let line = ops::line_start(text, start);
     let blank = |s: &str| s.chars().map(|c| if c == '>' || c.is_whitespace() { c } else { ' ' }).collect::<String>();
+    // チェック欄は項目の本文の一部。続きの行の字下げは、チェック欄の位置まで。
+    let at = task_box(text, start, parents).unwrap_or(start);
     let footnote = parents
         .iter()
         .rev()
         .copied()
         .find(|&p| line <= p && p < start && text[p..].starts_with("[^"))
-        .and_then(|p| Some((p, p + text[p..start].find("]:")? + 2)));
+        .and_then(|p| Some((p, p + text[p..start].find("]:")? + 2)))
+        .filter(|&(_, label_end)| label_end <= at);
     match footnote {
         Some((p, label_end)) => {
-            let rest = text[label_end..start].trim_start_matches([' ', '\t']);
+            let rest = text[label_end..at].trim_start_matches([' ', '\t']);
             format!("{}    {}", ops::prefix_for(text, p), blank(rest))
         }
-        None => {
-            // チェック欄は項目の本文の一部。続きの行の字下げは、チェック欄の位置まで。
-            let at = parents
-                .iter()
-                .rev()
-                .copied()
-                .find(|&p| line <= p && p < start)
-                .and_then(|p| Some(p + ops::parse_marker(text, p)?.box_at?))
-                .filter(|&c| c < start)
-                .unwrap_or(start);
-            ops::prefix_for(text, at)
-        }
+        None => ops::prefix_for(text, at),
     }
+}
+
+/// `start` と同じ行の一番内側の項目にチェック欄があれば、その `[` の位置。
+fn task_box(text: &str, start: usize, parents: &[usize]) -> Option<usize> {
+    let line = ops::line_start(text, start);
+    let p = parents.iter().rev().copied().find(|&p| line <= p && p < start)?;
+    Some(p + ops::parse_marker(text, p)?.box_at?).filter(|&c| c < start)
 }
 
 /// 選択にかかる最初と最後のブロックが両方とも丸ごと入る場合だけ C。
@@ -866,7 +865,9 @@ pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Optio
     let block = placement(text, span.clone(), &all);
     let mut cell = None;
     let mut continuation = None;
-    let mut inside_head = None;
+    // 表を書く原文の範囲を、選択 a..b からずらしたとき
+    let mut moved = None;
+    let mut task_start = false;
     let mut dest = if block.is_some() { Destination::Whole } else { Destination::Insert };
     if block.is_none() {
         let line = ops::line_start(text, a);
@@ -897,18 +898,35 @@ pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Optio
                 BlockKind::Paragraph { .. } | BlockKind::Heading { .. } if src.start <= a && tail(b) => {
                     // 行の頭の印の長さ (原文のバイト数) と、表の 2 行目以降に書く字下げは分けて渡す。
                     // 脚注のラベルの行では、字下げはラベルの長さによらず 4 桁。段落の 2 行目以降でも同じ字下げ。
+                    // 2 行目以降の行の頭の印 (`>`・字下げ) の長さ
+                    let row_head = |l: usize| {
+                        let row = text[l..ops::line_end(text, l)].trim_end_matches('\r');
+                        row.len() - row.trim_start_matches(['>', ' ', '\t']).len()
+                    };
+                    let (mut ia, mut ib) = (a, b);
                     let head = if line <= src.start {
+                        // チェック欄のある項目の本文の先頭には表を書けない (チェック欄と表の見出しが同じ行にあっても、
+                        // チェック欄だけの行の後ろに表を書いても、チェック欄として読まれない) ので断る。
+                        task_start = a == src.start && task_box(text, src.start, &part.parents).is_some();
                         src.start - line
                     } else {
-                        let row = text[line..ops::line_end(text, line)].trim_end_matches('\r');
-                        let head = row.len() - row.trim_start_matches(['>', ' ', '\t']).len();
-                        // 2 行目以降の行の頭の印 (`>`・字下げ) の中に入れるときは、印の後ろに入れたのと同じにする
+                        let head = row_head(line);
+                        // 2 行目以降の行の頭の印の中に入れるときは、印の後ろに入れたのと同じにする
                         // (その行の本文の前の印を二重にしない)。
                         if a == b && a < line + head {
-                            inside_head = Some(line + head);
+                            (ia, ib) = (line + head, line + head);
                         }
                         head
                     };
+                    // 選択の終わりが後ろの行の頭の印の中なら、印の後ろまで選んだのと同じにする
+                    // (残る印と、表の後ろの本文に書く印を二重にしない)。
+                    let lb = ops::line_start(text, b);
+                    if lb > line && b < lb + row_head(lb) {
+                        ib = lb + row_head(lb);
+                    }
+                    if (ia, ib) != (a, b) {
+                        moved = Some((ia, ib));
+                    }
                     continuation = Some((head, self::continuation(text, src.start, &part.parents)));
                     break;
                 }
@@ -942,13 +960,13 @@ pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Optio
             return Some(SourcePaste::Cells { new, caret: written.end });
         }
         Action::Replace(clip) => block?.render(text, span.clone(), &all, &clip, &[])?,
-        Action::Insert(clip) => match inside_head {
-            // 印の後ろ (`at`) に入れた結果を、カーソルの位置 (`a`) から書く形に直す。
-            // a..at の印は、書いた後ろにそのまま残るので、書く文字の末尾から除く。
-            Some(at) => {
-                let value = crate::md_insert_table(text, at, at, &clip, continuation)?;
-                let head = &text[a..at];
-                format!("{head}{value}").strip_suffix(head)?.replace('\n', eol)
+        Action::Insert(_) if task_start => return None,
+        Action::Insert(clip) => match moved {
+            // 書く範囲を行の頭の印の後ろへずらしたときは、全文を書き換え、カーソルを残りの本文の前に置く。
+            Some((ia, ib)) => {
+                let value = crate::md_insert_table(text, ia, ib, &clip, continuation)?.replace('\n', eol);
+                let new = format!("{}{value}{}", &text[..ia], &text[ib..]);
+                return Some(SourcePaste::Cells { new, caret: ia + value.len() });
             }
             None => crate::md_insert_table(text, a, b, &clip, continuation)?.replace('\n', eol),
         },
@@ -1430,6 +1448,90 @@ mod tests {
             let src = "> - Aa\n> - \n> - Cc".replace('\n', nl);
             let b = src.find(&format!("{nl}> - {nl}")).unwrap() + nl.len() + 3;
             assert_eq!(paste_at(&src, 0, b), "> | 新 |\n> | --- |\n> \n> - Cc".replace('\n', nl), "{src:?}");
+        }
+    }
+
+    fn tables_and_code(blocks: &[Block]) -> (usize, usize) {
+        let mut n = (0, 0);
+        for b in blocks {
+            let inner = match &b.kind {
+                BlockKind::Table { .. } => {
+                    n.0 += 1;
+                    continue;
+                }
+                BlockKind::Code { .. } => {
+                    n.1 += 1;
+                    continue;
+                }
+                BlockKind::Quote { blocks } | BlockKind::Footnote { blocks, .. } => tables_and_code(blocks),
+                BlockKind::List { items, .. } => items.iter().fold((0, 0), |s, i| {
+                    let t = tables_and_code(&i.blocks);
+                    (s.0 + t.0, s.1 + t.1)
+                }),
+                _ => continue,
+            };
+            n = (n.0 + inner.0, n.1 + inner.1);
+        }
+        n
+    }
+
+    /// 脚注のラベルと同じ行のチェック欄のある項目でも、表の字下げはチェック欄の位置まで (コードにならない)。
+    #[test]
+    fn review24_footnote_task() {
+        for nl in ["\n", "\r\n"] {
+            for (body, at) in [("説明[^a]\n\n[^a]: - [ ] 作業内容", "内容"), ("説明[^a]\n\n[^a]: - [ ] 作業内容\n      続きの行", "の行")] {
+                let src = body.replace('\n', nl);
+                let p = src.find(at).unwrap();
+                let got = paste_at(&src, p, p);
+                assert_eq!(tables_and_code(&crate::markdown::parse(&got).blocks), (1, 0), "{src:?} {got:?}");
+            }
+        }
+    }
+
+    /// 選択の終わりや貼る位置が、段落の 2 行目以降の行の頭の印 (`>`・字下げ) の中にあっても、印は二重にならず、
+    /// 行ごとに印の書き方が違っても断らない。貼った後のカーソルは、残りの本文の前 (印の後ろ)。
+    #[test]
+    fn review24_line_prefix() {
+        for nl in ["\n", "\r\n"] {
+            for (body, from, to, want) in [
+                ("> 最初の説明\n> 補足情報", "説明", "\n", "> 最初の\n>\n> | 新 |\n> | --- |\n>\n> 補足情報"),
+                ("> 最初の説明\n> 補足情報", "説明", "\n>", "> 最初の\n>\n> | 新 |\n> | --- |\n>\n> 補足情報"),
+                ("> 最初の説明\n>補足情報", "", "\n", "> 最初の説明\n>\n> | 新 |\n> | --- |\n>\n> 補足情報"),
+                ("- 最初\n   続きの行", "", "\n", "- 最初\n   \n  | 新 |\n  | --- |\n\n  続きの行"),
+            ] {
+                let src = body.replace('\n', nl);
+                let to = to.replace('\n', nl);
+                let b = src.find(&to).unwrap() + to.len();
+                let a = if from.is_empty() { b } else { src.find(from).unwrap() };
+                let Some(SourcePaste::Cells { new, caret }) = source(&src, a, b, &classify(formats("sheet", "新"))) else {
+                    panic!("{src:?}")
+                };
+                assert_eq!(new, want.replace('\n', nl), "{src:?} {a} {b}");
+                assert!(new[caret..].starts_with("補足情報") || new[caret..].starts_with("続きの行"), "{new:?} {caret}");
+            }
+        }
+    }
+
+    /// チェック欄のある項目の本文の先頭には表を書けない (チェック欄として読まれなくなる) ので断る。
+    /// 本文の途中なら、改行してから項目の中に表を書く。
+    #[test]
+    fn review24_task_body_start() {
+        for nl in ["\n", "\r\n"] {
+            for body in ["- [x] 作業内容\n- [ ] 次", "> - [x] 作業内容\n> - [ ] 次"] {
+                let src = body.replace('\n', nl);
+                let p = src.find("作業").unwrap();
+                assert!(source(&src, p, p, &classify(formats("sheet", "新"))).is_none(), "{src:?}");
+                // 文字の貼り付けは断らない
+                assert!(matches!(source(&src, p, p, &classify(formats("text", "新"))), Some(SourcePaste::Input(t)) if t == "新"), "{src:?}");
+                let p = src.find("内容").unwrap();
+                let got = paste_at(&src, p, p);
+                let doc = crate::markdown::parse(&got);
+                let BlockKind::List { items, .. } = &doc.blocks.iter().map(|b| match &b.kind {
+                    BlockKind::Quote { blocks } => &blocks[0],
+                    _ => b,
+                }).next().unwrap().kind else { panic!("{got:?}") };
+                assert!(items[0].task == Some(true) && items[0].blocks.iter().any(|c| matches!(c.kind, BlockKind::Table { .. })), "{got:?}");
+            }
         }
     }
 
