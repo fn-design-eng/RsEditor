@@ -127,12 +127,6 @@ pub(crate) fn code_context(text: &str, line_start: usize) -> Option<CodeContext>
     parsed_code_context(&probe, line_start, probe.len())
 }
 
-pub(crate) enum CodePaste {
-    Text,
-    Whole { prefix_end: usize, old_start: usize, end: usize },
-    Outside,
-}
-
 fn code_parent_end(text: &str, mut start: usize, kind: CodeBlockKind<'_>) -> usize {
     if matches!(kind, CodeBlockKind::Indented) {
         for _ in 0..4 {
@@ -151,83 +145,6 @@ pub(crate) fn code_prefix_end(text: &str, start: usize) -> usize {
         Event::Start(Tag::CodeBlock(kind)) if range.start == start => Some(code_parent_end(text, start, kind)),
         _ => None,
     }).unwrap_or(start)
-}
-
-/// 行末の改行は選択しなくてもよい。字下げコードではコード自身の 4 桁を除く。
-pub(crate) fn code_paste(text: &str, a: usize, b: usize) -> CodePaste {
-    let ls = text[..a].rfind('\n').map_or(0, |p| p + 1);
-    if a == b {
-        return if code_context(text, ls).is_some() { CodePaste::Text } else { CodePaste::Outside };
-    }
-    // 半開区間の末尾が次の行頭なら、その行の本文は選択外。
-    let limit = if text[..b].ends_with('\n') { b } else { text[b..].find('\n').map_or(text.len(), |n| b + n) };
-    for (ev, range) in Parser::new_ext(text, options()).into_offset_iter() {
-        if range.start > limit {
-            break;
-        }
-        if let Event::Start(Tag::CodeBlock(kind)) = ev {
-            let line = text[..range.start].rfind('\n').map_or(0, |p| p + 1);
-            let start = code_parent_end(text, range.start, kind);
-            let end = text[..range.end].trim_end_matches(['\r', '\n']).len();
-            if start < b && a < end {
-                if a > start || b < end {
-                    return CodePaste::Text;
-                }
-                // 引用中の空行には引用記号も残る。選択の余白は判定からだけ除く。
-                let blank = |s: &str| s.trim_matches([' ', '\t', '\r', '\n', '>']).is_empty();
-                if (ls == line || (ls < line && blank(&text[a..line])))
-                    && blank(&text[end..b]) {
-                    return CodePaste::Whole { prefix_end: start, old_start: range.start, end };
-                }
-            }
-        }
-    }
-    // パーサーが除いた末尾の空行も、Enter と同じ補助判定でコード内か調べる。
-    if text[ls..limit].trim_matches([' ', '\t', '>', '\r', '\n']).is_empty() {
-        if code_context(text, ls).is_some() {
-            return CodePaste::Text;
-        }
-    }
-    CodePaste::Outside
-}
-
-/// 親と選択外の項目・引用の並びを照合する。再試行でも元の文書の解析結果は共用する。
-pub(crate) fn table_replacement_check(old: &str, old_start: usize) -> impl Fn(&str, Range<usize>) -> bool {
-    fn structure(text: &str, at: usize, table_end: Option<usize>) -> Option<Vec<(TagEnd, bool)>> {
-        let mut tags = Vec::new();
-        let mut found = false;
-        for (event, r) in Parser::new_ext(text, options()).into_offset_iter() {
-            match event {
-                Event::Start(Tag::Table(_)) if r.start == at => {
-                    // 空行のない後続の段落などが表に取り込まれていないことも確かめる。
-                    if table_end.is_some_and(|end| text[..r.end].trim_end_matches(['\r', '\n']).len() != end) {
-                        return None;
-                    }
-                    found = true;
-                    tags.push((TagEnd::Table, true));
-                }
-                // tight な項目には Paragraph の開始がない。書式の開始やエスケープを含む
-                // 原文位置で照合し、親の開始・終了は以下で必ず別に数える。
-                Event::Start(Tag::CodeBlock(_) | Tag::Paragraph | Tag::Heading { .. } |
-                    Tag::Strong | Tag::Emphasis | Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. })
-                | Event::Code(_) | Event::InlineHtml(_) | Event::InlineMath(_) | Event::DisplayMath(_)
-                | Event::FootnoteReference(_) | Event::Text(_)
-                    if !found && table_end.is_none() && (r.start == at ||
-                        (r.start == at + 1 && text.as_bytes().get(at) == Some(&b'\\'))) => {
-                    found = true;
-                    tags.push((TagEnd::Table, true));
-                }
-                Event::Start(t @ (Tag::BlockQuote(_) | Tag::List(_) | Tag::Item)) =>
-                    tags.push((t.to_end(), true)),
-                Event::End(t @ (TagEnd::BlockQuote(_) | TagEnd::List(_) | TagEnd::Item)) =>
-                    tags.push((t, false)),
-                _ => {}
-            }
-        }
-        found.then_some(tags)
-    }
-    let before = structure(old, old_start, None);
-    move |new, range| before.is_some() && structure(new, range.start, Some(range.end)) == before
 }
 
 fn parsed_code_context(input: &str, line_start: usize, end: usize) -> Option<CodeContext> {
