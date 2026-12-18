@@ -7757,6 +7757,26 @@ short
         }
     }
 
+    /// リストの項目の中の脚注の本文を選んで表を貼っても、項目の印と脚注のラベルは残す。
+    #[test]
+    fn review22_preview_footnote_in_list() {
+        for nl in ["\n", "\r\n"] {
+            let src = "- 説明[^a]\n- [^a]: 補足情報\n".replace('\n', nl);
+            let mut h = H::new(&src);
+            h.frame(vec![], None);
+            let p = src.find("補").unwrap();
+            let (_, top, bottom) = h.blocks.iter().filter(|b| b.0.contains(&p)).min_by_key(|b| b.0.len()).unwrap().clone();
+            // 脚注の本文の上 (文字を打てば本文に入る位置) をクリックする。
+            h.click_at(200.0, h.top + (top + bottom) / 2.0);
+            h.key(Key::A, Modifiers::COMMAND);
+            h.paste_kind = tableops::PasteKind::Table;
+            h.frame(vec![Event::Paste("新\t表".into())], None);
+            h.settle();
+            assert!(h.text.contains("- [^a]: | 新 | 表 |"), "{:?}", h.text);
+            assert!(h.text.starts_with("- 説明[^a]"), "{:?}", h.text);
+        }
+    }
+
     #[test]
     fn review18_preview_blocks() {
         for (body, want) in [
