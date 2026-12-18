@@ -590,6 +590,29 @@ struct Placement {
     body: Range<usize>,
     selected: Range<usize>,
     parents: Vec<usize>,
+    /// 表の前に書く項目の印 (中身の無い項目だけを選んだとき)
+    lead: String,
+    /// 項目を印ごと置き換える (残りの項目は別のリストになる)
+    items: bool,
+}
+
+/// 表の 2 行目以降の接頭辞。脚注の本文は、ラベルの長さによらず 4 桁の字下げで続く。
+fn continuation(text: &str, start: usize, parents: &[usize]) -> String {
+    let line = ops::line_start(text, start);
+    let blank = |s: &str| s.chars().map(|c| if c == '>' || c.is_whitespace() { c } else { ' ' }).collect::<String>();
+    let footnote = parents
+        .iter()
+        .rev()
+        .copied()
+        .find(|&p| line <= p && p < start && text[p..].starts_with("[^"))
+        .and_then(|p| Some((p, p + text[p..start].find("]:")? + 2)));
+    match footnote {
+        Some((p, label_end)) => {
+            let rest = text[label_end..start].trim_start_matches([' ', '\t']);
+            format!("{}    {}", ops::prefix_for(text, p), blank(rest))
+        }
+        None => ops::prefix_for(text, start),
+    }
 }
 
 /// 選択にかかる最初と最後のブロックが両方とも丸ごと入る場合だけ C。
@@ -603,9 +626,27 @@ fn placement(text: &str, span: Range<usize>, all: &[Part]) -> Option<Placement> 
             body: span,
             selected: 0..0,
             parents: vec![],
+            lead: String::new(),
+            items: false,
         });
     }
     let (first, last) = (&all[lo], &all[hi - 1]);
+    // 中身の無い項目だけを選んだときは、項目の印 (チェック欄は除く) を残し、その項目の中に表を作る。
+    if hi == lo + 1 && matches!(first.content, ContentAt::EmptyItem) {
+        let m = ops::parse_marker(text, first.start)?;
+        if a > first.start || b < first.end {
+            return None;
+        }
+        let mut parents = first.parents.clone();
+        parents.push(first.start);
+        return Some(Placement {
+            body: first.start..first.end,
+            selected: lo..hi,
+            parents,
+            lead: format!("{} ", &text[first.start..first.start + m.marker_len]),
+            items: false,
+        });
+    }
     let count = first.parents.iter().zip(&last.parents).take_while(|(l, r)| l == r).count();
     let parents = first.parents[..count].to_vec();
     // 複数の項目をまたぐ場合は最初の項目の印も本文。単一項目なら印の後から。
@@ -651,6 +692,8 @@ fn placement(text: &str, span: Range<usize>, all: &[Part]) -> Option<Placement> 
         body: start..end,
         selected: lo..hi,
         parents,
+        lead: String::new(),
+        items: marker.is_some(),
     })
 }
 
@@ -658,7 +701,7 @@ impl Placement {
     fn render(&self, text: &str, span: Range<usize>, all: &[Part], clip: &TableClip, keep: &[Range<usize>]) -> Option<String> {
         let (a, b) = (span.start, span.end);
         let (start, end) = (self.body.start, self.body.end);
-        let prefix = ops::prefix_for(text, start);
+        let prefix = continuation(text, start, &self.parents) + &" ".repeat(self.lead.len());
         let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
         let md = clip.markdown(&prefix, nl);
         let gap = format!("{nl}{}", prefix.trim_end());
@@ -672,12 +715,28 @@ impl Placement {
             })
             .collect();
         // 後続の本文が表に取り込まれる場合などは、親の内側で空行を補って再確認する。
-        for (left, right) in [(false, false), (false, true), (true, false), (true, true)] {
+        // 項目を印ごと置き換えて、表のすぐ次の行に残りの項目が続くときは、空行を挟む形を先に試す。
+        // 項目の中に表を作るときは挟まない (リストの項目の間が空くと、リストの読み方が変わる)。
+        let next = ops::line_end(text, end.max(b));
+        let busy = self.items
+            && next < text.len()
+            && !text[next + 1..ops::line_end(text, next + 1)].trim_matches(|c: char| c == '>' || c.is_whitespace()).is_empty();
+        let order = if busy {
+            [(false, true), (true, true), (false, false), (true, false)]
+        } else {
+            [(false, false), (false, true), (true, false), (true, true)]
+        };
+        for (left, right) in order {
+            // 項目の印の後ろに書く表は、印と同じ行から始める。
+            if left && !self.lead.is_empty() {
+                continue;
+            }
             let mut out = text[a..start].to_owned();
             if left {
                 out.push_str(nl);
                 out.push_str(&prefix);
             }
+            out.push_str(&self.lead);
             let at = a + out.len();
             out.push_str(md.strip_prefix(&prefix)?);
             let table_end = a + out.len();
@@ -1062,6 +1121,47 @@ mod tests {
                         };
                         assert_eq!(new, src.replace("A | B", want));
                     }
+                }
+            }
+        }
+    }
+
+    /// 中身の無い項目だけを選んで表を貼ると、項目の印を残して、その項目の中に表を作る。
+    #[test]
+    fn review20_empty_item_alone() {
+        for nl in ["\n", "\r\n"] {
+            for (quote, item, lead) in [
+                ("", "-", "- "),
+                ("", "- ", "- "),
+                ("", "*\t", "* "),
+                ("", "- [ ]", "- "),
+                ("", "- [x] ", "- "),
+                ("", "2.", "2. "),
+                ("", "2. ", "2. "),
+                ("> ", "-", "- "),
+                ("  ", "- ", "- "),
+            ] {
+                let (first, last) = if item.starts_with('2') { ("1. A", "3. C") } else { ("- A", "- C") };
+                let src = format!("{quote}{first}\n{quote}{item}\n{quote}{last}").replace('\n', nl);
+                let a = src.find(nl).unwrap() + nl.len();
+                let b = a + quote.len() + item.len();
+                let (span, value) = source_edit(&src, a, b, &classify(formats("sheet", "新"))).expect(&src);
+                let got = format!("{}{value}{}", &src[..span.start], &src[span.end..]);
+                let pad = " ".repeat(lead.len());
+                let want = format!("{quote}{first}\n{quote}{lead}| 新 |\n{quote}{pad}| --- |\n{quote}{last}").replace('\n', nl);
+                assert_eq!(got, want, "{src:?}");
+            }
+        }
+    }
+
+    /// 脚注のラベルと同じ行の本文を表にすると、続きの行はラベルの長さによらず 4 桁の字下げ。
+    #[test]
+    fn review20_footnote_label_line() {
+        for nl in ["\n", "\r\n"] {
+            for label in ["[^a]", "[^note]", "[^longer-label]"] {
+                for quote in ["", "> "] {
+                    let src = format!("説明{label}\n\n{quote}{label}: 補足情報\n\n後").replace('\n', nl);
+                    example(&src, "補足情報", &format!("| 新 |{nl}{quote}    | --- |"));
                 }
             }
         }

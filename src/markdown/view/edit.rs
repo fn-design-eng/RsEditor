@@ -7714,6 +7714,31 @@ short
         }
     }
 
+    /// プレビューでリストの一部の項目だけを表に置き換えると、残りの項目はリストのまま残る。
+    #[test]
+    fn review20_preview_partial_list() {
+        for nl in ["\n", "\r\n"] {
+            for (body, from, want) in [
+                ("前\n\n- Aa\n- Bb\n- Cc\n\n後\n", 1, "前\n\n| 新 | 表 |\n| --- | --- |\n\n- Cc\n\n後\n"),
+                ("前\n\n- Aa\n- Bb\n- Cc\n\n後\n", 2, "前\n\n- Aa\n\n| 新 | 表 |\n| --- | --- |\n\n後\n"),
+                ("前\n\n- Aa\n- Bb\n- Cc\n- Dd\n\n後\n", 2, "前\n\n- Aa\n\n| 新 | 表 |\n| --- | --- |\n\n- Dd\n\n後\n"),
+                ("前\n\n1. Aa\n2. Bb\n3. Cc\n\n後\n", 1, "前\n\n| 新 | 表 |\n| --- | --- |\n\n3. Cc\n\n後\n"),
+            ] {
+                let (body, want) = (body.replace('\n', nl), want.replace('\n', nl));
+                let mut h = H::new(&body);
+                h.click_block(from);
+                h.key(Key::Home, Modifiers::NONE);
+                for _ in 0..5 {
+                    h.key(Key::ArrowRight, Modifiers::SHIFT);
+                }
+                h.paste_kind = tableops::PasteKind::Table;
+                h.frame(vec![Event::Paste("新\t表".into())], None);
+                h.settle();
+                assert_eq!(h.text, want, "{body:?}");
+            }
+        }
+    }
+
     #[test]
     fn review18_preview_blocks() {
         for (body, want) in [

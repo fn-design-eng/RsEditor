@@ -412,7 +412,13 @@ impl EdRt<'_> {
                 let span = ops::line_start(text, first.leaf)..ops::trimmed_end(text, &lb.src);
                 let value = paste::replace_selection(text, span.clone(), clip, false)?;
                 let new = format!("{}{value}{}", &text[..span.start], &text[span.end..]);
-                if !outside_same(text, &crate::markdown::parse(text), &new, span.start, lb.src.end) {
+                // 比べるのは、選択の両端を含む最上位のブロックの外。リストの残りの項目のような
+                // 同じブロックの中の選択外は、replace_selection が書き換えの後に確かめている。
+                let doc = crate::markdown::parse(text);
+                let top = |p: usize| doc.blocks.iter().find(|b| b.src.start <= p && p < b.src.end).map(|b| b.src.clone());
+                let pre = top(span.start).map_or(span.start, |r| r.start);
+                let suf = top(lb.src.start).map_or(lb.src.end, |r| r.end);
+                if !outside_same(text, &doc, &new, pre, suf) {
                     return None;
                 }
                 (new, span.start)
