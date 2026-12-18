@@ -611,7 +611,18 @@ fn continuation(text: &str, start: usize, parents: &[usize]) -> String {
             let rest = text[label_end..start].trim_start_matches([' ', '\t']);
             format!("{}    {}", ops::prefix_for(text, p), blank(rest))
         }
-        None => ops::prefix_for(text, start),
+        None => {
+            // チェック欄は項目の本文の一部。続きの行の字下げは、チェック欄の位置まで。
+            let at = parents
+                .iter()
+                .rev()
+                .copied()
+                .find(|&p| line <= p && p < start)
+                .and_then(|p| Some(p + ops::parse_marker(text, p)?.box_at?))
+                .filter(|&c| c < start)
+                .unwrap_or(start);
+            ops::prefix_for(text, at)
+        }
     }
 }
 
@@ -677,11 +688,16 @@ fn placement(text: &str, span: Range<usize>, all: &[Part]) -> Option<Placement> 
             }
         }
     }
-    if a > start || b < last.end {
+    // 最後が中身の無い項目なら、印 (とチェック欄) まで選べば足りる。選ばなかった後ろの空白は残す。
+    let last_core = match last.content {
+        ContentAt::EmptyItem => last.start + text[last.start..last.end].trim_end_matches([' ', '\t']).len(),
+        _ => last.end,
+    };
+    if a > start || b < last_core {
         return None;
     }
     // 文末の改行ひとつは、従来どおり親のない本文の終端として扱う。
-    let mut end = last.end;
+    let mut end = last.end.min(b);
     if b == text.len()
         && a == 0
         && parents.is_empty()
@@ -850,13 +866,17 @@ pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Optio
     let block = placement(text, span.clone(), &all);
     let mut cell = None;
     let mut continuation = None;
+    let mut inside_head = None;
     let mut dest = if block.is_some() { Destination::Whole } else { Destination::Insert };
     if block.is_none() {
         let line = ops::line_start(text, a);
         for part in &all {
             let ContentAt::Block(block, root) = part.content else { continue };
             let src = &block.src;
-            if src.end < a {
+            // 本文の末尾の空白 (半角空白・タブ) の中や後ろも、その段落の中。
+            // 空行の無いリストでは、段落の原文の範囲に末尾の空白が入らないことがある。
+            let tail = |p: usize| p <= part.end || text[part.end..p].bytes().all(|c| c == b' ' || c == b'\t');
+            if src.end < a && !tail(a) {
                 continue;
             }
             if ops::line_start(text, src.start) > b {
@@ -874,16 +894,20 @@ pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Optio
                         break;
                     }
                 }
-                // 本文の末尾の空白 (半角空白・タブ) の中や後ろも、その段落の中。
-                BlockKind::Paragraph { .. } | BlockKind::Heading { .. }
-                    if src.start <= a && (b <= part.end || text[part.end..b].bytes().all(|c| c == b' ' || c == b'\t')) =>
-                {
+                BlockKind::Paragraph { .. } | BlockKind::Heading { .. } if src.start <= a && tail(b) => {
                     // 行の頭の印の長さ (原文のバイト数) と、表の 2 行目以降に書く字下げは分けて渡す。
                     // 脚注のラベルの行では、字下げはラベルの長さによらず 4 桁。段落の 2 行目以降でも同じ字下げ。
                     let head = if line <= src.start {
                         src.start - line
                     } else {
-                        text[line..a].len() - text[line..a].trim_start_matches(['>', ' ', '\t']).len()
+                        let row = text[line..ops::line_end(text, line)].trim_end_matches('\r');
+                        let head = row.len() - row.trim_start_matches(['>', ' ', '\t']).len();
+                        // 2 行目以降の行の頭の印 (`>`・字下げ) の中に入れるときは、印の後ろに入れたのと同じにする
+                        // (その行の本文の前の印を二重にしない)。
+                        if a == b && a < line + head {
+                            inside_head = Some(line + head);
+                        }
+                        head
                     };
                     continuation = Some((head, self::continuation(text, src.start, &part.parents)));
                     break;
@@ -918,7 +942,16 @@ pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Optio
             return Some(SourcePaste::Cells { new, caret: written.end });
         }
         Action::Replace(clip) => block?.render(text, span.clone(), &all, &clip, &[])?,
-        Action::Insert(clip) => crate::md_insert_table(text, a, b, &clip, continuation)?.replace('\n', eol),
+        Action::Insert(clip) => match inside_head {
+            // 印の後ろ (`at`) に入れた結果を、カーソルの位置 (`a`) から書く形に直す。
+            // a..at の印は、書いた後ろにそのまま残るので、書く文字の末尾から除く。
+            Some(at) => {
+                let value = crate::md_insert_table(text, at, at, &clip, continuation)?;
+                let head = &text[a..at];
+                format!("{head}{value}").strip_suffix(head)?.replace('\n', eol)
+            }
+            None => crate::md_insert_table(text, a, b, &clip, continuation)?.replace('\n', eol),
+        },
     };
     Some(SourcePaste::Input(value))
 }
@@ -1328,6 +1361,75 @@ mod tests {
                     assert!(in_footnote(&doc.blocks), "{src:?} {p} {got:?}");
                 }
             }
+        }
+    }
+
+    /// チェック欄のある項目の本文に表を入れても、続きの行の字下げは項目の本文の位置 (チェック欄の位置)。
+    #[test]
+    fn review23_task_item() {
+        for nl in ["\n", "\r\n"] {
+            for (body, at, want) in [
+                ("- [ ] 作業内容\n  補足情報の続き", "の続き", "- [ ] 作業内容\n  補足情報\n\n  | 新 |\n  | --- |\n\n  の続き"),
+                ("- [ ] 作業内容", "内容", "- [ ] 作業\n\n  | 新 |\n  | --- |\n\n  内容"),
+                ("> 1. [x] 作業内容\n>    補足情報の続き", "の続き", "> 1. [x] 作業内容\n>    補足情報\n>\n>    | 新 |\n>    | --- |\n>\n>    の続き"),
+            ] {
+                let src = body.replace('\n', nl);
+                let p = src.find(at).unwrap();
+                // 1 行だけの文書は改行の種類を持たないので、"\n" で書く。
+                let nl = if src.contains('\n') { nl } else { "\n" };
+                assert_eq!(paste_at(&src, p, p), want.replace('\n', nl), "{src:?}");
+            }
+        }
+    }
+
+    /// 段落の 2 行目以降の行の頭の印 (`>`・字下げ) の中に表を入れても、その行の本文の印は二重にならない。
+    #[test]
+    fn review23_inside_line_prefix() {
+        for nl in ["\n", "\r\n"] {
+            for (body, cols, want) in [
+                ("> 最初の説明\n> 補足情報", &[0usize, 1][..], "> 最初の説明\n> \n> | 新 |\n> | --- |\n>\n> 補足情報"),
+                ("- 最初\n  続きの行", &[0, 1][..], "- 最初\n  \n  | 新 |\n  | --- |\n\n  続きの行"),
+            ] {
+                let src = body.replace('\n', nl);
+                let line = src.find(nl).unwrap() + nl.len();
+                for &c in cols {
+                    assert_eq!(paste_at(&src, line + c, line + c), want.replace('\n', nl), "{src:?} {c}");
+                }
+            }
+        }
+    }
+
+    /// 空行の無いリストでも、項目の本文の末尾の空白の中・後ろに入れた表は項目の中。
+    #[test]
+    fn review23_list_trailing_space() {
+        fn in_list(blocks: &[Block]) -> bool {
+            blocks.iter().any(|b| match &b.kind {
+                BlockKind::List { items, .. } => {
+                    items.iter().any(|i| i.blocks.iter().any(|c| matches!(c.kind, BlockKind::Table { .. })) || in_list(&i.blocks))
+                }
+                BlockKind::Quote { blocks } => in_list(blocks),
+                _ => false,
+            })
+        }
+        for nl in ["\n", "\r\n"] {
+            for quote in ["", "> "] {
+                let src = format!("{quote}- 商品A  \n{quote}- 商品B").replace('\n', nl);
+                let end = src.find("商品A").unwrap() + "商品A".len();
+                for p in [end + 1, end + 2] {
+                    let got = paste_at(&src, p, p);
+                    assert!(in_list(&crate::markdown::parse(&got).blocks), "{src:?} {p} {got:?}");
+                }
+            }
+        }
+    }
+
+    /// 引用の外 (`>` の前) から、中身の無い最後の項目の印までを選んでも、表は引用の中。
+    #[test]
+    fn review23_empty_last_item_from_line_start() {
+        for nl in ["\n", "\r\n"] {
+            let src = "> - Aa\n> - \n> - Cc".replace('\n', nl);
+            let b = src.find(&format!("{nl}> - {nl}")).unwrap() + nl.len() + 3;
+            assert_eq!(paste_at(&src, 0, b), "> | 新 |\n> | --- |\n> \n> - Cc".replace('\n', nl), "{src:?}");
         }
     }
 
