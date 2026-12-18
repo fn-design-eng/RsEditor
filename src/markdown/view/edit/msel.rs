@@ -406,13 +406,20 @@ impl EdRt<'_> {
         let md = clip.markdown("", eol);
         let (new, start, end) = if let Some(m) = selection.filter(|m| !m.all) {
             let (_, first, _, last) = self.msel_order(m)?;
-            let (new, _) = replace_span(self, first, last, Some(Ins::Md(&md)), false)?;
             let lb = ops::find_block(self.blocks, last.leaf)?;
+            let new = if first.leaf == last.leaf && first.ch == 0 && last.ch == block_rich(lb)?.1.char_len() {
+                let span = first.leaf..ops::trimmed_end(text, &lb.src);
+                let value = paste::replace_block(text, span.clone(), first.leaf, first.leaf, span.end, clip)?;
+                format!("{}{value}{}", &text[..span.start], &text[span.end..])
+            } else {
+                replace_span(self, first, last, Some(Ins::Md(&md)), false)?.0
+            };
             let end = new.len().checked_sub(text.len() - lb.src.end)?;
             (new, first.leaf, end)
         } else {
-            let end = md.len();
-            (md, 0, end)
+            let new = paste::document_table(text, clip, eol);
+            let end = new.len();
+            (new, 0, end)
         };
         let doc = crate::markdown::parse(&new);
         let cell = ops::collect_leaves(&doc.blocks, &|_| true).iter().filter_map(|l| cell_of(l.kind))
@@ -660,12 +667,10 @@ impl EdRt<'_> {
                         a
                     }),
                     Do::Paste(t) => {
-                        let result = if let Some(md) = self.input.blocks {
-                            self.msel_replace(m, Some(Ins::Md(md)))
-                        } else if let Some(clip) = selected_table_clip(self.input.clip, self.input.paste_kind == tableops::PasteKind::Table, &t) {
-                            self.paste_selected_table(Some(m), &clip, &mut None)
-                        } else {
-                            self.msel_replace(m, Some(Ins::Plain(&t.replace("\r\n", "\n"))))
+                        let result = match self.paste.take() {
+                            Some(PasteAction::Document(md)) => self.msel_replace(m, Some(Ins::Md(&md))),
+                            Some(PasteAction::Replace(clip) | PasteAction::Insert(clip)) => self.paste_selected_table(Some(m), &clip, &mut None),
+                            _ => self.msel_replace(m, Some(Ins::Plain(&t.replace("\r\n", "\n")))),
                         };
                         if result.is_none() {
                             self.notice = Some("原文や選択範囲の外の内容を保てないため、貼り付けませんでした".to_string());

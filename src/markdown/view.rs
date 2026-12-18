@@ -1132,11 +1132,6 @@ pub fn show(ui: &mut egui::Ui, doc: &MdDoc, opts: &ViewOpts, id_salt: egui::Id) 
 
 /// `show` の、段落・見出しの直接編集つきの版
 pub fn show_edit(ui: &mut egui::Ui, doc: &MdDoc, opts: &ViewOpts, edit: &EditIn, id_salt: egui::Id) -> PreviewOutput {
-    let mut input = *edit;
-    if input.editable {
-        input.decode_single_cell(ui.ctx(), id_salt);
-    }
-    let edit = &input;
     let mut out = PreviewOutput::default();
     let bold_font = ui.fonts(|f| f.families().contains(&FontFamily::Name(BOLD_FAMILY.into())));
     let v = ui.visuals();
