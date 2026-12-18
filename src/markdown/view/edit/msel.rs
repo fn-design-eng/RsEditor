@@ -407,17 +407,18 @@ impl EdRt<'_> {
         let (new, start, end) = if let Some(m) = selection.filter(|m| !m.all) {
             let (_, first, _, last) = self.msel_order(m)?;
             let lb = ops::find_block(self.blocks, last.leaf)?;
-            let new = if first.leaf == last.leaf && first.ch == 0 && last.ch == block_rich(lb)?.1.char_len() {
-                let span = first.leaf..ops::trimmed_end(text, &lb.src);
-                let value = paste::replace_block(text, span.clone(), first.leaf, first.leaf, span.end, clip)?;
-                format!("{}{value}{}", &text[..span.start], &text[span.end..])
+            let (new, start) = if first.ch == 0 && last.ch == block_rich(lb)?.1.char_len() {
+                // プレビューには項目の記号が含まれないので行頭から判定する。
+                let span = ops::line_start(text, first.leaf)..ops::trimmed_end(text, &lb.src);
+                let value = paste::replace_selection(text, span.clone(), clip)?;
+                (format!("{}{value}{}", &text[..span.start], &text[span.end..]), span.start)
             } else {
-                replace_span(self, first, last, Some(Ins::Md(&md)), false)?.0
+                (replace_span(self, first, last, Some(Ins::Md(&md)), false)?.0, first.leaf)
             };
             let end = new.len().checked_sub(text.len() - lb.src.end)?;
-            (new, first.leaf, end)
+            (new, start, end)
         } else {
-            let new = paste::document_table(text, clip, eol)?;
+            let new = paste::replace_selection(text, 0..text.len(), clip)?;
             let end = new.len();
             (new, 0, end)
         };
