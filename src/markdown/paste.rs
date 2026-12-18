@@ -950,17 +950,11 @@ pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Optio
                     // 前の行の終わりまで選んだのと同じにする (残りの行の印をそのまま残す。引用の外の行を
                     // 引用に入れたり、印を二重にしたりしない)。
                     let lb = ops::line_start(text, b);
-                    // 貼った後のカーソル (元の原文の位置): 残りの本文の前 (残す印の後ろ)
-                    let mut caret = ib;
                     if lb > line && text[lb..b].bytes().all(|c| c == b'>' || space(c)) {
                         ib = lb - if text[..lb].ends_with("\r\n") { 2 } else { 1 };
-                        // その行から始まるブロック (次の引用の段落など) があれば、その本文の前。
-                        // 同じ段落の続きの行なら、段落を囲む引用の印の後ろ。
-                        let next = all.iter().map(|p| p.start).find(|&s| s >= lb && ops::line_start(text, s) == lb);
-                        caret = next.unwrap_or(lb + row_head(lb)).max(b);
                     }
                     if (ia, ib) != (a, b) {
-                        moved = Some((ia, ib, caret));
+                        moved = Some((ia, ib));
                     }
                     continuation = Some((head, self::continuation(text, src.start, &part.parents)));
                     break;
@@ -994,24 +988,76 @@ pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Optio
             };
             return Some(SourcePaste::Cells { new, caret: written.end });
         }
-        Action::Replace(clip) => block?.render(text, span.clone(), &all, &clip, &[])?,
+        // 表を書いたときは全文を書き換え、カーソルを表のすぐ後ろのブロックの本文の始まりに置く。
+        Action::Replace(clip) => {
+            let value = block?.render(text, span.clone(), &all, &clip, &[])?;
+            let new = format!("{}{value}{}", &text[..a], &text[b..]);
+            let caret = caret_after_table(text, b, b, &new, a, a + value.len());
+            if caret == a + value.len() {
+                value
+            } else {
+                return Some(SourcePaste::Cells { new, caret });
+            }
+        }
         Action::Insert(_) if task_start => return None,
         Action::Insert(clip) => {
-            // 書く範囲を行の頭の印の後ろへずらしたときは、全文を書き換え、カーソルを残りの本文の前に置く。
-            let (ia, ib, caret) = moved.unwrap_or((a, b, b));
+            // 書く範囲は、行の頭の印の後ろへずらすことがある (`moved`)。
+            let (ia, ib) = moved.unwrap_or((a, b));
             let value = crate::md_insert_table(text, ia, ib, &clip, continuation)?.replace('\n', eol);
             let new = format!("{}{value}{}", &text[..ia], &text[ib..]);
             // 書いた後に読み直し、表が 1 つ増えて、ほかが変わっていないことを確かめる。合わなければ貼らない。
             if !insert_kept(text, a, b, &new, &clip) {
                 return None;
             }
-            if moved.is_some() {
-                return Some(SourcePaste::Cells { new, caret: ia + value.len() + (caret - ib) });
+            // 書いた文字の終わり以外にカーソルを置くとき・書く範囲をずらしたときだけ、全文とカーソルを返す。
+            let caret = caret_after_table(text, b, ib, &new, ia, ia + value.len());
+            if moved.is_none() && caret == a + value.len() {
+                value
+            } else {
+                return Some(SourcePaste::Cells { new, caret });
             }
-            value
         }
     };
     Some(SourcePaste::Input(value))
+}
+
+/// 表を書いた後のカーソルの位置。ふつうは `default` (書いた文字の終わり)。元の原文で選択の終わり `b` が、
+/// `from` 以降の最初の表のすぐ後ろの段落・見出しの行の頭の印の中にあったときは、その本文の始まり
+/// (見出しの `#`・脚注のラベル・引用の印・項目の印の後ろ)。`kept` は、書いた文字の後ろに残した原文の始まり。
+fn caret_after_table(text: &str, b: usize, kept: usize, new: &str, from: usize, default: usize) -> usize {
+    let doc = super::parse(new);
+    let mut got = Vec::new();
+    leaves(&doc.blocks, &mut Vec::new(), &mut got);
+    let Some(k) = got.iter().position(|(_, b)| matches!(b.kind, BlockKind::Table { .. }) && b.src.start >= from) else {
+        return default;
+    };
+    let Some((holder, next)) = got.get(k + 1) else { return default };
+    let mut start = next.src.start;
+    // 脚注の定義の本文なら、ラベル `[^…]:` の後ろ
+    if matches!(holder.last(), Some(Holder::Footnote(_))) && new[start..].starts_with("[^") {
+        if let Some(p) = new[start..ops::line_end(new, start)].find("]:") {
+            start += p + 2;
+        }
+    }
+    match next.kind {
+        BlockKind::Paragraph { .. } => {}
+        BlockKind::Heading { .. } if new[start..].starts_with('#') => {
+            let rest = new[start..].trim_start_matches('#');
+            start = new.len() - rest.trim_start_matches([' ', '\t']).len();
+        }
+        BlockKind::Heading { .. } => {}
+        _ => return default,
+    }
+    start += new[start..].len() - new[start..].trim_start_matches([' ', '\t']).len();
+    // 元の原文で、選択の終わり `b` がそのブロックの行の頭の印 (`>`・`#`・ラベルなど) の中にあったときだけ、
+    // 印の後ろへ動かす (選択の終わりとブロックの間に改行や空行があったときは、書いた文字の終わりのまま)。
+    // 書いた文字より後ろの原文は、元の原文の `kept` 以降をそのまま残したもの。
+    let Some(orig) = start.checked_sub(default).map(|d| kept + d) else { return default };
+    if start > default && b <= orig && !text[b..orig].contains('\n') {
+        start
+    } else {
+        default
+    }
 }
 
 /// 読み直した文書の葉 (段落・見出し・コード・表など) の親。
@@ -1164,6 +1210,12 @@ fn insert_kept(text: &str, a: usize, b: usize, new: &str, clip: &TableClip) -> b
 pub(crate) fn source_edit(text: &str, a: usize, b: usize, content: &Content) -> Option<(Range<usize>, String)> {
     match source(text, a, b, content)? {
         SourcePaste::Input(value) => Some((a..b, value)),
+        // 選択の外を変えていなければ (カーソルの位置だけのために全文を返したときなど)、選択の範囲の書き換えにする
+        SourcePaste::Cells { new, .. }
+            if new.len() >= text.len() - (b - a) && new.starts_with(&text[..a]) && new.ends_with(&text[b..]) =>
+        {
+            Some((a..b, new[a..new.len() - (text.len() - b)].to_owned()))
+        }
         SourcePaste::Cells { new, .. } => Some((0..text.len(), new)),
     }
 }
@@ -1906,6 +1958,29 @@ mod tests {
                     };
                     assert!(new[caret..].starts_with("引用"), "{src:?} {b} {new:?} {caret}");
                 }
+            }
+        }
+    }
+
+    /// 表を貼った後のカーソルは、表のすぐ後ろのブロックの本文の始まり (印・`#`・脚注のラベルの後ろ)。
+    #[test]
+    fn review28_caret_rule() {
+        for nl in ["\n", "\r\n"] {
+            for (body, from, to, want) in [
+                ("通常の段落\n> 引用", "通常の段落", "\n", "引用"),
+                ("通常の段落\n> 引用", "通常の段落", "\n>", "引用"),
+                ("通常の段落\n# 見出し", "段落", "\n", "見出し"),
+                ("前\n\n通常の段落\n> 引用", "通常の段落", "通常の段落\n", "引用"),
+                ("通常の段落\n[^1]: 補足\n\n本文[^1]", "段落", "\n", "補足"),
+            ] {
+                let src = body.replace('\n', nl);
+                let to = to.replace('\n', nl);
+                let a = src.find(from).unwrap();
+                let b = src.find(&to).unwrap() + to.len();
+                let Some(SourcePaste::Cells { new, caret }) = source(&src, a, b, &classify(formats("sheet", "新"))) else {
+                    panic!("{src:?} {a} {b}")
+                };
+                assert!(new[caret..].starts_with(want), "{src:?} {a} {b} {new:?} {caret}");
             }
         }
     }
