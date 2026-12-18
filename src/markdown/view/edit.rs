@@ -7739,6 +7739,24 @@ short
         }
     }
 
+    /// プレビューで脚注の本文を丸ごと選んで表を貼ると、ソースと同じく脚注の中の表に置き換える。
+    #[test]
+    fn review21_preview_footnote_body() {
+        for nl in ["\n", "\r\n"] {
+            for label in ["[^a]", "[^longer-label]"] {
+                let src = format!("説明{label}\n\n{label}: 補足情報\n").replace('\n', nl);
+                let mut h = H::new(&src);
+                let (_, top, bottom) = h.frame(vec![], None).footnote_pos[0].clone();
+                h.click_at(91.0, h.top + (top + bottom) / 2.0);
+                h.key(Key::A, Modifiers::COMMAND);
+                h.paste_kind = tableops::PasteKind::Table;
+                h.frame(vec![Event::Paste("新\t表".into())], None);
+                h.settle();
+                assert_eq!(h.text, format!("説明{label}\n\n{label}: | 新 | 表 |\n    | --- | --- |\n").replace('\n', nl), "{src:?}");
+            }
+        }
+    }
+
     #[test]
     fn review18_preview_blocks() {
         for (body, want) in [

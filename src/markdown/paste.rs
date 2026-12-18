@@ -634,13 +634,15 @@ fn placement(text: &str, span: Range<usize>, all: &[Part]) -> Option<Placement> 
     // 中身の無い項目だけを選んだときは、項目の印 (チェック欄は除く) を残し、その項目の中に表を作る。
     if hi == lo + 1 && matches!(first.content, ContentAt::EmptyItem) {
         let m = ops::parse_marker(text, first.start)?;
-        if a > first.start || b < first.end {
+        // 印 (とチェック欄) まで選んでいれば足りる。後ろの空白は選ばなくてもよく、選ばなかった空白は残す。
+        let core = first.start + text[first.start..first.end].trim_end_matches([' ', '\t']).len();
+        if a > first.start || b < core {
             return None;
         }
         let mut parents = first.parents.clone();
         parents.push(first.start);
         return Some(Placement {
-            body: first.start..first.end,
+            body: first.start..first.end.min(b),
             selected: lo..hi,
             parents,
             lead: format!("{} ", &text[first.start..first.start + m.marker_len]),
@@ -717,10 +719,11 @@ impl Placement {
         // 後続の本文が表に取り込まれる場合などは、親の内側で空行を補って再確認する。
         // 項目を印ごと置き換えて、表のすぐ次の行に残りの項目が続くときは、空行を挟む形を先に試す。
         // 項目の中に表を作るときは挟まない (リストの項目の間が空くと、リストの読み方が変わる)。
-        let next = ops::line_end(text, end.max(b));
+        // 次の行は、表の後ろに残る原文の最初の行 (選択が改行まで含むなら、選択の終わりの行)。
+        let next = if b > end && text[..b].ends_with('\n') { b } else { ops::line_end(text, end) + 1 };
         let busy = self.items
             && next < text.len()
-            && !text[next + 1..ops::line_end(text, next + 1)].trim_matches(|c: char| c == '>' || c.is_whitespace()).is_empty();
+            && !text[next..ops::line_end(text, next)].trim_matches(|c: char| c == '>' || c.is_whitespace()).is_empty();
         let order = if busy {
             [(false, true), (true, true), (false, false), (true, false)]
         } else {
@@ -870,7 +873,9 @@ pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Optio
                     }
                 }
                 BlockKind::Paragraph { .. } | BlockKind::Heading { .. } if src.start <= a && b <= part.end && line <= src.start => {
-                    continuation = Some(ops::prefix_for(text, src.start));
+                    // 行の頭の印の長さ (原文のバイト数) と、表の 2 行目以降に書く字下げは分けて渡す。
+                    // 脚注のラベルの行では、字下げはラベルの長さによらず 4 桁。
+                    continuation = Some((src.start - ops::line_start(text, src.start), self::continuation(text, src.start, &part.parents)));
                     break;
                 }
                 _ => {}
@@ -1162,6 +1167,66 @@ mod tests {
                 for quote in ["", "> "] {
                     let src = format!("説明{label}\n\n{quote}{label}: 補足情報\n\n後").replace('\n', nl);
                     example(&src, "補足情報", &format!("| 新 |{nl}{quote}    | --- |"));
+                }
+            }
+        }
+    }
+
+    /// 項目を印ごと表にして残りの項目が続くとき、選択の終わりが文字の直後でも改行の後でも、間に空行を 1 つ入れる。
+    #[test]
+    fn review21_selection_end() {
+        for nl in ["\n", "\r\n"] {
+            for (body, upto, want) in [
+                ("- Aa\n- Bb\n- Cc\n\n後", "Bb", "| 新 |\n| --- |\n\n- Cc\n\n後"),
+                ("- Aa\n- Bb\n- Cc\n\n後", "Bb\n", "| 新 |\n| --- |\n\n- Cc\n\n後"),
+                ("1. Aa\n2. Bb\n3. Cc", "Bb\n", "| 新 |\n| --- |\n\n3. Cc"),
+                ("> - Aa\n> - Bb\n> - Cc", "Bb\n", "> | 新 |\n> | --- |\n>\n> - Cc"),
+            ] {
+                let src = body.replace('\n', nl);
+                let upto = upto.replace('\n', nl);
+                let a = src.find('-').or_else(|| src.find('1')).unwrap();
+                let b = src.find(&upto).unwrap() + upto.len();
+                let (span, value) = source_edit(&src, a, b, &classify(formats("sheet", "新"))).expect(&src);
+                let got = format!("{}{value}{}", &src[..span.start], &src[span.end..]);
+                assert_eq!(got, want.replace('\n', nl), "{src:?} {upto:?}");
+            }
+        }
+    }
+
+    /// 中身の無い項目は、印の後ろの空白を選ばなくても、項目の中に表を作る。選んでいない空白はそのまま残す。
+    #[test]
+    fn review21_empty_item_without_space() {
+        for nl in ["\n", "\r\n"] {
+            for (item, sel, lead, rest) in [("- ", "-", "- ", " "), ("- [ ] ", "- [ ]", "- ", " "), ("2.  ", "2.", "2. ", "  ")] {
+                let (first, last) = if item.starts_with('2') { ("1. A", "3. C") } else { ("- A", "- C") };
+                let src = format!("{first}\n{item}\n{last}").replace('\n', nl);
+                let a = src.find(nl).unwrap() + nl.len();
+                let (span, value) = source_edit(&src, a, a + sel.len(), &classify(formats("sheet", "新"))).expect(&src);
+                let got = format!("{}{value}{}", &src[..span.start], &src[span.end..]);
+                let pad = " ".repeat(lead.len());
+                assert_eq!(got, format!("{first}\n{lead}| 新 |\n{pad}| --- |{rest}\n{last}").replace('\n', nl), "{src:?}");
+            }
+        }
+    }
+
+    /// 脚注のラベルと同じ行の本文の途中に表を入れても、続きの行は 4 桁の字下げ (ラベルが長くてもコードにならない)。
+    #[test]
+    fn review21_footnote_insert() {
+        for nl in ["\n", "\r\n"] {
+            for label in ["[^a]", "[^note]", "[^longer-label]", "[^注釈]"] {
+                for quote in ["", "> "] {
+                    let src = format!("説明{label}\n\n{quote}{label}: 補足情報\n\n後").replace('\n', nl);
+                    let at = src.find("情報").unwrap();
+                    let (span, value) = source_edit(&src, at, at, &classify(formats("sheet", "新"))).expect(&src);
+                    let got = format!("{}{value}{}", &src[..span.start], &src[span.end..]);
+                    let q = quote.trim_end();
+                    let want = format!("説明{label}\n\n{quote}{label}: 補足\n{q}\n{quote}    | 新 |\n{quote}    | --- |\n{q}\n{quote}    情報\n\n後");
+                    assert_eq!(got, want.replace('\n', nl), "{src:?}");
+                    let doc = crate::markdown::parse(&got);
+                    assert!(
+                        format!("{:?}", doc.blocks).contains("Table") && !format!("{:?}", doc.blocks).contains("Code"),
+                        "{got:?}"
+                    );
                 }
             }
         }
