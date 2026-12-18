@@ -2040,12 +2040,12 @@ mod tests {
             };
             assert!(new[caret..].starts_with("#タグ"), "{new:?} {caret}");
             // 段落の続きの行の本文の `>` の後ろの空白
-            for body in ["判定条件\n    >= 10", "判定条件\n>= 10", "> 判定条件\n> >= 10"] {
+            for body in ["判定条件\n    > 10", "判定条件\n\t> 10", "> 判定条件\n>     > 10"] {
                 let src = body.replace('\n', nl);
-                let p = src.find(">= ").unwrap() + 2;
-                match source(&src, p, p, &classify(formats("sheet", "新"))) {
-                    Some(SourcePaste::Cells { new, caret }) => assert!(new[caret..].starts_with(' '), "{new:?} {caret}"),
-                    Some(SourcePaste::Input(_)) | None => {}
+                let p = src.rfind("> ").unwrap() + 1;
+                match source(&src, p, p, &classify(formats("sheet", "新"))).expect(&src) {
+                    SourcePaste::Cells { new, caret } => assert!(new[caret..].starts_with(" 10"), "{new:?} {caret}"),
+                    SourcePaste::Input(value) => assert!(value.contains("| 新 |"), "{value:?}"),
                 }
             }
             let src = "通常の段落\n## 見出し".replace('\n', nl);
