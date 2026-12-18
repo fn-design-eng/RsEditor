@@ -1,4 +1,5 @@
 //! ソースとプレビューで共有する貼り付け規則。形式を読むのは classify、貼り方を選ぶのは decide だけ。
+use super::parse::html_space;
 use super::tableops::{self, TableClip};
 
 type Grid = Vec<Vec<String>>;
@@ -133,7 +134,9 @@ fn clipboard_fragment(html: &str) -> Option<&str> {
     let offset = |key: &str| header.lines().find_map(|l| l.strip_prefix(key));
     for (from, to) in [("StartSelection:", "EndSelection:"), ("StartFragment:", "EndFragment:")] {
         match (offset(from), offset(to)) {
-            (Some(start), Some(end)) => return html.get(start.trim().parse().ok()?..end.trim().parse().ok()?),
+            (Some(start), Some(end)) => {
+                return html.get(start.trim_matches(html_space).parse().ok()?..end.trim_matches(html_space).parse().ok()?)
+            }
             (None, None) => {}
             _ => return None,
         }
@@ -179,22 +182,22 @@ fn decode_html_cell(value: &str) -> String {
 /// 属性値の中の空白や「colspan=」は属性名として拾わない。
 fn spans(mut attrs: &str) -> (usize, usize) {
     let (mut width, mut height) = (1, 1);
-    while !attrs.trim_start().is_empty() {
-        attrs = attrs.trim_start();
-        let n = attrs.find(|c: char| c.is_ascii_whitespace() || c == '=').unwrap_or(attrs.len());
+    while !attrs.trim_start_matches(html_space).is_empty() {
+        attrs = attrs.trim_start_matches(html_space);
+        let n = attrs.find(|c: char| html_space(c) || c == '=').unwrap_or(attrs.len());
         let key = &attrs[..n];
-        attrs = attrs[n..].trim_start();
+        attrs = attrs[n..].trim_start_matches(html_space);
         let Some(rest) = attrs.strip_prefix('=') else { continue };
-        let rest = rest.trim_start();
+        let rest = rest.trim_start_matches(html_space);
         let value;
         if let Some(q @ ('\'' | '"')) = rest.chars().next() {
             let Some((v, tail)) = rest[1..].split_once(q) else { break };
             value = v;
             attrs = tail;
         } else {
-            (value, attrs) = rest.split_at(rest.find(|c: char| c.is_ascii_whitespace()).unwrap_or(rest.len()));
+            (value, attrs) = rest.split_at(rest.find(|c: char| html_space(c)).unwrap_or(rest.len()));
         }
-        if let Ok(n) = value.trim().parse::<usize>() {
+        if let Ok(n) = value.trim_matches(html_space).parse::<usize>() {
             if key.eq_ignore_ascii_case("colspan") {
                 width = n.max(1);
             }
@@ -258,10 +261,9 @@ struct HtmlText {
 /// セルの中の段落・改行・文字の空白規則。区切りは次の本文が来るまで保留し、
 /// 入れ子の境界や空の段落では重ねない。段落のないセルの値は表計算の原文を保つ。
 fn html_text(state: &mut HtmlText, out: &mut String, tag: &str, value: &str) {
-    let ws = [' ', '\t', '\n', '\r'];
     match tag.trim_start_matches('/') {
         "p" | "div" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "section" | "blockquote" | "tr" => {
-            if !state.paragraph && !state.explicit_break && out.trim_matches(ws).is_empty() {
+            if !state.paragraph && !state.explicit_break && out.trim_matches(html_space).is_empty() {
                 out.clear();
             }
             state.paragraph = true;
@@ -282,7 +284,7 @@ fn html_text(state: &mut HtmlText, out: &mut String, tag: &str, value: &str) {
         "" if !state.paragraph => out.push_str(value),
         "" => {
             for c in value.chars() {
-                if ws.contains(&c) {
+                if html_space(c) {
                     state.space = true;
                     continue;
                 }
@@ -318,8 +320,8 @@ fn read_html(html: &str) -> (Option<Grid>, String) {
     let mut skip = None;
     while !rest.is_empty() {
         let (body, tag) = rest.split_once('<').unwrap_or((rest, ""));
-        if skip.is_none() && (cell || !body.trim().is_empty()) {
-            let value = decode_html_cell(body);
+        let value = if skip.is_none() { decode_html_cell(body) } else { String::new() };
+        if cell || !value.trim_matches(html_space).is_empty() {
             if separator && !plain.is_empty() && !plain.ends_with('\n') {
                 plain.push('\n');
             }
@@ -354,9 +356,10 @@ fn read_html(html: &str) -> (Option<Grid>, String) {
             return (None, plain);
         };
         rest = &tag[end + 1..];
-        let name = tag[..end]
-            .trim_end_matches('/')
-            .split_ascii_whitespace()
+        let tag = tag[..end].trim_matches(html_space).trim_end_matches('/');
+        let name = tag
+            .split(html_space)
+            .filter(|s| !s.is_empty())
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
@@ -412,7 +415,7 @@ fn read_html(html: &str) -> (Option<Grid>, String) {
                 separator = true;
             }
             "td" | "th" if row && !cell => {
-                let size = spans(tag[name.len()..end].trim_end_matches('/'));
+                let size = spans(&tag[name.len()..]);
                 if size != (1, 1) {
                     merges.insert((rows.len() - 1, rows.last().unwrap().len()), size);
                 }
@@ -447,47 +450,140 @@ fn read_html(html: &str) -> (Option<Grid>, String) {
 use super::{blockops as ops, Block, BlockKind};
 use std::ops::Range;
 
-/// 表は一ブロック。リストは項目ごとに別の親を持つ。親は原文の記号の位置で識別する。
+/// 解析器の通常のブロックに加えて、表示されない原文にも位置を持たせる。
+#[derive(Clone, Copy)]
+enum ContentAt<'a> {
+    Block(&'a Block, &'a Block),
+    Definition,
+    EmptyItem,
+    FootnoteLabel,
+}
+
 struct Part<'a> {
-    block: &'a Block,
-    root: &'a Block,
+    content: ContentAt<'a>,
     parents: Vec<usize>,
+    start: usize,
     end: usize,
 }
 
-fn parts<'a>(text: &str, blocks: &'a [Block]) -> Vec<Part<'a>> {
-    fn visit<'a>(text: &str, b: &'a Block, root: &'a Block, path: &mut Vec<usize>, out: &mut Vec<Part<'a>>) {
-        match &b.kind {
-            BlockKind::Quote { blocks } if !blocks.is_empty() => {
-                path.push(b.src.start);
-                for child in blocks {
-                    visit(text, child, root, path, out);
-                }
-                path.pop();
-            }
-            BlockKind::List { items, .. } => {
-                for item in items {
-                    let marker = item.src.start + text[item.src.clone()].bytes().take_while(|b| matches!(b, b' ' | b'\t')).count();
-                    path.push(marker);
-                    for child in &item.blocks {
-                        visit(text, child, root, path, out);
-                    }
-                    path.pop();
-                }
-            }
-            _ => out.push(Part {
-                block: b,
-                root,
-                parents: path.clone(),
-                end: text[..b.src.end].trim_end_matches([' ', '\t', '\r', '\n']).len(),
-            }),
+impl Part<'_> {
+    fn kind(&self) -> Option<&BlockKind> {
+        match self.content {
+            ContentAt::Block(b, _) => Some(&b.kind),
+            _ => None,
         }
     }
-    let mut out = Vec::new();
-    for b in blocks {
-        visit(text, b, b, &mut Vec::new(), &mut out);
+
+    fn same_kind(&self, other: &Self) -> bool {
+        std::mem::discriminant(&self.content) == std::mem::discriminant(&other.content)
+            && self.kind().map(std::mem::discriminant) == other.kind().map(std::mem::discriminant)
     }
-    out
+}
+
+struct Projection<'a> {
+    text: &'a str,
+    definitions: std::collections::BTreeMap<usize, usize>,
+    path: Vec<usize>,
+    out: Vec<Part<'a>>,
+}
+
+impl<'a> Projection<'a> {
+    fn push(&mut self, content: ContentAt<'a>, start: usize, end: usize) {
+        self.out.push(Part {
+            content,
+            start,
+            end,
+            parents: self.path.clone(),
+        });
+    }
+
+    /// 通常の子ブロックのない区間だけを調べる。コードや HTML の中の定義風の文字は対象外。
+    fn gap(&mut self, mut at: usize, end: usize) {
+        while at < end {
+            let remaining = &self.text[at..end];
+            let Some(offset) = remaining.find('[') else { break };
+            at += offset;
+            if let Some(&to) = self.definitions.get(&at).filter(|&&to| to <= end) {
+                self.push(ContentAt::Definition, at, to);
+                at = to;
+            } else {
+                // 同名の2個目以降は定義一覧にない。解析器が本文にしなかった行も数える。
+                let mut e = ops::line_end(self.text, at).min(end);
+                // 後続の定義や親の印だけの行に達するまで、複数行のラベル・URL・題も含める。
+                while e < end {
+                    let next = ops::line_end(self.text, e + 1).min(end);
+                    let line = self.text[e + 1..next].trim_matches([' ', '\t', '\r', '>']);
+                    if line.is_empty() || line.starts_with('[') {
+                        break;
+                    }
+                    e = next;
+                }
+                let raw = self.text[at..e].trim_end_matches('\r');
+                if raw.contains("]:") {
+                    self.push(ContentAt::Definition, at, at + raw.len());
+                }
+                at = e;
+            }
+        }
+    }
+
+    fn children(&mut self, blocks: &'a [Block], root: Option<&'a Block>, mut pos: usize, end: usize) {
+        for b in blocks {
+            self.gap(pos, b.src.start);
+            let top = root.unwrap_or(b);
+            match &b.kind {
+                BlockKind::Quote { blocks } if !blocks.is_empty() || self.text[b.src.clone()].contains("]:") => {
+                    self.path.push(b.src.start);
+                    self.children(blocks, Some(top), b.src.start, b.src.end);
+                    self.path.pop();
+                }
+                BlockKind::Footnote { blocks, .. } => {
+                    let label_end = self.text[b.src.clone()].find("]:").map_or(b.src.start, |i| b.src.start + i + 2);
+                    self.push(ContentAt::FootnoteLabel, b.src.start, label_end);
+                    self.path.push(b.src.start);
+                    self.children(blocks, Some(top), label_end, b.src.end);
+                    self.path.pop();
+                }
+                BlockKind::List { items, .. } => {
+                    for item in items {
+                        let marker = item.src.start
+                            + self.text[item.src.clone()]
+                                .bytes()
+                                .take_while(|b| matches!(b, b' ' | b'\t'))
+                                .count();
+                        let from = ops::parse_marker(self.text, marker).map_or(marker, |m| marker + m.text_at);
+                        let before = self.out.len();
+                        self.path.push(marker);
+                        self.children(&item.blocks, Some(top), from, item.src.end);
+                        self.path.pop();
+                        if self.out.len() == before {
+                            let end = ops::line_end(self.text, marker).min(item.src.end);
+                            let end = self.text[..end].trim_end_matches('\r').len();
+                            self.push(ContentAt::EmptyItem, marker, end);
+                        }
+                    }
+                }
+                _ => self.push(
+                    ContentAt::Block(b, top),
+                    b.src.start,
+                    b.src.start + self.text[b.src.clone()].trim_end_matches([' ', '\t', '\r', '\n']).len(),
+                ),
+            }
+            pos = b.src.end;
+        }
+        self.gap(pos, end);
+    }
+}
+
+fn parts<'a>(text: &'a str, blocks: &'a [Block]) -> Vec<Part<'a>> {
+    let mut p = Projection {
+        text,
+        definitions: super::parse::definition_spans(text),
+        path: Vec::new(),
+        out: Vec::new(),
+    };
+    p.children(blocks, None, 0, text.len());
+    p.out
 }
 
 struct Placement {
@@ -501,7 +597,7 @@ struct Placement {
 fn placement(text: &str, span: Range<usize>, all: &[Part]) -> Option<Placement> {
     let (a, b) = (span.start, span.end);
     let lo = all.partition_point(|p| p.end <= a);
-    let hi = all.partition_point(|p| p.block.src.start < b);
+    let hi = all.partition_point(|p| p.start < b);
     if a == b || lo >= hi {
         return (a == 0 && b == text.len() && all.is_empty()).then_some(Placement {
             body: span,
@@ -514,18 +610,18 @@ fn placement(text: &str, span: Range<usize>, all: &[Part]) -> Option<Placement> 
     let parents = first.parents[..count].to_vec();
     // 複数の項目をまたぐ場合は最初の項目の印も本文。単一項目なら印の後から。
     let marker = first.parents.get(count).copied();
-    let mut start = marker.unwrap_or(first.block.src.start);
+    let mut start = marker.unwrap_or(first.start);
     // 先頭のブロックが親の途中から始まり、選択が親の外まで続く場合は、
     // その行にある継続用の字下げ・引用記号も置き換える。
     if start < a {
-        let line = ops::line_start(text, first.block.src.start);
+        let line = ops::line_start(text, first.start);
         let outer = ops::prefix_for(text, start);
-        if marker.is_none() || start >= line || !text[line..first.block.src.start].starts_with(&outer) {
+        if marker.is_none() || start >= line || !text[line..first.start].starts_with(&outer) {
             return None;
         }
         start = line + outer.len();
     }
-    if start == first.block.src.start && matches!(first.block.kind, BlockKind::Code { .. }) {
+    if start == first.start && matches!(first.kind(), Some(BlockKind::Code { .. })) {
         start = super::parse::code_prefix_end(text, start);
     }
     let line = ops::line_start(text, start);
@@ -546,7 +642,7 @@ fn placement(text: &str, span: Range<usize>, all: &[Part]) -> Option<Placement> 
     if b == text.len()
         && a == 0
         && parents.is_empty()
-        && !(hi == lo + 1 && matches!(first.block.kind, BlockKind::Table { .. }))
+        && !(hi == lo + 1 && matches!(first.kind(), Some(BlockKind::Table { .. })))
         && matches!(&text[end..b], "\n" | "\r\n")
     {
         end = b;
@@ -559,7 +655,7 @@ fn placement(text: &str, span: Range<usize>, all: &[Part]) -> Option<Placement> 
 }
 
 impl Placement {
-    fn render(&self, text: &str, span: Range<usize>, all: &[Part], clip: &TableClip) -> Option<String> {
+    fn render(&self, text: &str, span: Range<usize>, all: &[Part], clip: &TableClip, keep: &[Range<usize>]) -> Option<String> {
         let (a, b) = (span.start, span.end);
         let (start, end) = (self.body.start, self.body.end);
         let prefix = ops::prefix_for(text, start);
@@ -568,6 +664,13 @@ impl Placement {
         let gap = format!("{nl}{}", prefix.trim_end());
         let lo = self.selected.start;
         let hi = self.selected.end;
+        let retained: Vec<_> = all[lo..hi]
+            .iter()
+            .filter(|p| {
+                keep.get(keep.partition_point(|r| r.end <= p.start))
+                    .is_some_and(|r| r.contains(&p.start))
+            })
+            .collect();
         // 後続の本文が表に取り込まれる場合などは、親の内側で空行を補って再確認する。
         for (left, right) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut out = text[a..start].to_owned();
@@ -578,6 +681,11 @@ impl Placement {
             let at = a + out.len();
             out.push_str(md.strip_prefix(&prefix)?);
             let table_end = a + out.len();
+            for r in keep {
+                out.push_str(&gap);
+                out.push_str(nl);
+                out.push_str(&text[r.clone()]);
+            }
             if right {
                 out.push_str(&gap);
             }
@@ -585,25 +693,34 @@ impl Placement {
             let candidate = format!("{}{out}{}", &text[..a], &text[b..]);
             let doc = super::parse(&candidate);
             let after = parts(&candidate, &doc.blocks);
-            if after.len() != all.len() - (hi - lo) + 1 {
+            if after.len() != all.len() - (hi - lo) + 1 + retained.len()
+                || !retained.iter().zip(&after[lo + 1..]).all(|(old, new)| {
+                    old.same_kind(new)
+                        && old.parents.len() == new.parents.len()
+                        && text[old.start..old.end] == candidate[new.start..new.end]
+                })
+            {
                 continue;
             }
             let table = &after[lo];
-            if !matches!(&table.block.kind, BlockKind::Table { aligns, cells, .. }
+            if !matches!(table.kind(), Some(BlockKind::Table { aligns, cells, .. })
                 if aligns.len() == clip.ncol() && cells.len() == clip.cells.len()
                     && (clip.aligns.is_empty() || *aligns == clip.aligns))
                 || table.parents != self.parents
-                || table.block.src.start != at
+                || table.start != at
                 || table.end != candidate[..table_end].trim_end_matches([' ', '\t', '\r', '\n']).len()
             {
                 continue;
             }
             let suffix = candidate.len() - (text.len() - end);
             let shift = |p: usize| if p >= end { p - end + suffix } else { p };
-            let outside = all[..lo].iter().chain(&all[hi..]).zip(after[..lo].iter().chain(&after[lo + 1..]));
+            let outside = all[..lo]
+                .iter()
+                .chain(&all[hi..])
+                .zip(after[..lo].iter().chain(&after[lo + 1 + retained.len()..]));
             if outside.into_iter().all(|(old, new)| {
-                std::mem::discriminant(&old.block.kind) == std::mem::discriminant(&new.block.kind)
-                    && shift(old.block.src.start) == new.block.src.start
+                old.same_kind(new)
+                    && shift(old.start) == new.start
                     && old.parents.len() == new.parents.len()
                     && old.parents.iter().zip(&new.parents).all(|(&p, &q)| {
                         // 引用の先頭を削っても、残る行の引用記号で同じ深さを保てる。
@@ -618,10 +735,41 @@ impl Placement {
 }
 
 /// プレビューの選択位置も原文に直してソースと同じ判定を使う。
-pub(crate) fn replace_selection(text: &str, span: Range<usize>, clip: &TableClip) -> Option<String> {
+pub(crate) fn replace_selection(text: &str, span: Range<usize>, clip: &TableClip, whole_document: bool) -> Option<String> {
     let doc = super::parse(text);
     let all = parts(text, &doc.blocks);
-    placement(text, span.clone(), &all)?.render(text, span, &all, clip)
+    let place = placement(text, span.clone(), &all)?;
+    // 末尾に別掲する脚注と非表示の参照定義は、画面上の段落をまたぐ選択には含まれない。
+    let mut keep = Vec::new();
+    if !whole_document {
+        for part in &all[place.selected.clone()] {
+            let end = match part.content {
+                ContentAt::FootnoteLabel if part.parents.is_empty() => {
+                    let i = doc.blocks.partition_point(|b| b.src.start < part.start);
+                    text[..doc.blocks.get(i)?.src.end].trim_end_matches(['\r', '\n']).len()
+                }
+                ContentAt::Definition => part.end,
+                _ => continue,
+            };
+            if keep.last().is_some_and(|r: &Range<usize>| r.end > part.start) {
+                continue;
+            }
+            let start = ops::line_start(text, part.start);
+            let end = text[..ops::line_end(text, end)].trim_end_matches('\r').len();
+            if start < place.body.start || end > place.body.end {
+                return None;
+            }
+            if let Some(prev) = keep
+                .last_mut()
+                .filter(|r| text[r.end..start].bytes().all(|c| c.is_ascii_whitespace()))
+            {
+                prev.end = end;
+            } else {
+                keep.push(start..end);
+            }
+        }
+    }
+    place.render(text, span, &all, clip, &keep)
 }
 
 pub(crate) enum SourcePaste {
@@ -642,20 +790,21 @@ pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Optio
     if block.is_none() {
         let line = ops::line_start(text, a);
         for part in &all {
-            let src = &part.block.src;
+            let ContentAt::Block(block, root) = part.content else { continue };
+            let src = &block.src;
             if src.end < a {
                 continue;
             }
             if ops::line_start(text, src.start) > b {
                 break;
             }
-            match part.block.kind {
+            match block.kind {
                 BlockKind::Code { .. } if a < part.end && (a == b || b > ops::line_start(text, src.start)) => {
                     dest = Destination::Code;
                     break;
                 }
                 BlockKind::Table { .. } => {
-                    if let Some((row, col, inner)) = tableops::paste_cell(text, part.block, part.root, &span) {
+                    if let Some((row, col, inner)) = tableops::paste_cell(text, block, root, &span) {
                         dest = Destination::Cell;
                         cell = Some((src.start, row, col, inner));
                         break;
@@ -694,7 +843,7 @@ pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Optio
             };
             return Some(SourcePaste::Cells { new, caret: written.end });
         }
-        Action::Replace(clip) => block?.render(text, span.clone(), &all, &clip)?,
+        Action::Replace(clip) => block?.render(text, span.clone(), &all, &clip, &[])?,
         Action::Insert(clip) => crate::md_insert_table(text, a, b, &clip, continuation)?.replace('\n', eol),
     };
     Some(SourcePaste::Input(value))
@@ -842,6 +991,197 @@ mod tests {
     }
 
     #[test]
+    fn review19_definitions() {
+        for nl in ["\n", "\r\n"] {
+            for def in [
+                "[k]: /keep",
+                "[k]: /keep \"タイトル\"",
+                "[k]: /keep\n  \"題\"",
+                "[k]: /keep\n[k]: /later",
+            ] {
+                for body in [
+                    format!("本文\n\n{def}"),
+                    format!("{def}\n\n本文"),
+                    format!("本文\n\n{def}\n\n末尾"),
+                    def.into(),
+                ] {
+                    let src = body.replace('\n', nl);
+                    let (_, out) = source_edit(&src, 0, src.len(), &classify(formats("sheet", "新"))).expect(&src);
+                    assert_eq!(
+                        out,
+                        format!("| 新 |{}| --- |", if src.contains('\n') { nl } else { "\n" }),
+                        "{src:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review19_empty_items() {
+        for nl in ["\n", "\r\n"] {
+            for (mark, empty) in [("- ", "- "), ("* ", "*\t"), ("1. ", "2. "), ("- ", "- [ ] "), ("- ", "- [x] ")] {
+                for body in [
+                    format!("{mark}A\n{mark}B\n{empty}"),
+                    format!("{empty}\n{mark}A\n{mark}B"),
+                    format!("{mark}A\n{empty}\n{mark}B"),
+                ] {
+                    let src = body.replace('\n', nl);
+                    let (_, out) = source_edit(&src, 0, src.len(), &classify(formats("sheet", "新"))).expect(&src);
+                    assert_eq!(out, format!("| 新 |{nl}| --- |"), "{src:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review19_footnote_cell() {
+        for nl in ["\n", "\r\n"] {
+            for marker in ["    ", "\t", "    > ", "      "] {
+                for bars in ["|", ""] {
+                    let src = format!(
+                        "R[^a]\n\n[^a]: 本文\n\n{marker}{bars}H | I{bars}\n{marker}{bars}---|---{bars}\n{marker}{bars}A | B{bars}\n\n後"
+                    )
+                    .replace('\n', nl);
+                    let a = src.find('A').unwrap();
+                    if marker == "      " && bars == "" {
+                        for pos in a - 2..a {
+                            let Some(SourcePaste::Cells { new, .. }) = source(&src, pos, pos, &classify(formats("sheet", "新"))) else {
+                                panic!("余白 {src:?}")
+                            };
+                            assert_eq!(new, src.replace("A | B", "新 | B"));
+                        }
+                    }
+                    for (kind, raw, want) in [
+                        ("sheet", "新\t値", "新 | 値"),
+                        ("html", "<td>新</td>", "新 | B"),
+                        ("plain", "a|b\nc", "a\\|b<br>c | B"),
+                    ] {
+                        let Some(SourcePaste::Cells { new, .. }) = source(&src, a, a + 1, &classify(formats(kind, raw))) else {
+                            panic!("{src:?}")
+                        };
+                        assert_eq!(new, src.replace("A | B", want));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review19_html_space() {
+        let table = "<table><tr><td>A</td><td>B</td></tr></table>";
+        for (gap, valid) in [
+            ("　", false),
+            ("&#x3000;", false),
+            ("&nbsp;", false),
+            ("\u{a0}", false),
+            ("\u{c}", false),
+            (" \t\r\n", true),
+            ("&#32;&#9;", true),
+            ("<!--空-->", true),
+        ] {
+            for outside in [format!("<p>{gap}</p>"), format!("<div><b>{gap}</b></div>"), gap.into()] {
+                for html in [format!("{outside}{table}"), format!("{table}{outside}")] {
+                    let (grid, plain) = read_html(&html);
+                    assert_eq!(grid.is_some(), valid, "{html:?}");
+                    if !valid {
+                        assert!(plain.contains(&decode_html_cell(gap)), "{plain:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review19_generated() {
+        // 解析結果から期待値を作らず、生成時に各断片の位置と画面での選択可否を記録する。
+        let mut docs = 0;
+        let mut selections = 0;
+        for (fragment, hidden) in [
+            ("[^a]: 注", true),
+            ("[^a]: 注\n\n    - 子", true),
+            ("[^a]: 注\n\n    H|I\n    ---|---\n    a|b", true),
+            ("[^a]: 注\n\n    ~~~\n    x\n    ~~~", true),
+            ("[k]: /dest\n[k]: /later\n  \"題\"", true),
+            ("[k]: /dest", true),
+            ("[k]: /dest\n  \"題\"", true),
+            ("> [k]: /dest", true),
+            ("- [k]: /dest", true),
+            ("- \n- A", false),
+            ("- A\n- \n- B", false),
+            ("- A\n- ", false),
+            ("1. \n2. A", false),
+            ("1. A\n2. \n3. B", false),
+            ("1. A\n2. ", false),
+            ("<!-- [k]: /comment -->", false),
+            ("---\nkey: value\n---", false),
+        ] {
+            for nl in ["\n", "\r\n"] {
+                for margin in ["", nl] {
+                    for context in [false, true] {
+                        for slot in 0..3 {
+                            let frag = fragment.replace('\n', nl);
+                            let gap = format!("{nl}{nl}");
+                            let mut chunks = vec!["Aa[^a]".to_string(), "Bb [L][k]".to_string()];
+                            chunks.insert(slot, frag.clone());
+                            let left = if context { format!("前{gap}") } else { String::new() };
+                            let right = if context { format!("{gap}後") } else { String::new() };
+                            let text = format!("{left}{margin}{}{margin}{right}", chunks.join(&gap));
+                            let a = text.find("Aa").unwrap();
+                            let b = text.find("Bb").unwrap();
+                            let z = b + "Bb [L][k]".len();
+                            docs += 1;
+                            let parsed = super::super::parse(&text);
+                            let all = parts(&text, &parsed.blocks);
+                            for cut in [a..a + 1, a + 1..z] {
+                                assert!(placement(&text, cut, &all).is_none(), "{text:?}");
+                            }
+                            for (start, end, whole) in [(a, a + "Aa[^a]".len(), false), (b, z, false), (a, z, false), (0, text.len(), true)]
+                            {
+                                selections += 1;
+                                for (kind, raw) in [("sheet", "新"), ("html", "<td>新</td>"), ("plain", "字")] {
+                                    let content = classify(formats(kind, raw));
+                                    let (range, value) = source_edit(&text, start, end, &content).expect(&text);
+                                    assert_eq!(range, start..end);
+                                    let mut want = if kind == "plain" {
+                                        "字".into()
+                                    } else {
+                                        format!("| 新 |{nl}| --- |")
+                                    };
+                                    if whole && !context && kind != "plain" {
+                                        want.insert_str(0, margin);
+                                    }
+                                    assert_eq!(value, want, "source {text:?} {range:?}");
+                                    let Action::Replace(clip) = decide(&content, Destination::Whole) else {
+                                        continue;
+                                    };
+                                    if !whole && start == a && end == z && slot == 1 && hidden {
+                                        want += &gap;
+                                        want += &frag;
+                                    }
+                                    let out = replace_selection(&text, range.clone(), &clip, whole).expect(&text);
+                                    assert_eq!(out, want, "preview {text:?} {range:?}");
+                                    let candidate = format!("{}{out}{}", &text[..start], &text[end..]);
+                                    let doc = super::super::parse(&candidate);
+                                    assert!(matches!(
+                                        doc.blocks
+                                            .iter()
+                                            .find(|b| b.src.contains(&(start + out.find('|').unwrap())))
+                                            .unwrap()
+                                            .kind,
+                                        BlockKind::Table { .. }
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!((docs, selections), (408, 1632));
+    }
+
+    #[test]
     fn review18_generated() {
         let mut seed = 238u32;
         let mut docs = 0;
@@ -964,7 +1304,7 @@ mod tests {
                                                         .iter()
                                                         .zip(&old.parents)
                                                         .any(|(&q, &r)| new.as_bytes()[q] != text.as_bytes()[r])
-                                                    || std::mem::discriminant(&p.block.kind) != std::mem::discriminant(&old.block.kind)),
+                                                    || !p.same_kind(old)),
                                                 "{text:?} {new:?}"
                                             );
                                             rejected += 1;
@@ -977,7 +1317,7 @@ mod tests {
                                             let result = parts(&new, &doc.blocks);
                                             let table = result
                                                 .iter()
-                                                .find(|p| p.block.src.start == at && matches!(p.block.kind, BlockKind::Table { .. }))
+                                                .find(|p| p.start == at && matches!(p.kind(), Some(BlockKind::Table { .. })))
                                                 .expect(&new);
                                             let depth = if a < lo && a == 0 && outside || z > hi + margin.len() {
                                                 0

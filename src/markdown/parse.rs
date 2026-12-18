@@ -20,6 +20,15 @@ pub fn footnote_refs(text: &str) -> Vec<(String, Range<usize>)> {
         .collect()
 }
 
+/// 参照定義は通常のブロックイベントに含まれない。複数行の題やラベルも原文の範囲で扱う。
+pub(super) fn definition_spans(text: &str) -> std::collections::BTreeMap<usize, usize> {
+    if !text.contains("]:") {
+        return Default::default();
+    }
+    Parser::new_ext(text, options()).reference_definitions().iter()
+        .map(|(_, def)| (def.span.start, def.span.end)).collect()
+}
+
 /// リンクの定義 (`[key]: /url "title"`) の一覧: (名前を小文字にしたもの, 行き先, 題)。名前の順
 pub fn ref_defs(text: &str) -> Vec<(String, String, String)> {
     let p = Parser::new_ext(text, options());
@@ -391,9 +400,14 @@ fn cell_breaks(inlines: Vec<Inline>) -> Vec<Inline> {
         .collect()
 }
 
+/// HTML の整形用空白。全角空白・改行しない空白などは本文として残す。
+pub(super) fn html_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\r' | '\n')
+}
+
 /// `<br>` の書き方か
 pub fn is_br(h: &str) -> bool {
-    let t: String = h.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+    let t: String = h.chars().filter(|&c| !html_space(c)).collect::<String>().to_ascii_lowercase();
     t == "<br>" || t == "<br/>"
 }
 
@@ -907,13 +921,13 @@ fn linkify(inlines: Vec<Inline>) -> Vec<Inline> {
 /// 書式として読む行内の HTML のタグなら (書式の番号 (0 太字・1 斜体・2 取り消し線), 開くタグか)。
 /// 属性のない `<b>`・`<strong>`・`<i>`・`<em>`・`<s>`・`<del>`・`<strike>` だけ (大文字小文字は区別しない)
 fn html_style_tag(s: &str) -> Option<(usize, bool)> {
-    let t = s.trim();
+    let t = s.trim_matches(html_space);
     let inner = t.strip_prefix('<')?.strip_suffix('>')?;
     let (open, name) = match inner.strip_prefix('/') {
         Some(n) => (false, n),
         None => (true, inner),
     };
-    let k = match name.trim().to_ascii_lowercase().as_str() {
+    let k = match name.trim_matches(html_space).to_ascii_lowercase().as_str() {
         "b" | "strong" => 0,
         "i" | "em" => 1,
         "s" | "del" | "strike" => 2,
@@ -1590,6 +1604,15 @@ mod tests {
 ");
         let BlockKind::List { items, .. } = &doc.blocks[0].kind else { panic!() };
         assert_eq!(items.iter().map(|i| i.task).collect::<Vec<_>>(), vec![Some(true), Some(false)]);
+    }
+
+    #[test]
+    fn review19_inline_html_space() {
+        for gap in [" ", "\t", "\r\n", "　", "\u{a0}"] {
+            let space = matches!(gap, " " | "\t" | "\r\n");
+            assert_eq!(is_br(&format!("<br{gap}/>")), space);
+            assert_eq!(html_style_tag(&format!("<b{gap}>")).is_some(), space);
+        }
     }
 
     #[test]
