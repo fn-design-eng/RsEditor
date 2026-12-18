@@ -139,7 +139,8 @@ pub(crate) fn code_paste(text: &str, a: usize, b: usize) -> CodePaste {
     if a == b {
         return if code_context(text, ls).is_some() { CodePaste::Text } else { CodePaste::Outside };
     }
-    let limit = text[b..].find('\n').map_or(text.len(), |n| b + n);
+    // 半開区間の末尾が次の行頭なら、その行の本文は選択外。
+    let limit = if text[..b].ends_with('\n') { b } else { text[b..].find('\n').map_or(text.len(), |n| b + n) };
     for (ev, range) in Parser::new_ext(text, options()).into_offset_iter() {
         if range.start > limit {
             break;
@@ -161,7 +162,10 @@ pub(crate) fn code_paste(text: &str, a: usize, b: usize) -> CodePaste {
                 if a > start || b < end {
                     return CodePaste::Text;
                 }
-                if ls == line && start > line && matches!(&text[end..b], "" | "\n" | "\r\n") {
+                // 引用中の空行には引用記号も残る。選択の余白は判定からだけ除く。
+                let blank = |s: &str| s.trim_matches([' ', '\t', '\r', '\n', '>']).is_empty();
+                if (ls == line || (ls < line && blank(&text[a..line])))
+                    && blank(&text[end..b]) {
                     return CodePaste::Whole { prefix_end: start, old_start: range.start, end };
                 }
             }
@@ -191,7 +195,8 @@ pub(crate) fn table_replacement_check(old: &str, old_start: usize) -> impl Fn(&s
                     found = true;
                     tags.push((TagEnd::Table, true));
                 }
-                Event::Start(Tag::CodeBlock(_)) if table_end.is_none() && r.start == at => {
+                Event::Start(Tag::CodeBlock(_) | Tag::Paragraph | Tag::Heading { .. }) | Event::Text(_)
+                    if !found && table_end.is_none() && r.start == at => {
                     found = true;
                     tags.push((TagEnd::Table, true));
                 }

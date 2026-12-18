@@ -15,6 +15,7 @@ pub mod clip;
 pub mod highlight;
 pub mod link;
 pub mod parse;
+pub(crate) mod paste;
 pub mod rich;
 pub mod source_hl;
 pub mod sync;
