@@ -1058,10 +1058,26 @@ fn caret_after_table(text: &str, b: usize, kept: usize, new: &str, from: usize, 
     // 元の原文で、選択の終わり `b` がそのブロックの行の頭の印 (`>`・`#`・ラベルなど) の中にあったときだけ、
     // 印の後ろへ動かす (選択の終わりとブロックの間に改行や空行があったときは、書いた文字の終わりのまま)。
     // 書いた文字より後ろの原文は、元の原文の `kept` 以降をそのまま残したもの。
-    // 選択の終わりより前のその行の文字も印だけのとき (段落の途中の空白などは本文なので動かさない)。
+    // 選択の終わりが本文の中のとき (段落の途中の空白の前など) は動かさない。元の原文を読み、選択の終わりの行で
+    // 始まるブロックがあって、選択の終わりがその原文の始まり (`#` の見出しでは印の中) より前にあるときだけ。
     let Some(orig) = start.checked_sub(default).map(|d| kept + d) else { return default };
-    let mark = |c: char| c.is_whitespace() || c.is_ascii_digit() || ">-*+.)#[^]:".contains(c);
-    if start > default && b <= orig && !text[b..orig].contains('\n') && text[ops::line_start(text, b)..b].chars().all(mark) {
+    let before_block = || {
+        let doc = super::parse(text);
+        let mut v = Vec::new();
+        leaves(&doc.blocks, &mut Vec::new(), &mut v);
+        let line = ops::line_start(text, b);
+        // 同じ段落の続きの行なら、行の頭の `>`・空白の中
+        let first = line + text[line..].len() - text[line..].trim_start_matches(|c: char| c == '>' || c == ' ' || c == '\t').len();
+        b <= first || v.iter().any(|(_, blk)| {
+            let s = blk.src.start;
+            ops::line_start(text, s) == line
+                && s < text.len()
+                && (b <= s
+                    || matches!(blk.kind, BlockKind::Heading { .. })
+                        && text[s..b].bytes().all(|c| c == b'#' || c == b' ' || c == b'\t'))
+        })
+    };
+    if start > default && b <= orig && !text[b..orig].contains('\n') && before_block() {
         start
     } else {
         default
@@ -1997,17 +2013,19 @@ mod tests {
     #[test]
     fn review29_caret_stays() {
         for nl in ["\n", "\r\n"] {
-            let src = "前の文 後の文".to_owned();
-            let p = src.find(' ').unwrap();
-            match source(&src, p, p, &classify(formats("sheet", "新"))).expect(&src) {
-                SourcePaste::Cells { new, caret } => assert!(new[caret..].starts_with(" 後"), "{new:?} {caret}"),
-                SourcePaste::Input(value) => assert!(value.contains("| 新 |"), "{value:?}"),
+            for src in ["前の文 後の文", "2026 年の予定", "12:30 開始", "1-2 個", "> 2026 年"] {
+                let p = src.rfind(' ').unwrap();
+                match source(src, p, p, &classify(formats("sheet", "新"))).expect(src) {
+                    SourcePaste::Cells { new, caret } => assert!(new[caret..].starts_with(' '), "{new:?} {caret}"),
+                    SourcePaste::Input(value) => assert!(value.contains("| 新 |"), "{value:?}"),
+                }
             }
             let src = "通常の段落\n#タグ\n---".replace('\n', nl);
             let b = src.find('#').unwrap();
-            if let Some(SourcePaste::Cells { new, caret }) = source(&src, 0, b, &classify(formats("sheet", "新"))) {
-                assert!(!new[..caret].ends_with('#'), "{new:?} {caret}");
-            }
+            let Some(SourcePaste::Cells { new, caret }) = source(&src, 0, b, &classify(formats("sheet", "新"))) else {
+                panic!("{src:?}")
+            };
+            assert!(new[caret..].starts_with("#タグ"), "{new:?} {caret}");
             let src = "通常の段落\n## 見出し".replace('\n', nl);
             let b = src.find('#').unwrap();
             let Some(SourcePaste::Cells { new, caret }) = source(&src, 0, b, &classify(formats("sheet", "新"))) else { panic!() };
