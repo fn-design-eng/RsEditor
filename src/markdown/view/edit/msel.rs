@@ -160,6 +160,34 @@ pub(super) fn shape(kind: &BlockKind) -> BlockKind {
     }
 }
 
+/// 原文の位置 `leaf` の段落を囲む脚注のうち、ラベルが行 `ls` から始まる一番内側のものの、
+/// ラベルとその後ろの空白の後ろ (脚注の本文の始まり)。そういう脚注が無ければ None。
+fn footnote_body_on_line(text: &str, blocks: &[Block], leaf: usize, ls: usize) -> Option<usize> {
+    fn go(text: &str, blocks: &[Block], leaf: usize, ls: usize, depth: usize) -> Option<usize> {
+        if depth > 64 {
+            return None;
+        }
+        let b = blocks.iter().find(|b| b.src.start <= leaf && leaf < b.src.end)?;
+        match &b.kind {
+            BlockKind::Quote { blocks } => go(text, blocks, leaf, ls, depth + 1),
+            BlockKind::List { items, .. } => {
+                let item = items.iter().find(|i| i.src.start <= leaf && leaf < i.src.end)?;
+                go(text, &item.blocks, leaf, ls, depth + 1)
+            }
+            BlockKind::Footnote { blocks, .. } => go(text, blocks, leaf, ls, depth + 1).or_else(|| {
+                if b.src.start < ls {
+                    return None;
+                }
+                let label_end = b.src.start + text[b.src.clone()].find("]:")? + 2;
+                let body = label_end + (text[label_end..].len() - text[label_end..].trim_start_matches([' ', '\t']).len());
+                (body <= leaf).then_some(body)
+            }),
+            _ => None,
+        }
+    }
+    go(text, blocks, leaf, ls, 0)
+}
+
 /// 選択の外 (書き換えた所より前・後ろの最上位のブロック) が、書き換える前と同じに読めるか。
 /// `pre` より前と、`suf` (元の原文の位置) から後ろは、原文の文字が変わっていないこと
 fn outside_same(text: &str, doc: &crate::markdown::MdDoc, new: &str, pre: usize, suf: usize) -> bool {
@@ -417,11 +445,10 @@ impl EdRt<'_> {
             let (new, start) = if first.ch == 0 && last.ch == block_rich(lb)?.1.char_len() {
                 // プレビューには項目の記号が含まれないので行頭から判定する。
                 // 脚注のラベル (`[^a]:`) も画面に出ないが、ラベルは本文ではないので、その後ろから判定する。
-                // 段落が行の途中から始まり、その前がラベルで終わるなら、脚注の定義 (リストの項目や引用の中でも)。
+                // 段落を囲む脚注のラベルが同じ行にあれば、ラベルの後ろ (脚注の本文の始まり) から
+                // (リストの項目や引用の中の脚注、本文がリストや引用で始まる脚注でも)。
                 let ls = ops::line_start(text, first.leaf);
-                let head = text[ls..first.leaf].trim_end_matches([' ', '\t']);
-                let label = head.ends_with("]:") && head.rfind("[^").is_some_and(|i| !head[i + 2..head.len() - 2].contains(']'));
-                let from = if label { first.leaf } else { ls };
+                let from = footnote_body_on_line(text, self.blocks, first.leaf, ls).unwrap_or(ls);
                 let span = from..ops::trimmed_end(text, &lb.src);
                 let value = paste::replace_selection(text, span.clone(), clip, false)?;
                 let new = format!("{}{value}{}", &text[..span.start], &text[span.end..]);
