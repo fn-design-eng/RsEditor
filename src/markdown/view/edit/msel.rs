@@ -405,11 +405,28 @@ impl EdRt<'_> {
         let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
         let md = clip.markdown("", eol);
         let (new, start, end) = if let Some(m) = selection.filter(|m| !m.all) {
-            let (_, first, _, last) = self.msel_order(m)?;
+            // 1 つの段落の中の選択は、複数の段落にまたがる選択の端にならない段落 (文書の最後に出す脚注の本文など) でもよい。
+            let (first, last) = match self.msel_order(m) {
+                Some((_, first, _, last)) => (first, last),
+                None if m.anchor.leaf == m.focus.leaf => {
+                    if m.anchor.ch <= m.focus.ch { (m.anchor, m.focus) } else { (m.focus, m.anchor) }
+                }
+                None => return None,
+            };
             let lb = ops::find_block(self.blocks, last.leaf)?;
             let (new, start) = if first.ch == 0 && last.ch == block_rich(lb)?.1.char_len() {
                 // プレビューには項目の記号が含まれないので行頭から判定する。
-                let span = ops::line_start(text, first.leaf)..ops::trimmed_end(text, &lb.src);
+                // 脚注のラベル (`[^a]:`) も画面に出ないが、ラベルは本文ではないので、その後ろから判定する。
+                let ls = ops::line_start(text, first.leaf);
+                let head = &text[ls..first.leaf];
+                let from = match head.find("]:") {
+                    Some(i) if head.trim_start_matches(['>', ' ', '\t']).starts_with("[^") => {
+                        let after = ls + i + 2;
+                        after + (text[after..first.leaf].len() - text[after..first.leaf].trim_start_matches([' ', '\t']).len())
+                    }
+                    _ => ls,
+                };
+                let span = from..ops::trimmed_end(text, &lb.src);
                 let value = paste::replace_selection(text, span.clone(), clip, false)?;
                 let new = format!("{}{value}{}", &text[..span.start], &text[span.end..]);
                 // 比べるのは、選択の両端を含む最上位のブロックの外。リストの残りの項目のような

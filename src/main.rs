@@ -1510,16 +1510,21 @@ fn md_table_paste_clip(text: &str, a: usize, b: usize, clip: &markdown::tableops
     md_source_paste(text,a,b,Some(clip),markdown::tableops::PasteKind::Plain,"")
 }
 
-fn md_insert_table(text: &str, a: usize, b: usize, clip: &markdown::tableops::TableClip, continuation: Option<String>) -> Option<String> {
+/// `continuation` は (行の頭の印の原文のバイト数, 表の 2 行目以降に書く接頭辞)。
+/// 脚注のラベルの行のように、印の長さと続きの行の字下げが違うことがある。
+fn md_insert_table(text: &str, a: usize, b: usize, clip: &markdown::tableops::TableClip, continuation: Option<(usize, String)>) -> Option<String> {
     let ls = text[..a].rfind('\n').map_or(0, |p| p + 1);
     let le = text[b..].find('\n').map_or(text.len(), |p| b + p);
     let before = text[ls..a].trim_end_matches('\r');
     let after = text[b..le].trim_end_matches('\r');
-    let quotes = continuation.unwrap_or_else(|| md_parse_line(before).quotes);
+    let (head, quotes) = continuation.unwrap_or_else(|| {
+        let q = md_parse_line(before).quotes;
+        (q.len(), q)
+    });
     let blank = quotes.trim_end().to_string();
     let body = clip.markdown(&quotes, "\n");
     let mut out = String::new();
-    if !before[quotes.len().min(before.len())..].trim().is_empty() {
+    if !before.get(head.min(before.len())..).is_some_and(|s| s.trim().is_empty()) {
         // 行の途中: 改行して空行をはさむ
         out.push('\n');
         out.push_str(&blank);
