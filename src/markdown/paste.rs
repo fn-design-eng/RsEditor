@@ -1066,8 +1066,21 @@ fn caret_after_table(text: &str, b: usize, kept: usize, new: &str, from: usize, 
         let mut v = Vec::new();
         leaves(&doc.blocks, &mut Vec::new(), &mut v);
         let line = ops::line_start(text, b);
-        // 同じ段落の続きの行なら、行の頭の `>`・空白の中
-        let first = line + text[line..].len() - text[line..].trim_start_matches(|c: char| c == '>' || c == ' ' || c == '\t').len();
+        // 同じ段落の続きの行なら、行の頭の印の中 (空白と、その段落を囲む引用の数までの `>`。本文の `>` は数えない)
+        let quotes = v
+            .iter()
+            .find(|(_, blk)| blk.src.start < line && line < blk.src.end)
+            .map_or(0, |(h, _)| h.iter().filter(|h| matches!(h, Holder::Quote { .. })).count());
+        let mut first = line;
+        let mut left = quotes;
+        for c in text[line..].bytes() {
+            match c {
+                b' ' | b'\t' => {}
+                b'>' if left > 0 => left -= 1,
+                _ => break,
+            }
+            first += 1;
+        }
         b <= first || v.iter().any(|(_, blk)| {
             let s = blk.src.start;
             ops::line_start(text, s) == line
@@ -2026,6 +2039,15 @@ mod tests {
                 panic!("{src:?}")
             };
             assert!(new[caret..].starts_with("#タグ"), "{new:?} {caret}");
+            // 段落の続きの行の本文の `>` の後ろの空白
+            for body in ["判定条件\n    >= 10", "判定条件\n>= 10", "> 判定条件\n> >= 10"] {
+                let src = body.replace('\n', nl);
+                let p = src.find(">= ").unwrap() + 2;
+                match source(&src, p, p, &classify(formats("sheet", "新"))) {
+                    Some(SourcePaste::Cells { new, caret }) => assert!(new[caret..].starts_with(' '), "{new:?} {caret}"),
+                    Some(SourcePaste::Input(_)) | None => {}
+                }
+            }
             let src = "通常の段落\n## 見出し".replace('\n', nl);
             let b = src.find('#').unwrap();
             let Some(SourcePaste::Cells { new, caret }) = source(&src, 0, b, &classify(formats("sheet", "新"))) else { panic!() };
