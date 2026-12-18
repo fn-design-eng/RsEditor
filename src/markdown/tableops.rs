@@ -666,16 +666,8 @@ pub enum PasteKind {
 
 impl PasteKind {
     pub fn single_value(self, s: &str) -> Option<String> {
-        match self {
-            Self::Table => single_tsv_value(s),
-            // 形式なしでは普通の引用文や末尾改行を保ち、TSV の特徴がある引用セルだけを解く。
-            Self::Plain if s.starts_with('"') => {
-                let value = single_tsv_value(s)?;
-                let record = s.strip_suffix("\r\n").or_else(|| s.strip_suffix('\n')).unwrap_or(s);
-                (value.len() < record.len() && (value.is_empty() || value.contains(['\n', '\t', '"']))).then_some(value)
-            }
-            _ => None,
-        }
+        // 書式なしの引用符は JSON やコードの一部でもある。表と確認できたときだけ解く。
+        if self == Self::Table { single_tsv_value(s) } else { None }
     }
 }
 

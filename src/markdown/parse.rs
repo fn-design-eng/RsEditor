@@ -127,32 +127,85 @@ pub(crate) fn code_context(text: &str, line_start: usize) -> Option<CodeContext>
     parsed_code_context(&probe, line_start, probe.len())
 }
 
-/// 表で置き換える選択がコードの一部だけを切り取るか。行末の改行は選択しなくてもよい。
-pub(crate) fn partial_code_selection(text: &str, a: usize, b: usize) -> bool {
+pub(crate) enum CodePaste {
+    Text,
+    Whole { prefix_end: usize, old_start: usize, end: usize },
+    Outside,
+}
+
+/// 行末の改行は選択しなくてもよい。字下げコードではコード自身の 4 桁を除く。
+pub(crate) fn code_paste(text: &str, a: usize, b: usize) -> CodePaste {
     let ls = text[..a].rfind('\n').map_or(0, |p| p + 1);
     if a == b {
-        return code_context(text, ls).is_some();
+        return if code_context(text, ls).is_some() { CodePaste::Text } else { CodePaste::Outside };
     }
-    // 字下げコードの開始位置は先頭の空白の後になる。選択末尾の行まで調べる。
     let limit = text[b..].find('\n').map_or(text.len(), |n| b + n);
     for (ev, range) in Parser::new_ext(text, options()).into_offset_iter() {
         if range.start > limit {
             break;
         }
         if let Event::Start(Tag::CodeBlock(kind)) = ev {
-            let start = if matches!(kind, CodeBlockKind::Indented) {
-                // 本文だけを選んだ場合は行頭の字下げが残り、引き続きコードになる。
-                text[..range.start].rfind('\n').map_or(0, |p| p + 1)
-            } else {
-                range.start
-            };
+            let line = text[..range.start].rfind('\n').map_or(0, |p| p + 1);
+            let mut start = range.start;
+            if matches!(kind, CodeBlockKind::Indented) {
+                for _ in 0..4 {
+                    match text[..start].as_bytes().last() {
+                        Some(b' ') => start -= 1,
+                        Some(b'\t') => { start -= 1; break; }
+                        _ => break,
+                    }
+                }
+            }
             let end = text[..range.end].trim_end_matches(['\r', '\n']).len();
-            if start < b && a < end && (a > start || b < end) {
-                return true;
+            if start < b && a < end {
+                if a > start || b < end {
+                    return CodePaste::Text;
+                }
+                if ls == line && start > line && matches!(&text[end..b], "" | "\n" | "\r\n") {
+                    return CodePaste::Whole { prefix_end: start, old_start: range.start, end };
+                }
             }
         }
     }
-    false
+    // パーサーが除いた末尾の空行も、Enter と同じ補助判定でコード内か調べる。
+    if text[ls..limit].trim_matches([' ', '\t', '>', '\r', '\n']).is_empty() {
+        if code_context(text, ls).is_some() {
+            return CodePaste::Text;
+        }
+    }
+    CodePaste::Outside
+}
+
+/// 親と選択外の項目・引用の並びを照合する。再試行でも元の文書の解析結果は共用する。
+pub(crate) fn table_replacement_check(old: &str, old_start: usize) -> impl Fn(&str, Range<usize>) -> bool {
+    fn structure(text: &str, at: usize, table_end: Option<usize>) -> Option<Vec<(TagEnd, bool)>> {
+        let mut tags = Vec::new();
+        let mut found = false;
+        for (event, r) in Parser::new_ext(text, options()).into_offset_iter() {
+            match event {
+                Event::Start(Tag::Table(_)) if r.start == at => {
+                    // 空行のない後続の段落などが表に取り込まれていないことも確かめる。
+                    if Some(text[..r.end].trim_end_matches(['\r', '\n']).len()) != table_end {
+                        return None;
+                    }
+                    found = true;
+                    tags.push((TagEnd::Table, true));
+                }
+                Event::Start(Tag::CodeBlock(_)) if table_end.is_none() && r.start == at => {
+                    found = true;
+                    tags.push((TagEnd::Table, true));
+                }
+                Event::Start(t @ (Tag::BlockQuote(_) | Tag::List(_) | Tag::Item)) =>
+                    tags.push((t.to_end(), true)),
+                Event::End(t @ (TagEnd::BlockQuote(_) | TagEnd::List(_) | TagEnd::Item)) =>
+                    tags.push((t, false)),
+                _ => {}
+            }
+        }
+        found.then_some(tags)
+    }
+    let before = structure(old, old_start, None);
+    move |new, range| before.is_some() && structure(new, range.start, Some(range.end)) == before
 }
 
 fn parsed_code_context(input: &str, line_start: usize, end: usize) -> Option<CodeContext> {
