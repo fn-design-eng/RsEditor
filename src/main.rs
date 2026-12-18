@@ -13216,6 +13216,7 @@ impl Ctl<'_> {
         let font = egui::FontId::monospace(self.sh.font_size);
         let show_ln = self.sh.show_line_numbers;
         let mut scroll_req = self.w.scroll_req.take();
+        let mut follow_cell = false;
         // 検索バーが開いていて検索語があるときだけ一致を強調する
         let find_on = self.w.find.open && !self.w.find.query.is_empty()
             && !(self.find_in_preview() && self.w.find.preview_query_too_large());
@@ -13227,14 +13228,15 @@ impl Ctl<'_> {
         let id = editor_id(d.id);
         // プレビューと共通の規則で、ソース欄へ挿入する原文と置換範囲を決める
         if !composing && d.is_md() {
-            if let Some((changed, caret)) = md_paste_table_in_source(ui.ctx(), id, &mut d.text, &mut self.w.status, self.w.md_html_content.as_ref()) {
+            if let Some((changed, _)) = md_paste_table_in_source(ui.ctx(), id, &mut d.text, &mut self.w.status, self.w.md_html_content.as_ref()) {
                 if changed {
                     d.edited();
                     d.last_edit_at = Some(ui.input(|i| i.time));
                     d.update_dirty();
                 }
                 // セルは編集欄より先に書き戻す。同じ値を貼り直してもキャレットは動く。
-                scroll_req = Some((d.id, caret));
+                scroll_req = None;
+                follow_cell = true;
                 ui.ctx().request_repaint();
             }
         }
@@ -13258,7 +13260,7 @@ impl Ctl<'_> {
         }
         // 行数は版が変わったときだけ数え直す
         let (_, line_count) = d.stats();
-        self.source_editor_lines(ui, font, show_ln, scroll_req, find_on, composing, line_count);
+        self.source_editor_lines(ui, font, show_ln, scroll_req, follow_cell, find_on, composing, line_count);
     }
 
     /// ソースの編集欄 (新しい編集欄 `srcedit`: 見えている行だけを扱う。設定「新しい編集欄を使う」のとき)。
@@ -13270,6 +13272,7 @@ impl Ctl<'_> {
         font: egui::FontId,
         show_ln: bool,
         scroll_req: Option<(u64, usize)>,
+        follow_cell: bool,
         find_on: bool,
         composing: bool,
         line_count: usize,
@@ -13281,7 +13284,7 @@ impl Ctl<'_> {
         let is_md = self.docs[self.w.active].is_md();
         let doc_id = self.docs[self.w.active].id;
         // 分割のスクロール位置の同期 (一致箇所へのスクロールの要求があるときは、そちらを優先する)
-        let src_set = self.w.md_sync.take_src_set(doc_id).filter(|_| scroll_req.is_none_or(|(r, _)| r != doc_id));
+        let src_set = self.w.md_sync.take_src_set(doc_id).filter(|_| !follow_cell && scroll_req.is_none_or(|(r, _)| r != doc_id));
         let d = &mut self.docs[self.w.active];
         let id = editor_id(d.id);
         let rev = d.rev;
@@ -13327,6 +13330,24 @@ impl Ctl<'_> {
                     set_offset_y: src_set,
                 };
                 let out = srcedit::show(ui, text, src_index, rev, &params);
+                if follow_cell {
+                    // 編集欄が報告する実際のキャレットと、表示範囲に収めた候補窓の基準位置。
+                    // 変換中の貼り付けはここに来ない。画面外にはみ出した分だけ移動する。
+                    if let Some(ime) = ui.ctx().output(|o| o.ime) {
+                        let mut delta = ime.cursor_rect.min - (ime.rect.min + egui::vec2(0.0, IME_AREA_GAP));
+                        if delta.x > 0.0 {
+                            delta.x += ime.cursor_rect.width();
+                        }
+                        if delta != egui::Vec2::ZERO {
+                            let scroll = ui.make_persistent_id(egui::Id::new(params.scroll_id));
+                            if let Some(mut state) = egui::scroll_area::State::load(ui.ctx(), scroll) {
+                                state.offset += delta;
+                                state.store(ui.ctx(), scroll);
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    }
+                }
                 if out.history_mismatch {
                     self.w.status = HISTORY_MISMATCH.into();
                 }
@@ -33125,6 +33146,48 @@ x");
 
     fn sel_of(ctx: &egui::Context, app: &TestApp) -> Option<(usize, usize)> {
         editor_sel(ctx, editor_id(app[0].id))
+    }
+
+    #[test]
+    fn review17_visible_scroll() {
+        let t = Tmp::new();
+        let body = format!("H | I\n---|---\n{}abc | def\n{}", "a | b\n".repeat(18), "a | b\n".repeat(130));
+        let start = body.find("abc").unwrap();
+        for raw in ["x","abc"] {
+            let (ctx,mut app,mut clock) = lines_app_named(&t,"visible.md",&body,start);
+            set_editor_sel(&ctx,editor_id(app[0].id),start,start+3);
+            let y = frame_hooked(&ctx,&mut app,&mut clock,vec![]).platform_output.ime.unwrap().cursor_rect.min.y;
+            frame_hooked(&ctx,&mut app,&mut clock,vec![egui::Event::Paste(raw.into())]);
+            for _ in 0..12 { frame_hooked(&ctx,&mut app,&mut clock,vec![]); }
+            let after = frame_hooked(&ctx,&mut app,&mut clock,vec![]).platform_output.ime.unwrap().cursor_rect.min.y;
+            assert_eq!(y,after);
+        }
+    }
+
+    #[test]
+    fn review17_offscreen_scroll() {
+        let t = Tmp::new();
+        let body = format!("H | I\n---|---\n{}abc | def\n{}", "a | b\n".repeat(80), "a | b\n".repeat(130));
+        let start = body.find("abc").unwrap();
+        for (above,raw) in [(false,"x".to_owned()),(true,"x".to_owned()),(false,"a".repeat(600)),(false,vec!["a\tb";70].join("\n"))] {
+            let (ctx,mut app,mut clock) = lines_app_named(&t,"outside.md",&body,start);
+            app.core.sh.wrap = false;
+            if above {
+                app.scroll_req = Some((app[0].id,body.len()-2));
+                for _ in 0..15 {frame_hooked(&ctx,&mut app,&mut clock,vec![]);}
+            }
+            set_editor_sel(&ctx,editor_id(app[0].id),start,start+3);
+            let before = frame_hooked(&ctx,&mut app,&mut clock,vec![]).platform_output.ime.unwrap().cursor_rect;
+            assert!(!ctx.screen_rect().contains(before.center()),"{before:?}");
+            // 分割表示でも、貼り付け直後に編集欄の端に丸められた位置までだけ動く。
+            let pasted = frame_hooked(&ctx,&mut app,&mut clock,vec![egui::Event::Paste(raw)]).platform_output.ime.unwrap();
+            let edge = pasted.rect.min + egui::vec2(0.0, IME_AREA_GAP);
+            for _ in 0..12 {frame_hooked(&ctx,&mut app,&mut clock,vec![]);}
+            let r = frame_hooked(&ctx,&mut app,&mut clock,vec![]).platform_output.ime.unwrap().cursor_rect;
+            assert!(ctx.screen_rect().contains(r.center()),"{r:?}");
+            assert!(if above {r.min.y<150.0} else {r.min.y>450.0},"{r:?}");
+            assert!((r.min - edge).length() <= 2.0, "{r:?} {edge:?}");
+        }
     }
 
     #[test]

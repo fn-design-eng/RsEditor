@@ -185,7 +185,7 @@ pub struct ItemCtx {
     /// リストの中での番号
     pub idx: usize,
     /// 同じリストの全項目
-    pub items: Vec<Range<usize>>,
+    pub items: std::sync::Arc<[Range<usize>]>,
     pub ordered: bool,
     pub task: Option<bool>,
     /// 項目の中のブロックの数 (本文のない項目は 0)
@@ -340,7 +340,7 @@ impl Walk<'_> {
                     self.footnote = outer;
                 }
                 BlockKind::List { ordered, items, .. } => {
-                    let ranges: Vec<Range<usize>> = items.iter().map(|it| it.src.clone()).collect();
+                    let ranges: std::sync::Arc<[Range<usize>]> = items.iter().map(|it| it.src.clone()).collect();
                     for (k, it) in items.iter().enumerate() {
                         let ctx = ItemCtx {
                             item: it.src.clone(),
@@ -709,7 +709,7 @@ pub fn merge_item(text: &str, c: &ItemCtx, target: &Range<usize>, merged_md: &st
 pub fn convert_list(text: &str, c: &ItemCtx, ordered: bool, para_start: Option<usize>, caret: Caret) -> Option<(String, Landing)> {
     let mut ed = Edits::default();
     let mut num = 1u64;
-    for r in &c.items {
+    for r in c.items.iter() {
         let m = parse_marker(text, r.start)?;
         let at_col = prefix_for(text, r.start).len();
         let new = if ordered { format!("{num}.") } else { "-".to_string() };
