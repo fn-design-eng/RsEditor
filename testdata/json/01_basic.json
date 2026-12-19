@@ -1,0 +1,51 @@
+{
+  "name": "RsEditor",
+  "version": "2.0.0",
+  "stable": false,
+  "rating": 4.5,
+  "license": null,
+  "tags": [
+    "editor",
+    "markdown",
+    "markdown2",
+    "just",
+    "abcd"
+  ],
+  "author": {
+    "name": "user1",
+    "mail": "user1@example.com"
+  },
+  "windows": [
+    {
+      "id": 1,
+      "tabs": [
+        "a.txt",
+        "b.md"
+      ],
+      "size": {
+        "w": 1200,
+        "h": 800
+      }
+    },
+    {
+      "id": 2,
+      "tabs": [],
+      "size": {
+        "w": 800,
+        "h": 600
+      }
+    }
+  ],
+  "empty_object": {},
+  "nested": {
+    "level1": {
+      "level2": {
+        "level3": {
+          "level4": "deep"
+        }
+      }
+    }
+  },
+  "special key with spaces": "パスは $[\"special key with spaces\"] になる",
+  "日本語のキー": "値も日本語"
+}

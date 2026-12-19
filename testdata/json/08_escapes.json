@@ -1,0 +1,8 @@
+{
+  "newline": "1 行目\n2 行目\tタブ",
+  "quote": "He said \"hello\" \\ backslash",
+  "unicode": "あいう 😀",
+  "lone_surrogate_1": { "\uD800": "対になっていないサロゲート" },
+  "same_after_unescape": { "a": 1, "a": 2 },
+  "numbers": [0, -1, 3.14, 1e10, -2.5E-3, 12345678901234567890]
+}

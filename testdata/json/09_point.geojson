@@ -1,0 +1,15 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": { "name": "地点 A" },
+      "geometry": { "type": "Point", "coordinates": [139.767, 35.681] }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "経路 B" },
+      "geometry": { "type": "LineString", "coordinates": [[139.70, 35.69], [139.74, 35.66], [139.77, 35.68]] }
+    }
+  ]
+}

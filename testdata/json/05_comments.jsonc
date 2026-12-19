@@ -1,0 +1,10 @@
+// .jsonc ではコメントと最後の余分な「,」を書ける
+{
+  /* エディタの設定 */
+  "editor.fontSize": 15,
+  "editor.wordWrap": "on", // 行末のコメント
+  "files.exclude": {
+    "**/target": true,
+    "**/.git": true,
+  },
+}
