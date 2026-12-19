@@ -2147,7 +2147,7 @@ mod tests {
     }
 
     /// 利用者が本文をホイールで動かしたフレームでは、見本の高さが変わっても、移動の要求を出し直さない
-    /// (引き戻さない)。動かしていなければ、出し直す
+    /// (引き戻さない)。動かしていなければ、出し直す (出し直した回数で見る)
     #[test]
     fn user_scroll_cancels_rearming_of_hit_scroll() {
         let p = syntax_page();
@@ -2175,7 +2175,12 @@ mod tests {
             let _ = ctx.run(raw, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| show_usage(ui, &mut st));
             });
-            assert_eq!(st.scroll_to.is_some(), !wheel, "wheel={wheel}");
+            // 1 回の run の中で描き直しが入ると、2 回目には高さが落ち着いて、要求が済むことがある
+            // (数式の組版がほかのテストで済んでいるとき)。なので、要求が残るかではなく、出し直したかを見る
+            assert_eq!(st.rearm_frames > 0, !wheel, "wheel={wheel}");
+            if wheel {
+                assert_eq!(st.scroll_to, None);
+            }
         }
     }
 
