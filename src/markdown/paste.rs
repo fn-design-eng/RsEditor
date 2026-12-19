@@ -863,17 +863,26 @@ pub(crate) enum SourcePaste {
 }
 
 pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Option<SourcePaste> {
+    source_at(text, a, b, content, false)
+}
+
+/// `from_mark`: 引用の行の頭の印の中から、印の後ろへずらして呼んだとき。そのときは既にある表のセルへは貼らない
+/// (利用者はセルの外にカーソルを置いている。外側の縦線の無い表では、印の後ろが最初のセルの中になる)。
+fn source_at(text: &str, a: usize, b: usize, content: &Content, from_mark: bool) -> Option<SourcePaste> {
     let span = a..b;
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let doc = super::parse(text);
-    // カーソルが引用の 2 行目以降の行の頭の印 (`>`・空白) の中にあれば、印の後ろにあるのと同じにする
-    // (段落でない行 — 表の行や `>` だけの行 — でも同じ。1 行目の頭は引用の外)。
-    if a == b {
+    // 表のデータを貼るとき、カーソルが引用の 2 行目以降の行の頭の印 (`>`・空白) の中にあれば、印の後ろに
+    // あるのと同じにする (段落でない行 — 表の行や `>` だけの行 — でも同じ。1 行目の頭は引用の外)。
+    // 文字や自前の段落は、元の位置にそのまま書く (写した `>` 付きの行を行の頭に入れられるように)。
+    let table_data = matches!(content, Content::Native(Native::Table(..)) | Content::Sheet(..) | Content::Html(_));
+    if a == b && table_data && !from_mark {
         let line = ops::line_start(text, a);
         let depth = quote_depth_at(text, &doc.blocks, line, 0);
         if depth > 0 {
             let row = text[line..ops::line_end(text, line)].trim_end_matches('\r').as_bytes();
-            let (mut i, mut left) = (0, depth);
+            // `mark`: 最後の `>` の後ろ。その後ろの空白の中は、今までどおり (外側の縦線の無い表ではセルの余白)。
+            let (mut i, mut left, mut mark) = (0, depth, 0);
             loop {
                 while i < row.len() && (row[i] == b' ' || row[i] == b'\t') {
                     i += 1;
@@ -881,14 +890,15 @@ pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Optio
                 if left > 0 && i < row.len() && row[i] == b'>' {
                     i += 1;
                     left -= 1;
+                    mark = i;
                 } else {
                     break;
                 }
             }
-            if a < line + i && left == 0 {
+            if a < line + mark && left == 0 {
                 // 書く位置をずらしたので、全文とカーソルで返す (呼び出し元は元の位置 a に書くため)
                 let p = line + i;
-                return match source(text, p, p, content)? {
+                return match source_at(text, p, p, content, true)? {
                     SourcePaste::Input(v) => {
                         Some(SourcePaste::Cells { new: format!("{}{v}{}", &text[..p], &text[p..]), caret: p + v.len() })
                     }
@@ -931,6 +941,13 @@ pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Optio
                 BlockKind::Code { .. } if a < part.end && (a == b || b > ops::line_start(text, src.start)) => {
                     dest = Destination::Code;
                     break;
+                }
+                // 既にある表の 2 行目以降 (区切りの行・データの行) の頭の印の中から来たときは断る (仕様)。
+                // 見出しの行の頭からは、セルではなく表の前への挿入として扱う。
+                BlockKind::Table { .. } if from_mark => {
+                    if ops::line_start(text, src.start) < line && line < src.end {
+                        return None;
+                    }
                 }
                 BlockKind::Table { .. } => {
                     if let Some((row, col, inner)) = tableops::paste_cell(text, block, root, &span) {
@@ -1052,7 +1069,7 @@ pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Optio
     Some(SourcePaste::Input(value))
 }
 
-/// 行の頭 `line` を、1 行目より後ろの行として含む引用の入れ子の数 (リストの中の引用も数える)。
+/// 行の頭 `line` を、1 行目より後ろの行として含む引用の入れ子の数 (リスト・脚注の中の引用も数える)。
 fn quote_depth_at(text: &str, blocks: &[Block], line: usize, nest: usize) -> usize {
     if nest > 64 {
         return 0;
@@ -1061,6 +1078,8 @@ fn quote_depth_at(text: &str, blocks: &[Block], line: usize, nest: usize) -> usi
         let inside = ops::line_start(text, b.src.start) < line && line < b.src.end;
         match &b.kind {
             BlockKind::Quote { blocks } if inside => return 1 + quote_depth_at(text, blocks, line, nest + 1),
+            // 脚注そのものは数えず、中の引用だけを数える
+            BlockKind::Footnote { blocks, .. } if inside => return quote_depth_at(text, blocks, line, nest + 1),
             BlockKind::List { items, .. } if inside => {
                 for item in items {
                     let d = quote_depth_at(text, &item.blocks, line, nest + 1);
@@ -2154,6 +2173,57 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// 34 回目: 引用の行の頭の印の中から印の後ろへずらすのは表のデータだけ。ずらした先が既にある表の
+    /// 2 行目以降 (外側の縦線の無い表の最初のセルの中も) なら断り、セルを上書きしない。脚注の中の引用も同じ。
+    #[test]
+    fn review34_quote_line_head_kinds() {
+        let fill = |src: &str, at: usize, r: Option<SourcePaste>| match r {
+            None => None,
+            Some(SourcePaste::Input(v)) => Some(format!("{}{v}{}", &src[..at], &src[at..])),
+            Some(SourcePaste::Cells { new, .. }) => Some(new),
+        };
+        let starts = |src: &str| -> Vec<usize> {
+            let mut v = vec![0];
+            v.extend(src.match_indices('\n').map(|(i, _)| i + 1));
+            v
+        };
+        for nl in ["\n", "\r\n"] {
+            // 外側の縦線の無い表・ある表: 区切りの行・データの行の頭 (`>` の左) からは断る。見出しの行の頭からは表の前に入る
+            for body in [
+                "> 説明\n>\n> 名前 | 数量\n> --- | ---\n> りんご | 10\n> みかん | 20",
+                "> 説明\n>\n> | 名前 | 数量 |\n> | --- | --- |\n> | りんご | 10 |\n> | みかん | 20 |",
+                "> 説明\n>\n> 名前 | 数量 |\n> --- | --- |\n> りんご | 10 |",
+            ] {
+                let src = body.replace('\n', nl);
+                let lines = starts(&src);
+                for (kind, s) in [("sheet", "新"), ("sheet", "ぶどう\t30"), ("html", "<table><tr><td>新</td></tr></table>")] {
+                    for &at in &lines[3..] {
+                        assert!(source(&src, at, at, &classify(formats(kind, s))).is_none(), "{src:?} {at}");
+                    }
+                    let at = lines[2];
+                    let new = fill(&src, at, source(&src, at, at, &classify(formats(kind, s)))).expect(&src);
+                    assert!(new.contains("りんご") && new.contains("名前"), "{new:?}");
+                    assert_eq!(quote_depth(&crate::markdown::parse(&new).blocks), 1, "{new:?}");
+                    assert_eq!(tables_and_code(&crate::markdown::parse(&new).blocks).0, 2, "{new:?}");
+                }
+            }
+            // 文字・自前の段落は元の位置 (行の一番左) に書く
+            let src = "> 最初の行\n> 既存の行".replace('\n', nl);
+            let at = starts(&src)[1];
+            let text = format!("> 追加の行{nl}");
+            let got = fill(&src, at, source(&src, at, at, &classify(formats("text", &text))));
+            assert_eq!(got, Some(format!("> 最初の行{nl}> 追加の行{nl}> 既存の行")));
+            // 脚注の中の引用でも、2 行目以降の `>` の左と右は同じ結果
+            let src = "本文[^a]\n\n[^a]: > 説明\n    >\n    > | a | b |\n    > | --- | --- |\n    > | c | d |\n".replace('\n', nl);
+            let at = starts(&src)[3];
+            let head = src[at..].find('>').unwrap() + 1;
+            let left = fill(&src, at, source(&src, at, at, &classify(formats("sheet", "新"))));
+            let right = fill(&src, at + head, source(&src, at + head, at + head, &classify(formats("sheet", "新"))));
+            assert!(left.is_some(), "{src:?}");
+            assert_eq!(left, right, "{src:?}");
         }
     }
 
