@@ -866,6 +866,37 @@ pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Optio
     let span = a..b;
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let doc = super::parse(text);
+    // カーソルが引用の 2 行目以降の行の頭の印 (`>`・空白) の中にあれば、印の後ろにあるのと同じにする
+    // (段落でない行 — 表の行や `>` だけの行 — でも同じ。1 行目の頭は引用の外)。
+    if a == b {
+        let line = ops::line_start(text, a);
+        let depth = quote_depth_at(text, &doc.blocks, line, 0);
+        if depth > 0 {
+            let row = text[line..ops::line_end(text, line)].trim_end_matches('\r').as_bytes();
+            let (mut i, mut left) = (0, depth);
+            loop {
+                while i < row.len() && (row[i] == b' ' || row[i] == b'\t') {
+                    i += 1;
+                }
+                if left > 0 && i < row.len() && row[i] == b'>' {
+                    i += 1;
+                    left -= 1;
+                } else {
+                    break;
+                }
+            }
+            if a < line + i && left == 0 {
+                // 書く位置をずらしたので、全文とカーソルで返す (呼び出し元は元の位置 a に書くため)
+                let p = line + i;
+                return match source(text, p, p, content)? {
+                    SourcePaste::Input(v) => {
+                        Some(SourcePaste::Cells { new: format!("{}{v}{}", &text[..p], &text[p..]), caret: p + v.len() })
+                    }
+                    cells => Some(cells),
+                };
+            }
+        }
+    }
     let all = parts(text, &doc.blocks);
     let block = placement(text, span.clone(), &all);
     let mut cell = None;
@@ -1019,6 +1050,30 @@ pub(crate) fn source(text: &str, a: usize, b: usize, content: &Content) -> Optio
         }
     };
     Some(SourcePaste::Input(value))
+}
+
+/// 行の頭 `line` を、1 行目より後ろの行として含む引用の入れ子の数 (リストの中の引用も数える)。
+fn quote_depth_at(text: &str, blocks: &[Block], line: usize, nest: usize) -> usize {
+    if nest > 64 {
+        return 0;
+    }
+    for b in blocks {
+        let inside = ops::line_start(text, b.src.start) < line && line < b.src.end;
+        match &b.kind {
+            BlockKind::Quote { blocks } if inside => return 1 + quote_depth_at(text, blocks, line, nest + 1),
+            BlockKind::List { items, .. } if inside => {
+                for item in items {
+                    let d = quote_depth_at(text, &item.blocks, line, nest + 1);
+                    if d > 0 {
+                        return d;
+                    }
+                }
+                return 0;
+            }
+            _ => {}
+        }
+    }
+    0
 }
 
 /// 表を書いた後のカーソルの位置。ふつうは `default` (書いた文字の終わり)。元の原文で選択の終わり `b` が、
@@ -2052,6 +2107,53 @@ mod tests {
             let b = src.find('#').unwrap();
             let Some(SourcePaste::Cells { new, caret }) = source(&src, 0, b, &classify(formats("sheet", "新"))) else { panic!() };
             assert!(new[caret..].starts_with("見出し"), "{new:?} {caret}");
+        }
+    }
+
+    /// 実機の確認: 表の入った引用の 2 行目以降の行の頭 (`>` の左) に表を貼ると、断られていた。
+    /// 引用の 2 行目以降では、`>` の左に貼っても右に貼っても同じ結果になる。
+    #[test]
+    fn device_quote_line_head() {
+        for nl in ["\n", "\r\n"] {
+            for body in [
+                "> 説明\n>\n> | a | b |\n> | --- | --- |\n> | c | d |\n>\n> 後",
+                "前\n\n> 説明\n>\n> | a | b |\n> | --- | --- |\n> | c | d |\n\n後",
+                "> 最初の説明\n> 補足情報",
+                "> > 入れ子\n> >\n> > | a |\n> > | --- |",
+            ] {
+                let src = body.replace('\n', nl);
+                let mut line = 0;
+                let mut prev_quoted = false;
+                for (k, l) in src.split_inclusive('\n').enumerate() {
+                    let head = l.len() - l.trim_start_matches(['>', ' ']).len();
+                    // 引用の 1 行目の頭は引用の外 (左と右で結果が違ってよい) なので、2 行目以降だけ比べる
+                    let quoted = l.starts_with('>');
+                    if prev_quoted && head > 0 {
+                        let left = source(&src, line, line, &classify(formats("sheet", "新")));
+                        let right = source(&src, line + head, line + head, &classify(formats("sheet", "新")));
+                        let text = |r: &Option<SourcePaste>, at: usize| match r {
+                            None => None,
+                            Some(SourcePaste::Input(v)) => Some(format!("{}{v}{}", &src[..at], &src[at..])),
+                            Some(SourcePaste::Cells { new, .. }) => Some(new.clone()),
+                        };
+                        assert_eq!(text(&left, line), text(&right, line + head), "{src:?} 行 {k}");
+                    }
+                    prev_quoted = quoted;
+                    line += l.len();
+                }
+                // 表の前の `>` だけの行・表の見出しの行の頭では貼れる
+                if body.contains("説明\n>\n") {
+                    for at in [src.find(&format!("{nl}>{nl}")).unwrap() + nl.len(), src.find("> | a").unwrap()] {
+                        let got = source(&src, at, at, &classify(formats("sheet", "新"))).expect(&src);
+                        let new = match got {
+                            SourcePaste::Input(v) => format!("{}{v}{}", &src[..at], &src[at..]),
+                            SourcePaste::Cells { new, .. } => new,
+                        };
+                        assert_eq!(quote_depth(&crate::markdown::parse(&new).blocks), 1, "{new:?}");
+                        assert!(new.contains("| 新 |") && new.contains("| a | b |"), "{new:?}");
+                    }
+                }
+            }
         }
     }
 
