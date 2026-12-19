@@ -1454,6 +1454,7 @@ fn md_paste_table_in_source(ctx: &egui::Context, id: egui::Id, text: &mut String
         match paste::source(text, a, b, &md_clipboard(raw, captured)) {
             Some(paste::SourcePaste::Input(value)) => {
                 *raw = value;
+                clear_paste_refusal(status);
                 return true;
             }
             Some(paste::SourcePaste::Cells { new, caret }) => {
@@ -1466,6 +1467,7 @@ fn md_paste_table_in_source(ctx: &egui::Context, id: egui::Id, text: &mut String
                     *status = "取り消しの履歴を用意できないため、貼り付けませんでした".into();
                     return false;
                 }
+                clear_paste_refusal(status);
                 follow = Some(pos);
             }
             None => *status = "原文や選択範囲の外の内容を保てないため、貼り付けませんでした".into(),
@@ -1491,6 +1493,14 @@ fn html_single_tsv(html: &str) -> Option<String> {
 #[cfg(test)]
 fn clipboard_html_table(html: &str, text: &str) -> bool {
     matches!(html_paste_kind(Some(html), text).content(text, None, None), paste::Content::Html(_))
+}
+
+/// 貼り付けがうまくいったら、前の貼り付けを断ったときの知らせだけを消す
+/// (残っていると、いま貼ったものが断られたように見える)。ほかの知らせ (保存したときなど) は残す。
+fn clear_paste_refusal(status: &mut String) {
+    if status.ends_with("貼り付けませんでした") {
+        *status = "準備完了".into();
+    }
 }
 
 #[cfg(test)]
@@ -17109,6 +17119,21 @@ mod undo_tests {
         assert!(clipboard_html_table("<table>\n<tr><th>A</th><th>B</th></tr></table>", "a\tb"));
         assert!(!clipboard_html_table("<pre>a\tb</pre>", "a\tb"));
         assert!(!clipboard_html_table("<tableau><td>", "a\tb"));
+    }
+
+    /// 貼り付けがうまくいったら、前に断ったときの知らせだけを消す
+    #[test]
+    fn paste_refusal_cleared_on_success() {
+        for (before, after) in [
+            ("原文や選択範囲の外の内容を保てないため、貼り付けませんでした", "準備完了"),
+            ("取り消しの履歴を用意できないため、貼り付けませんでした", "準備完了"),
+            ("保存しました", "保存しました"),
+            ("準備完了", "準備完了"),
+        ] {
+            let mut status = before.to_string();
+            clear_paste_refusal(&mut status);
+            assert_eq!(status, after);
+        }
     }
 
     #[test]
