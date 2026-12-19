@@ -2199,7 +2199,7 @@ mod tests {
             ] {
                 let src = body.replace('\n', nl);
                 let lines = starts(&src);
-                for (kind, s) in [("sheet", "新"), ("sheet", "ぶどう\t30"), ("html", "<table><tr><td>新</td></tr></table>")] {
+                for (kind, s) in [("sheet", "新"), ("sheet", "ぶどう\t30"), ("html", "<table><tr><td>新</td></tr></table>"), ("own", "")] {
                     for &at in &lines[3..] {
                         assert!(source(&src, at, at, &classify(formats(kind, s))).is_none(), "{src:?} {at}");
                     }
@@ -2214,8 +2214,10 @@ mod tests {
             let src = "> 最初の行\n> 既存の行".replace('\n', nl);
             let at = starts(&src)[1];
             let text = format!("> 追加の行{nl}");
-            let got = fill(&src, at, source(&src, at, at, &classify(formats("text", &text))));
-            assert_eq!(got, Some(format!("> 最初の行{nl}> 追加の行{nl}> 既存の行")));
+            for kind in ["text", "doc"] {
+                let got = fill(&src, at, source(&src, at, at, &classify(formats(kind, &text))));
+                assert_eq!(got, Some(format!("> 最初の行{nl}> 追加の行{nl}> 既存の行")), "{kind}");
+            }
             // 脚注の中の引用でも、2 行目以降の `>` の左と右は同じ結果
             let src = "本文[^a]\n\n[^a]: > 説明\n    >\n    > | a | b |\n    > | --- | --- |\n    > | c | d |\n".replace('\n', nl);
             let at = starts(&src)[3];
