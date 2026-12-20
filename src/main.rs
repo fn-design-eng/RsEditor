@@ -578,12 +578,11 @@ impl Doc {
         };
     }
 
-    /// (文字数, 行数)。版が変わったときだけ数え直す
+    /// (文字数, 行数)。版が変わったときだけ数え直す。文字数は改行と空白 (全角も) を数えない
     fn stats(&mut self) -> (usize, usize) {
         if !matches!(&self.stats, Some(s) if s.rev == self.rev) {
             let bytes = self.text.as_bytes();
-            // UTF-8 の先頭バイト (継続バイト 10xxxxxx 以外) の数 = 文字数
-            let chars = bytes.iter().filter(|&&b| (b & 0xC0) != 0x80).count();
+            let chars = count_non_blank(&self.text);
             let lines = bytes.iter().filter(|&&b| b == b'\n').count() + 1;
             self.stats = Some(DocStats {
                 rev: self.rev,
@@ -13513,6 +13512,32 @@ fn heading_label(level: u8) -> String {
     }
 }
 
+/// 改行・空白 (タブ・全角の空白など、Unicode の空白) を除いた文字数 (状態表示の「○ 文字」)。
+/// 大きなファイルでも速いよう、ASCII はバイトのまま見て、空白になりうる先頭バイト
+/// (0xC2・0xE1・0xE2・0xE3) の文字だけを読み解く
+fn count_non_blank(s: &str) -> usize {
+    let b = s.as_bytes();
+    let mut n = 0;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c < 0x80 {
+            n += usize::from(!c.is_ascii_whitespace() && c != 0x0B);
+            i += 1;
+        } else if matches!(c, 0xC2 | 0xE1 | 0xE2 | 0xE3) {
+            // `i` は文字の境目なので、ここから 1 文字読める
+            let ch = s[i..].chars().next().unwrap_or('\0');
+            n += usize::from(!ch.is_whitespace());
+            i += ch.len_utf8();
+        } else {
+            // 継続バイトは数えない (先頭バイトだけを 1 文字と数える)
+            n += usize::from((c & 0xC0) != 0x80);
+            i += 1;
+        }
+    }
+    n
+}
+
 /// 3 桁ごとにカンマで区切った数 (例: 100000 → "100,000")
 fn with_commas(n: usize) -> String {
     let digits = n.to_string();
@@ -21492,11 +21517,28 @@ body
     fn stats_cached_per_revision() {
         let mut d = Doc::blank(1, 1);
         d.text = "あい\nう\n".into();
-        assert_eq!(d.stats(), (5, 3));
+        assert_eq!(d.stats(), (3, 3));
         d.text.push_str("えお"); // 版を上げていないので、まだ古い値
-        assert_eq!(d.stats(), (5, 3));
+        assert_eq!(d.stats(), (3, 3));
         d.rev += 1;
-        assert_eq!(d.stats(), (7, 3));
+        assert_eq!(d.stats(), (5, 3));
+    }
+
+    /// 文字数は改行と空白 (半角・全角・タブ・そのほかの Unicode の空白) を数えない
+    #[test]
+    fn char_count_skips_newlines_and_blanks() {
+        assert_eq!(count_non_blank(""), 0);
+        assert_eq!(count_non_blank("あいう\nえお"), 5);
+        assert_eq!(count_non_blank("a b\tc\r\nd\x0B\x0Ce"), 5);
+        assert_eq!(count_non_blank("全\u{3000}角"), 2);
+        assert_eq!(count_non_blank("x\u{A0}\u{85}\u{1680}\u{2003}\u{2028}\u{202F}\u{205F}y"), 2);
+        // 空白でない、同じ先頭バイトの文字は数える (©=C2、‥=E2、「=E3、ሀ=E1)
+        assert_eq!(count_non_blank("©‥「ሀ"), 4);
+        // 4 バイトの文字 (絵文字) も 1 文字
+        assert_eq!(count_non_blank("😀 😀"), 2);
+        // char::is_whitespace と同じ結果になる
+        let s = "Ab　\u{2000}x\n\t😀©\u{3000}";
+        assert_eq!(count_non_blank(s), s.chars().filter(|c| !c.is_whitespace()).count());
     }
 
     /// 貼り付け・入力の改行は LF にそろえる (単独の CR が本文に入らない)
