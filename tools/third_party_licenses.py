@@ -72,9 +72,20 @@ def font_copyright(path: str) -> str:
             if nid != 0:
                 continue
             raw = data[offset + str_off + off : offset + str_off + off + length]
-            # Windows (3) と Unicode (0) は UTF-16BE、Macintosh (1) は Latin-1
-            text = raw.decode("utf-16-be" if pid in (0, 3) else "latin-1", errors="replace").strip()
-            found.setdefault(pid, text)
+            # Windows (3) と Unicode (0) は UTF-16BE、Macintosh の Roman (1, 0) は mac_roman。
+            # 読めない記録 (壊れた UTF-16 など) と、ほかの符号化の Macintosh の記録は使わない
+            if pid in (0, 3):
+                codec = "utf-16-be"
+            elif pid == 1 and eid == 0:
+                codec = "mac_roman"
+            else:
+                continue
+            try:
+                text = raw.decode(codec, errors="strict").strip()
+            except UnicodeDecodeError:
+                continue
+            if text:
+                found.setdefault(pid, text)
         return found.get(3) or found.get(0) or found.get(1) or ""
     return ""
 
