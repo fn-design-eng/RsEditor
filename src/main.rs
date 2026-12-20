@@ -1240,6 +1240,42 @@ fn clipboard_set_table(c: &view::TableCopy) -> bool {
     clipboard_set3(&c.tsv, &c.html, TABLE_CLIP_FORMAT, &c.md)
 }
 
+/// クリップボードを開いている間に持つ鍵。`OpenClipboard(0)` (ウィンドウ無し) は同じプロセスの別のスレッドからも
+/// 開けてしまうので、一方が `EmptyClipboard` で中身を捨てている最中に、もう一方がその中身を読まないよう、
+/// プロセスの中では 1 本ずつ開く (テストは並列に動き、同じクリップボードを使う)
+#[cfg(windows)]
+static CLIPBOARD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(windows)]
+thread_local! {
+    /// このスレッドが `CLIPBOARD_LOCK` を持っているか
+    static CLIPBOARD_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `CLIPBOARD_LOCK` を取る。このスレッドがすでに持っているとき (クリップボードの待ちの間に、ウィンドウの
+/// 処理が同じスレッドに割り込んだときなど) は取らない (同じスレッドなので重ならず、取り直すと固まる)
+#[cfg(windows)]
+fn clipboard_lock() -> Option<ClipboardGuard> {
+    if CLIPBOARD_HELD.with(|h| h.get()) {
+        return None;
+    }
+    let g = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    CLIPBOARD_HELD.with(|h| h.set(true));
+    Some(ClipboardGuard { _g: g })
+}
+
+#[cfg(windows)]
+struct ClipboardGuard {
+    _g: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(windows)]
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        CLIPBOARD_HELD.with(|h| h.set(false));
+    }
+}
+
 /// クリップボードに 3 つの形 (文字・HTML・RsEditor 用の形式 `fmt_name` の Markdown) で入れる。入れられたら true
 #[cfg(windows)]
 fn clipboard_set3(text: &str, html: &str, fmt_name: &str, md: &str) -> bool {
@@ -1272,6 +1308,7 @@ fn clipboard_set3(text: &str, html: &str, fmt_name: &str, md: &str) -> bool {
     let text: Vec<u8> = text.encode_utf16().chain([0]).flat_map(|u| u.to_le_bytes()).collect();
     let html: Vec<u8> = cf_html(html).into_bytes().into_iter().chain([0]).collect();
     let md: Vec<u8> = md.as_bytes().iter().copied().chain([0]).collect();
+    let _lock = clipboard_lock();
     // SAFETY: 開けたときだけ書き、必ず閉じる
     unsafe {
         if OpenClipboard(0) == 0 {
@@ -1302,6 +1339,7 @@ fn clipboard_private(fmt_name: &str) -> Option<String> {
     use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard};
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     let fmt = clipboard_format(fmt_name);
+    let _lock = clipboard_lock();
     // SAFETY: 開けたときだけ読み、読んだ範囲は確保された大きさの中。必ず閉じる
     let md = unsafe {
         if fmt == 0 || IsClipboardFormatAvailable(fmt) == 0 || OpenClipboard(0) == 0 {
@@ -17662,6 +17700,21 @@ mod app_tests {
         assert_eq!(status_items_to_show(100.0, 300.0, 60.0, 50.0), (false, false));
         // 改行混在の警告で改行の幅が大きいと、文字数より先に改行を隠すことはない
         assert_eq!(status_items_to_show(500.0, 300.0, 60.0, 190.0), (false, true));
+    }
+
+    /// 同じスレッドでクリップボードの鍵を重ねて取っても固まらない。外側を離すまで、別のスレッドは待つ
+    #[cfg(windows)]
+    #[test]
+    fn clipboard_lock_is_reentrant_on_the_same_thread() {
+        let outer = clipboard_lock();
+        assert!(outer.is_some());
+        assert!(clipboard_lock().is_none(), "同じスレッドでは取り直さない");
+        let other = std::thread::spawn(|| clipboard_lock().is_some());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!other.is_finished(), "別のスレッドは待つ");
+        drop(outer);
+        assert!(other.join().unwrap());
+        assert!(clipboard_lock().is_some(), "離したら、また取れる");
     }
 
     #[test]
