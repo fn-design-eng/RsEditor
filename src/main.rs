@@ -605,6 +605,18 @@ impl Doc {
         (s.chars, s.lines)
     }
 
+    /// ソースの編集欄の行の表を今の版に合わせ (合っていなければ作り直す)、表が文字数を持っていなければ、
+    /// 今の版で数えた文字数 (`stats` の値) を渡す。編集欄が描く前に呼ぶ (表を作り直した直後の最初の
+    /// 編集から、文字数を足し引きできるように)
+    fn prepare_src_index(&mut self) {
+        self.src_index.ensure(&self.text, self.rev);
+        if self.src_index.non_blank().is_none() {
+            if let Some(s) = self.stats.as_ref().filter(|s| s.rev == self.rev) {
+                self.src_index.set_non_blank(s.chars);
+            }
+        }
+    }
+
     /// 検索結果が古ければ作り直す
     fn ensure_matches(&mut self, query: &str, case_sensitive: bool) {
         let fresh = matches!(
@@ -13287,6 +13299,9 @@ impl Ctl<'_> {
         }
         // 行数は版が変わったときだけ数え直す
         let (_, line_count) = d.stats();
+        // 編集欄が描く前に行の表を今の版に合わせ、数えた文字数を渡しておく (表を作り直した直後の
+        // 最初の編集から、文字数を足し引きできるように)
+        d.prepare_src_index();
         self.source_editor_lines(ui, font, show_ln, scroll_req, follow_paste, find_on, composing, line_count);
     }
 
@@ -21556,6 +21571,28 @@ body
             let one = c.encode_utf8(&mut buf);
             assert_eq!(count_non_blank(one), usize::from(!c.is_whitespace()), "U+{:04X}", c as u32);
         }
+    }
+
+    /// ファイルを開いた直後 (行の表がまだ無い) でも、編集欄が描く前に表へ文字数を渡すので、
+    /// 最初の編集から足し引きになり、全体を数え直さない
+    #[test]
+    fn first_edit_after_open_does_not_recount() {
+        let mut d = Doc::blank(1, 1);
+        d.text = "あ い\nう".into();
+        d.rev = 3;
+        // 描くフレーム: 状態表示が数え、編集欄の前に表を合わせる
+        assert_eq!(d.stats(), (3, 2));
+        d.prepare_src_index();
+        assert_eq!(d.src_index.non_blank(), Some(3));
+        // 同じフレームで最初の 1 文字を打つ (編集欄が表を足し引きし、上げた版に合っていると記す)
+        d.text.push('え');
+        d.src_index.apply_edit(&d.text, d.text.len() - 'え'.len_utf8(), "", "え");
+        d.src_index.mark(d.rev + 1);
+        d.edited();
+        // 表の値を使っている (全体を数えていない) ことを、わざと違う値で確かめる
+        assert_eq!(d.src_index.non_blank(), Some(4));
+        d.src_index.set_non_blank(40);
+        assert_eq!(d.stats(), (40, 2));
     }
 
     /// 編集欄の行の表が今の版に合っていれば、文字数・行数は表の値を使い、全体を数え直さない。
