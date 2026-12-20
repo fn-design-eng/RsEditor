@@ -1792,7 +1792,7 @@ fn render_footnotes(cx: &mut Cx, ui: &mut egui::Ui, blocks: &[Block], id: egui::
                 if cx.ed.is_some() {
                     edit::render_empty_item(cx, ui, b.src.start);
                 } else {
-                    ui.label(egui::RichText::new("（空の脚注）").color(cx.th.weak));
+                    ui.label(egui::RichText::new("（空の脚注）").font(FontId::new(size, cx.th.family.clone())).color(cx.th.weak));
                 }
             } else {
                 render_blocks(cx, ui, inner, id.with(("md_fn", i)), false);
@@ -1955,7 +1955,7 @@ fn render_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, id: egui::Id) {
         BlockKind::Footnote { label, blocks } => {
             // 入れ物の中に書いた脚注の本文 (最上位のものは文書の最後にまとめて描く): その場所に描く
             let num = footnote_number(label);
-            ui.label(egui::RichText::new(format!("{num}.")).size(size * 0.85).color(cx.th.weak));
+            ui.label(egui::RichText::new(format!("{num}.")).font(FontId::new(size * 0.85, cx.th.family.clone())).color(cx.th.weak));
             egui::Frame::none().inner_margin(egui::Margin { left: size * 1.5, ..Default::default() }).show(ui, |ui| {
                 render_blocks(cx, ui, blocks, id, false);
             });

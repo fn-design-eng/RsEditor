@@ -8,7 +8,8 @@ cargo metadata から Windows (x86_64-pc-windows-msvc) 向けの通常依存
 をまとめて書き出す。クレート自身の本文と、同梱アセット (フォント) のライセンスは
 別々に集める。ソースに本文が無いクレートは tools/licenses/ に保存した上流の本文を使い、
 manifest.json の SHA-256 と版を検証する。解決できないクレートがあればエラー終了する。
-このリポジトリに同梱するフォント (assets/fonts/ の .ttf) と、そのライセンス本文 (同じフォルダの .txt) も載せる。
+このリポジトリに同梱するフォント (assets/fonts/ の .ttf) と、その著作権表示 (フォントの name テーブル) と
+ライセンス本文 (同じフォルダの .txt) も載せる。
 """
 
 import hashlib
@@ -51,6 +52,31 @@ def manifest_bodies(manifest: dict, key: str):
         text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").strip()
         out.append((rel, text))
     return out
+
+
+def font_copyright(path: str) -> str:
+    """TrueType フォントの name テーブルから著作権表示 (nameID 0) を取り出す。無ければ空文字。"""
+    import struct
+
+    with open(path, "rb") as fh:
+        data = fh.read()
+    num_tables = struct.unpack_from(">H", data, 4)[0]
+    for i in range(num_tables):
+        tag, _, offset, _ = struct.unpack_from(">4sIII", data, 12 + 16 * i)
+        if tag != b"name":
+            continue
+        _, count, str_off = struct.unpack_from(">HHH", data, offset)
+        found = {}
+        for k in range(count):
+            pid, eid, lid, nid, length, off = struct.unpack_from(">HHHHHH", data, offset + 6 + 12 * k)
+            if nid != 0:
+                continue
+            raw = data[offset + str_off + off : offset + str_off + off + length]
+            # Windows (3) と Unicode (0) は UTF-16BE、Macintosh (1) は Latin-1
+            text = raw.decode("utf-16-be" if pid in (0, 3) else "latin-1", errors="replace").strip()
+            found.setdefault(pid, text)
+        return found.get(3) or found.get(0) or found.get(1) or ""
+    return ""
 
 
 def read_text(path: str) -> str:
@@ -115,7 +141,12 @@ def main() -> None:
     if bundled:
         # クレートの一覧 (「  名前 版  (ライセンス)」) とは別に書く (ヘルプの試験が一覧を Cargo.lock と比べるため)
         lines.append("同梱フォント / Bundled fonts:")
-        lines.extend(f"- {f} (assets/fonts)" for f in bundled)
+        for f in bundled:
+            notice = font_copyright(os.path.join(fonts_dir, f))
+            if not notice:
+                sys.exit(f"error: assets/fonts/{f} に著作権表示 (name テーブルの nameID 0) がありません")
+            lines.append(f"- {f} (assets/fonts)")
+            lines.append(f"  {notice}")
         lines.append("")
 
     # 本文が同じライセンスは 1 回だけ書き、使っているクレートを列挙する

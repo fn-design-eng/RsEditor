@@ -261,6 +261,7 @@ This program includes the following open source software.
 
 同梱フォント / Bundled fonts:
 - Ubuntu-Bold.ttf (assets/fonts)
+  Copyright 2011 Canonical Ltd.  Licensed under the Ubuntu Font Licence 1.0
 
 ==============================================================================
 Used by:
