@@ -32,6 +32,10 @@ pub struct LineIndex {
     /// 各行の先頭の文字位置 (最初は 0)
     chars: Vec<usize>,
     total_chars: usize,
+    /// 改行・空白を除いた文字数 (状態表示の「○ 文字」)。表を作ったときは数えず (`None`)、
+    /// 状態表示が全体を数えたときに `set_non_blank` で受け取る。以降は編集に合わせて足し引きする。
+    /// カーソルの位置に使う `total_chars` とは別のもの
+    non_blank: Option<usize>,
     /// いちばん長い行のバイト数 (横の大きさの見積もり)
     max_line_bytes: usize,
     /// 長い行を初めて縮めたときに作る、バイト数ごとの行数。
@@ -217,6 +221,16 @@ impl LineIndex {
         self.total_chars
     }
 
+    /// 改行・空白を除いた文字数 (まだ受け取っていなければ `None`)
+    pub fn non_blank(&self) -> Option<usize> {
+        self.non_blank
+    }
+
+    /// 改行・空白を除いた文字数を受け取る (この表が合っている本文を全体で数えた値)
+    pub fn set_non_blank(&mut self, n: usize) {
+        self.non_blank = Some(n);
+    }
+
     /// バイト位置 `b` を含む行
     pub fn line_of_byte(&self, b: usize) -> usize {
         self.bytes.partition_point(|&s| s <= b) - 1
@@ -288,8 +302,10 @@ impl LineIndex {
         let mut new_b = Vec::new();
         let mut new_c = Vec::new();
         let mut nc = 0usize;
+        let mut ins_non_blank = 0usize;
         for (i, ch) in ins.char_indices() {
             nc += 1;
+            ins_non_blank += usize::from(!ch.is_whitespace());
             if ch == '\n' {
                 new_b.push(a + i + 1);
                 new_c.push(at_char + nc);
@@ -331,6 +347,10 @@ impl LineIndex {
             *v = (*v as isize + dc) as usize;
         }
         self.total_chars = (self.total_chars as isize + dc) as usize;
+        if let Some(n) = &mut self.non_blank {
+            // 空白かどうかは 1 文字ずつ決まるので、取り除いた分と入れた分だけで足し引きできる
+            *n = (*n + ins_non_blank).saturating_sub(removed.chars().filter(|c| !c.is_whitespace()).count());
+        }
         self.len = text.len();
         let mut new_max = 0;
         for line in la..=la + added {
@@ -2180,6 +2200,16 @@ mod tests {
         assert_eq!(idx.total_chars, fresh.total_chars);
         assert_eq!(idx.len, fresh.len);
         assert_eq!(idx.max_line_bytes, fresh.max_line_bytes);
+        // 改行・空白を除いた文字数は、足し引きした値が全体を数えた値と同じ
+        let non_blank = text.chars().filter(|c| !c.is_whitespace()).count();
+        assert_eq!(idx.non_blank, Some(non_blank), "non_blank for {text:?}");
+    }
+
+    /// 全体を数えた文字数を渡した表 (足し引きを始める表)
+    fn counted(text: &str) -> LineIndex {
+        let mut idx = LineIndex::build(text);
+        idx.set_non_blank(text.chars().filter(|c| !c.is_whitespace()).count());
+        idx
     }
 
     #[test]
@@ -2211,10 +2241,16 @@ mod tests {
             ("", 0, 0, "a\nb\n"),
             ("あ\nい\nう", 4, 8, "えお"),
             ("x\n", 2, 2, "y"),
+            // 空白・全角の空白・タブを入れる・消す・空白でない文字と入れ替える
+            ("a b\tc", 1, 2, "\u{3000}"),
+            ("a\u{3000}b", 1, 4, "x y"),
+            ("東京\u{3000}都\n", 0, 12, "大阪"),
+            ("  \n\t", 0, 4, ""),
+            ("abc", 1, 2, " \r\n "),
         ];
         for &(t, a, b, ins) in cases {
             let mut text = t.to_owned();
-            let mut idx = LineIndex::build(&text);
+            let mut idx = counted(&text);
             let removed = text[a..b].to_owned();
             text.replace_range(a..b, ins);
             idx.apply_edit(&text, a, &removed, ins);
@@ -2291,10 +2327,10 @@ mod tests {
     fn undo_keeps_index_in_sync() {
         let mut h = History::default();
         let mut t = String::from("aa\nbb\ncc");
-        let mut idx = LineIndex::build(&t);
+        let mut idx = counted(&t);
         idx.set_wrap(Some((50.0, 10.0)));
         idx.set_rows(0, 7);
-        for (i, (at, rem, ins)) in [(4usize, "", "X\nY"), (0, "aa\n", ""), (2, "", "あい\n")].into_iter().enumerate() {
+        for (i, (at, rem, ins)) in [(4usize, "", "X\nY"), (0, "aa\n", ""), (2, "", "あ\u{3000}い\n"), (0, "b", " \t")].into_iter().enumerate() {
             t.replace_range(at..at + rem.len(), ins);
             idx.apply_edit(&t, at, rem, ins);
             h.record(Edit { at, removed: rem.into(), inserted: ins.into() }, r(0), r(0), EditKind::Other, i as f64);
@@ -2723,7 +2759,7 @@ mod tests {
     #[test]
     fn width_cache_tracks_lines_without_rescanning_short_edits() {
         let mut text = format!("{}0123456789\nabcdef", "x\n".repeat(5000));
-        let mut idx = LineIndex::build(&text);
+        let mut idx = counted(&text);
         idx.note_width(5000, 95.0);
         let edit = |idx: &mut LineIndex, text: &mut String, a: usize, b: usize, ins: &str| {
             let old = text[a..b].to_owned();

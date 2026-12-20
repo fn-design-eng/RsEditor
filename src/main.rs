@@ -578,12 +578,23 @@ impl Doc {
         };
     }
 
-    /// (文字数, 行数)。版が変わったときだけ数え直す。文字数は改行と空白 (全角も) を数えない
+    /// (文字数, 行数)。版が変わったときだけ数え直す。文字数は改行と空白 (全角も) を数えない。
+    /// ソースの編集欄の行の表が今の版に合っていて、文字数を持っていれば、それを使う (編集欄での
+    /// 入力・削除・元に戻すなどは、表が編集の分だけ足し引きするので、大きな文書でも全体を数えない)。
+    /// 全体を数えたときは、表が今の版に合っていれば、その値を表に渡す
     fn stats(&mut self) -> (usize, usize) {
         if !matches!(&self.stats, Some(s) if s.rev == self.rev) {
-            let bytes = self.text.as_bytes();
-            let chars = count_non_blank(&self.text);
-            let lines = bytes.iter().filter(|&&b| b == b'\n').count() + 1;
+            let fits = self.src_index.fits(&self.text, self.rev);
+            let (chars, lines) = match self.src_index.non_blank().filter(|_| fits) {
+                Some(n) => (n, self.src_index.lines()),
+                None => {
+                    let n = count_non_blank(&self.text);
+                    if fits {
+                        self.src_index.set_non_blank(n);
+                    }
+                    (n, self.text.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1)
+                }
+            };
             self.stats = Some(DocStats {
                 rev: self.rev,
                 chars,
@@ -21539,6 +21550,47 @@ body
         // char::is_whitespace と同じ結果になる
         let s = "Ab　\u{2000}x\n\t😀©\u{3000}";
         assert_eq!(count_non_blank(s), s.chars().filter(|c| !c.is_whitespace()).count());
+        // すべての文字 (サロゲートを除く) で、1 文字ずつ char::is_whitespace と食い違わない
+        let mut buf = [0u8; 4];
+        for c in (0..=0x10FFFFu32).filter_map(char::from_u32) {
+            let one = c.encode_utf8(&mut buf);
+            assert_eq!(count_non_blank(one), usize::from(!c.is_whitespace()), "U+{:04X}", c as u32);
+        }
+    }
+
+    /// 編集欄の行の表が今の版に合っていれば、文字数・行数は表の値を使い、全体を数え直さない。
+    /// 合っていなければ全体を数え、表が今の版に合っていれば、その値を表に渡す
+    #[test]
+    fn stats_use_source_index_when_it_fits() {
+        let mut d = Doc::blank(1, 1);
+        d.text = "あ い\nう".into();
+        d.rev = 5;
+        // 表が無い (版が合わない): 全体を数える
+        assert_eq!(d.stats(), (3, 2));
+        assert_eq!(d.src_index.non_blank(), None);
+        // 表を今の版で作った: 次に全体を数えたとき、値を表に渡す
+        d.src_index.ensure(&d.text, d.rev);
+        d.rev += 1;
+        d.src_index.mark(d.rev);
+        assert_eq!(d.stats(), (3, 2));
+        assert_eq!(d.src_index.non_blank(), Some(3));
+        // 編集欄で編集した (表が足し引きして、上げた版に合っていると記す): 表の値を使う
+        let before = d.text.clone();
+        d.text.push_str("\n\u{3000}えお");
+        d.src_index.apply_edit(&d.text, before.len(), "", "\n\u{3000}えお");
+        d.src_index.mark(d.rev + 1);
+        d.edited();
+        assert_eq!(d.src_index.non_blank(), Some(5));
+        assert_eq!(d.stats(), (5, 3));
+        // 表の値を使っている (全体を数えていない) ことを、わざと違う値で確かめる
+        d.src_index.set_non_blank(42);
+        d.rev += 1;
+        d.src_index.mark(d.rev);
+        assert_eq!(d.stats().0, 42);
+        // 編集欄を通らずに本文が変わった (表の版が古い): 全体を数え直す
+        d.text.push('か');
+        d.edited();
+        assert_eq!(d.stats(), (6, 3));
     }
 
     /// 貼り付け・入力の改行は LF にそろえる (単独の CR が本文に入らない)
