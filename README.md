@@ -52,4 +52,4 @@ pwsh tools\package.ps1
 
 [MIT License](LICENSE)
 
-使用しているライブラリのライセンスは、配布アーカイブ内の `THIRD_PARTY_LICENSES.txt` にまとめています（`tools\third_party_licenses.py` で生成）。
+使用しているライブラリと同梱フォント（Ubuntu Bold）のライセンスは、配布アーカイブ内の `THIRD_PARTY_LICENSES.txt` にまとめています（`tools\third_party_licenses.py` で生成）。

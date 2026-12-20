@@ -14935,11 +14935,11 @@ fn setup_fonts(ctx: &egui::Context) {
     ctx.set_fonts(build_font_definitions());
 }
 
-/// 太字 (`view::BOLD_FAMILY`) と通常の文字 (Proportional) を同じ行に混ぜたときの、
+/// 太字 (`view::BOLD_FAMILY`) と通常の文字 (`normal`) を同じ行に混ぜたときの、
 /// ラテン文字の基準線 (glyph.pos.y) の差 (太字 − 通常)。`sizes` の各文字サイズで測る。
 /// 太字のフォントが無ければ `None`。
 /// 太字用フォントの行の高さ・ascent が Proportional の先頭 (Ubuntu) と違うと、太字だけ下がる
-fn bold_baseline_diffs(defs: &egui::FontDefinitions, sizes: &[f32], ppp: f32) -> Option<Vec<f32>> {
+fn bold_baseline_diffs(defs: &egui::FontDefinitions, normal: &egui::FontFamily, sizes: &[f32], ppp: f32) -> Option<Vec<f32>> {
     let bold = egui::FontFamily::Name(view::BOLD_FAMILY.into());
     if !defs.families.contains_key(&bold) {
         return None;
@@ -14950,7 +14950,7 @@ fn bold_baseline_diffs(defs: &egui::FontDefinitions, sizes: &[f32], ppp: f32) ->
         .map(|&size| {
             let mut job = egui::text::LayoutJob::default();
             job.wrap.max_width = f32::INFINITY;
-            for family in [egui::FontFamily::Proportional, bold.clone()] {
+            for family in [normal.clone(), bold.clone()] {
                 job.append(
                     "A",
                     0.0,
@@ -15003,7 +15003,7 @@ fn bold_baseline_tweak(defs: &mut egui::FontDefinitions) {
         if let Some(data) = small.font_data.get_mut("jp_bold") {
             data.tweak.baseline_offset_factor = f;
         }
-        bold_baseline_diffs(small, &[MEASURE], 1.0).and_then(|v| v.first().copied())
+        bold_baseline_diffs(small, &egui::FontFamily::Proportional, &[MEASURE], 1.0).and_then(|v| v.first().copied())
     };
     let (Some(d0), Some(d1)) = (measure(&mut small, 0.0), measure(&mut small, PROBE)) else {
         return;
@@ -15023,17 +15023,16 @@ fn bold_baseline_tweak(defs: &mut egui::FontDefinitions) {
 /// 英字 (Proportional の先頭のフォント) と日本語の本文のフォント (`jp_ui`) を同じ行に並べたときの、
 /// 「国」と「H」の字形の上下の中心の差 (国 − H、下向きが正)。
 /// 戻り値は (混ぜたとき, 日本語のフォントだけのとき)。フォントが無ければ `None`
-fn cjk_center_diffs(defs: &egui::FontDefinitions, size: f32, ppp: f32) -> Option<(f32, f32)> {
-    let latin = defs.families.get(&egui::FontFamily::Proportional)?.first()?.clone();
-    if latin == "jp_ui" || !defs.font_data.contains_key("jp_ui") {
+fn cjk_center_diffs(defs: &egui::FontDefinitions, latin: &str, jp: &str, size: f32, ppp: f32) -> Option<(f32, f32)> {
+    if latin == jp {
         return None;
     }
     let mut small = egui::FontDefinitions::empty();
-    small.font_data.insert(latin.clone(), defs.font_data.get(&latin)?.clone());
-    small.font_data.insert("jp_ui".into(), defs.font_data.get("jp_ui")?.clone());
+    small.font_data.insert(latin.to_owned(), defs.font_data.get(latin)?.clone());
+    small.font_data.insert(jp.to_owned(), defs.font_data.get(jp)?.clone());
     let native = egui::FontFamily::Name("jp_only".into());
-    small.families.insert(egui::FontFamily::Proportional, vec![latin, "jp_ui".into()]);
-    small.families.insert(native.clone(), vec!["jp_ui".into()]);
+    small.families.insert(egui::FontFamily::Proportional, vec![latin.to_owned(), jp.to_owned()]);
+    small.families.insert(native.clone(), vec![jp.to_owned()]);
     let fonts = egui::epaint::text::Fonts::new(ppp, 8192, small);
     let diff = |family: egui::FontFamily| -> Option<f32> {
         let g = fonts.layout_no_wrap("H国".into(), egui::FontId::new(size, family), egui::Color32::WHITE);
@@ -15053,11 +15052,19 @@ fn cjk_center_diffs(defs: &egui::FontDefinitions, size: f32, ppp: f32) -> Option
 /// (行の高さ・基準線の値は変わらない)。丸めの誤差が無視できる大きな文字で測り、文字サイズに比例してずらす。
 /// 補正の効き方はフォントの寸法で変わるので、補正 0 と補正 `PROBE` の 2 回の差から、差が 0 になる補正を直線で求める
 fn cjk_offset_tweak(defs: &mut egui::FontDefinitions) {
+    let Some(latin) = defs.families.get(&egui::FontFamily::Proportional).and_then(|l| l.first()).cloned() else {
+        return;
+    };
+    cjk_offset_tweak_for(defs, &latin, "jp_ui");
+}
+
+/// `cjk_offset_tweak` の、英字のフォント `latin` と日本語のフォント `jp` を指定する版
+fn cjk_offset_tweak_for(defs: &mut egui::FontDefinitions, latin: &str, jp: &str) {
     const MEASURE: f32 = 400.0;
     const PROBE: f32 = 0.1;
     let mut measure = |f: f32| -> Option<f32> {
-        defs.font_data.get_mut("jp_ui")?.tweak.y_offset_factor = f;
-        let (mix, native) = cjk_center_diffs(defs, MEASURE, 1.0)?;
+        defs.font_data.get_mut(jp)?.tweak.y_offset_factor = f;
+        let (mix, native) = cjk_center_diffs(defs, latin, jp, MEASURE, 1.0)?;
         Some(mix - native)
     };
     let (d0, d1) = (measure(0.0), measure(PROBE));
@@ -15067,7 +15074,7 @@ fn cjk_offset_tweak(defs: &mut egui::FontDefinitions) {
         _ => 0.0,
     };
     let f = if f.is_finite() && f.abs() < 0.2 { f } else { 0.0 };
-    if let Some(data) = defs.font_data.get_mut("jp_ui") {
+    if let Some(data) = defs.font_data.get_mut(jp) {
         data.tweak.y_offset_factor = f;
     }
 }
@@ -15149,7 +15156,114 @@ fn build_font_definitions() -> egui::FontDefinitions {
         // 太字だけ下がらないように、基準線を通常の文字に合わせる (jp_ui など他のフォントは変えない)
         bold_baseline_tweak(&mut fonts);
     }
+    // Markdown のプレビューの本文と太字は、画面の部品の文字とは別の家族で整える
+    preview_fonts(&mut fonts);
     fonts
+}
+
+/// プレビューの太字の英字 (Ubuntu Bold。Ubuntu Font Licence 1.0、assets/fonts/UFL.txt)
+const UBUNTU_BOLD: &[u8] = include_bytes!("../assets/fonts/Ubuntu-Bold.ttf");
+
+/// Markdown のプレビューの本文 (`view::TEXT_FAMILY`) と太字 (`view::BOLD_FAMILY`) の家族を作る。
+/// - 英字は Ubuntu (本文は Light、太字は Bold)。数字の背の高さを日本語のフォントの数字に合わせて拡大する
+/// - 日本語と全角の記号は日本語のフォント (本文はメイリオ、太字はメイリオの太字)。
+///   絵文字・アイコンのフォントより前に置き、（）！？○★ などを日本語の文字と同じ書体で描く
+/// - 日本語の字形は、英字と並べても浮かないように下げ、太字の日本語は本文の日本語と同じ高さにする
+///
+/// 画面の部品 (メニュー・状態表示など) の `Proportional` は変えない。日本語のフォントが無ければ何もしない
+/// (プレビューは `Proportional` で描く)
+fn preview_fonts(defs: &mut egui::FontDefinitions) {
+    let (Some(latin), Some(jp)) = (defs.font_data.get("Ubuntu-Light").cloned(), defs.font_data.get("jp_ui").cloned()) else {
+        return;
+    };
+    let mut md_latin = latin;
+    md_latin.tweak = Default::default();
+    let mut md_jp = jp;
+    md_jp.tweak = Default::default();
+    let mut md_latin_bold = egui::FontData::from_static(UBUNTU_BOLD);
+    defs.font_data.insert("md_latin".into(), md_latin.clone());
+    defs.font_data.insert("md_jp".into(), md_jp);
+    if let Some(s) = latin_scale(defs, "md_latin", "md_jp") {
+        md_latin_bold.tweak.scale = s;
+        if let Some(d) = defs.font_data.get_mut("md_latin") {
+            d.tweak.scale = s;
+        }
+    }
+    defs.font_data.insert("md_latin_bold".into(), md_latin_bold);
+    // 英字と日本語のほかは Proportional と同じ (絵文字・アイコン・ハングル・簡体字)
+    let rest: Vec<String> = defs
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .map(|l| l.iter().filter(|n| *n != "Ubuntu-Light" && *n != "jp_ui").cloned().collect())
+        .unwrap_or_default();
+    let text = egui::FontFamily::Name(view::TEXT_FAMILY.into());
+    let mut list = vec!["md_latin".to_owned(), "md_jp".to_owned()];
+    list.extend(rest.iter().cloned());
+    defs.families.insert(text.clone(), list);
+    cjk_offset_tweak_for(defs, "md_latin", "md_jp");
+    if defs.font_data.contains_key("jp_bold") {
+        // 太字の家族は、プレビューだけが使う。英字は Ubuntu Bold、日本語はメイリオの太字
+        let mut list = vec!["md_latin_bold".to_owned(), "jp_bold".to_owned(), "md_jp".to_owned()];
+        list.extend(rest);
+        defs.families.insert(egui::FontFamily::Name(view::BOLD_FAMILY.into()), list);
+        if let Some(d) = defs.font_data.get_mut("jp_bold") {
+            d.tweak = Default::default();
+        }
+        bold_cjk_tweak(defs, &text);
+    }
+}
+
+/// 英字のフォント `latin` の数字「0」の背の高さを、日本語のフォント `jp` の「0」に合わせる拡大率。
+/// 測れない・極端な値なら `None`
+fn latin_scale(defs: &egui::FontDefinitions, latin: &str, jp: &str) -> Option<f32> {
+    const MEASURE: f32 = 400.0;
+    let h = |name: &str| -> Option<f32> {
+        let mut small = egui::FontDefinitions::empty();
+        small.font_data.insert(name.to_owned(), defs.font_data.get(name)?.clone());
+        small.families.insert(egui::FontFamily::Proportional, vec![name.to_owned()]);
+        let fonts = egui::epaint::text::Fonts::new(1.0, 8192, small);
+        let g = fonts.layout_no_wrap("0".into(), egui::FontId::proportional(MEASURE), egui::Color32::WHITE);
+        Some(g.rows.first()?.glyphs.first()?.uv_rect.size.y)
+    };
+    let s = h(jp)? / h(latin)?;
+    (s.is_finite() && (0.8..1.4).contains(&s)).then_some(s)
+}
+
+/// 太字の日本語の字形を、本文 (`normal`) の日本語と同じ高さに合わせる (`jp_bold` の `y_offset_factor`)。
+/// 本文と太字の「国」を同じ行に並べ、字形の上下の中心の差が 0 になる補正を、補正 0 と `PROBE` の 2 回の差から直線で求める
+fn bold_cjk_tweak(defs: &mut egui::FontDefinitions, normal: &egui::FontFamily) {
+    const MEASURE: f32 = 400.0;
+    const PROBE: f32 = 0.1;
+    let bold = egui::FontFamily::Name(view::BOLD_FAMILY.into());
+    if !defs.families.contains_key(&bold) || !defs.families.contains_key(normal) {
+        return;
+    }
+    let measure = |defs: &mut egui::FontDefinitions, f: f32| -> Option<f32> {
+        defs.font_data.get_mut("jp_bold")?.tweak.y_offset_factor = f;
+        let fonts = egui::epaint::text::Fonts::new(1.0, 8192, defs.clone());
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = f32::INFINITY;
+        for fam in [normal.clone(), bold.clone()] {
+            job.append("国", 0.0, egui::TextFormat { font_id: egui::FontId::new(MEASURE, fam), line_height: Some(MEASURE * 1.45), ..Default::default() });
+        }
+        let g = fonts.layout_job(job);
+        let gl = &g.rows.first()?.glyphs;
+        let c = |i: usize| -> Option<f32> {
+            let x = gl.get(i)?;
+            Some(x.pos.y + x.uv_rect.offset.y + x.uv_rect.size.y / 2.0)
+        };
+        Some(c(1)? - c(0)?)
+    };
+    let (d0, d1) = (measure(defs, 0.0), measure(defs, PROBE));
+    let f = match (d0, d1) {
+        // 補正を変えても差が変わらなければ (想定外のフォント)、補正しない
+        (Some(d0), Some(d1)) if (d1 - d0).abs() >= 1.0 => -d0 * PROBE / (d1 - d0),
+        _ => 0.0,
+    };
+    let f = if f.is_finite() && f.abs() < 0.2 { f } else { 0.0 };
+    if let Some(data) = defs.font_data.get_mut("jp_bold") {
+        data.tweak.y_offset_factor = f;
+    }
 }
 
 fn main() -> eframe::Result<()> {
@@ -17548,9 +17662,12 @@ mod app_tests {
             eprintln!("太字のフォントが無いので省略");
             return;
         }
+        // 太字はプレビューだけが使い、本文の家族と並べる
+        let text = egui::FontFamily::Name(view::TEXT_FAMILY.into());
+        let normal = if defs.families.contains_key(&text) { text } else { egui::FontFamily::Proportional };
         let sizes = [12.0, 14.0, 16.0, 20.0, 24.0, 28.0];
         for ppp in [1.0, 1.25, 1.5, 1.75, 2.0] {
-            let diffs = bold_baseline_diffs(&defs, &sizes, ppp).expect("測れる");
+            let diffs = bold_baseline_diffs(&defs, &normal, &sizes, ppp).expect("測れる");
             eprintln!("ppp {ppp}: {diffs:?}");
             for (size, d) in sizes.iter().zip(&diffs) {
                 // 基準線は物理画素に丸められるので、1 画素 (論理では 1/ppp) までの差は残りうる
@@ -17560,8 +17677,8 @@ mod app_tests {
         // 補正なしでは、大きな文字ほど太字が下がる (補正が効いていることの確認)
         let mut raw = defs.clone();
         raw.font_data.get_mut("jp_bold").unwrap().tweak.baseline_offset_factor = 0.0;
-        let before = bold_baseline_diffs(&raw, &[28.0], 1.0).unwrap()[0];
-        let after = bold_baseline_diffs(&defs, &[28.0], 1.0).unwrap()[0];
+        let before = bold_baseline_diffs(&raw, &normal, &[28.0], 1.0).unwrap()[0];
+        let after = bold_baseline_diffs(&defs, &normal, &[28.0], 1.0).unwrap()[0];
         assert!(after.abs() < before.abs() || before.abs() < 1.0, "補正前 {before} 補正後 {after}");
         // 補正は太字用のフォントだけ (本文・UI のフォントは変えない)
         for (name, data) in &defs.font_data {
@@ -17583,17 +17700,87 @@ mod app_tests {
         assert!(f > 0.0 && f < 0.2, "日本語の字形を下げる補正 {f}");
         // 混ぜたときの「国」と「H」の中心の差が、日本語のフォントだけのときと
         // (物理画素の丸めの誤差を除いて) 同じになる
-        for ppp in [1.0, 1.25, 1.5, 1.75, 1.76, 2.0, 2.5] {
-            for size in [12.0, 14.0, 16.0, 20.0, 24.0, 28.0] {
-                let (mix, native) = cjk_center_diffs(&defs, size, ppp).expect("測れる");
-                assert!((mix - native).abs() <= 1.0 / ppp + 0.01, "ppp {ppp} size {size}: 混ぜたとき {mix} 日本語だけ {native}");
+        // 画面の部品 (Ubuntu-Light と jp_ui) と、プレビューの本文 (拡大した Ubuntu と md_jp) の両方
+        for (latin, jp) in [("Ubuntu-Light", "jp_ui"), ("md_latin", "md_jp")] {
+            for ppp in [1.0, 1.25, 1.5, 1.75, 1.76, 2.0, 2.5] {
+                for size in [12.0, 14.0, 16.0, 20.0, 24.0, 28.0] {
+                    let (mix, native) = cjk_center_diffs(&defs, latin, jp, size, ppp).expect("測れる");
+                    // 物理画素への丸めで 1 画素まで。拡大した英字 (md_latin) は行の基準線の丸めが重なり、1.5 画素まで
+                    let tol = if latin == "md_latin" { 1.5 } else { 1.0 } / ppp + 0.01;
+                    assert!((mix - native).abs() <= tol, "{jp} ppp {ppp} size {size}: 混ぜたとき {mix} 日本語だけ {native}");
+                }
+            }
+            // 補正なしでは、大きな文字で日本語が上にずれる (補正が効いていることの確認)
+            let mut raw = defs.clone();
+            raw.font_data.get_mut(jp).unwrap().tweak.y_offset_factor = 0.0;
+            let (mix, native) = cjk_center_diffs(&raw, latin, jp, 28.0, 2.0).unwrap();
+            assert!(mix - native < -1.0, "{jp} 補正なし: 混ぜたとき {mix} 日本語だけ {native}");
+        }
+    }
+
+    /// プレビューの本文と太字の家族: 書体の並び、英字の拡大、本文と太字の上下の位置
+    #[test]
+    fn プレビューの本文と太字の書体() {
+        let defs = build_font_definitions();
+        let text = egui::FontFamily::Name(view::TEXT_FAMILY.into());
+        let bold = egui::FontFamily::Name(view::BOLD_FAMILY.into());
+        let Some(list) = defs.families.get(&text) else {
+            eprintln!("日本語のフォントが無いので省略");
+            return;
+        };
+        // 英字は Ubuntu、日本語のフォントは絵文字・アイコンのフォントより前
+        assert_eq!(&list[..2], ["md_latin", "md_jp"]);
+        assert!(!list.iter().any(|n| n == "Ubuntu-Light" || n == "jp_ui"), "{list:?}");
+        assert!(list.iter().any(|n| n == "emoji-icon-font"), "{list:?}");
+        // 画面の部品の文字は変えない (Ubuntu-Light が先頭、拡大しない)
+        let prop = &defs.families[&egui::FontFamily::Proportional];
+        assert_eq!(prop.first().map(String::as_str), Some("Ubuntu-Light"));
+        assert_eq!(defs.font_data["Ubuntu-Light"].tweak.scale, 1.0);
+        // 英字の拡大は本文と太字で同じ、1 割程度まで
+        let s = defs.font_data["md_latin"].tweak.scale;
+        assert!(s > 1.0 && s < 1.15, "拡大率 {s}");
+        assert_eq!(defs.font_data["md_latin_bold"].tweak.scale, s);
+        let fonts = |ppp: f32| egui::epaint::text::Fonts::new(ppp, 8192, defs.clone());
+        // 全角の記号は、日本語のフォントで描く (日本語のフォントだけで組んだときと同じ字形)
+        {
+            let mut only = defs.clone();
+            only.families.insert(egui::FontFamily::Name("only".into()), vec!["md_jp".into()]);
+            let f = egui::epaint::text::Fonts::new(1.0, 8192, only);
+            for ch in ["（", "！", "？", "○", "★", "♪"] {
+                let w = |fam: egui::FontFamily| f.layout_no_wrap(ch.into(), egui::FontId::new(40.0, fam), egui::Color32::WHITE).size().x;
+                assert_eq!(w(text.clone()), w(egui::FontFamily::Name("only".into())), "{ch}");
             }
         }
-        // 補正なしでは、大きな文字で日本語が上にずれる (補正が効いていることの確認)
-        let mut raw = defs.clone();
-        raw.font_data.get_mut("jp_ui").unwrap().tweak.y_offset_factor = 0.0;
-        let (mix, native) = cjk_center_diffs(&raw, 28.0, 2.0).unwrap();
-        assert!(mix - native < -1.0, "補正なし: 混ぜたとき {mix} 日本語だけ {native}");
+        if !defs.families.contains_key(&bold) {
+            eprintln!("太字のフォントが無いので、太字の確認は省略");
+            return;
+        }
+        assert_eq!(&defs.families[&bold][..3], ["md_latin_bold", "jp_bold", "md_jp"]);
+        // 本文と太字を同じ行に並べたとき、英字・日本語・全角の記号の字形の上端・下端が揃う
+        for ppp in [1.0, 1.25, 1.5, 2.0] {
+            let f = fonts(ppp);
+            for size in [12.0f32, 14.0, 16.0, 20.0, 28.0] {
+                for ch in ["H", "x", "0", "国", "①", "※"] {
+                    let mut job = egui::text::LayoutJob::default();
+                    job.wrap.max_width = f32::INFINITY;
+                    for fam in [text.clone(), bold.clone()] {
+                        job.append(ch, 0.0, egui::TextFormat { font_id: egui::FontId::new(size, fam), line_height: Some(size * 1.45), ..Default::default() });
+                    }
+                    let g = f.layout_job(job);
+                    let gl = &g.rows[0].glyphs;
+                    let ends = |i: usize| {
+                        let top = gl[i].pos.y + gl[i].uv_rect.offset.y;
+                        (top, top + gl[i].uv_rect.size.y)
+                    };
+                    let ((t0, b0), (t1, b1)) = (ends(0), ends(1));
+                    // 字形は物理画素に丸められるので、上下の中心で 1 画素までの差は残りうる
+                    // (かなは太字と本文で字形の太り方が違うので、ここでは比べない)
+                    let tol = 1.0 / ppp + 0.01;
+                    let center = ((t1 + b1) - (t0 + b0)) / 2.0;
+                    assert!(center.abs() <= tol, "{ch} size {size} ppp {ppp}: 本文 {t0}..{b0} 太字 {t1}..{b1}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -21573,8 +21760,6 @@ body
         }
     }
 
-    /// ファイルを開いた直後 (行の表がまだ無い) でも、編集欄が描く前に表へ文字数を渡すので、
-    /// 最初の編集から足し引きになり、全体を数え直さない
     #[test]
     fn first_edit_after_open_does_not_recount() {
         let mut d = Doc::blank(1, 1);

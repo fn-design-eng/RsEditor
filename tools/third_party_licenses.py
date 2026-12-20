@@ -8,6 +8,7 @@ cargo metadata から Windows (x86_64-pc-windows-msvc) 向けの通常依存
 をまとめて書き出す。クレート自身の本文と、同梱アセット (フォント) のライセンスは
 別々に集める。ソースに本文が無いクレートは tools/licenses/ に保存した上流の本文を使い、
 manifest.json の SHA-256 と版を検証する。解決できないクレートがあればエラー終了する。
+このリポジトリに同梱するフォント (assets/fonts/ の .ttf) と、そのライセンス本文 (同じフォルダの .txt) も載せる。
 """
 
 import hashlib
@@ -102,7 +103,20 @@ def main() -> None:
     ]
     for p in crates:
         lines.append(f"  {p['name']} {p['version']}  ({p.get('license') or 'see below'})")
+    # このリポジトリに同梱するフォント (assets/fonts/ の .ttf。ライセンス本文は同じフォルダの .txt)
+    fonts_dir = os.path.join(repo_root, "assets", "fonts")
+    bundled = sorted(f for f in os.listdir(fonts_dir) if f.lower().endswith(".ttf")) if os.path.isdir(fonts_dir) else []
+    bundled_texts = (
+        sorted(f for f in os.listdir(fonts_dir) if f.lower().endswith(".txt")) if bundled else []
+    )
+    if bundled and not bundled_texts:
+        sys.exit("error: assets/fonts にフォントのライセンス本文 (.txt) がありません")
     lines.append("")
+    if bundled:
+        # クレートの一覧 (「  名前 版  (ライセンス)」) とは別に書く (ヘルプの試験が一覧を Cargo.lock と比べるため)
+        lines.append("同梱フォント / Bundled fonts:")
+        lines.extend(f"- {f} (assets/fonts)" for f in bundled)
+        lines.append("")
 
     # 本文が同じライセンスは 1 回だけ書き、使っているクレートを列挙する
     texts = {}  # 本文 -> [クレート名 (ファイル名)]
@@ -145,6 +159,12 @@ def main() -> None:
 
         for rel, body in own_bodies + [(r, b) for r, b in assets if b]:
             texts.setdefault(body, []).append(f"{label} ({rel})")
+
+    # 同梱フォントのライセンス本文
+    for t in bundled_texts:
+        body = read_text(os.path.join(fonts_dir, t))
+        if body:
+            texts.setdefault(body, []).append(f"{', '.join(bundled)} (assets/fonts/{t})")
 
     # 本文が同梱されていないクレート: manifest の上流本文 (SHA-256 を検証) を使う
     for p in pending:

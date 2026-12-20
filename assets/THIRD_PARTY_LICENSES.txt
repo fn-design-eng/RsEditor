@@ -259,6 +259,9 @@ This program includes the following open source software.
   zune-core 0.5.4  (MIT OR Apache-2.0 OR Zlib)
   zune-jpeg 0.5.15  (MIT OR Apache-2.0 OR Zlib)
 
+同梱フォント / Bundled fonts:
+- Ubuntu-Bold.ttf (assets/fonts)
+
 ==============================================================================
 Used by:
   ab_glyph 0.2.32 (LICENSE)
@@ -3261,6 +3264,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 ==============================================================================
 Used by:
   epaint_default_fonts 0.29.1 (fonts\UFL.txt)
+  Ubuntu-Bold.ttf (assets/fonts/UFL.txt)
 ==============================================================================
 -------------------------------
 UBUNTU FONT LICENCE Version 1.0

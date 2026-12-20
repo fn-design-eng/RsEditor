@@ -17,8 +17,24 @@ pub use edit::{table_menu_items, table_size_picker, BlocksCopy, CommitKind, Edit
 use egui::text_edit::TextEditState;
 
 /// 太字に使うフォントの家族名。`setup_fonts` が Windows の太字フォント (meiryob.ttc など) を
-/// 見つけたときだけ登録する。登録されていなければ、太字は強調色で代用する
+/// 見つけたときだけ登録する (日本語のフォントもあれば、英字は同梱の Ubuntu Bold)。
+/// 登録されていなければ、太字は強調色で代用する
 pub const BOLD_FAMILY: &str = "md_bold";
+
+/// プレビューの本文に使うフォントの家族名。`setup_fonts` が日本語のフォント (meiryo.ttc など) を
+/// 見つけたときだけ登録する (英字は Ubuntu、日本語と全角の記号はメイリオ。画面の部品の文字とは別に整える)。
+/// 登録されていなければ、本文は `FontFamily::Proportional` で描く
+pub const TEXT_FAMILY: &str = "md_text";
+
+/// プレビューの本文の家族 (`TEXT_FAMILY` が無ければ `Proportional`)
+fn text_family(ctx: &egui::Context) -> FontFamily {
+    let f = FontFamily::Name(TEXT_FAMILY.into());
+    if ctx.fonts(|fs| fs.families().contains(&f)) {
+        f
+    } else {
+        FontFamily::Proportional
+    }
+}
 
 /// 描画の設定
 #[derive(Clone, Debug)]
@@ -200,6 +216,8 @@ pub struct PreviewOutput {
 struct Theme {
     /// 太字用のフォントが登録されているか
     bold_font: bool,
+    /// 本文の文字の家族 (`text_family`)
+    family: FontFamily,
     size: f32,
     text: Color32,
     strong: Color32,
@@ -870,7 +888,7 @@ fn edge_char(inl: Option<&Inline>, last: bool) -> Option<char> {
 /// 等幅の文字 (大きさは本文の 0.92 倍) と本文の文字を、同じ行 (同じ行の高さ) に置いたときの、
 /// 基準線の差 (本文 − 等幅) を、本文の文字の大きさで割った値。
 /// フォントごとに ascent が違うので、等幅の文字は本文の文字より上に置かれる。実際に組んで測る
-fn mono_baseline_k(ctx: &egui::Context) -> f32 {
+fn mono_baseline_k(ctx: &egui::Context, family: &FontFamily) -> f32 {
     const S: f32 = 100.0;
     let raw = |family: FontFamily, size: f32| {
         let mut job = LayoutJob::default();
@@ -882,7 +900,7 @@ fn mono_baseline_k(ctx: &egui::Context) -> f32 {
         let g = ctx.fonts(|f| f.layout_job(job));
         g.rows.first().and_then(|r| r.glyphs.first()).map(|gl| gl.font_impl_ascent + 0.5 * (gl.font_height - gl.font_impl_height))
     };
-    match (raw(FontFamily::Proportional, S), raw(FontFamily::Monospace, S * MONO_SCALE)) {
+    match (raw(family.clone(), S), raw(FontFamily::Monospace, S * MONO_SCALE)) {
         (Some(b), Some(m)) => (b - m) / S,
         _ => 0.0,
     }
@@ -950,7 +968,7 @@ fn inline_format(
 ) -> (TextFormat, Vec<(MarkKind, Color32)>) {
     let strong = strong || base.bold;
     let mut fmt = TextFormat {
-        font_id: FontId::new(base.size, FontFamily::Proportional),
+        font_id: FontId::new(base.size, th.family.clone()),
         color: base.color,
         line_height: Some(base.size * 1.45),
         italics: emph,
@@ -1035,7 +1053,7 @@ fn build_job_math(
                 );
                 if !j.is_empty() {
                     let fmt = TextFormat {
-                        font_id: FontId::new(base.size, FontFamily::Proportional),
+                        font_id: FontId::new(base.size, th.family.clone()),
                         color: base.color,
                         line_height: line_h,
                         ..Default::default()
@@ -1045,7 +1063,7 @@ fn build_job_math(
             }
             Inline::HardBreak => {
                 let fmt = TextFormat {
-                    font_id: FontId::new(base.size, FontFamily::Proportional),
+                    font_id: FontId::new(base.size, th.family.clone()),
                     color: base.color,
                     line_height: line_h,
                     ..Default::default()
@@ -1054,7 +1072,7 @@ fn build_job_math(
             }
             Inline::Image { alt, style, .. } => {
                 let fmt = TextFormat {
-                    font_id: FontId::new(base.size, FontFamily::Proportional),
+                    font_id: FontId::new(base.size, th.family.clone()),
                     color: th.weak,
                     line_height: line_h,
                     ..Default::default()
@@ -1073,7 +1091,7 @@ fn build_job_math(
             Inline::FootnoteRef(label) => {
                 // 小さい番号を上に寄せて (Ctrl+クリックで脚注へ)
                 let fmt = TextFormat {
-                    font_id: FontId::new(base.size * 0.7, FontFamily::Proportional),
+                    font_id: FontId::new(base.size * 0.7, th.family.clone()),
                     color: th.link,
                     line_height: line_h,
                     valign: egui::Align::TOP,
@@ -1089,7 +1107,7 @@ fn build_job_math(
                     .map(|e| e.cache.get(e.ctx, tex, MathMode::Inline, base.size, base.color).map(|m| (e.ctx, m)));
                 match built {
                     Some(Ok((ctx, m))) => {
-                        let family = if base.bold && th.bold_font { bold_family.clone() } else { FontFamily::Proportional };
+                        let family = if base.bold && th.bold_font { bold_family.clone() } else { th.family.clone() };
                         let (text, fmt) = math_placeholder(ctx, &m, FontId::new(base.size, family));
                         let idx = n.get();
                         ph_sections.push(job.sections.len());
@@ -1100,7 +1118,7 @@ fn build_job_math(
                         // 数式を使わないとき・解析できないときは、元の書き方を (解析できないなら赤で) 出す
                         let color = if matches!(other, Some(Err(_))) { th.err } else { base.color };
                         let fmt = TextFormat {
-                            font_id: FontId::new(base.size, FontFamily::Proportional),
+                            font_id: FontId::new(base.size, th.family.clone()),
                             color,
                             line_height: line_h,
                             ..Default::default()
@@ -1134,9 +1152,12 @@ pub fn show(ui: &mut egui::Ui, doc: &MdDoc, opts: &ViewOpts, id_salt: egui::Id) 
 pub fn show_edit(ui: &mut egui::Ui, doc: &MdDoc, opts: &ViewOpts, edit: &EditIn, id_salt: egui::Id) -> PreviewOutput {
     let mut out = PreviewOutput::default();
     let bold_font = ui.fonts(|f| f.families().contains(&FontFamily::Name(BOLD_FAMILY.into())));
+    let family = text_family(ui.ctx());
+    let mono_k = mono_baseline_k(ui.ctx(), &family);
     let v = ui.visuals();
     let th = Theme {
         bold_font,
+        family,
         size: opts.font_size,
         text: v.text_color(),
         strong: v.strong_text_color(),
@@ -1144,7 +1165,7 @@ pub fn show_edit(ui: &mut egui::Ui, doc: &MdDoc, opts: &ViewOpts, edit: &EditIn,
         link: v.hyperlink_color,
         code_bg: v.code_bg_color,
         err: v.error_fg_color,
-        mono_k: mono_baseline_k(ui.ctx()),
+        mono_k,
     };
     // 数式のキャッシュは、フレームをまたいで持つ。フレームの初めの処理 (別スレッドの結果の受け取りなど) は
     // 同じフレームで 1 回だけ行う
@@ -1780,14 +1801,14 @@ fn render_footnotes(cx: &mut Cx, ui: &mut egui::Ui, blocks: &[Block], id: egui::
         // 行頭の [^番号]: と空の脚注も含め、定義全体を表示位置に対応させる
         cx.out.footnote_pos.push((b.src.clone(), top_y - cx.content_top, fr.response.rect.bottom() - cx.content_top));
         let left = fr.response.rect.left();
-        let font = FontId::new(size * 0.85, FontFamily::Proportional);
+        let font = FontId::new(size * 0.85, cx.th.family.clone());
         let num = ui.fonts(|f| f.layout_no_wrap(format!("{}.", footnote_number(label)), font.clone(), cx.th.weak));
         let num_w = num.size().x;
         ui.painter().galley(egui::pos2(left, top_y + size * 0.15), num, cx.th.weak);
         let back = egui::Rect::from_min_size(egui::pos2(left + num_w + size * 0.3, top_y), egui::vec2(size * 1.2, size * 1.4));
         let r = ui.interact(back, id.with(("md_fn_back", i)), egui::Sense::click());
         let col = if r.hovered() { cx.th.strong } else { cx.th.link };
-        ui.painter().text(back.left_top(), egui::Align2::LEFT_TOP, "↩", FontId::new(size, FontFamily::Proportional), col);
+        ui.painter().text(back.left_top(), egui::Align2::LEFT_TOP, "↩", FontId::new(size, cx.th.family.clone()), col);
         if r.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -1975,12 +1996,12 @@ fn paint_checkbox(ui: &egui::Ui, rect: egui::Rect, checked: bool, th: &Theme) {
 
 /// 文章が普通の行 (行の高さ `size * 1.45`) で置かれたときの、最初の行の文字の見た目の中心
 /// (ラベルの上端からの距離)。項目の最初が文章でないときの、印の位置に使う
-fn default_first_line_center(ctx: &egui::Context, size: f32) -> f32 {
+fn default_first_line_center(ctx: &egui::Context, size: f32, family: &FontFamily) -> f32 {
     let mut job = LayoutJob::default();
     job.append(
         "項Item",
         0.0,
-        TextFormat { font_id: FontId::new(size, FontFamily::Proportional), line_height: Some(text_line_h(size)), ..Default::default() },
+        TextFormat { font_id: FontId::new(size, family.clone()), line_height: Some(text_line_h(size)), ..Default::default() },
     );
     let galley = ctx.fonts(|f| f.layout_job(job));
     ref_ink_center(ctx, &galley, &[], 1).unwrap_or(text_line_h(size) / 2.0)
@@ -2019,7 +2040,7 @@ fn render_list(cx: &mut Cx, ui: &mut egui::Ui, ordered: bool, start: u64, items:
     let depth_id = egui::Id::new("md_list_depth");
     let depth: usize = ui.data(|d| d.get_temp(depth_id)).unwrap_or(0);
     let shape = [MarkerShape::Disc, MarkerShape::Ring, MarkerShape::Square][depth % 3];
-    let font = FontId::new(size, FontFamily::Proportional);
+    let font = FontId::new(size, cx.th.family.clone());
     let markers: Vec<String> = (0..items.len()).map(|i| format!("{}.", start + i as u64)).collect();
     let marker_w = if ordered {
         ui.fonts(|f| markers.iter().map(|m| f.layout_no_wrap(m.clone(), font.clone(), Color32::WHITE).size().x).fold(0.0, f32::max))
@@ -2028,7 +2049,7 @@ fn render_list(cx: &mut Cx, ui: &mut egui::Ui, ordered: bool, start: u64, items:
     };
     let margin = (size * 1.5).max(marker_w + size * 0.7);
     let ppp = ui.ctx().pixels_per_point();
-    let default_center = default_first_line_center(ui.ctx(), size);
+    let default_center = default_first_line_center(ui.ctx(), size, &cx.th.family);
     for (i, item) in items.iter().enumerate() {
         if i > 0 {
             ui.add_space(size * 0.2);
@@ -2071,7 +2092,8 @@ fn render_list(cx: &mut Cx, ui: &mut egui::Ui, ordered: bool, start: u64, items:
             }
             None if ordered => {
                 let galley = ui.fonts(|f| f.layout_no_wrap(markers[i].clone(), font.clone(), cx.th.text));
-                let c = ref_ink_center(ui.ctx(), &galley, &[], 1).unwrap_or(galley.size().y / 2.0);
+                // 番号は、実際の字形の上下の中心で合わせる (数字は英字の H より少し背が高い)
+                let c = glyph_ink_center(&galley).unwrap_or(galley.size().y / 2.0);
                 let pos = snap_pos(egui::pos2(right - galley.size().x, center_y - c), ppp);
                 ui.painter().galley(pos, galley, cx.th.text);
             }
@@ -2081,6 +2103,21 @@ fn render_list(cx: &mut Cx, ui: &mut egui::Ui, ordered: bool, start: u64, items:
             }
         }
     }
+}
+
+/// 1 行目の字形 (空白を除く) の、実際の上端・下端の中心 (ガリー上端からの距離)。字形が無ければ `None`
+fn glyph_ink_center(galley: &Galley) -> Option<f32> {
+    let row = galley.rows.first()?;
+    let (t, b) = row
+        .glyphs
+        .iter()
+        .filter(|g| !g.chr.is_whitespace() && g.uv_rect.size.y > 0.0)
+        .map(|g| {
+            let top = g.pos.y + g.uv_rect.offset.y;
+            (top, top + g.uv_rect.size.y)
+        })
+        .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))?;
+    Some((t + b) / 2.0)
 }
 
 /// 表のセルの余白 (左右・上下)
@@ -2474,6 +2511,7 @@ mod tests {
     fn softbreak_in_job() {
         let th = Theme {
             bold_font: false,
+            family: FontFamily::Proportional,
             size: 14.0,
             text: Color32::WHITE,
             strong: Color32::WHITE,
@@ -2495,6 +2533,7 @@ mod tests {
     fn test_theme() -> Theme {
         Theme {
             bold_font: false,
+            family: FontFamily::Proportional,
             size: 14.0,
             text: Color32::WHITE,
             strong: Color32::WHITE,

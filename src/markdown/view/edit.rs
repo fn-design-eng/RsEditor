@@ -856,6 +856,8 @@ pub(super) struct LabelPh {
     label: String,
     color: Color32,
     size: f32,
+    /// 文字の家族 (本文と同じ)
+    family: FontFamily,
     /// 上へずらす量 (脚注の番号)
     raise: f32,
 }
@@ -1092,7 +1094,7 @@ pub(super) fn rich_job(
         if text.starts_with(ATOM_CHAR) {
             let atom = r.atoms.get(atom_k);
             atom_k += 1;
-            let family = if base.bold && th.bold_font { FontFamily::Name(BOLD_FAMILY.into()) } else { FontFamily::Proportional };
+            let family = if base.bold && th.bold_font { FontFamily::Name(BOLD_FAMILY.into()) } else { th.family.clone() };
             let font_id = FontId::new(base.size, family);
             // (文字で示すもの, 色, 下線を引くか)
             let mut label: Option<(String, Color32)> = None;
@@ -1121,7 +1123,7 @@ pub(super) fn rich_job(
                 Some(Atom::Image { url, alt, .. }) => match img.and_then(|e| image_ph(ctx, e, url)) {
                     Some((uri, size)) => {
                         // 画像の大きさの場所取り (行の上端に寄せ、行の高さを画像に合わせる)
-                        let plain = FontId::new(base.size, FontFamily::Proportional);
+                        let plain = FontId::new(base.size, th.family.clone());
                         let adv = ctx.fonts(|f| f.glyph_width(&plain, MATH_PH_CHAR));
                         let fmt = TextFormat {
                             font_id: plain,
@@ -1151,7 +1153,7 @@ pub(super) fn rich_job(
                     Some(l) => (base.size * 0.7, base.size * 0.35, Some(Arc::<str>::from(footnote_url(l)))),
                     None => (base.size, 0.0, None),
                 };
-                let plain = FontId::new(lsize, FontFamily::Proportional);
+                let plain = FontId::new(lsize, th.family.clone());
                 let (w, adv) = ctx.fonts(|f| {
                     let g = f.layout_no_wrap(text.clone(), plain.clone(), Color32::WHITE);
                     (g.size().x, f.glyph_width(&plain, MATH_PH_CHAR))
@@ -1169,7 +1171,7 @@ pub(super) fn rich_job(
                 let decos: &[(MarkKind, Color32)] = if st.link.is_some() && note.is_none() { &[(MarkKind::Underline, color)] } else { &[] };
                 let ph: String = std::iter::repeat(MATH_PH_CHAR).take(MATH_PH_COUNT).collect();
                 acc.add(&ph, fmt, url.as_ref().or(st.link.as_ref()), decos);
-                labels.push(LabelPh { idx, label: text, color, size: lsize, raise });
+                labels.push(LabelPh { idx, label: text, color, size: lsize, family: th.family.clone(), raise });
             }
             continue;
         }
@@ -1209,7 +1211,7 @@ fn paint_labels(ui: &egui::Ui, galley: &Galley, origin: egui::Pos2, labels: &[La
             continue;
         };
         let b = boxes[l.idx - first];
-        let g = ui.fonts(|f| f.layout_no_wrap(l.label.clone(), FontId::new(l.size, FontFamily::Proportional), l.color));
+        let g = ui.fonts(|f| f.layout_no_wrap(l.label.clone(), FontId::new(l.size, l.family.clone()), l.color));
         let Some(base_off) = g.rows.first().and_then(|r| r.glyphs.first()).map(|gl| gl.pos.y) else {
             continue;
         };
@@ -3107,7 +3109,7 @@ pub(super) fn render_editable(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, id: egu
 /// 原文から外した空の項目を、印 (箇条書きの点・番号・チェックボックス) つきで描く
 fn render_ghost(cx: &mut Cx, ui: &mut egui::Ui, g: &Ghost) {
     let size = cx.th.size;
-    let font = FontId::new(size, FontFamily::Proportional);
+    let font = FontId::new(size, cx.th.family.clone());
     let label = format!("{}.", g.num);
     let marker_w = if g.ordered {
         ui.fonts(|f| f.layout_no_wrap(label.clone(), font.clone(), Color32::WHITE).size().x)
@@ -3126,13 +3128,13 @@ fn render_ghost(cx: &mut Cx, ui: &mut egui::Ui, g: &Ghost) {
     egui::Frame::none().inner_margin(egui::Margin { left: margin, ..Default::default() }).show(ui, |ui| {
         let _ = active_block(cx, ui, At::Slot, base, None);
     });
-    let center_y = cx.first_line_center.take().unwrap_or(snap_pos(egui::pos2(0.0, top), ppp).y + default_first_line_center(ui.ctx(), size));
+    let center_y = cx.first_line_center.take().unwrap_or(snap_pos(egui::pos2(0.0, top), ppp).y + default_first_line_center(ui.ctx(), size, &cx.th.family));
     (cx.first_line_center, cx.capture_first_line) = outer;
     if g.task {
         paint_checkbox(ui, checkbox_rect(right, center_y, size, ppp), false, &cx.th);
     } else if g.ordered {
         let galley = ui.fonts(|f| f.layout_no_wrap(label, font, cx.th.text));
-        let c = ref_ink_center(ui.ctx(), &galley, &[], 1).unwrap_or(galley.size().y / 2.0);
+        let c = glyph_ink_center(&galley).unwrap_or(galley.size().y / 2.0);
         let pos = snap_pos(egui::pos2(right - galley.size().x, center_y - c), ppp);
         ui.painter().galley(pos, galley, cx.th.text);
     } else {
@@ -3862,7 +3864,7 @@ fn active_block(cx: &mut Cx, ui: &mut egui::Ui, at: At, base: Base, level: Optio
             let mut rj = rich_job(ctx, math_opt.as_deref_mut(), r, base, th, img_env.as_ref());
             // 数式の 2 文字がそろわないとき (片方だけ消した直後など) は、そのまま文字で組む
             if !exact {
-                rj.job = LayoutJob::simple(s.to_owned(), FontId::new(base.size, FontFamily::Proportional), base.color, wrap_width);
+                rj.job = LayoutJob::simple(s.to_owned(), FontId::new(base.size, th.family.clone()), base.color, wrap_width);
             }
             // 表のセルは折り返さない (列の幅を中身に合わせる)
             rj.job.wrap.max_width = if is_cell { f32::INFINITY } else { wrap_width };
@@ -4243,7 +4245,7 @@ pub(super) fn render_table_edit(cx: &mut Cx, ui: &mut egui::Ui, aligns: &[Align]
             let mut rj = rich_job(&ctx, Some(&mut *cx.math), &rich, base, &cx.th, None);
             if let Some(p) = plain {
                 // 書式に合わせられない途中の中身 (数式の片方だけを消した直後など): 文字のまま組む
-                rj.job = LayoutJob::simple(p, FontId::new(base.size, FontFamily::Proportional), base.color, f32::INFINITY);
+                rj.job = LayoutJob::simple(p, FontId::new(base.size, cx.th.family.clone()), base.color, f32::INFINITY);
             }
             rj.job.wrap.max_width = f32::INFINITY;
             let galley = ctx.fonts(|f| f.layout_job(rj.job.clone()));
