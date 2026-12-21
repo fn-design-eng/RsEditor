@@ -821,6 +821,37 @@ fn shift_fwd_end(edits: &[(usize, usize, usize)], mut p: usize) -> usize {
     p
 }
 
+/// 文字の色の範囲の終わり用の `shift_fwd_end`。消した文字のある書き換え (置き換え) の終わりちょうどで
+/// 終わる範囲は、入れた文字の終わりまで伸ばす (変換中の文字を打ち替えたとき、その文字の色が
+/// 1 回の描画だけ消えてちらつかないように)。何も消さずに入れただけのときは `shift_fwd_end` と同じ
+fn shift_fwd_color_end(edits: &[(usize, usize, usize)], mut p: usize) -> usize {
+    for &(at, rem, ins) in edits {
+        if p > at + rem || (rem > 0 && p == at + rem) {
+            p = p - rem + ins;
+        } else if p > at {
+            p = at;
+        }
+    }
+    p
+}
+
+/// 同じ描画の中で続けて行った書き換えのうち、前の書き換えで入れた所の中に収まる書き換えを、1 つにまとめる
+/// (変換の確定の「変換中の文字を消す → 確定の文字を入れる」を、1 つの置き換えとして色をずらすため)
+fn merge_edits(edits: &[(usize, usize, usize)]) -> Vec<(usize, usize, usize)> {
+    let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(edits.len());
+    for &(at, rem, ins) in edits {
+        if let Some(last) = out.last_mut() {
+            let (la, lr, li) = *last;
+            if at >= la && at + rem <= la + li {
+                *last = (la, lr, li - rem + ins);
+                continue;
+            }
+        }
+        out.push((at, rem, ins));
+    }
+    out
+}
+
 /// `shift_fwd` の逆 (書き換えた後の位置を、書き換える前の位置に戻す。入れた所の中は、その始めに寄せる)
 fn shift_back(edits: &[(usize, usize, usize)], mut p: usize) -> usize {
     for &(at, rem, ins) in edits.iter().rev() {
@@ -1232,6 +1263,8 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
         let painter = ui.painter_at(ui.clip_rect());
         // 変換中の文字の背景 (本文より下に描くため、先に場所を取っておく)
         let preedit_slot = painter.add(egui::Shape::Noop);
+        // 文字の色をずらすための書き換え (同じ所の続けての書き換えは 1 つにまとめる)
+        let color_edits = merge_edits(&edits);
         let mut geo: Vec<(usize, usize, Arc<egui::Galley>, egui::Pos2)> = Vec::new();
         // 支援技術 (スクリーンリーダーなど) に伝える、見えている行 (先頭の文字位置, 配置, 左上)
         let mut a11y: Vec<(usize, usize, Arc<egui::Galley>, egui::Pos2)> = Vec::new();
@@ -1251,12 +1284,12 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
             let fg: &[(std::ops::Range<usize>, Color32)] = if edits.is_empty() {
                 p.fg
             } else {
-                let (ob, oe) = (shift_back(&edits, lb), shift_back(&edits, le));
+                let (ob, oe) = (shift_back(&color_edits, lb), shift_back(&color_edits, le));
                 let k = p.fg.partition_point(|(r, _)| r.end <= ob);
                 moved = p.fg[k..]
                     .iter()
                     .take_while(|(r, _)| r.start <= oe)
-                    .map(|(r, c)| (shift_fwd(&edits, r.start)..shift_fwd_end(&edits, r.end), *c))
+                    .map(|(r, c)| (shift_fwd(&color_edits, r.start)..shift_fwd_color_end(&color_edits, r.end), *c))
                     .filter(|(r, _)| r.start < r.end)
                     .collect();
                 &moved
@@ -2464,6 +2497,27 @@ mod tests {
         assert!(minus((2, 8), Some((1, 9))).is_empty());
         assert_eq!(minus((2, 8), Some((8, 9))), [(2, 8)], "重ならない");
         assert_eq!(minus((2, 8), Some((5, 5))), [(2, 8)], "空の範囲");
+    }
+
+    /// 変換中の文字を打ち替えた描画でも、文字の色の範囲がその文字を覆ったままになる (色がちらつかない)
+    #[test]
+    fn color_range_follows_preedit_replacement() {
+        // "# 見出しあ" の見出しの色 (0..13) の終わりで、変換中の「あ」(10..13) を「あい」に打ち替える
+        let shift = |edits: &[(usize, usize, usize)], r: std::ops::Range<usize>| {
+            let e = merge_edits(edits);
+            shift_fwd(&e, r.start)..shift_fwd_color_end(&e, r.end)
+        };
+        assert_eq!(shift(&[(10, 3, 6)], 0..13), 0..16, "打ち替えた変換中の文字も色の範囲に残す");
+        // 確定: 変換中の文字を消して (選択を戻し) から、確定の文字を入れる
+        assert_eq!(shift(&[(10, 6, 0), (10, 0, 3)], 0..16), 0..13, "確定の文字も色の範囲に残す");
+        // 何も消さずに入れただけ (範囲のすぐ後ろに打った文字) は、今までどおり色を付けない
+        assert_eq!(shift(&[(13, 0, 1)], 0..13), 0..13);
+        assert_eq!(shift_fwd_color_end(&[(13, 0, 1)], 13), shift_fwd_end(&[(13, 0, 1)], 13));
+        // 範囲の後ろの書き換えは、範囲を動かさない。前の書き換えは、その分ずらす
+        assert_eq!(shift(&[(20, 3, 6)], 0..13), 0..13);
+        assert_eq!(shift(&[(0, 0, 2)], 5..13), 7..15);
+        // 離れた書き換えはまとめない
+        assert_eq!(merge_edits(&[(0, 1, 1), (10, 3, 6)]), vec![(0, 1, 1), (10, 3, 6)]);
     }
 
     /// 検索の一致の強調: 透けない背景の上に、一致の文字を描き直す (色の無い文字は黒)。選択と重なる所は描き直さない
