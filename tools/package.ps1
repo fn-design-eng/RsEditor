@@ -1,4 +1,4 @@
-# RsEditor の配布アーカイブ (zip / 7z) を作る。
+# RsEditor の配布物 (ポータブル版の zip / 7z と、インストーラの setup.exe) を作る。
 #
 # 使い方 (リポジトリのルートで):  pwsh tools\package.ps1
 #
@@ -8,15 +8,18 @@
 #    (exe は x64 の PE で、バージョン情報が Cargo.toml の version と一致することを確認する)
 # 2. 実行ごとの一時フォルダ (dist\.work-*) に RsEditor\ を作って配布するファイルを集める
 #    (フォルダ名・exe 名にはバージョンを付けない。更新時は上書きしてもらう)
-# 3. 同じ一時フォルダで zip / 7z を作り、両方を 7z t で検査して中身を確認する
-# 4. すべての検査に通ってから、両方を dist\RsEditor-v<version>-windows-x64.zip / .7z に置き換え、
+# 3. 同じ一時フォルダで zip / 7z を作り、両方を 7z t で検査して中身を確認する。
+#    同じ RsEditor\ から、インストーラ (tools\installer.nsi、NSIS 3) も作り、中の exe が同じものか確かめる
+# 4. すべての検査に通ってから、dist\RsEditor-v<version>-windows-x64.zip / .7z / -setup.exe を置き換え、
 #    最後にルートの RsEditor.exe を更新する (途中で失敗したら以前のものを元に戻す。
 #    戻せなかった場合は退避先 dist\.work-* を残して場所を表示する)
 #
 # -DistDir は出力先 (既定は dist)。テスト用。
+# -SetupOnly はインストーラだけを作る (開発版の確認用。zip / 7z は作らない)。
 
 param(
-    [string]$DistDir = ''
+    [string]$DistDir = '',
+    [switch]$SetupOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,6 +30,9 @@ $Target = 'x86_64-pc-windows-msvc'
 
 $sevenZip = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
 if (-not (Test-Path $sevenZip)) { throw "7-Zip が見つかりません: $sevenZip" }
+$makensis = @(${env:ProgramFiles(x86)}, $env:ProgramFiles) | Where-Object { $_ } |
+    ForEach-Object { Join-Path $_ 'NSIS\makensis.exe' } | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $makensis) { throw 'NSIS 3 (makensis.exe) が見つかりません。https://nsis.sourceforge.io/ から入れてください' }
 
 # Cargo.toml の version
 $version = (Select-String -Path 'Cargo.toml' -Pattern '^version\s*=\s*"([^"]+)"' |
@@ -93,6 +99,7 @@ New-Item -ItemType Directory -Force $DistDir | Out-Null
 $DistDir = (Resolve-Path $DistDir).Path
 $work = Join-Path $DistDir (".work-" + [Guid]::NewGuid().ToString('N'))
 $base = "RsEditor-v$version-windows-x64"
+$archives = if ($SetupOnly) { @() } else { @('zip', '7z') }
 $keepWork = $false
 try {
     $stage = Join-Path $work 'RsEditor'
@@ -110,7 +117,7 @@ try {
     $sampleCount = (Get-ChildItem (Join-Path $stage 'samples') -Recurse -File | Measure-Object).Count
     Push-Location $work
     try {
-        foreach ($ext in 'zip', '7z') {
+        foreach ($ext in $archives) {
             $file = "$base.$ext"
             & $sevenZip a "-t$ext" -mx=9 $file 'RsEditor' | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "$file の作成に失敗しました" }
@@ -139,13 +146,45 @@ try {
         Pop-Location
     }
 
-    # 4. 検査がすべて通ってから公開する: アーカイブを dist に移し、最後にルートの RsEditor.exe を更新する。
+    # 3b. インストーラ。アンインストールで消すファイルの一覧は、配布フォルダの中身から作る
+    #     (フォルダごと消すと、利用者が置いたファイルまで消えるため)
+    $setup = "$base-setup.exe"
+    $esc = { param($p) '"$INSTDIR\' + $p.Substring($stage.Length + 1).Replace('$', '$$') + '"' }
+    $list = @(
+        Get-ChildItem $stage -Recurse -File | ForEach-Object { 'Delete ' + (& $esc $_.FullName) }
+        Get-ChildItem $stage -Recurse -Directory | Sort-Object { $_.FullName.Length } -Descending |
+            ForEach-Object { 'RMDir ' + (& $esc $_.FullName) }
+    )
+    $listFile = Join-Path $work 'uninstall_list.nsh'
+    [System.IO.File]::WriteAllLines($listFile, [string[]]$list, [System.Text.UTF8Encoding]::new($true))
+    if ($version -notmatch '^(\d+)\.(\d+)\.(\d+)') { throw "version の形が不正です: $version" }
+    $versionNum = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
+    & $makensis /V2 /WX /INPUTCHARSET UTF8 "/DVERSION=$version" "/DVERSION_NUM=$versionNum" "/DSTAGE=$stage" `
+        "/DUNINST_LIST=$listFile" "/DICON=$(Join-Path $root 'assets\icon.ico')" "/DOUTFILE=$(Join-Path $work $setup)" `
+        (Join-Path $PSScriptRoot 'installer.nsi')
+    if ($LASTEXITCODE -ne 0) { throw "$setup の作成に失敗しました" }
+    # 検査: 版と、中の exe が配布フォルダのものと同じこと (7-Zip は NSIS のインストーラを読める)
+    $si = (Get-Item (Join-Path $work $setup)).VersionInfo
+    if ($si.ProductVersion -ne $version) { throw "$setup のバージョン情報 ($($si.ProductVersion)) が $version と一致しません" }
+    $check = Join-Path $work 'setup-check'
+    & $sevenZip x (Join-Path $work $setup) "-o$check" -y | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "$setup の検査 (7z x) に失敗しました" }
+    foreach ($f in Get-ChildItem $stage -Recurse -File) {
+        $rel = $f.FullName.Substring($stage.Length + 1)
+        $in = Join-Path $check $(if ($rel -eq 'RsEditor.exe') { 'RsEditor.exe.new' } else { $rel })
+        if (-not (Test-Path -LiteralPath $in)) { throw "$setup に $rel がありません" }
+        if ((Get-FileHash -LiteralPath $in).Hash -ne (Get-FileHash -LiteralPath $f.FullName).Hash) { throw "$setup の $rel が元と違います" }
+    }
+    Write-Host "verified: $setup"
+
+    # 4. 検査がすべて通ってから公開する: 配布物を dist に移し、最後にルートの RsEditor.exe を更新する。
     #    途中で失敗したら以前のものを戻す。戻せなかった場合は $work (退避した以前のファイル) を残す。
     $backup = Join-Path $work 'backup'
     New-Item -ItemType Directory -Force $backup | Out-Null
+    $products = @($archives | ForEach-Object { "$base.$_" }) + $setup
     $items = @(
-        foreach ($ext in 'zip', '7z') {
-            [pscustomobject]@{ Name = "$base.$ext"; Src = (Join-Path $work "$base.$ext"); Dest = (Join-Path $DistDir "$base.$ext"); Had = $false; Done = $false }
+        foreach ($name in $products) {
+            [pscustomobject]@{ Name = $name; Src = (Join-Path $work $name); Dest = (Join-Path $DistDir $name); Had = $false; Done = $false }
         }
         [pscustomobject]@{ Name = 'RsEditor.exe'; Src = $exePath; Dest = (Join-Path $root 'RsEditor.exe'); Had = $false; Done = $false }
     )
@@ -192,7 +231,7 @@ try {
         }
         throw $err
     }
-    foreach ($ext in 'zip', '7z') { Write-Host "created: $(Join-Path $DistDir "$base.$ext")" }
+    foreach ($name in $products) { Write-Host "created: $(Join-Path $DistDir $name)" }
     Write-Host "updated: $(Join-Path $root 'RsEditor.exe')"
 }
 finally {

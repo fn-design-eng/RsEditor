@@ -26,10 +26,28 @@ Markdown と JSON を、見やすく表示したまま直せる、Windows 向け
 
 ## ダウンロード
 
-[Releases](../../releases) から `RsEditor-v<バージョン>-windows-x64.zip`（または `.7z`）をダウンロードして解凍してください。
+[Releases](../../releases) から、インストーラ版かポータブル版のどちらかをダウンロードしてください。中身の RsEditor は同じものです。
+
+### インストーラ版
+
+`RsEditor-v<バージョン>-windows-x64-setup.exe` を実行し、画面に従って進めます。
+
+- 自分のユーザーだけにインストールします。管理者の権限は要りません。
+- スタートメニューに登録されます。削除は、Windows の設定の「アプリ」から行います。
+- 更新するときは、新しい版の `setup.exe` を実行します。RsEditor が動いているときは、文書を保存して閉じてから進めてください。
+
+コード署名をしていないため、実行するときに「Windows によって PC が保護されました」と表示されることがあります。このページの Releases からダウンロードしたものであることを確かめたうえで、「詳細情報」→「実行」で進めてください。
+
+### ポータブル版
+
+`RsEditor-v<バージョン>-windows-x64.zip`（または `.7z`）を解凍してください。
 `RsEditor` フォルダができるので、中の `RsEditor.exe` を実行します。
 
 更新するときは、新しいアーカイブを解凍して既存の `RsEditor` フォルダに上書きしてください。
+
+### 設定の保存先
+
+設定（`%APPDATA%\RsEditor`）と、自動退避した文書（`%LOCALAPPDATA%\RsEditor`）は、どちらの版でも同じ場所に保存され、両方で共用します。インストーラ版をアンインストールしても残ります。
 
 ## ビルド
 
@@ -40,13 +58,13 @@ cargo test
 
 アイコンを変更するときは `assets/icon.svg` を基準に `tools\make_icon.py` を直して実行します。
 
-配布アーカイブの作成（7-Zip と Python が必要）:
+配布物の作成（7-Zip・Python・[NSIS 3](https://nsis.sourceforge.io/) が必要）:
 
 ```powershell
 pwsh tools\package.ps1
 ```
 
-`dist\` に zip と 7z ができます。
+`dist\` に zip・7z と、インストーラ（`-setup.exe`）ができます。`-SetupOnly` を付けると、インストーラだけを作ります。
 
 ## ライセンス
 
