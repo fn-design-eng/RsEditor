@@ -133,6 +133,12 @@ fn is_local_base(b: &str) -> bool {
         .is_some_and(|p| p.parse::<u16>().is_ok())
 }
 
+/// ダウンロードしたインストーラを置くフォルダ
+fn download_root() -> Option<PathBuf> {
+    let b = std::env::var_os("LOCALAPPDATA").filter(|b| !b.is_empty())?;
+    Some(PathBuf::from(b).join("RsEditor").join("update"))
+}
+
 fn setup_name(version: &str) -> String {
     format!("RsEditor-v{version}-windows-x64-setup.exe")
 }
@@ -159,11 +165,10 @@ fn download(src: &Source, info: &Info, root: &Path, got: &AtomicU64, stop: &Atom
     let data = net::get(&src.setup_url(&info.version), info.size, got, stop)?;
     let dir = root.join(format!("{}-{}", std::process::id(), unix_now()));
     let path = dir.join(setup_name(&info.version));
-    let r = fs::create_dir_all(root)
-        .and_then(|_| fs::create_dir(&dir))
-        .and_then(|_| fs::write(&path, &data))
-        .map_err(|e| format!("ダウンロードしたファイルを保存できませんでした: {e}"))
-        .and_then(|_| hold_verified(&path, info));
+    let failed = |e: std::io::Error| format!("ダウンロードしたファイルを保存できませんでした: {e}");
+    // ここで失敗したら、同じ名前の先にあるもの (ほかで使っている) には触れない
+    fs::create_dir_all(root).and_then(|_| fs::create_dir(&dir)).map_err(failed)?;
+    let r = fs::write(&path, &data).map_err(failed).and_then(|_| hold_verified(&path, info));
     if r.is_err() {
         remove_ours(&dir);
     }
@@ -191,7 +196,8 @@ fn hold_verified(path: &Path, info: &Info) -> Result<Setup, String> {
     Ok(Setup { path: path.to_path_buf(), _hold: f })
 }
 
-/// 前の更新で残ったフォルダを消す (1 時間より前のもの。使用中で消せなければ次の機会)
+/// 前の更新で残ったフォルダを消す。今の版以前のインストーラ (もう使わない) はすぐに、ほかは 1 時間より
+/// 前のものだけ (ほかの RsEditor がダウンロードしたばかりのものを消さない)。使用中で消せなければ次の機会
 fn clean_old(root: &Path) {
     let Ok(rd) = fs::read_dir(root) else {
         return;
@@ -200,24 +206,33 @@ fn clean_old(root: &Path) {
         let ours = e.file_name().to_str().and_then(|n| n.split_once('-')).is_some_and(|(a, b)| {
             [a, b].iter().all(|x| !x.is_empty() && x.bytes().all(|c| c.is_ascii_digit()))
         });
-        let old = e
-            .metadata()
-            .and_then(|m| Ok(m.is_dir() && m.modified()?.elapsed().is_ok_and(|d| d.as_secs() > 3600)))
-            .unwrap_or(false);
-        if ours && old {
+        // リンク (接合点も) はたどらない: `DirEntry::metadata` はリンク自身を見るので、`is_dir` が偽になる
+        let Some(m) = e.metadata().ok().filter(|m| m.is_dir()) else {
+            continue;
+        };
+        let old = m.modified().is_ok_and(|t| t.elapsed().is_ok_and(|d| d.as_secs() > 3600));
+        if ours && (old || is_done(&e.path())) {
             remove_ours(&e.path());
         }
     }
 }
 
+/// 中のインストーラが、今の版以前のものだけか
+fn is_done(dir: &Path) -> bool {
+    let own = Version::parse(env!("CARGO_PKG_VERSION"));
+    let mut names = fs::read_dir(dir).into_iter().flatten().flatten().map(|f| setup_version(&f.file_name())).peekable();
+    names.peek().is_some() && names.all(|v| v.is_some() && v <= own)
+}
+
+/// `setup_name` の形のファイル名なら、その版
+fn setup_version(name: &std::ffi::OsStr) -> Option<Version> {
+    Version::parse(name.to_str()?.strip_prefix("RsEditor-v")?.strip_suffix("-windows-x64-setup.exe")?)
+}
+
 /// 自分で作ったフォルダ (中はインストーラ 1 つ) を消す。ほかのファイルがあれば、それとフォルダは残す
 fn remove_ours(dir: &Path) {
     for f in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let n = f.file_name();
-        let version = n
-            .to_str()
-            .and_then(|n| n.strip_prefix("RsEditor-v")?.strip_suffix("-windows-x64-setup.exe"));
-        if version.is_some_and(|v| Version::parse(v).is_some()) {
+        if setup_version(&f.file_name()).is_some() {
             let _ = fs::remove_file(f.path());
         }
     }
@@ -338,6 +353,13 @@ impl Updater {
         let text = u.prefs_path.as_deref().and_then(|p| fs::read_to_string(p).ok());
         u.prefs = Prefs::parse(&text.unwrap_or_default());
         u.launcher = Box::new(net::launch_setup);
+        // 更新が終わった後の片付け。起動した直後は、まだインストーラが動いていることがあるので、少し待つ
+        if let Some(root) = download_root().filter(|r| r.exists()) {
+            let _ = std::thread::Builder::new().name("update-clean".into()).spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                clean_old(&root);
+            });
+        }
         u
     }
 
@@ -462,11 +484,8 @@ impl Updater {
         let (got, stop) = (self.got.clone(), self.stop.clone());
         self.state = State::Downloading(i.clone());
         self.spawn(ctx, move || {
-            let r = match std::env::var_os("LOCALAPPDATA").filter(|b| !b.is_empty()) {
-                Some(b) => {
-                    let root = PathBuf::from(b).join("RsEditor").join("update");
-                    download(&Source::from_env(), &i, &root, &got, &stop)
-                }
+            let r = match download_root() {
+                Some(root) => download(&Source::from_env(), &i, &root, &got, &stop),
                 None => Err("ダウンロードの保存先が分かりません。".into()),
             };
             Msg::Downloaded(i, r)
@@ -979,6 +998,22 @@ pub mod tests {
             remove_ours(&a);
             remove_ours(&b);
             assert!(!a.exists() && b.join("memo.txt").exists() && !b.join(setup_name("1.2.3")).exists());
+            // 今の版以前のものはすぐ消し、新しい版のもの・自分の形でないものは残す
+            let (new, other) = (root.join("7-8"), root.join("other"));
+            for (d, v) in [(&a, env!("CARGO_PKG_VERSION")), (&new, "999.0.0"), (&other, "1.2.3")] {
+                fs::create_dir_all(d).unwrap();
+                fs::write(d.join(setup_name(v)), b"x").unwrap();
+            }
+            clean_old(&root);
+            assert!(!a.exists() && b.join("memo.txt").exists());
+            assert!(new.join(setup_name("999.0.0")).exists() && other.join(setup_name("1.2.3")).exists());
+            // 接合点の先には触れない
+            let link = root.join("9-10");
+            let ok = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&other).output();
+            assert!(ok.unwrap().status.success() && link.join(setup_name("1.2.3")).exists());
+            clean_old(&root);
+            assert!(other.join(setup_name("1.2.3")).exists());
+            fs::remove_dir(&link).unwrap();
             let _ = fs::remove_dir_all(root);
         }
 
