@@ -9,7 +9,7 @@
 ;   OUTFILE       できあがりの setup.exe
 ;
 ; 決めたこと:
-; - ユーザーごとのインストールだけ (管理者の権限を求めない)。
+; - Program Files に、全ユーザー向けに入れる (管理者の権限が要る)。設定はユーザーごと。
 ; - 動いている RsEditor を強制終了しない。閉じてもらうまで待つ (保存していない文書を守る)。
 ; - 設定と自動退避 (%APPDATA%\RsEditor・%LOCALAPPDATA%\RsEditor) には触れない。ポータブル版と共用で、
 ;   アンインストールでも残す。
@@ -19,7 +19,6 @@
 Unicode true
 SetCompressor /SOLID lzma
 ManifestDPIAware true
-RequestExecutionLevel user
 
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
@@ -28,7 +27,19 @@ RequestExecutionLevel user
 
 !define APP "RsEditor"
 !define EXE "RsEditor.exe"
-; 登録の名前。テストでは /DREG_NAME= で変えて、本物の RsEditor と混ざらないようにする
+; テスト用: /DTEST_USER を付けると、管理者の権限が要らないよう、ユーザーごとの場所に入れる。
+; /DREG_NAME= で登録の名前を変えて、本物の RsEditor と混ざらないようにする
+!ifdef TEST_USER
+  RequestExecutionLevel user
+  !define ROOT HKCU
+  !define CONTEXT current
+  !define BASE_DIR "$LOCALAPPDATA\Programs"
+!else
+  RequestExecutionLevel admin
+  !define ROOT HKLM
+  !define CONTEXT all
+  !define BASE_DIR "$PROGRAMFILES64"
+!endif
 !ifndef REG_NAME
   !define REG_NAME "RsEditor"
 !endif
@@ -37,8 +48,7 @@ RequestExecutionLevel user
 Name "${APP}"
 Caption "${APP} ${VERSION} セットアップ"
 OutFile "${OUTFILE}"
-InstallDir "$LOCALAPPDATA\Programs\${REG_NAME}"
-InstallDirRegKey HKCU "${UNINST_KEY}" "InstallLocation"
+InstallDir "${BASE_DIR}\${REG_NAME}"
 BrandingText "${APP} ${VERSION}"
 AllowSkipFiles off
 ShowInstDetails nevershow
@@ -59,7 +69,8 @@ Var IsUpdate
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE DirLeave
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_FINISHPAGE_RUN "$INSTDIR\${EXE}"
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_FUNCTION RunApp
 !insertmacro MUI_PAGE_FINISH
 
 !define MUI_UNCONFIRMPAGE_TEXT_TOP "${APP} をこのコンピューターから削除します。設定と、自動退避した文書は残します (ポータブル版と共用のため)。"
@@ -126,7 +137,7 @@ Function CheckDir
     StrCpy $0 "このフォルダには、すでに RsEditor (ポータブル版など) があります。$\r$\n別のフォルダを選んでください。"
     Return
   ${EndIf}
-  ; 管理者の権限が無くても書けること
+  ; 書き込めること
   StrCpy $2 0
   ${IfNot} ${FileExists} "$INSTDIR\*.*"
     StrCpy $2 1
@@ -159,13 +170,27 @@ Function .onInit
     SetErrorLevel 2
     Quit
   ${EndIf}
+  ; 登録は 64 ビット側に置く (インストーラ自体は 32 ビット)
+  SetRegView 64
   StrCpy $IsUpdate 0
-  ReadRegStr $0 HKCU "${UNINST_KEY}" "InstallLocation"
+  ReadRegStr $0 ${ROOT} "${UNINST_KEY}" "InstallLocation"
+  ; 前に入れた所があれば、そこへ上書きする (/D= で別の場所を指定されたときは従う)
+  ${If} $0 != ""
+  ${AndIf} $INSTDIR == "${BASE_DIR}\${REG_NAME}"
+  ${AndIf} ${FileExists} "$0\Uninstall.exe"
+    StrCpy $INSTDIR $0
+  ${EndIf}
   ${If} $0 != ""
   ${AndIf} $0 == $INSTDIR
   ${AndIf} ${FileExists} "$INSTDIR\Uninstall.exe"
     StrCpy $IsUpdate 1
   ${EndIf}
+FunctionEnd
+
+; 完了の画面からの起動。インストーラは管理者の権限で動いているので、エクスプローラーに頼んで
+; 普通の権限で起動する (管理者のままだと、ドラッグや 2 回目の起動の受け渡しができない)
+Function RunApp
+  Exec '"$WINDIR\explorer.exe" "$INSTDIR\${EXE}"'
 FunctionEnd
 
 Function DirPre
@@ -189,7 +214,7 @@ Function .onInstFailed
 FunctionEnd
 
 Section "Install"
-  SetShellVarContext current
+  SetShellVarContext ${CONTEXT}
   ${If} ${Silent}
     Call CheckDir
     ${If} $0 != ""
@@ -231,22 +256,26 @@ Section "Install"
   SetOutPath "$INSTDIR"
   CreateShortcut "$SMPROGRAMS\${REG_NAME}.lnk" "$INSTDIR\${EXE}"
 
-  WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${REG_NAME}"
-  WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "fn-design-eng"
-  WriteRegStr HKCU "${UNINST_KEY}" "URLInfoAbout" "https://github.com/fn-design-eng/RsEditor"
-  WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\${EXE}"
-  WriteRegStr HKCU "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
-  WriteRegStr HKCU "${UNINST_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
-  WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
-  WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
+  WriteRegStr ${ROOT} "${UNINST_KEY}" "DisplayName" "${REG_NAME}"
+  WriteRegStr ${ROOT} "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
+  WriteRegStr ${ROOT} "${UNINST_KEY}" "Publisher" "fn-design-eng"
+  WriteRegStr ${ROOT} "${UNINST_KEY}" "URLInfoAbout" "https://github.com/fn-design-eng/RsEditor"
+  WriteRegStr ${ROOT} "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\${EXE}"
+  WriteRegStr ${ROOT} "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr ${ROOT} "${UNINST_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegStr ${ROOT} "${UNINST_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
+  WriteRegDWORD ${ROOT} "${UNINST_KEY}" "NoModify" 1
+  WriteRegDWORD ${ROOT} "${UNINST_KEY}" "NoRepair" 1
   SectionGetSize 0 $0
-  WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" $0
+  WriteRegDWORD ${ROOT} "${UNINST_KEY}" "EstimatedSize" $0
 SectionEnd
 
+Function un.onInit
+  SetRegView 64
+FunctionEnd
+
 Section "Uninstall"
-  SetShellVarContext current
+  SetShellVarContext ${CONTEXT}
   Call un.WaitClosed
   ${If} $0 <> 1
     SetErrorLevel 2
@@ -259,5 +288,5 @@ Section "Uninstall"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\${REG_NAME}.lnk"
-  DeleteRegKey HKCU "${UNINST_KEY}"
+  DeleteRegKey ${ROOT} "${UNINST_KEY}"
 SectionEnd
