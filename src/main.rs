@@ -8780,6 +8780,8 @@ fn editor_window_frame(core: &Mutex<Core>, id: WindowId, ctx: &egui::Context) {
     let focused = ctx.input(|i| i.viewport().focused) == Some(true);
     let focus_hwnd = if focused { core.sh.sys.focused_hwnd() } else { 0 };
     core.pump(ctx);
+    // ホストだけに任せない: ウィンドウが休みなく描き直している間は、ホストの再描画が回ってこない
+    core.update_tick(ctx);
     core.refresh_peers();
     // ハンドルは、作った直後の最初の描画で、タイトルの印から分かる (隠れていてフォーカスが
     // 無くても)。フォーカスを得たときの `GetFocus` は、その控えとして使う
@@ -9010,6 +9012,26 @@ const WATCHDOG_STARTUP_SECS: f64 = 5.0;
 /// (ハンドルが分からないウィンドウは、この秒数に関係なくいつも見える扱い)
 const WATCHDOG_REVEAL_SECS: f64 = 2.0;
 
+impl Core {
+    /// 自動更新の確認・ダウンロードの結果を取り込む (ホストと、各ウィンドウのフレームから呼ぶ)
+    fn update_tick(&mut self, ctx: &egui::Context) {
+        // 「更新する」を押したウィンドウか、その更新の画面が無くなったら、続きの終了へは進まない
+        if let Some(p) = self.sh.update.proceed {
+            let alive = self.windows.iter().any(|w| {
+                w.ui.id == p && !w.ui.closing && w.ui.modals.iter().any(|m| matches!(m, Modal::Update))
+            });
+            if !alive {
+                self.sh.update.proceed = None;
+            }
+        }
+        if self.sh.update.tick(ctx) {
+            for w in &self.windows {
+                ctx.request_repaint_of(w.ui.viewport);
+            }
+        }
+    }
+}
+
 /// ホストの更新の前半 (ウィンドウの撤去・終了要求の処理・ウィンドウをまたぐ処理)。
 /// エディタのウィンドウがもう無くなったら false (アプリを終える: 以降の宣言はしない)。
 ///
@@ -9056,21 +9078,7 @@ fn host_frame(core: &mut Core, ctx: &egui::Context) -> bool {
     // 他のプロセス (2 回目以降の起動) から届いたファイル
     core.serve_external_opens(ctx);
     core.pump(ctx);
-    // 自動更新の確認・ダウンロードの結果を取り込む
-    // 「更新する」を押したウィンドウか、その更新の画面が無くなったら、続きの終了へは進まない
-    if let Some(p) = core.sh.update.proceed {
-        let alive = core.windows.iter().any(|w| {
-            w.ui.id == p && !w.ui.closing && w.ui.modals.iter().any(|m| matches!(m, Modal::Update))
-        });
-        if !alive {
-            core.sh.update.proceed = None;
-        }
-    }
-    if core.sh.update.tick(ctx) {
-        for w in &core.windows {
-            ctx.request_repaint_of(w.ui.viewport);
-        }
-    }
+    core.update_tick(ctx);
     // 保存していない編集の自動退避 (打つ手が止まってから書く。書くのは別のスレッド)
     core.recovery_tick();
     core.poll_recovery_offer();
@@ -14433,10 +14441,8 @@ impl Ctl<'_> {
                 let mut start = None;
                 match &u.state {
                     State::Checking => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label("新しい版を確認しています…");
-                        });
+                        // `spinner` は使わない: 休みなく描き直し、ホストの再描画が回ってこなくなる
+                        ui.label("新しい版を確認しています…");
                     }
                     State::Idle | State::Launched => {
                         ui.label(format!("今の版は v{APP_VERSION} です。"));
@@ -25129,6 +25135,29 @@ x");
                 assert_eq!(core.sh.update.note.as_deref(), Some("許可されませんでした"));
             }
         }
+    }
+
+    /// 確認の結果は、ホストの描画が無くても、ウィンドウのフレームだけで画面に出る。
+    /// 待っている間、画面は休みなく描き直さない (ホストの描画を止めるため)
+    #[test]
+    fn update_result_is_shown_without_host_frames() {
+        let (mut core, _, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        let (u, tx) = update::tests::checking();
+        core.sh.update = u;
+        core.with_window(w1, |c| c.push_modal(Modal::Update));
+        let core = Mutex::new(core);
+        let mut delay = std::time::Duration::ZERO;
+        for i in 0..20 {
+            let input = egui::RawInput { time: Some(i as f64 * 0.1), ..Default::default() };
+            let out = ctx.run(input, |ctx| editor_window_frame(&core, w1, ctx));
+            delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        }
+        assert!(matches!(core.lock().unwrap().sh.update.state, update::State::Checking));
+        assert!(delay > std::time::Duration::from_millis(50), "休みなく描き直している: {delay:?}");
+        update::tests::fail(&tx, "だめでした");
+        let _ = ctx.run(egui::RawInput::default(), |ctx| editor_window_frame(&core, w1, ctx));
+        assert!(matches!(&core.lock().unwrap().sh.update.state, update::State::Failed(e) if e == "だめでした"));
     }
 
     /// 「更新する」を押したウィンドウが無くなったら、ダウンロードが済んでも終了へは進まない

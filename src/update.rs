@@ -278,7 +278,7 @@ pub enum State {
     Failed(String),
 }
 
-enum Msg {
+pub enum Msg {
     Checked(Result<Option<Info>, String>),
     Downloaded(Info, Result<Setup, String>),
 }
@@ -756,6 +756,21 @@ pub mod tests {
         u.state = State::Ready(info(), hold_verified(&p, &info()).unwrap());
         u.launcher = Box::new(move |_| launch.clone());
         u
+    }
+
+    /// 手動の確認の途中の `Updater` と、結果を送る口 (画面側のテスト用)
+    pub fn checking() -> (Updater, mpsc::Sender<Msg>) {
+        let (tx, rx) = mpsc::channel();
+        let mut u = Updater::disabled();
+        u.enabled = true;
+        u.manual = true;
+        u.state = State::Checking;
+        u.rx = Some(rx);
+        (u, tx)
+    }
+
+    pub fn fail(tx: &mpsc::Sender<Msg>, e: &str) {
+        tx.send(Msg::Checked(Err(e.into()))).unwrap();
     }
 
     #[test]
