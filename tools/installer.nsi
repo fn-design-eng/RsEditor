@@ -845,9 +845,19 @@ Function RestoreDir
       StrCpy $R2 $R1 7
       ${If} $R2 == ".added\"
         ; 新しく作ったフォルダ (空のときだけ消える)
+        ; (リンクなら触れない)
         StrCpy $R2 $R1 "" 7
         ${If} $R2 != ""
-          RMDir "$INSTDIR\$R2"
+          Push $R1
+          StrCpy $R1 "$R2x"
+          Call NoLink
+          Pop $R1
+          ${If} $R2 = 1
+            StrCpy $R2 $R1 "" 7
+            RMDir "$INSTDIR\$R2"
+          ${Else}
+            StrCpy $R3 1
+          ${EndIf}
         ${EndIf}
       ${EndIf}
       ; 空になったものだけ消える。残れば、戻し残しがある
