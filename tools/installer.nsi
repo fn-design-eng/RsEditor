@@ -521,10 +521,10 @@ Function OptPage
   !insertmacro OptCheck json 10u 44u 88u "JSON (.json)"
   !insertmacro OptCheck jsonc 100u 44u 98u "JSONC (.jsonc)"
   !insertmacro OptCheck geojson 200u 44u 100u "GeoJSON (.geojson)"
-  ${NSD_CreateLabel} 10u 58u 290u 19u "普段使うアプリの指定は変わりません。ただし、開くアプリが決まっていない種類は、RsEditor で開くようになることがあります。"
+  ${NSD_CreateLabel} 10u 58u 290u 28u "普段使うアプリの指定は変わりませんが、次に開くときに、Windows がアプリの選択画面を出すことがあります。開くアプリが決まっていない種類は、RsEditor で開くようになることがあります。"
   Pop $0
-  !insertmacro OptCheck newmd 0 84u 100% "エクスプローラーの「新規作成」に「Markdown ファイル」を加える"
-  !insertmacro OptCheck context 0 99u 100% "ファイルの右クリックに「RsEditor で開く」を加える"
+  !insertmacro OptCheck newmd 0 92u 100% "エクスプローラーの「新規作成」に「Markdown ファイル」を加える"
+  !insertmacro OptCheck context 0 107u 100% "ファイルの右クリックに「RsEditor で開く」を加える"
   nsDialogs::Show
 FunctionEnd
 
