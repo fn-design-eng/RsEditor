@@ -59,8 +59,48 @@ finally {
     if (Test-Path $tpTmp) { Remove-Item $tpTmp -Force -ErrorAction SilentlyContinue }
 }
 
+# ビルド環境に固有の文字列が入っていないかを調べる (UTF-8 と UTF-16)
+Add-Type -AssemblyName System.IO.Compression
+function Assert-Portable([byte[]]$data, [string]$name) {
+    $latin = [Text.Encoding]::Latin1
+    $text = $latin.GetString($data)
+    $userDir = $env:USERPROFILE
+    foreach ($p in @($userDir, $userDir.Replace('\', '/'), $userDir.Replace('\', '\\'), $env:COMPUTERNAME)) {
+        foreach ($enc in @([Text.Encoding]::UTF8, [Text.Encoding]::Unicode)) {
+            if ($p -and $text.IndexOf($latin.GetString($enc.GetBytes($p)), [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                throw "$name に、ビルド環境に固有の文字列が入っています"
+            }
+        }
+    }
+    # pptx などは zip なので、中のファイルも調べる
+    if ($data.Length -gt 4 -and $data[0] -eq 0x50 -and $data[1] -eq 0x4B -and $data[2] -eq 3 -and $data[3] -eq 4) {
+        $zip = [IO.Compression.ZipArchive]::new([IO.MemoryStream]::new($data))
+        try {
+            foreach ($entry in $zip.Entries) {
+                $copy = [IO.MemoryStream]::new()
+                $in = $entry.Open()
+                try { $in.CopyTo($copy) } finally { $in.Dispose() }
+                Assert-Portable $copy.ToArray() "$name の $($entry.FullName)"
+            }
+        } finally { $zip.Dispose() }
+    }
+}
+
 # 1. ビルド (ターゲットと Cargo.lock を固定し、できた exe のパスは cargo の出力から得る)
-$cargoOut = & cargo build --release --target $Target --locked --message-format=json-render-diagnostics
+# ソースの場所は、ビルド環境によらない名前にする
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+$oldFlags = $env:CARGO_ENCODED_RUSTFLAGS
+# 複数が当てはまるときは後のものが優先されるので、広いものから並べる (区切りは 0x1F)
+$env:CARGO_ENCODED_RUSTFLAGS = @(
+    "--remap-path-prefix=$($env:USERPROFILE)=home"
+    "--remap-path-prefix=$cargoHome=cargo"
+    "--remap-path-prefix=$root=rs_editor"
+) -join [char]0x1F
+try {
+    $cargoOut = & cargo build --release --target $Target --locked --message-format=json-render-diagnostics
+} finally {
+    $env:CARGO_ENCODED_RUSTFLAGS = $oldFlags
+}
 if ($LASTEXITCODE -ne 0) { throw 'cargo build --release に失敗しました' }
 $exePath = $null
 foreach ($line in $cargoOut) {
@@ -112,6 +152,11 @@ try {
     Copy-Item 'LICENSE' (Join-Path $stage 'LICENSE.txt')
     python tools\third_party_licenses.py (Join-Path $stage 'THIRD_PARTY_LICENSES.txt')
     if ($LASTEXITCODE -ne 0) { throw 'THIRD_PARTY_LICENSES.txt の作成に失敗しました' }
+
+    # 同梱するものを全部調べてから、アーカイブにする
+    foreach ($f in Get-ChildItem $stage -Recurse -File -Force) {
+        Assert-Portable ([IO.File]::ReadAllBytes($f.FullName)) $f.Name
+    }
 
     # 3. アーカイブ (一時フォルダで実行し、中身が RsEditor\... になるようにする)
     $sampleCount = (Get-ChildItem (Join-Path $stage 'samples') -Recurse -File | Measure-Object).Count
