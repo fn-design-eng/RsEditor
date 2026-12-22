@@ -1,6 +1,8 @@
 // リリースビルドではコンソールウィンドウを表示しない
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod assoc;
 mod dataclasys;
 mod encoding;
 mod fileio;
@@ -15500,6 +15502,8 @@ fn main() -> eframe::Result<()> {
         instance::Role::Primary(s) => server = Some(s),
         instance::Role::Secondary => {
             if instance::forward(&args) {
+                // 動いている間に、ポータブル版が消されたかもしれない
+                assoc::adopt_stale();
                 std::process::exit(0);
             }
         }
@@ -15509,6 +15513,9 @@ fn main() -> eframe::Result<()> {
     let _ = std::thread::Builder::new()
         .name("dataclasys-cleanup".into())
         .spawn(dataclasys::cleanup_stale);
+    // インストーラ版: 消されたポータブル版を指す関連付けを引き継ぐ
+    #[cfg(windows)]
+    let _ = std::thread::Builder::new().name("assoc-adopt".into()).spawn(assoc::adopt_stale);
     let result = eframe::run_native(
         APP_NAME,
         options,

@@ -549,6 +549,9 @@ impl Updater {
     }
 }
 
+#[cfg(windows)]
+pub use net::is_installed;
+
 #[cfg(not(windows))]
 mod net {
     use super::*;

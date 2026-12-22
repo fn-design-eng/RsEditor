@@ -1211,6 +1211,42 @@ Function un.DeleteOne
   ${Loop}
 FunctionEnd
 
+; 「プログラムから開く」で選ばれたときに Windows が作る登録 (Applications\${EXE} と <拡張子>_auto_file) のうち、
+; 消したこの RsEditor を指すものを消す (残すと、開けないものが一覧に出続ける)。
+; ユーザーごとの登録なので、削除を実行した人の分だけ。消せなくても害は無いので、知らせない
+!macro DropCommand key
+  ReadRegStr $1 HKCU "${key}\shell\open\command" ""
+  ${If} $1 == '"$INSTDIR\${EXE}" "%1"'
+    DeleteRegValue HKCU "${key}\shell\open\command" ""
+    DeleteRegKey /ifempty HKCU "${key}\shell\open\command"
+    DeleteRegKey /ifempty HKCU "${key}\shell\open"
+    DeleteRegKey /ifempty HKCU "${key}\shell"
+    DeleteRegKey /ifempty HKCU "${key}"
+  ${EndIf}
+!macroend
+
+Function un.DropChosen
+  !insertmacro DropCommand "${CLS}\Applications\${EXE}"
+  ; 消すと後ろの番号がずれるので、後ろから見る
+  StrCpy $2 0
+  ${Do}
+    EnumRegKey $3 HKCU "${CLS}" $2
+    ${If} $3 == ""
+      ${ExitDo}
+    ${EndIf}
+    IntOp $2 $2 + 1
+  ${Loop}
+  ${DoWhile} $2 > 0
+    IntOp $2 $2 - 1
+    EnumRegKey $3 HKCU "${CLS}" $2
+    StrCpy $4 $3 "" -10
+    ${If} $4 == "_auto_file"
+      !insertmacro DropCommand "${CLS}\$3"
+    ${EndIf}
+  ${Loop}
+  ClearErrors
+FunctionEnd
+
 Section "Uninstall"
   SetShellVarContext ${CONTEXT}
   Call un.WaitClosed
@@ -1262,6 +1298,7 @@ Section "Uninstall"
   ; 登録が、この場所のものであるときだけ消す
   ReadRegStr $0 ${ROOT} "${UNINST_KEY}" "InstallLocation"
   ${If} $0 == $INSTDIR
+    Call un.DropChosen
     ${Do}
       StrCpy $R0 0
       !insertmacro EachExt ExtOpenDrop
