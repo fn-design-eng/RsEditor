@@ -146,21 +146,21 @@ try {
         Pop-Location
     }
 
-    # 3b. インストーラ。アンインストールで消すファイルの一覧は、配布フォルダの中身から作る
-    #     (フォルダごと消すと、利用者が置いたファイルまで消えるため)
+    # 3b. インストーラ。入れる・消すファイルの一覧は、配布フォルダの中身から作る
+    #     (フォルダごと扱うと、利用者が置いたファイルまで消えるため)
     $setup = "$base-setup.exe"
-    $esc = { param($p) '"$INSTDIR\' + $p.Substring($stage.Length + 1).Replace('$', '$$') + '"' }
+    $esc = { param($p) '"' + $p.Substring($stage.Length + 1).Replace('$', '$$') + '"' }
     $list = @(
-        Get-ChildItem $stage -Recurse -File | ForEach-Object { 'Delete ' + (& $esc $_.FullName) }
+        Get-ChildItem $stage -Recurse -File | ForEach-Object { '!insertmacro ${FSTEP} ' + (& $esc $_.FullName) }
         Get-ChildItem $stage -Recurse -Directory | Sort-Object { $_.FullName.Length } -Descending |
-            ForEach-Object { 'RMDir ' + (& $esc $_.FullName) }
+            ForEach-Object { '!insertmacro ${DSTEP} ' + (& $esc $_.FullName) }
     )
-    $listFile = Join-Path $work 'uninstall_list.nsh'
+    $listFile = Join-Path $work 'file_list.nsh'
     [System.IO.File]::WriteAllLines($listFile, [string[]]$list, [System.Text.UTF8Encoding]::new($true))
     if ($version -notmatch '^(\d+)\.(\d+)\.(\d+)') { throw "version の形が不正です: $version" }
     $versionNum = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
     & $makensis /V2 /WX /INPUTCHARSET UTF8 "/DVERSION=$version" "/DVERSION_NUM=$versionNum" "/DSTAGE=$stage" `
-        "/DUNINST_LIST=$listFile" "/DICON=$(Join-Path $root 'assets\icon.ico')" "/DOUTFILE=$(Join-Path $work $setup)" `
+        "/DFILE_LIST=$listFile" "/DICON=$(Join-Path $root 'assets\icon.ico')" "/DOUTFILE=$(Join-Path $work $setup)" `
         (Join-Path $PSScriptRoot 'installer.nsi')
     if ($LASTEXITCODE -ne 0) { throw "$setup の作成に失敗しました" }
     # 検査: 版と、中の exe が配布フォルダのものと同じこと (7-Zip は NSIS のインストーラを読める)
@@ -171,7 +171,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "$setup の検査 (7z x) に失敗しました" }
     foreach ($f in Get-ChildItem $stage -Recurse -File) {
         $rel = $f.FullName.Substring($stage.Length + 1)
-        $in = Join-Path $check $(if ($rel -eq 'RsEditor.exe') { 'RsEditor.exe.new' } else { $rel })
+        $in = Join-Path $check (Join-Path '.update' $rel)
         if (-not (Test-Path -LiteralPath $in)) { throw "$setup に $rel がありません" }
         if ((Get-FileHash -LiteralPath $in).Hash -ne (Get-FileHash -LiteralPath $f.FullName).Hash) { throw "$setup の $rel が元と違います" }
     }

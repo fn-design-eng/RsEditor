@@ -16,6 +16,7 @@ mod search;
 mod settings;
 mod srcedit;
 mod tabdrag;
+mod update;
 
 use eframe::egui;
 use egui::text::{CCursor, CCursorRange};
@@ -2763,6 +2764,8 @@ enum Modal {
     Info(String),
     /// 前回までに正しく終わらなかったプロセスの、復元できる文書の一覧 (中身は `Shared::recovery_offer`)
     Recovery,
+    /// 自動更新 (中身は `Shared::update`)
+    Update,
 }
 
 enum Action {
@@ -2774,6 +2777,13 @@ enum Action {
     RecoverAll,
     /// 自動退避の文書をすべて破棄する (`false` は確かめを出すだけ、`true` で破棄する)
     DiscardAllRecovered(bool),
+    /// 自動更新の画面を出す (`true` なら、いま確認する)
+    ShowUpdate(bool),
+    /// 新しい版をダウンロードし、終了の確認へ進む
+    StartUpdate,
+    CancelUpdate,
+    /// ダウンロードが済んだので、「すべて終了」の確認を始める
+    ExitForUpdate,
     /// 復元の一覧を閉じる (何も消さない。次の起動でまた出す)
     RecoverLater,
     /// 「すべて破棄」の確かめをやめて、一覧に戻る
@@ -4044,6 +4054,8 @@ struct Shared {
     /// ヘルプのウィンドウ (アプリに 1 つ) の状態。ヘルプの描画 (別の deferred viewport) は
     /// `Core` のロックを取らず、この状態だけをロックする (ロックの順は常に Core → help)
     help: Arc<Mutex<help::HelpState>>,
+    /// 自動更新 (インストーラ版だけ。ポータブル版・テストでは何もしない)
+    update: update::Updater,
     /// タブのドラッグ (ウィンドウの間) の状態。ドラッグしていなければ `None`
     drag: Option<tabdrag::DragSession>,
     /// ボタンを離した瞬間に、入力の反映待ちで移せなかった結合 (反映が済んだら実行する)
@@ -4631,6 +4643,7 @@ impl Core {
                 revert_fix: None,
                 root_close_sent: false,
                 help: Arc::new(Mutex::new(help::HelpState::default())),
+                update: update::Updater::disabled(),
                 spare: None,
                 parked: None,
                 carrier_spare: None,
@@ -8143,6 +8156,7 @@ impl Core {
                     Some(w) if w.ui.modals.is_empty() => {
                         // 答えを待つ確認が消えたのに、閉じてよいとは言われていない: キャンセル
                         self.sh.exit = None;
+                        self.sh.update.exit_cancelled();
                         for w in &mut self.windows {
                             w.ui.exit_ok = false;
                             w.ui.in_exit_all = false;
@@ -8176,6 +8190,19 @@ impl Core {
                 }
                 // 本当に全員そろった: すべて閉じる
                 self.sh.exit = None;
+                // 更新のための終了なら、閉じる前にインストーラを起動する (RsEditor の終了を待つ)。
+                // 起動できなければ (許可されなかったなど) 閉じずに、更新の画面へ戻る
+                if !self.sh.update.before_close() {
+                    for w in &mut self.windows {
+                        w.ui.exit_ok = false;
+                        w.ui.in_exit_all = false;
+                    }
+                    if let Some(w) = self.windows.iter_mut().find(|w| !w.ui.closing && !w.ui.spare && !w.tabs.is_empty()) {
+                        w.ui.modals.push_back(Modal::Update);
+                        ctx.request_repaint_of(w.ui.viewport);
+                    }
+                    return;
+                }
                 for w in &mut self.windows {
                     w.ui.allow_exit = true;
                     // 移動ループが終わるのを待っているウィンドウは、`dying` が閉じる
@@ -9029,6 +9056,21 @@ fn host_frame(core: &mut Core, ctx: &egui::Context) -> bool {
     // 他のプロセス (2 回目以降の起動) から届いたファイル
     core.serve_external_opens(ctx);
     core.pump(ctx);
+    // 自動更新の確認・ダウンロードの結果を取り込む
+    // 「更新する」を押したウィンドウか、その更新の画面が無くなったら、続きの終了へは進まない
+    if let Some(p) = core.sh.update.proceed {
+        let alive = core.windows.iter().any(|w| {
+            w.ui.id == p && !w.ui.closing && w.ui.modals.iter().any(|m| matches!(m, Modal::Update))
+        });
+        if !alive {
+            core.sh.update.proceed = None;
+        }
+    }
+    if core.sh.update.tick(ctx) {
+        for w in &core.windows {
+            ctx.request_repaint_of(w.ui.viewport);
+        }
+    }
     // 保存していない編集の自動退避 (打つ手が止まってから書く。書くのは別のスレッド)
     core.recovery_tick();
     core.poll_recovery_offer();
@@ -11041,6 +11083,26 @@ impl Ctl<'_> {
                 // ヘルプの viewport を宣言する (または前に出す) のはホスト
                 self.sh.ctx.request_repaint_of(egui::ViewportId::ROOT);
             }
+            Action::ShowUpdate(now) => {
+                if now {
+                    let c = self.sh.ctx.clone();
+                    self.sh.update.start_check(&c, true);
+                }
+                if !self.w.modals.iter().any(|m| matches!(m, Modal::Update)) {
+                    self.push_modal(Modal::Update);
+                }
+            }
+            Action::StartUpdate => {
+                let c = self.sh.ctx.clone();
+                self.sh.update.start_update(&c, self.w.id);
+            }
+            Action::CancelUpdate => self.sh.update.cancel_download(),
+            Action::ExitForUpdate => {
+                self.w.modals.retain(|m| !matches!(m, Modal::Update));
+                if self.sh.update.begin_exit() {
+                    self.request(Request::ExitAll);
+                }
+            }
             Action::DismissModal => {
                 let popped = self.w.modals.pop_front();
                 // 通知を閉じるのを待っていた保存の続きを再開する
@@ -11272,6 +11334,22 @@ impl Ctl<'_> {
                     {
                         acts.push(Action::ShowHelp(page));
                         ui.close_menu();
+                    }
+                }
+                // 自動更新 (インストーラ版だけ)
+                if self.sh.update.enabled() {
+                    ui.separator();
+                    if ui.button("更新を確認…").clicked() {
+                        acts.push(Action::ShowUpdate(true));
+                        ui.close_menu();
+                    }
+                    let mut auto = self.sh.update.auto();
+                    if ui
+                        .checkbox(&mut auto, "更新を自動で確認する")
+                        .on_hover_text("1 日に 1 回まで、GitHub に新しい版があるか確認する\n(文書や設定などは送らない。インストールは「更新する」を押したときだけ)")
+                        .changed()
+                    {
+                        self.sh.update.set_auto(auto);
                     }
                 }
             });
@@ -12280,7 +12358,7 @@ impl Ctl<'_> {
         }
     }
 
-    fn status_bar(&self, ui: &mut egui::Ui) {
+    fn status_bar(&self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
         let d = &self.docs[self.w.active];
         let chars = d.stats.as_ref().map_or(0, |s| s.chars);
         let ver_text = app_label().to_string();
@@ -12349,6 +12427,12 @@ impl Ctl<'_> {
                 if loading {
                     ui.spinner();
                     ui.label("読み込み中…");
+                }
+                if let Some(n) = self.sh.update.notice() {
+                    if ui.add_enabled(self.w.modals.is_empty(), egui::Link::new(n)).clicked() {
+                        acts.push(Action::ShowUpdate(false));
+                    }
+                    ui.separator();
                 }
                 ui.add(egui::Label::new(&self.w.status).truncate());
             });
@@ -14274,7 +14358,7 @@ impl Ctl<'_> {
                 ui.add_enabled_ui(enabled, |ui| self.find_bar(ui, &mut acts));
             });
         }
-        egui::TopBottomPanel::bottom(egui::Id::new(("status", self.w.id))).show(ctx, |ui| self.status_bar(ui));
+        egui::TopBottomPanel::bottom(egui::Id::new(("status", self.w.id))).show(ctx, |ui| self.status_bar(ui, &mut acts));
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_enabled_ui(enabled, |ui| self.editor(ui));
         });
@@ -14336,6 +14420,75 @@ impl Ctl<'_> {
         }
     }
 
+    /// 自動更新の画面 (今の状態に合わせて中身が変わる)
+    fn show_update(&self, ctx: &egui::Context, acts: &mut Vec<Action>) {
+        use update::State;
+        let u = &self.sh.update;
+        egui::Window::new("RsEditor の更新")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                let mut close = "閉じる";
+                let mut start = None;
+                match &u.state {
+                    State::Checking => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("新しい版を確認しています…");
+                        });
+                    }
+                    State::Idle | State::Launched => {
+                        ui.label(format!("今の版は v{APP_VERSION} です。"));
+                    }
+                    State::Latest => {
+                        ui.label(format!("お使いの版 (v{APP_VERSION}) は最新です。"));
+                    }
+                    State::Found(i) | State::Ready(i, _) => {
+                        ui.label(format!("新しい版 v{} があります (今の版は v{APP_VERSION})。", i.version));
+                        ui.label("更新すると、RsEditor をすべて閉じてからインストールします。\n保存していない文書は、閉じる前に確認します。");
+                        start = Some("更新する");
+                        close = "後で";
+                    }
+                    State::Downloading(i) => {
+                        ui.label(if u.cancelling() {
+                            "中止しています…".to_string()
+                        } else {
+                            format!("v{} をダウンロードしています…", i.version)
+                        });
+                        ui.add(egui::ProgressBar::new(u.progress()).show_percentage().desired_width(320.0));
+                        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                        close = "";
+                    }
+                    State::Failed(e) => {
+                        ui.label(e);
+                    }
+                }
+                if let Some(n) = &u.note {
+                    ui.colored_label(ui.visuals().warn_fg_color, n);
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let before = acts.len();
+                    if start.is_some_and(|s| ui.button(s).clicked()) {
+                        acts.push(Action::StartUpdate);
+                    }
+                    if close.is_empty() {
+                        if ui.button("キャンセル").clicked() {
+                            acts.push(Action::CancelUpdate);
+                        }
+                    } else if ui.button(close).clicked() {
+                        acts.push(Action::DismissModal);
+                    }
+                    // 同じ描画でボタンを押していたら、そちらを優先する
+                    let asked = u.proceed == Some(self.w.id);
+                    if asked && acts.len() == before && matches!(u.state, State::Ready(..)) {
+                        acts.push(Action::ExitForUpdate);
+                    }
+                });
+            });
+    }
+
     fn show_modal(&self, ctx: &egui::Context, m: Modal, acts: &mut Vec<Action>) {
         let win = |title: &str| {
             egui::Window::new(title.to_owned())
@@ -14345,6 +14498,7 @@ impl Ctl<'_> {
         };
         match m {
             Modal::Recovery => self.show_recovery(ctx, acts),
+            Modal::Update => self.show_update(ctx, acts),
             Modal::ConfirmClose(id) => {
                 let name = self
                     .index_of(id)
@@ -15358,6 +15512,7 @@ fn main() -> eframe::Result<()> {
             egui_extras::install_image_loaders(&cc.egui_ctx);
             let mut core = Core::new(cc.egui_ctx.clone());
             core.sh.icon = icon;
+            core.sh.update = update::Updater::new();
             // 「表示」の設定を復元する (ファイルが無ければ既定のまま)
             core.sh.settings_path = settings::Settings::default_path();
             if let Some(st) = core
@@ -24935,6 +25090,65 @@ x");
         let w3 = core.add_window();
         core.with_window(w3, |c| c.run(&ctx, Action::CloseActive));
         assert!(win(&core, w3).ui.closing);
+    }
+
+    /// 自動更新: 保存の確認が済んでから、閉じる直前にインストーラを起動する。起動できなければ
+    /// (許可されなかったなど) 閉じず、文書も残す。確認を取り消したら、後の普通の終了では起動しない
+    #[test]
+    fn update_exits_only_after_unsaved_check_and_launch() {
+        for launch in [Ok(()), Err("許可されませんでした".to_string())] {
+            let (mut core, _, ctx) = core_with_sys();
+            let w1 = core.add_window();
+            let a = win(&core, w1).tabs[0];
+            core.docs.get_mut(&a).unwrap().text.push('x');
+            core.docs.get_mut(&a).unwrap().dirty = true;
+            core.sh.update = update::tests::ready(launch.clone());
+            // 確認を取り消す: 何も閉じず、更新も始まらない
+            core.with_window(w1, |c| c.push_modal(Modal::Update));
+            core.with_window(w1, |c| c.run(&ctx, Action::ExitForUpdate));
+            core.pump(&ctx);
+            assert!(matches!(win(&core, w1).ui.modals.front(), Some(Modal::ConfirmExit)), "先に保存の確認");
+            assert!(matches!(core.sh.update.state, update::State::Ready(..)), "まだ起動しない");
+            core.with_window(w1, |c| c.run(&ctx, Action::DismissModal));
+            core.pump(&ctx);
+            assert!(!win(&core, w1).ui.closing && core.sh.exit.is_none());
+            assert!(core.sh.update.before_close(), "取り消した後の終了は、普通の終了");
+            assert!(matches!(core.sh.update.state, update::State::Ready(..)));
+            // もう一度始めて「保存せずに終了」
+            core.with_window(w1, |c| c.run(&ctx, Action::ExitForUpdate));
+            core.pump(&ctx);
+            core.with_window(w1, |c| c.run(&ctx, Action::ExitNow));
+            core.pump(&ctx);
+            if launch.is_ok() {
+                assert!(win(&core, w1).ui.closing);
+                assert!(matches!(core.sh.update.state, update::State::Launched));
+            } else {
+                assert!(!win(&core, w1).ui.closing && core.docs[&a].has_unsaved(), "閉じず、文書も残る");
+                assert!(!win(&core, w1).ui.allow_exit);
+                assert!(matches!(win(&core, w1).ui.modals.front(), Some(Modal::Update)));
+                assert_eq!(core.sh.update.note.as_deref(), Some("許可されませんでした"));
+            }
+        }
+    }
+
+    /// 「更新する」を押したウィンドウが無くなったら、ダウンロードが済んでも終了へは進まない
+    #[test]
+    fn update_does_not_proceed_after_its_window_is_gone() {
+        let (mut core, _, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        core.add_window();
+        core.sh.update = update::tests::ready(Ok(()));
+        core.with_window(w1, |c| c.push_modal(Modal::Update));
+        core.with_window(w1, |c| c.run(&ctx, Action::StartUpdate));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            host_frame(&mut core, ctx);
+        });
+        assert_eq!(core.sh.update.proceed, Some(w1), "画面が出ている間は続ける");
+        core.with_window(w1, |c| c.w.closing = true);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            host_frame(&mut core, ctx);
+        });
+        assert_eq!(core.sh.update.proceed, None);
     }
 
     /// 右クリックメニューの操作 (Action) は、要求になって、ホスト側 (`pump`) で実行される

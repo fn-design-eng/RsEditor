@@ -1,6 +1,6 @@
 [package]
 name = "rs_editor"
-version = "2.0.3-dev2"
+version = "2.0.3-dev3"
 edition = "2021"
 description = "Tabbed text editor with character encoding conversion"
 license = "MIT"
@@ -26,6 +26,9 @@ ratex-katex-fonts = "0.1.16"
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 ttf-parser = "0.25"
 
+# 自動更新 (src/update.rs): ダウンロードしたものの署名の確認
+minisign-verify = "0.3.2"
+
 [profile.release]
 opt-level = 3
 lto = true
@@ -40,7 +43,8 @@ winresource = "0.1"
 # IME の文節 (IMM32) の取得 (フォーカスのあるウィンドウのハンドルは GetFocus) と、保存時のファイル置き換え (ReplaceFileW)、
 # タブをウィンドウ間でドラッグするときのカーソル位置・ボタン状態・ウィンドウ移動 (UI_WindowsAndMessaging)、
 # 2 回目以降の起動を動いている RsEditor へ渡す名前付きパイプ (System_Pipes / System_IO)、
-# Markdown のリンクを関連付けで開く (UI_Shell の ShellExecuteW) に使う
+# Markdown のリンクを関連付けで開く (UI_Shell の ShellExecuteW)、
+# 自動更新の通信 (Networking_WinHttp)・SHA-256 (Security_Cryptography)・インストール先の確認 (System_Registry) に使う
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.52"
 features = [
@@ -48,12 +52,15 @@ features = [
     "Win32_Globalization",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_DataExchange",
     "Win32_System_IO",
     "Win32_System_Memory",
     "Win32_System_Pipes",
+    "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

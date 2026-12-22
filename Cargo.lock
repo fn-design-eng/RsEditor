@@ -2059,6 +2059,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "minisign-verify"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "beec7eed7f5c4e28fcd0d431e33deda1cc005573e05cf652d00039e7a8877075"
+
+[[package]]
 name = "miniz_oxide"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3154,13 +3160,14 @@ checksum = "3cd14fd5e3b777a7422cca79358c57a8f6e3a703d9ac187448d0daf220c2407f"
 
 [[package]]
 name = "rs_editor"
-version = "2.0.3-dev2"
+version = "2.0.3-dev3"
 dependencies = [
  "chardetng",
  "eframe",
  "egui_extras",
  "encoding_rs",
  "image",
+ "minisign-verify",
  "pulldown-cmark",
  "ratex-font",
  "ratex-katex-fonts",
