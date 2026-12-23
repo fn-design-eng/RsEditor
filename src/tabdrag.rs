@@ -528,6 +528,12 @@ pub trait Sys: Send {
     /// ホストの番が秒単位で来ない (`RedrawWindow` で知らせても同じ列に並ぶだけ)。大きさが
     /// 変わった知らせ (`WM_SIZE`) なら、eframe はそのウィンドウをその場で描く (`RepaintNow`)
     fn kick_paint(&self, hwnd: isize);
+    /// ディスプレイの構成 (並びと解像度) の印。抜き差しや解像度の変更で変わる (拡大率は含まない)
+    fn display_layout(&self) -> u64;
+    /// このスレッドの OS の移動ループが動かしている (大きさを変えている) ウィンドウのハンドル。無ければ 0
+    fn moving_hwnd(&self) -> isize;
+    /// ウィンドウ (`hwnd`) を画面の端などに並べている (スナップ) か (`IsWindowArranged`)
+    fn is_snapped(&self, hwnd: isize) -> bool;
 }
 
 /// タブの列の当たり (`topmost_bar_hit`) が決まった後の最終確認: カーソルの真上を実際に覆っている
@@ -614,6 +620,56 @@ impl Sys for WinSys {
             info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
             GetGUIThreadInfo(GetCurrentThreadId(), &mut info) != 0 && info.flags & IN_MOVE_SIZE != 0
         }
+    }
+
+    fn moving_hwnd(&self) -> isize {
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO};
+        // SAFETY: cbSize を設定した GUITHREADINFO を渡すだけ
+        unsafe {
+            let mut info: GUITHREADINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+            if GetGUIThreadInfo(GetCurrentThreadId(), &mut info) != 0 {
+                info.hwndMoveSize
+            } else {
+                0
+            }
+        }
+    }
+
+    fn display_layout(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        use windows_sys::Win32::Foundation::{BOOL, LPARAM, RECT};
+        use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
+        // SAFETY: `lp` は、下の呼び出しが渡す Vec (列挙が終わるまで生きている)。`r` は OS が渡す有効な RECT
+        unsafe extern "system" fn cb(_: HMONITOR, _: HDC, r: *mut RECT, lp: LPARAM) -> BOOL {
+            let r = &*r;
+            (*(lp as *mut Vec<[i32; 4]>)).push([r.left, r.top, r.right, r.bottom]);
+            1
+        }
+        let mut v: Vec<[i32; 4]> = Vec::new();
+        // SAFETY: 列挙は同期的に終わるので、`v` への書き込みは呼び出しの間だけ
+        unsafe {
+            EnumDisplayMonitors(0, std::ptr::null(), Some(cb), &mut v as *mut _ as LPARAM);
+        }
+        v.sort_unstable();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        v.hash(&mut h);
+        h.finish()
+    }
+
+    fn is_snapped(&self, hwnd: isize) -> bool {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        type Arranged = unsafe extern "system" fn(isize) -> i32;
+        // 古い Windows 10 には無いので、名前で探す (無ければ、いつも false)
+        static F: std::sync::OnceLock<Option<Arranged>> = std::sync::OnceLock::new();
+        // SAFETY: user32.dll は読み込み済み。見つかった関数の型は `BOOL IsWindowArranged(HWND)`
+        let f = F.get_or_init(|| unsafe {
+            let p = GetProcAddress(GetModuleHandleA(c"user32.dll".as_ptr().cast()), c"IsWindowArranged".as_ptr().cast())?;
+            Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, Arranged>(p))
+        });
+        // SAFETY: ハンドルを読むだけ (無効なハンドルなら 0)
+        hwnd != 0 && f.is_some_and(|f| unsafe { f(hwnd) } != 0)
     }
 
     fn set_window_pos(&self, hwnd: isize, x: i32, y: i32) {
@@ -1088,6 +1144,15 @@ impl Sys for WinSys {
     fn set_window_pos(&self, _: isize, _: i32, _: i32) {}
     fn set_window_rect(&self, _: isize, _: i32, _: i32, _: i32, _: i32) {}
     fn cancel_move_loop(&self, _: isize) {}
+    fn moving_hwnd(&self) -> isize {
+        0
+    }
+    fn display_layout(&self) -> u64 {
+        0
+    }
+    fn is_snapped(&self, _: isize) -> bool {
+        false
+    }
     fn focused_hwnd(&self) -> isize {
         0
     }
@@ -1207,6 +1272,12 @@ pub mod fake {
         pub normal_rects: Vec<(isize, Rect)>,
         /// `unmaximize` の呼び出しの記録
         pub unmaximized: Vec<isize>,
+        /// `display_layout` が返す印
+        pub displays: u64,
+        /// `moving_hwnd` が返すハンドル
+        pub moving: isize,
+        /// `is_snapped` が true を返すハンドル
+        pub snapped: Vec<isize>,
     }
 
     #[derive(Clone, Debug, PartialEq)]
@@ -1314,6 +1385,15 @@ pub mod fake {
         }
         fn kick_paint(&self, hwnd: isize) {
             self.0.lock().unwrap().kicks.push(hwnd);
+        }
+        fn moving_hwnd(&self) -> isize {
+            self.0.lock().unwrap().moving
+        }
+        fn display_layout(&self) -> u64 {
+            self.0.lock().unwrap().displays
+        }
+        fn is_snapped(&self, hwnd: isize) -> bool {
+            self.0.lock().unwrap().snapped.contains(&hwnd)
         }
         fn cloak(&self, hwnd: isize, on: bool) -> bool {
             let mut s = self.0.lock().unwrap();

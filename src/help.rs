@@ -1142,6 +1142,12 @@ pub struct HelpState {
     pub syntax_tab: usize,
     /// 前に出す (最小化を戻してフォーカスする) 要求。ホストが宣言のときに消費する
     pub focus_request: bool,
+    /// ウィンドウが使えないほど小さくなっているのに気づいた時刻 (`restore_size`)
+    small_since: Option<f64>,
+    /// 大きさを戻そうとした回数 (戻らないときに繰り返さない)
+    small_tries: u8,
+    /// 最小の大きさを設定したときの、OS の拡大率
+    min_scale: Option<f32>,
     /// 検索の欄の文字
     pub search: String,
     /// 検索の結果を出した時の `search` (違っていたら検索し直す)
@@ -1179,6 +1185,9 @@ impl Default for HelpState {
             license_tab: LicenseTab::Own,
             syntax_tab: 0,
             focus_request: false,
+            small_since: None,
+            small_tries: 0,
+            min_scale: None,
             search: String::new(),
             search_done: String::new(),
             hits: Vec::new(),
@@ -1295,6 +1304,7 @@ fn copyright_line() -> &'static str {
 /// 閉じるボタンでは、ヘルプだけを閉じる (宣言をやめるのはホスト)
 pub fn frame(ctx: &egui::Context, state: &std::sync::Mutex<HelpState>) {
     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    restore_size(ctx, &mut st);
     let closing = ctx.input(|i| i.viewport().close_requested());
     if closing {
         st.open = false;
@@ -1322,6 +1332,50 @@ pub fn frame(ctx: &egui::Context, state: &std::sync::Mutex<HelpState>) {
         // 閉じるフレームもふつうに描く (空のフレームでちらつかないように)。変換中の印は、このフレームの
         // IME のイベントを処理し終えた後で消す。変換中のまま閉じても、開き直したときに残らないように
         st.ime_composing = false;
+    }
+}
+
+/// ヘルプのウィンドウの既定の大きさと最小の大きさ (内側。点)
+pub const WINDOW_SIZE: [f32; 2] = [820.0, 560.0];
+pub const MIN_WINDOW_SIZE: [f32; 2] = [480.0, 320.0];
+
+/// ディスプレイの抜き差しなどで使えないほど小さくなったら (最小の大きさの半分未満)、既定の大きさへ戻す
+fn restore_size(ctx: &egui::Context, st: &mut HelpState) {
+    // 表示の拡大 (Ctrl+=) に左右されないよう、拡大する前の点で比べる
+    let zoom = ctx.zoom_factor();
+    let (size, resting, now, scale) = ctx.input(|i| {
+        let v = i.viewport();
+        let fixed = [v.minimized, v.maximized, v.fullscreen].contains(&Some(true));
+        (v.inner_rect.map(|r| r.size() * zoom), fixed, i.time, v.native_pixels_per_point)
+    });
+    let min = egui::Vec2::from(MIN_WINDOW_SIZE);
+    if resting || size.is_none() {
+        st.small_since = None;
+        return;
+    }
+    if scale.is_some() && st.min_scale != scale {
+        // 最小の大きさは物理ピクセルで渡されるので、拡大率が変わったら設定し直す
+        st.min_scale = scale;
+        st.small_since = None;
+        st.small_tries = 0;
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min / zoom));
+    }
+    if !size.is_some_and(|s| s.x < min.x / 2.0 || s.y < min.y / 2.0) {
+        st.small_since = None;
+        st.small_tries = 0;
+        return;
+    }
+    if st.small_tries >= 3 {
+        return;
+    }
+    const WAIT: f64 = 0.4;
+    let since = *st.small_since.get_or_insert(now);
+    if now - since >= WAIT {
+        st.small_since = None;
+        st.small_tries += 1;
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::Vec2::from(WINDOW_SIZE) / zoom));
+    } else {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(WAIT));
     }
 }
 
