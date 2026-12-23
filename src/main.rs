@@ -12,6 +12,7 @@ mod recovery;
 mod search;
 mod settings;
 mod tabdrag;
+mod winsize;
 
 use eframe::egui;
 use egui::text::{CCursor, CCursorRange};
@@ -35,6 +36,9 @@ const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// (行・列・文字数・改行・文字コード・版) が収まり、左側のメッセージにも少し残る幅にする
 const MIN_WINDOW_W: f32 = 560.0;
 const MIN_WINDOW_H: f32 = 300.0;
+/// 既定のウィンドウの大きさ (内側。点)
+const DEFAULT_WINDOW_W: f32 = 1000.0;
+const DEFAULT_WINDOW_H: f32 = 700.0;
 
 /// 行番号の欄の右側の余白 (px)
 const GUTTER_PAD: f32 = 12.0;
@@ -2094,6 +2098,8 @@ struct WinUi {
     maximized: bool,
     /// 運搬を取り消して元の位置へ戻した後、枠を戻してから最大化し直す (`Core::flush_chrome`)
     maximize_pending: bool,
+    /// 使えないほど小さくなった・画面の外に出たときに戻す見張り (`Ctl::guard_size`)
+    size_guard: winsize::SizeGuard,
     /// Esc でウィンドウごとの運搬を取り消して、預かっていたこのウィンドウへタブを戻したとき、
     /// 出し直す予約 (OS の移動ループが終わってから: `Core::serve_reshow`)。予約がある間は、
     /// タブを持つ普通のウィンドウ (予備ではない) として数えるが、隠れたままにする
@@ -2275,6 +2281,7 @@ impl WinUi {
             menu_h: 0.0,
             maximized: false,
             maximize_pending: false,
+            size_guard: winsize::SizeGuard::default(),
             reshow: None,
             carrier: false,
         }
@@ -7043,6 +7050,7 @@ fn editor_window_frame(core: &Mutex<Core>, id: WindowId, ctx: &egui::Context) {
             c.publish_geom(ctx);
             // 隠して作ったウィンドウは、最初の描画 (中身が入った状態) の後に、置いてから表示する
             c.reveal_if_hidden(ctx);
+            c.guard_size(ctx);
             // 運ぶ専用のウィンドウは、描いた絵を控える (離した後の入れ替えの間に描き直す)
             if c.w.carrier {
                 c.w.ghost = Some(std::sync::Arc::new(frame_shapes(ctx)));
@@ -7197,7 +7205,7 @@ fn editor_viewport(
 ) -> egui::ViewportBuilder {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(window_title_marker(id))
-        .with_inner_size([1000.0, 700.0])
+        .with_inner_size([DEFAULT_WINDOW_W, DEFAULT_WINDOW_H])
         .with_min_inner_size([MIN_WINDOW_W, MIN_WINDOW_H])
         .with_drag_and_drop(true);
     if carrier {
@@ -7325,8 +7333,8 @@ fn declare_help_window(core: &Core, ctx: &egui::Context) {
     };
     let mut vb = egui::ViewportBuilder::default()
         .with_title("RsEditor ヘルプ")
-        .with_inner_size([820.0, 560.0])
-        .with_min_inner_size([480.0, 320.0])
+        .with_inner_size(help::WINDOW_SIZE)
+        .with_min_inner_size(help::MIN_WINDOW_SIZE)
         // ヘルプにファイルを落としても何もしないので、ドロップを受け付けない
         .with_drag_and_drop(false);
     if let Some(icon) = &core.sh.icon {
@@ -10697,6 +10705,59 @@ impl Ctl<'_> {
             bar: tabdrag::to_screen(inner, ppp, bar),
             tabs,
         });
+    }
+
+    /// ディスプレイの抜き差しなどでウィンドウが使えない大きさ・位置になっていたら、戻す (`winsize`)
+    fn guard_size(&mut self, ctx: &egui::Context) {
+        let hwnd = self.w.hwnd;
+        if hwnd == 0 || !self.w.shown || self.w.spare || self.w.carrier || self.w.closing {
+            return;
+        }
+        let sys = &self.sh.sys;
+        let (Some(outer), Some(scale), Some(ins)) = (sys.window_rect(hwnd), sys.window_scale(hwnd), sys.frame_insets(hwnd)) else {
+            return;
+        };
+        let minimized = ctx.input(|i| i.viewport().minimized) == Some(true);
+        // タブの運搬の途中は、運搬の側が大きさと位置を決める
+        let id = self.w.id;
+        let carrying = self.w.chrome_hidden.is_some()
+            || self.w.reshow.is_some()
+            || self.w.show_pending
+            || self.sh.chrome_restore.iter().any(|r| r.win == id || r.land == Some(id))
+            || self.sh.handoffs.iter().any(|h| h.target == id || h.carrier == id);
+        let mode = if carrying || sys.moving_hwnd() == hwnd {
+            winsize::Mode::Busy
+        } else if self.sh.drag.is_some() || sys.in_move_size() {
+            winsize::Mode::Hold
+        } else if minimized || self.w.maximized || self.w.maximize_pending {
+            winsize::Mode::Fixed
+        } else if sys.is_snapped(hwnd) {
+            winsize::Mode::Snapped
+        } else {
+            winsize::Mode::Normal
+        };
+        let obs = winsize::Obs {
+            now: self.sh.clock(),
+            displays: sys.display_layout(),
+            scale,
+            outer,
+            frame: egui::vec2(ins.left + ins.right, ins.top + ins.bottom),
+            mode,
+        };
+        let min = egui::vec2(MIN_WINDOW_W, MIN_WINDOW_H);
+        let default = egui::vec2(DEFAULT_WINDOW_W, DEFAULT_WINDOW_H);
+        let act = self.w.size_guard.step(obs, min, default, &|p| sys.work_area(p));
+        if let Some(r) = act.rect {
+            sys.set_window_outer(hwnd, r);
+            self.sh.trace(&format!("window {id}: size fixed from {outer:?} to {r:?} (scale {scale})"));
+        }
+        if act.reset_min {
+            // 最小の大きさは物理ピクセルで渡されるので、拡大率が変わったら設定し直す
+            ctx.send_viewport_cmd_to(self.w.viewport, ViewportCommand::MinInnerSize(min / ctx.zoom_factor()));
+        }
+        if let Some(t) = act.wait {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(t));
+        }
     }
 
     /// 1 フレーム分の画面の更新。`hwnd` は IME の文節の取得に使うウィンドウハンドル
@@ -19168,6 +19229,55 @@ x");
         core.pump(&ctx);
         let s = sys.0.lock().unwrap();
         assert_eq!(s.moves, vec![(55, 400 - 54 - 8, 300 - 42 - 31)], "{:?}", s.ops);
+    }
+
+    /// ディスプレイを抜いて極端に小さくなったウィンドウを、最後の大きさへ戻す。運ぶ専用のウィンドウと、
+    /// 動かしている途中のウィンドウには触らない
+    #[test]
+    fn collapsed_window_is_restored_after_a_display_change() {
+        let (mut core, sys, ctx) = core_with_sys();
+        let w1 = core.add_window();
+        core.window_mut(w1).unwrap().ui.hwnd = 55;
+        let at = egui::pos2(100.0, 100.0);
+        let full = egui::vec2(1366.0, 947.0);
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.window_rects = vec![(55, egui::Rect::from_min_size(at, full))];
+            s.scales = vec![(55, 1.5)];
+            s.insets = vec![(55, tabdrag::Insets { left: 8.0, top: 39.0, right: 8.0, bottom: 8.0 })];
+            s.work = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1032.0)));
+        }
+        let tick = |core: &mut Core, now: f64| {
+            core.sh.fake_clock = Some(now);
+            core.with_window(w1, |c| c.guard_size(&ctx));
+        };
+        tick(&mut core, 1.0);
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.displays = 2;
+            s.scales = vec![(55, 1.0)];
+            s.window_rects = vec![(55, egui::Rect::from_min_size(at, egui::vec2(75.0, 74.0)))];
+            s.in_move = true;
+            s.moving = 55;
+        }
+        tick(&mut core, 2.0);
+        tick(&mut core, 9.0);
+        assert!(sys.0.lock().unwrap().outers.is_empty(), "動かしている途中は触らない");
+        {
+            let mut s = sys.0.lock().unwrap();
+            s.in_move = false;
+            s.moving = 0;
+        }
+        core.window_mut(w1).unwrap().ui.carrier = true;
+        tick(&mut core, 10.0);
+        tick(&mut core, 12.0);
+        assert!(sys.0.lock().unwrap().outers.is_empty(), "運ぶ専用のウィンドウは触らない");
+        core.window_mut(w1).unwrap().ui.carrier = false;
+        tick(&mut core, 13.0);
+        tick(&mut core, 14.0);
+        let s = sys.0.lock().unwrap();
+        // 内側は 900 x 600 点 (枠の 16 x 47 を足す)
+        assert_eq!(s.outers, vec![(55, egui::Rect::from_min_size(at, egui::vec2(916.0, 647.0)))]);
     }
 
     /// 最大化したウィンドウごと運ぼうとして待つ間に離した: 最大化を解除し、元に戻したときの幅との比で
