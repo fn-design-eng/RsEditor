@@ -1131,6 +1131,7 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
         mem.pressing = false;
         mem.dragging = false;
     }
+    let line_before = ctx.data_mut(|d| d.remove_temp::<CCursorRange>(line_before_key(id)));
     // 確認の画面などで欄が使えないときは、入力を受け付けない
     if focused && ui.is_enabled() {
         let filter = EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: false };
@@ -1149,7 +1150,7 @@ pub fn show(ui: &mut Ui, text: &mut String, index: &mut LineIndex, rev: u64, p: 
         }
         let hist = history(&ctx, id);
         let mut hist = hist.lock();
-        let mut ed = Editor { id, rev, text, index, hist: &mut hist, mem: &mut mem, range: &mut range, now, changed: false, follow: false, edits: Vec::new(), edit_ime: Vec::new() };
+        let mut ed = Editor { id, rev, text, index, hist: &mut hist, mem: &mut mem, range: &mut range, now, changed: false, follow: false, edits: Vec::new(), edit_ime: Vec::new(), line_before };
         for e in &events {
             ed.event(ui, e, &layout, row_h);
         }
@@ -1622,6 +1623,16 @@ fn press_at(text: &str, index: &LineIndex, range: &mut CCursorRange, mem: &mut M
     }
 }
 
+fn line_before_key(id: Id) -> Id {
+    id.with("line_before")
+}
+
+/// この描画の最初の書き換えは、行を選んで置き換えるもの (リストの階層の変更など)。取り消したときに、
+/// 選んだ行ではなく、元のキャレット `before` へ戻す
+pub fn set_line_before(ctx: &egui::Context, id: Id, before: CCursorRange) {
+    ctx.data_mut(|d| d.insert_temp(line_before_key(id), before));
+}
+
 /// 閉じた文書の編集欄の状態を、egui の記憶から取り除く
 pub fn forget(ctx: &egui::Context, id: Id) {
     ctx.data_mut(|d| {
@@ -1692,6 +1703,8 @@ struct Editor<'a> {
     edits: Vec<(usize, usize, usize)>,
     /// `edits` のそれぞれが IME の変換 (変換中の文字の出し入れ・確定) の書き換えか
     edit_ime: Vec<bool>,
+    /// 次の置き換えが行の置き換え (`set_line_before`) なら、その前のキャレット
+    line_before: Option<CCursorRange>,
 }
 
 impl Editor<'_> {
@@ -1752,6 +1765,14 @@ impl Editor<'_> {
     fn replace(&mut self, a: usize, b: usize, ins: &str, kind: EditKind) {
         // 変換中の文字が本文に入ったままなら、先に履歴へ入れる
         self.flush_ime();
+        if let Some(before) = self.line_before.take() {
+            // 行の置き換え: 選んである行ではなく、元のキャレットへ戻る 1 段にする (前後の入力とまとめない)
+            let (ba, bb) = (self.index.char_to_byte(self.text, a), self.index.char_to_byte(self.text, b));
+            let removed = self.text[ba..bb].to_owned();
+            self.replace_ex(a, b, ins, EditKind::Other, Rec::Orig(removed, before));
+            self.hist.break_group();
+            return;
+        }
         self.replace_ex(a, b, ins, kind, Rec::Normal);
     }
 

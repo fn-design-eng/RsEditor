@@ -156,6 +156,14 @@ pub(crate) fn code_prefix_end(text: &str, start: usize) -> usize {
     }).unwrap_or(start)
 }
 
+/// コードブロックの範囲 (囲みの行を含む。前から順)
+pub(crate) fn code_ranges(text: &str) -> Vec<Range<usize>> {
+    Parser::new_ext(text, options())
+        .into_offset_iter()
+        .filter_map(|(event, range)| matches!(event, Event::Start(Tag::CodeBlock(_))).then_some(range))
+        .collect()
+}
+
 fn parsed_code_context(input: &str, line_start: usize, end: usize) -> Option<CodeContext> {
     let mut quotes = 0;
     for (event, range) in Parser::new_ext(input, options()).into_offset_iter() {
