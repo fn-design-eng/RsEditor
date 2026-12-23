@@ -91,7 +91,15 @@ pub fn with_prefix(md: &str, cont: &str) -> String {
 pub fn trimmed_end(text: &str, r: &Range<usize>) -> usize {
     let end = r.end.min(text.len());
     let start = r.start.min(end);
-    start + text[start..end].trim_end().len()
+    let cut = start + text[start..end].trim_end().len();
+    // 最後の行が空の項目 (印だけ) なら、印の後ろの空白は残す。無くすと、上の項目を見出しにする下線などに変わる
+    let line = &text[line_start(text, cut).max(start)..cut];
+    let mark = line.trim_start_matches([' ', '\t', '>']);
+    let num = mark.trim_start_matches(|c: char| c.is_ascii_digit());
+    if matches!(mark, "-" | "*" | "+") || (num.len() < mark.len() && matches!(num, "." | ")")) {
+        return cut + text[cut..end].bytes().take_while(|c| matches!(c, b' ' | b'\t')).count();
+    }
+    cut
 }
 
 fn trailing_lf(s: &str) -> usize {

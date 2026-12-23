@@ -12,6 +12,7 @@ use std::path::Path;
 
 pub mod blockops;
 pub mod clip;
+pub(crate) mod events;
 pub mod highlight;
 pub mod link;
 pub mod parse;

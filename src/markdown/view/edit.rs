@@ -2888,6 +2888,11 @@ fn ghost_land(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, 
     }
     let cut_end = (le + 1).min(text.len());
     let new = format!("{}{}", &text[..ls], &text[cut_end..]);
+    // 外すと、後ろの項目が上の段落に取り込まれたり、見出しが増えたりするなら、書き換えない
+    let (before, after) = (items_and_headings(ed.cur_text()), items_and_headings(&new));
+    if after.0 + 1 < before.0 || after.1 > before.1 {
+        return false;
+    }
     // 前の葉 (この行の前にある、編集できる段落) の後ろに置く
     let doc = crate::markdown::parse(&new);
     let base = ed.base_dir.as_deref();
@@ -2909,6 +2914,46 @@ fn ghost_land(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, 
     true
 }
 
+/// 本文の中の、リストの項目の数と見出しの数
+fn items_and_headings(text: &str) -> (usize, usize) {
+    fn count(blocks: &[Block], n: &mut (usize, usize)) {
+        for b in blocks {
+            match &b.kind {
+                BlockKind::Heading { .. } => n.1 += 1,
+                BlockKind::Quote { blocks } | BlockKind::Footnote { blocks, .. } => count(blocks, n),
+                BlockKind::List { items, .. } => {
+                    n.0 += items.len();
+                    items.iter().for_each(|i| count(&i.blocks, n));
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut n = (0, 0);
+    count(&crate::markdown::parse(text).blocks, &mut n);
+    n
+}
+
+/// CommonMark では項目にならない空の子の項目 (`start` が印の位置) を、行を外さずに残すか:
+/// ソースで作って前からある行 (印の種類や字下げだけを変えたとき) と、
+/// 外すと、後ろの項目が上の段落に取り込まれたり、上の項目を見出しに変えたりする行
+fn keeps_soft_item(old: &str, new: &str, start: usize) -> bool {
+    let ls = ops::line_start(new, start);
+    let nth = new[..ls].matches('\n').count();
+    if old.matches('\n').count() == new.matches('\n').count() {
+        let at = old.split_inclusive('\n').take(nth).map(str::len).sum::<usize>();
+        let lead = old[at..].bytes().take_while(|b| matches!(b, b' ' | b'\t' | b'>')).count();
+        if crate::markdown::parse::soft_empty_item(old, at + lead) {
+            return true;
+        }
+    }
+    // 行を外した後に、ほかの項目と見出しがそのまま残るか
+    let le = ops::line_end(new, start);
+    let without = format!("{}{}", &new[..ls], &new[(le + 1).min(new.len())..]);
+    let (with, without) = (items_and_headings(new), items_and_headings(&without));
+    with != (without.0 + 1, without.1)
+}
+
 /// 書き換えた全文 `new_text` を、`landing` の場所の編集の状態にして反映する。
 /// 着地点が見つからない (書き換えが期待どおりに解析されない) ときは何もしないで false
 fn land(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, new_text: String, landing: Landing) -> bool {
@@ -2924,7 +2969,7 @@ fn land(ed: &mut EdRt, st: &mut Active, range: &mut Option<Range<usize>>, new_te
             let ok = ops::collect_leaves(&doc.blocks, &|_| true)
                 .iter()
                 .any(|l| l.kind == LeafKind::EmptyItem && l.src.start == start);
-            if !ok {
+            if !ok || (crate::markdown::parse::soft_empty_item(&new_text, start) && !keeps_soft_item(ed.cur_text(), &new_text, start)) {
                 return ghost_land(ed, st, range, &new_text, start);
             }
             (Some(Active::empty_item(start)), None, start)
@@ -8998,6 +9043,82 @@ short
                     assert!(!h.text.replace("\r\n", "").contains('\n'), "改行は CRLF のまま: {:?}", h.text);
                 }
             }
+        }
+    }
+
+    /// ソースで作った空の子がある項目の末尾で Enter: 子の印の後ろの空白を保ち、上の項目を見出しにしない
+    #[test]
+    fn enter_on_parent_keeps_an_empty_child() {
+        for (src, want) in [
+            ("- aaa\n  - \n", "- aaa\n  - \n- z\n"),
+            ("- aaa\n  - \n- b\n", "- aaa\n  - \n- z\n- b\n"),
+            ("1. aaa\n   1. \n", "1. aaa\n   1. \n2. z\n"),
+            ("> - aaa\n>   - \n", "> - aaa\n>   - \n> - z\n"),
+        ] {
+            for crlf in [false, true] {
+                let conv = |s: &str| if crlf { s.replace('\n', "\r\n") } else { s.to_string() };
+                let mut h = H::new(&conv(src));
+                h.click_block(0);
+                h.key(Key::End, Modifiers::NONE);
+                h.key(Key::Enter, Modifiers::NONE);
+                assert!(!has_heading(&h.text), "{:?}", h.text);
+                h.type_text("z");
+                assert_eq!(h.text, conv(want));
+            }
+        }
+    }
+
+    /// 空の子の行を外すと後ろの番号付きの項目が段落に取り込まれるときは、行を残す
+    #[test]
+    fn soft_empty_item_stays_before_numbered_siblings() {
+        // ソースで作った空の子を、番号付きに変える
+        let mut h = H::new("- aaa\n  - \n  - bbb\n");
+        h.click_block(0);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::ArrowDown, Modifiers::NONE);
+        h.frame(vec![], Some(FormatCmd::Numbered));
+        assert_eq!(h.text, "- aaa\n  1. \n  2. bbb\n");
+        h.type_text("z");
+        assert_eq!(h.text, "- aaa\n  1. z\n  2. bbb\n");
+        // 後ろが、空白の無い印だけの行・タブで字下げした番号付きの項目
+        for (src, want) in [
+            ("- aaa\n  - x\n  -\n", "- aaa\n  - \n  -\n"),
+            ("10. aaa\n    1. x\n\t2. bbb\n", "10. aaa\n    1. \n\t2. bbb\n"),
+        ] {
+            let mut h = H::new(src);
+            h.click_block(1);
+            h.key(Key::End, Modifiers::NONE);
+            h.key(Key::Backspace, Modifiers::NONE);
+            assert_eq!(h.text, want);
+            assert!(!has_heading(&h.text));
+        }
+        // 残しても外しても上の項目が見出しになるときは、書き換えない
+        let src = "- aaa\n  1. x\n  2. bbb\n     ===\n";
+        let mut h = H::new(src);
+        h.click_block(1);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::Backspace, Modifiers::NONE);
+        assert_eq!(h.text, src);
+        // プレビューで、先頭の番号付きの子の文字を消す
+        let mut h = H::new("- aaa\n  1. x\n  2. bbb\n");
+        h.click_block(1);
+        h.key(Key::End, Modifiers::NONE);
+        h.key(Key::Backspace, Modifiers::NONE);
+        assert_eq!(h.text, "- aaa\n  1. \n  2. bbb\n");
+        h.type_text("z");
+        assert_eq!(h.text, "- aaa\n  1. z\n  2. bbb\n");
+    }
+
+    /// ソースで作った空の子に、プレビューで文字を打つ
+    #[test]
+    fn typing_into_an_empty_child_made_in_the_source() {
+        for (src, want) in [("- aaa\n  - \n- b\n", "- aaa\n  - z\n- b\n"), ("1. aaa\n   1. \n", "1. aaa\n   1. z\n")] {
+            let mut h = H::new(src);
+            h.click_block(0);
+            h.key(Key::End, Modifiers::NONE);
+            h.key(Key::ArrowDown, Modifiers::NONE);
+            h.type_text("z");
+            assert_eq!(h.text, want);
         }
     }
 

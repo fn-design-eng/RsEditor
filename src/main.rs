@@ -17852,6 +17852,28 @@ mod undo_tests {
         }
     }
 
+    /// 下げた直後の、まだ文字の無い子も項目として読み、上の項目を見出しにしない (プレビューもソースの色も)
+    #[test]
+    fn md_space_does_not_turn_the_parent_into_a_heading() {
+        use markdown::source_hl::Kind;
+        for t in [
+            "- a\n- ", "* a\n* ", "+ a\n+ ", "1. a\n2. ", "10. a\n11. ", "- [x] a\n- [ ] ", "> - a\n> - ", ">- a\n>- ",
+            "- a\n  - b\n  - ", "1. a\n   1. b\n   2. ", "- a  \n  b\n- ", "- a\r\n- ", "- a\n  * b\n- ",
+        ] {
+            let Some(MdEdit::ReplaceLine(r, with)) = md_space_edit(t, t.len()) else { panic!("{t:?}") };
+            for tail in ["", "\n", "\n\n次の段落\n"] {
+                let n = format!("{}{}{tail}", &t[..r.start], with);
+                let doc = format!("{:?}", markdown::parse(&n));
+                assert!(!doc.contains("Heading"), "{n:?}: {doc}");
+                assert_eq!(doc.matches("Item {").count(), t.lines().filter(|l| md_parse_line(l).marker.is_some()).count(), "{n:?}: {doc}");
+                let hl = markdown::source_hl::analyze(&n);
+                assert!(!hl.spans.iter().any(|s| matches!(s.kind, Kind::HeadingText | Kind::HeadingMarker)), "{n:?}");
+                let mark = r.start + with.len() - with.trim_start_matches(['>', ' ']).len();
+                assert!(hl.spans.iter().any(|s| s.kind == Kind::Marker && s.range.contains(&mark)), "{n:?}");
+            }
+        }
+    }
+
     #[test]
     fn md_space_nests_in_editor() {
         let text = |s: &str| egui::Event::Text(s.into());

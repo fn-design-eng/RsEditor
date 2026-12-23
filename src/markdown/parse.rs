@@ -5,14 +5,14 @@
 
 use std::ops::Range;
 
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Tag, TagEnd};
 
+use super::events::MdSource;
 use super::{Align, Block, BlockKind, Inline, Item, MdDoc, Style};
 
 /// 原文の中の脚注の参照 (`[^label]`) の名前と範囲 (Markdown として読んだときの参照だけ)
 pub fn footnote_refs(text: &str) -> Vec<(String, Range<usize>)> {
-    Parser::new_ext(text, options())
-        .into_offset_iter()
+    MdSource::new(text, options()).events()
         .filter_map(|(ev, r)| match ev {
             Event::FootnoteReference(l) => Some((l.into_string(), r)),
             _ => None,
@@ -25,13 +25,16 @@ pub(super) fn definition_spans(text: &str) -> std::collections::BTreeMap<usize, 
     if !text.contains("]:") {
         return Default::default();
     }
-    Parser::new_ext(text, options()).reference_definitions().iter()
-        .map(|(_, def)| (def.span.start, def.span.end)).collect()
+    let src = MdSource::new(text, options());
+    let p = src.parser();
+    p.reference_definitions().iter()
+        .map(|(_, def)| (src.original(def.span.start), src.original(def.span.end))).collect()
 }
 
 /// リンクの定義 (`[key]: /url "title"`) の一覧: (名前を小文字にしたもの, 行き先, 題)。名前の順
 pub fn ref_defs(text: &str) -> Vec<(String, String, String)> {
-    let p = Parser::new_ext(text, options());
+    let src = MdSource::new(text, options());
+    let p = src.parser();
     let mut v: Vec<(String, String, String)> = p
         .reference_definitions()
         .iter()
@@ -56,7 +59,7 @@ pub struct RefLink {
 pub fn ref_links(text: &str) -> Vec<RefLink> {
     use pulldown_cmark::LinkType;
     let mut out = Vec::new();
-    for (ev, r) in Parser::new_ext(text, options()).into_offset_iter() {
+    for (ev, r) in MdSource::new(text, options()).events() {
         let (link_type, dest_url, title) = match ev {
             Event::Start(Tag::Link { link_type, dest_url, title, .. }) | Event::Start(Tag::Image { link_type, dest_url, title, .. }) => {
                 (link_type, dest_url, title)
@@ -150,7 +153,7 @@ fn code_parent_end(text: &str, mut start: usize, kind: CodeBlockKind<'_>) -> usi
 }
 
 pub(crate) fn code_prefix_end(text: &str, start: usize) -> usize {
-    Parser::new_ext(text, options()).into_offset_iter().find_map(|(event, range)| match event {
+    MdSource::new(text, options()).events().find_map(|(event, range)| match event {
         Event::Start(Tag::CodeBlock(kind)) if range.start == start => Some(code_parent_end(text, start, kind)),
         _ => None,
     }).unwrap_or(start)
@@ -158,15 +161,14 @@ pub(crate) fn code_prefix_end(text: &str, start: usize) -> usize {
 
 /// コードブロックの範囲 (囲みの行を含む。前から順)
 pub(crate) fn code_ranges(text: &str) -> Vec<Range<usize>> {
-    Parser::new_ext(text, options())
-        .into_offset_iter()
+    MdSource::new(text, options()).events()
         .filter_map(|(event, range)| matches!(event, Event::Start(Tag::CodeBlock(_))).then_some(range))
         .collect()
 }
 
 fn parsed_code_context(input: &str, line_start: usize, end: usize) -> Option<CodeContext> {
     let mut quotes = 0;
-    for (event, range) in Parser::new_ext(input, options()).into_offset_iter() {
+    for (event, range) in MdSource::new(input, options()).events() {
         if range.start >= end {
             break;
         }
@@ -196,7 +198,7 @@ pub(super) fn closes_code(text: &str, src: &Range<usize>, at: usize) -> bool {
     #[cfg(test)]
     FENCE_SCANS.with(|n| n.set(n.get() + 1));
     let mut inside = false;
-    for (event, range) in Parser::new_ext(text, options()).into_offset_iter() {
+    for (event, range) in MdSource::new(text, options()).events() {
         match event {
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) if &range == src => inside = true,
             Event::Text(_) if inside && range.contains(&at) => return false,
@@ -210,6 +212,12 @@ pub(super) fn closes_code(text: &str, src: &Range<usize>, at: usize) -> bool {
 /// Markdown を解析する
 pub fn parse(text: &str) -> MdDoc {
     parse_inner(text, None).expect("上限を設けない解析")
+}
+
+/// `start` に印がある空の項目が、CommonMark では上の項目の見出しの下線や続きの文字になるものか。
+/// プレビューの編集では、ほかのアプリで見出しになる行を新しく書き残さないために使う
+pub(crate) fn soft_empty_item(text: &str, start: usize) -> bool {
+    MdSource::new(text, options()).only_here(start)
 }
 
 /// 置換候補は、検証するまで元の段落や表と同じ構造とは限らない。
@@ -227,12 +235,13 @@ fn parse_with_budget(text: &str, limit: usize) -> Option<MdDoc> {
             left = left.checked_sub(64)?;
         }
     }
+    left = left.checked_sub(super::events::extra_cost(text))?;
     parse_inner(text, Some(left))
 }
 
 fn parse_inner(text: &str, mut remaining: Option<usize>) -> Option<MdDoc> {
     let mut b = Builder::new();
-    for (ev, range) in Parser::new_ext(text, options()).into_offset_iter() {
+    for (ev, range) in MdSource::new(text, options()).events() {
         if let Some(left) = &mut remaining {
             // この後のブロックの整形・照合・破棄は入れ子の深さに応じてスタックを使う。
             if b.stack.len() > 256 {
@@ -292,7 +301,7 @@ pub(super) fn literal_spans(text: &str) -> (Vec<Range<usize>>, Fences) {
     let mut current = None;
     let mut out: Vec<Range<usize>> = Vec::new();
     let mut img = 0usize;
-    for (ev, range) in Parser::new_ext(text, options()).into_offset_iter() {
+    for (ev, range) in MdSource::new(text, options()).events() {
         match &ev {
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) => {
                 current = Some((range.clone(), range.start));

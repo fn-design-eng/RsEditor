@@ -13,7 +13,7 @@
 use std::ops::Range;
 
 use eframe::egui::{Color32, FontId, Visuals};
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Tag, TagEnd};
 
 use super::highlight::Highlighter;
 
@@ -126,7 +126,8 @@ pub fn analyze(text: &str) -> Analysis {
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_MATH;
-    let events: Vec<(Event, Range<usize>)> = Parser::new_ext(text, opts).into_offset_iter().collect();
+    let src = super::events::MdSource::new(text, opts);
+    let events: Vec<(Event, Range<usize>)> = src.events().collect();
     let mut kinds = vec![Kind::Plain; text.len()];
     let mut code_blocks = Vec::new();
     let mut in_heading = false;
