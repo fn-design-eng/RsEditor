@@ -148,8 +148,9 @@ impl SizeGuard {
                 }
             } else if self.wide_seen != Some(o.outer) {
                 // 確かめ終わった後に、大きさはそのままで場所だけ変えられた: 前の場所へは戻さない
+                // (またがったままなら、新しい場所を覚える)
                 self.wide_seen = Some(o.outer);
-                self.wide = None;
+                self.wide = is_wide(o.outer, o.frame.x / 2.0, work).then_some((o.displays, o.scale, o.outer));
             }
             let reset_min = self.min_scale != Some(o.scale);
             self.min_scale = Some(o.scale);
@@ -535,6 +536,16 @@ mod tests {
         o.displays = 1;
         run(&mut g, &mut o, &two);
         assert_eq!(o.outer, outer);
+        // 戻った後に、またがったまま場所だけ変えられたら、次は新しい場所へ戻す
+        let moved = outer.translate(Vec2::new(40.0, 60.0));
+        o.outer = moved;
+        run(&mut g, &mut o, &two);
+        o.displays = 2;
+        run(&mut g, &mut o, &one);
+        assert_ne!(o.outer, moved);
+        o.displays = 1;
+        run(&mut g, &mut o, &two);
+        assert_eq!(o.outer, moved);
         // 抜いている間に、ほかのツールで場所だけ変えられたら、つなぎ直しても戻さない
         let (mut g, mut o) = start();
         run(&mut g, &mut o, &two);
