@@ -66,6 +66,11 @@ pub struct SizeGuard {
     seen: Option<(u64, f32)>,
     /// 最後の普通の大きさ (内側。96 dpi での大きさ)
     good: Option<Vec2>,
+    /// 複数の画面にまたがって使っていたときの、ディスプレイの構成・拡大率と外枠。同じ構成に戻ったら
+    /// この場所へ戻す (1 つの画面に収める直し方では、元の幅に戻らないため)
+    wide: Option<(u64, f32, Rect)>,
+    /// `wide` を調べたとき・確かめ終わったときの外枠 (変わったときだけ調べ直す)
+    wide_seen: Option<Rect>,
     /// 確かめ終わったときの大きさ。狭い画面に合わせて縮めたときに、それを普通の大きさとして
     /// 覚えない (広い画面に戻ったら、元の大きさに戻す)
     accepted: Option<Vec2>,
@@ -137,6 +142,14 @@ impl SizeGuard {
                 self.tries = 0;
                 self.accepted = None;
                 self.good = Some(size);
+                if self.wide_seen != Some(o.outer) {
+                    self.wide_seen = Some(o.outer);
+                    self.wide = is_wide(o.outer, o.frame.x / 2.0, work).then_some((o.displays, o.scale, o.outer));
+                }
+            } else if self.wide_seen != Some(o.outer) {
+                // 確かめ終わった後に、大きさはそのままで場所だけ変えられた: 前の場所へは戻さない
+                self.wide_seen = Some(o.outer);
+                self.wide = None;
             }
             let reset_min = self.min_scale != Some(o.scale);
             self.min_scale = Some(o.scale);
@@ -151,7 +164,15 @@ impl SizeGuard {
             None => size,
         };
         let target = size.max(want).max(min) * o.scale + o.frame;
-        if let Some(rect) = fix_rect(o.outer, target, o.frame.x / 2.0, o.scale, work) {
+        let border = o.frame.x / 2.0;
+        let wide = self.wide.filter(|(d, s, r)| {
+            (*d, *s) == (o.displays, o.scale) && smaller(o.outer.size(), r.size(), EPS) && is_wide(*r, border, work)
+        });
+        let fixed = match wide {
+            Some((_, _, r)) => Some(r),
+            None => fix_rect(o.outer, target, border, o.scale, work),
+        };
+        if let Some(rect) = fixed {
             if self.tries < MAX_TRIES {
                 self.tries += 1;
                 self.due = Some(o.now + RETRY_SECS);
@@ -163,8 +184,29 @@ impl SizeGuard {
         }
         self.due = None;
         self.accepted = Some(size);
+        self.wide_seen = Some(o.outer);
+        if let Some((d, s, r)) = &mut self.wide {
+            // 構成が変わっても、またがったままの場所で使えているなら、今の構成で覚え直す
+            if *r == o.outer && is_wide(*r, border, work) {
+                (*d, *s) = (o.displays, o.scale);
+            }
+        }
         Action { wait: Some(0.0), ..none }
     }
+}
+
+/// 四隅がどれかの画面の作業領域にあるか。`border` は、見えない枠の太さ
+fn corners_visible(outer: Rect, border: f32, work: &dyn Fn(Pos2) -> Option<Rect>) -> bool {
+    let inner = outer.shrink(border + EPS);
+    [inner.left_top(), inner.right_top(), inner.left_bottom(), inner.right_bottom()]
+        .iter()
+        .all(|c| work(*c).is_some_and(|w| w.contains(*c)))
+}
+
+/// 1 つの画面には収まらない大きさで、複数の画面にまたがっているか
+fn is_wide(outer: Rect, border: f32, work: &dyn Fn(Pos2) -> Option<Rect>) -> bool {
+    work(outer.center()).is_some_and(|w| smaller(w.size() + Vec2::new(2.0 * border, border), outer.size(), EPS))
+        && corners_visible(outer, border, work)
 }
 
 /// 外枠 `outer` を直した外枠。大きさ `target` より小さい、作業領域に収まらない、閉じるボタンの所が
@@ -179,10 +221,7 @@ fn fix_rect(outer: Rect, target: Vec2, border: f32, scale: f32, work: &dyn Fn(Po
     let close = Pos2::new(outer.right() - 24.0 * scale, outer.top() + 12.0 * scale);
     let reachable = work(close).is_some_and(|w| w.contains(close));
     // 1 つの画面に収まらなくても、四隅がどれかの画面にあるなら、またがって使っている
-    let inner = outer.shrink(border + EPS);
-    let spans = [inner.left_top(), inner.right_top(), inner.left_bottom(), inner.right_bottom()]
-        .iter()
-        .all(|c| work(*c).is_some_and(|w| w.contains(*c)));
+    let spans = corners_visible(outer, border, work);
     let too_big = !spans && smaller(area.size(), outer.size(), EPS);
     if reachable && !too_big && !smaller(outer.size(), size, EPS) {
         return None;
@@ -453,6 +492,74 @@ mod tests {
         w.o.mode = Mode::Normal;
         w.run(1.0);
         assert!(close(w.inner(), Vec2::new(900.0, 600.0)));
+    }
+
+    #[test]
+    fn window_across_two_screens_returns_after_replug() {
+        let right = fhd().translate(Vec2::new(1920.0, 0.0));
+        let two = move |p: Pos2| Some(if p.x < 1920.0 { fhd() } else { right });
+        let one = |_: Pos2| Some(fhd());
+        let outer = Rect::from_min_size(Pos2::new(300.0, 100.0), Vec2::new(2500.0, 700.0));
+        let run = |g: &mut SizeGuard, o: &mut Obs, work: &dyn Fn(Pos2) -> Option<Rect>| {
+            for _ in 0..40 {
+                o.now += 0.1;
+                if let Some(r) = g.step(*o, MIN, DEF, work).rect {
+                    o.outer = r;
+                }
+            }
+        };
+        let start = || {
+            let o = Obs { now: 1.0, displays: 1, scale: 1.0, outer, frame: FRAME, mode: Mode::Normal };
+            (SizeGuard::default(), o)
+        };
+        // 片方を抜いて縮んでも、つなぎ直したら元の場所と幅に戻る (2 回続けても同じ)
+        let (mut g, mut o) = start();
+        run(&mut g, &mut o, &two);
+        for _ in 0..2 {
+            o.displays = 2;
+            run(&mut g, &mut o, &one);
+            assert!(o.outer.width() <= 1920.0 + FRAME.x, "{:?}", o.outer);
+            o.displays = 1;
+            run(&mut g, &mut o, &two);
+            assert_eq!(o.outer, outer);
+        }
+        // 別の画面が無くなって構成が変わっても、またがったままなら、その構成で覚え直す
+        let (mut g, mut o) = start();
+        o.displays = 3;
+        run(&mut g, &mut o, &two);
+        o.displays = 1;
+        run(&mut g, &mut o, &two);
+        o.displays = 2;
+        run(&mut g, &mut o, &one);
+        assert_ne!(o.outer, outer);
+        o.displays = 1;
+        run(&mut g, &mut o, &two);
+        assert_eq!(o.outer, outer);
+        // 抜いている間に、ほかのツールで場所だけ変えられたら、つなぎ直しても戻さない
+        let (mut g, mut o) = start();
+        run(&mut g, &mut o, &two);
+        o.displays = 2;
+        run(&mut g, &mut o, &one);
+        let moved = o.outer.translate(Vec2::new(0.0, 60.0));
+        o.outer = moved;
+        run(&mut g, &mut o, &one);
+        o.displays = 1;
+        run(&mut g, &mut o, &two);
+        assert_eq!(o.outer.min, moved.min);
+        // 抜いている間に自分で大きさを変えたら、つなぎ直しても戻さない
+        let (mut g, mut o) = start();
+        run(&mut g, &mut o, &two);
+        o.displays = 2;
+        run(&mut g, &mut o, &one);
+        let own = Rect::from_min_size(Pos2::new(50.0, 50.0), Vec2::new(800.0, 600.0));
+        o.mode = Mode::Busy;
+        o.outer = own;
+        run(&mut g, &mut o, &one);
+        o.mode = Mode::Normal;
+        run(&mut g, &mut o, &one);
+        o.displays = 1;
+        run(&mut g, &mut o, &two);
+        assert_eq!(o.outer, own);
     }
 
     #[test]
