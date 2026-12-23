@@ -1209,6 +1209,10 @@ fn clipboard_sheet() -> bool { false }
 
 fn md_clipboard(text: &str, captured: Option<&paste::Content>) -> paste::Content {
     if let Some(content) = captured { return content.clone(); }
+    // テストは、その PC のクリップボードの中身 (HTML など) に左右されないよう、渡した文字だけを見る
+    if cfg!(test) {
+        return paste::classify(paste::Formats { text: Some(text.to_owned()), ..Default::default() });
+    }
     paste::classify(paste::Formats {
         table: clipboard_table(), document: clipboard_private(BLOCKS_CLIP_FORMAT),
         sheet: clipboard_sheet(), html: clipboard_private("HTML Format"), text: Some(text.to_owned()),
@@ -2060,6 +2064,17 @@ fn auto_indent_split(events: &[egui::Event], dragging: bool) -> Option<usize> {
         }
     }
     None
+}
+
+/// 空白の確定 (全角空白など) の後ろに、次の変換が続くときに切る位置 (次の変換の最初の文字の手前。
+/// 確定に付いて遅れて届く Enter・Tab は、確定と同じフレームで整理する)。続きは次のフレームへ持ち越し、
+/// 空白を変換中でない状態で処理する (変換中は `apply_auto_indent` が働かず、階層を変えられないため)
+fn space_commit_split(events: &[egui::Event]) -> Option<usize> {
+    let n = events.iter().position(|e| matches!(e, egui::Event::Ime(egui::ImeEvent::Commit(_))) && is_space_input(e))?;
+    events[n + 1..]
+        .iter()
+        .position(|e| matches!(e, egui::Event::Ime(egui::ImeEvent::Preedit(t)) if !t.is_empty()))
+        .map(|k| n + 1 + k)
 }
 
 /// 空の項目の階層を変える Space・BackSpace (`apply_auto_indent` が行を置き換えるもの) で切る位置。
@@ -14169,6 +14184,10 @@ impl Ctl<'_> {
             (Some(t), Some(g)) => Some(t.min(g)),
             (t, g) => t.or(g),
         };
+        let space_at = (self.sh.auto_indent && self.docs.get(self.w.active).is_some_and(|d| d.is_md()))
+            .then(|| space_commit_split(&raw_input.events))
+            .flatten();
+        let tab_at = tab_at.into_iter().chain(space_at).min();
         let total = raw_input.events.len();
         let raw_start = total - raw_tail.min(total);
         let mut tab_tail: Vec<egui::Event> = Vec::new();
@@ -35078,6 +35097,38 @@ x");
         frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl(Key::U)]);
         assert_eq!(app[0].text, "xyz");
         assert_eq!(sel_of(&ctx, &app), Some((0, 0)));
+    }
+
+    /// 全角空白の確定と、次の変換の始まりが同じ描画に届いても、階層を変えてから変換を続ける
+    #[test]
+    fn lines_editor_wide_space_then_next_composition_in_one_frame() {
+        let t = Tmp::new();
+        let ime = |e| egui::Event::Ime(e);
+        let pre = |s: &str| ime(egui::ImeEvent::Preedit(s.into()));
+        let commit = |s: &str| ime(egui::ImeEvent::Commit(s.into()));
+        let (on, off) = (|| ime(egui::ImeEvent::Enabled), || ime(egui::ImeEvent::Disabled));
+        let (ctx, mut app, mut clock) = lines_app_named(&t, "w.md", "- a\n- ", 6);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![on(), pre(""), commit("\u{3000}"), off(), on(), pre("あ")]);
+        for _ in 0..4 {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        }
+        assert!(app.ime_guard.composing, "次の変換は続いている");
+        assert_eq!(app[0].text, "- a\n  - あ");
+        frame_hooked(&ctx, &mut app, &mut clock, vec![pre(""), commit("亜"), off()]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        assert_eq!(app[0].text, "- a\n  - 亜");
+        for want in ["- a\n  - ", "- a\n- "] {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+            assert_eq!(app[0].text, want);
+        }
+        // 確定に付いて遅れて届いた Enter は、改行にしない
+        let (ctx, mut app, mut clock) = lines_app_named(&t, "w2.md", "- a\n- ", 6);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![on(), pre(""), commit("\u{3000}"), enter_ev(), off(), on(), pre("あ")]);
+        clock += 0.2;
+        for _ in 0..4 {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        }
+        assert_eq!(app[0].text, "- a\n  - あ");
     }
 
     /// 階層を変える Space・BackSpace と Ctrl+S が同じ描画に届いても、変えた後の本文を保存する
