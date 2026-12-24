@@ -836,6 +836,17 @@ fn footnote_back_url(label: &str) -> String {
     format!("#fnref-{}", label.to_lowercase())
 }
 
+/// プレビューの文字の大きさ (整数にそろえる)。egui は、画素に丸めた大きさが同じ字形を使い回す。
+/// ごく近い大きさ (24.7 と 25 など) が混ざると、先に使ったほうの基準線が使われて、半角と全角が 1 画素ずれるため
+pub(crate) fn whole_size(size: f32) -> f32 {
+    size.round().max(1.0)
+}
+
+/// 見出しの文字の大きさ
+pub(crate) fn heading_size(size: f32, level: u8) -> f32 {
+    whole_size(size * heading_scale(level))
+}
+
 /// 見出しの倍率
 fn heading_scale(level: u8) -> f32 {
     match level {
@@ -1091,7 +1102,7 @@ fn build_job_math(
             Inline::FootnoteRef(label) => {
                 // 小さい番号を上に寄せて (Ctrl+クリックで脚注へ)
                 let fmt = TextFormat {
-                    font_id: FontId::new(base.size * 0.7, th.family.clone()),
+                    font_id: FontId::new(whole_size(base.size * 0.7), th.family.clone()),
                     color: th.link,
                     line_height: line_h,
                     valign: egui::Align::TOP,
@@ -1158,7 +1169,7 @@ pub fn show_edit(ui: &mut egui::Ui, doc: &MdDoc, opts: &ViewOpts, edit: &EditIn,
     let th = Theme {
         bold_font,
         family,
-        size: opts.font_size,
+        size: whole_size(opts.font_size),
         text: v.text_color(),
         strong: v.strong_text_color(),
         weak: v.weak_text_color(),
@@ -1801,7 +1812,7 @@ fn render_footnotes(cx: &mut Cx, ui: &mut egui::Ui, blocks: &[Block], id: egui::
         // 行頭の [^番号]: と空の脚注も含め、定義全体を表示位置に対応させる
         cx.out.footnote_pos.push((b.src.clone(), top_y - cx.content_top, fr.response.rect.bottom() - cx.content_top));
         let left = fr.response.rect.left();
-        let font = FontId::new(size * 0.85, cx.th.family.clone());
+        let font = FontId::new(whole_size(size * 0.85), cx.th.family.clone());
         let num = ui.fonts(|f| f.layout_no_wrap(format!("{}.", footnote_number(label)), font.clone(), cx.th.weak));
         let num_w = num.size().x;
         ui.painter().galley(egui::pos2(left, top_y + size * 0.15), num, cx.th.weak);
@@ -1854,10 +1865,9 @@ fn render_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, id: egui::Id) {
     let size = cx.th.size;
     match &b.kind {
         BlockKind::Heading { level, inlines } => {
-            let scale = heading_scale(*level);
             let color = if *level >= 6 { cx.th.weak } else { cx.th.strong };
             let top = ui.cursor().top();
-            let rect = render_inlines(cx, ui, inlines, Base { size: size * scale, color, bold: true });
+            let rect = render_inlines(cx, ui, inlines, Base { size: heading_size(size, *level), color, bold: true });
             check_dblclick(cx, ui, rect, b.src.start);
             // `#名前` のリンクの行き先
             let slug = cx.slugger.next(&plain_text(inlines));
@@ -1955,7 +1965,7 @@ fn render_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, id: egui::Id) {
         BlockKind::Footnote { label, blocks } => {
             // 入れ物の中に書いた脚注の本文 (最上位のものは文書の最後にまとめて描く): その場所に描く
             let num = footnote_number(label);
-            ui.label(egui::RichText::new(format!("{num}.")).font(FontId::new(size * 0.85, cx.th.family.clone())).color(cx.th.weak));
+            ui.label(egui::RichText::new(format!("{num}.")).font(FontId::new(whole_size(size * 0.85), cx.th.family.clone())).color(cx.th.weak));
             egui::Frame::none().inner_margin(egui::Margin { left: size * 1.5, ..Default::default() }).show(ui, |ui| {
                 render_blocks(cx, ui, blocks, id, false);
             });

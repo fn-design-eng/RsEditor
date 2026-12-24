@@ -15669,7 +15669,7 @@ const UBUNTU_BOLD: &[u8] = include_bytes!("../assets/fonts/Ubuntu-Bold.ttf");
 /// - 英字は Ubuntu (本文は Light、太字は Bold)。数字の背の高さを日本語のフォントの数字に合わせて拡大する
 /// - 日本語と全角の記号は日本語のフォント (本文はメイリオ、太字はメイリオの太字)。
 ///   絵文字・アイコンのフォントより前に置き、（）！？○★ などを日本語の文字と同じ書体で描く
-/// - 日本語の字形は、英字と並べても浮かないように下げ、太字の日本語は本文の日本語と同じ高さにする
+/// - 英字と日本語、本文と太字の基準線を、同じ画素にそろえる (`preview_baseline_tweak`)
 ///
 /// 画面の部品 (メニュー・状態表示など) の `Proportional` は変えない。日本語のフォントが無ければ何もしない
 /// (プレビューは `Proportional` で描く)。本文の家族を作ったら `true`
@@ -15701,7 +15701,6 @@ fn preview_fonts(defs: &mut egui::FontDefinitions) -> bool {
     let mut list = vec!["md_latin".to_owned(), "md_jp".to_owned()];
     list.extend(rest.iter().cloned());
     defs.families.insert(text.clone(), list);
-    cjk_offset_tweak_for(defs, "md_latin", "md_jp");
     if defs.font_data.contains_key("jp_bold") {
         // 太字の家族は、プレビューだけが使う。英字は Ubuntu Bold、日本語はメイリオの太字
         let mut list = vec!["md_latin_bold".to_owned(), "jp_bold".to_owned(), "md_jp".to_owned()];
@@ -15710,8 +15709,8 @@ fn preview_fonts(defs: &mut egui::FontDefinitions) -> bool {
         if let Some(d) = defs.font_data.get_mut("jp_bold") {
             d.tweak = Default::default();
         }
-        bold_cjk_tweak(defs, "md_latin", "md_jp");
     }
+    preview_baseline_tweak(defs);
     true
 }
 
@@ -15731,49 +15730,84 @@ fn latin_scale(defs: &egui::FontDefinitions, latin: &str, jp: &str) -> Option<f3
     (s.is_finite() && (0.8..1.4).contains(&s)).then_some(s)
 }
 
-/// 太字の日本語の字形を、本文の日本語と同じ高さに合わせる (`jp_bold` の `y_offset_factor`)。
-/// 本文 ([`latin`, `jp`]) と太字 ([`md_latin_bold`, `jp_bold`]) の「国」を同じ行に並べ、字形の上下の中心の差が 0 になる補正を、
-/// 補正 0 と `PROBE` の 2 回の差から直線で求める。測るときは、この 4 つのフォントだけで組み立てる (軽くするため)
-fn bold_cjk_tweak(defs: &mut egui::FontDefinitions, latin: &str, jp: &str) {
+/// プレビューの 4 つのフォント (本文と太字の、英字と日本語) の基準線を、どの文字サイズ・拡大率でも同じ画素に置く。
+/// egui は、行の中の基準線の位置と `y_offset` を別々に画素へ丸める。`y_offset` で合わせると、丸めの組み合わせで
+/// 1 画素ずれることがある (拡大率の低い画面で目立つ)。そこで `y_offset` は 0 にし (英字を拡大すると付く分も打ち消す)、
+/// 丸める前の基準線の位置を `baseline_offset_factor` でそろえる。同じ値を丸めるので、結果も同じになる。
+/// 補正は文字サイズに比例するので、大きな文字で測った値がどのサイズでも使える
+fn preview_baseline_tweak(defs: &mut egui::FontDefinitions) {
     const MEASURE: f32 = 400.0;
     const PROBE: f32 = 0.1;
-    let names = [latin, jp, "md_latin_bold", "jp_bold"];
-    let mut small = egui::FontDefinitions::empty();
-    for n in names {
-        let Some(d) = defs.font_data.get(n) else {
-            return;
-        };
-        small.font_data.insert(n.to_owned(), d.clone());
-    }
-    let normal = egui::FontFamily::Proportional;
-    let bold = egui::FontFamily::Name(view::BOLD_FAMILY.into());
-    small.families.insert(normal.clone(), vec![latin.to_owned(), jp.to_owned()]);
-    small.families.insert(bold.clone(), vec!["md_latin_bold".to_owned(), "jp_bold".to_owned()]);
-    let measure = |small: &mut egui::FontDefinitions, f: f32| -> Option<f32> {
-        small.font_data.get_mut("jp_bold")?.tweak.y_offset_factor = f;
-        let fonts = egui::epaint::text::Fonts::new(1.0, 8192, small.clone());
-        let mut job = egui::text::LayoutJob::default();
-        job.wrap.max_width = f32::INFINITY;
-        for fam in [normal.clone(), bold.clone()] {
-            job.append("国", 0.0, egui::TextFormat { font_id: egui::FontId::new(MEASURE, fam), line_height: Some(MEASURE * 1.45), ..Default::default() });
+    let glyph = |data: &[(&str, egui::FontData)], ch: &str, size: f32| -> Option<egui::epaint::text::Glyph> {
+        let mut small = egui::FontDefinitions::empty();
+        for (n, d) in data {
+            small.font_data.insert((*n).to_owned(), d.clone());
         }
-        let g = fonts.layout_job(job);
-        let gl = &g.rows.first()?.glyphs;
-        let c = |i: usize| -> Option<f32> {
-            let x = gl.get(i)?;
-            Some(x.pos.y + x.uv_rect.offset.y + x.uv_rect.size.y / 2.0)
+        small.families.insert(egui::FontFamily::Proportional, data.iter().map(|(n, _)| (*n).to_owned()).collect());
+        let fonts = egui::epaint::text::Fonts::new(1.0, 8192, small);
+        let g = fonts.layout_no_wrap(ch.into(), egui::FontId::proportional(size), egui::Color32::WHITE);
+        Some(*g.rows.first()?.glyphs.first()?)
+    };
+    // `y` に対して直線で変わる値を、0 にする補正
+    let solve = |y0: f32, y1: f32| {
+        let f = -y0 * PROBE / (y1 - y0);
+        (f.is_finite() && f.abs() < 0.5).then_some(f)
+    };
+    // 英字: 拡大で付く `y_offset` を打ち消す。拡大しないで同じ大きさに描いた字形との差が、その分
+    let no_offset = |d: &egui::FontData| -> Option<(egui::FontData, f32)> {
+        let mut plain = d.clone();
+        plain.tweak = Default::default();
+        let base = glyph(&[("a", plain)], "H", MEASURE * d.tweak.scale)?.uv_rect.offset.y;
+        let mut d = d.clone();
+        let mut at = |f: f32| -> Option<f32> {
+            d.tweak.y_offset_factor = f;
+            Some(glyph(&[("a", d.clone())], "H", MEASURE)?.uv_rect.offset.y - base)
         };
-        Some(c(1)? - c(0)?)
+        let (y0, y1) = (at(0.0)?, at(PROBE)?);
+        d.tweak.y_offset_factor = solve(y0, y1)?;
+        Some((d, y0))
     };
-    let (d0, d1) = (measure(&mut small, 0.0), measure(&mut small, PROBE));
-    let f = match (d0, d1) {
-        // 補正を変えても差が変わらなければ (想定外のフォント)、補正しない
-        (Some(d0), Some(d1)) if (d1 - d0).abs() >= 1.0 => -d0 * PROBE / (d1 - d0),
-        _ => 0.0,
+    // 丸める前の基準線の位置 (同じ行の高さの行の中)
+    let raw = |data: &[(&str, egui::FontData)], ch: &str| -> Option<f32> {
+        let g = glyph(data, ch, MEASURE)?;
+        Some(g.font_impl_ascent + 0.5 * (g.font_height - g.font_impl_height))
     };
-    let f = if f.is_finite() && f.abs() < 0.2 { f } else { 0.0 };
-    if let Some(data) = defs.font_data.get_mut("jp_bold") {
-        data.tweak.y_offset_factor = f;
+    let tweaks = || -> Option<Vec<(&'static str, egui::FontTweak)>> {
+        let mut out = Vec::new();
+        let mut target = None;
+        for (latin, jp) in [("md_latin", "md_jp"), ("md_latin_bold", "jp_bold")] {
+            let (Some(l), Some(j)) = (defs.font_data.get(latin), defs.font_data.get(jp)) else {
+                continue;
+            };
+            let (mut l, shift) = no_offset(l)?;
+            // 本文の英字が、これまで描いていた位置を基準にする
+            let target = match target {
+                Some(t) => t,
+                None => *target.insert(raw(&[("l", l.clone())], "H")? + shift),
+            };
+            let mut j = j.clone();
+            j.tweak = Default::default();
+            let mut at = |f: f32| -> Option<f32> {
+                l.tweak.baseline_offset_factor = f;
+                Some(raw(&[("l", l.clone())], "H")? - target)
+            };
+            let f = solve(at(0.0)?, at(PROBE)?)?;
+            l.tweak.baseline_offset_factor = f;
+            let mut at = |f: f32| -> Option<f32> {
+                j.tweak.baseline_offset_factor = f;
+                Some(raw(&[("l", l.clone()), ("j", j.clone())], "国")? - target)
+            };
+            let f = solve(at(0.0)?, at(PROBE)?)?;
+            j.tweak.baseline_offset_factor = f;
+            out.push((latin, l.tweak));
+            out.push((jp, j.tweak));
+        }
+        Some(out)
+    };
+    for (name, tweak) in tweaks().unwrap_or_default() {
+        if let Some(d) = defs.font_data.get_mut(name) {
+            d.tweak = tweak;
+        }
     }
 }
 
@@ -18450,9 +18484,9 @@ mod app_tests {
         let before = bold_baseline_diffs(&raw, &normal, &[28.0], 1.0).unwrap()[0];
         let after = bold_baseline_diffs(&defs, &normal, &[28.0], 1.0).unwrap()[0];
         assert!(after.abs() < before.abs() || before.abs() < 1.0, "補正前 {before} 補正後 {after}");
-        // 補正は太字用のフォントだけ (本文・UI のフォントは変えない)
+        // 補正はプレビューのフォントだけ (画面の部品のフォントは変えない)
         for (name, data) in &defs.font_data {
-            if name != "jp_bold" {
+            if name != "jp_bold" && !name.starts_with("md_") {
                 assert_eq!(data.tweak.baseline_offset_factor, 0.0, "{name}");
             }
         }
@@ -18482,9 +18516,50 @@ mod app_tests {
             }
             // 補正なしでは、大きな文字で日本語が上にずれる (補正が効いていることの確認)
             let mut raw = defs.clone();
-            raw.font_data.get_mut(jp).unwrap().tweak.y_offset_factor = 0.0;
+            raw.font_data.get_mut(jp).unwrap().tweak = Default::default();
             let (mix, native) = cjk_center_diffs(&raw, latin, jp, 28.0, 2.0).unwrap();
             assert!(mix - native < -1.0, "{jp} 補正なし: 混ぜたとき {mix} 日本語だけ {native}");
+        }
+    }
+
+    /// プレビューの半角・全角・日本語、本文・太字の基準線が、どの拡大率・文字サイズでも同じ画素にそろう
+    #[test]
+    fn プレビューの基準線は拡大率によらずそろう() {
+        let defs = build_font_definitions();
+        let text = egui::FontFamily::Name(view::TEXT_FAMILY.into());
+        let bold = egui::FontFamily::Name(view::BOLD_FAMILY.into());
+        if !defs.families.contains_key(&text) || !defs.families.contains_key(&bold) {
+            eprintln!("日本語か太字のフォントが無いので省略");
+            return;
+        }
+        // 測れたこと
+        for n in ["md_latin", "md_jp", "md_latin_bold", "jp_bold"] {
+            assert_ne!(defs.font_data[n].tweak.baseline_offset_factor, 0.0, "{n}");
+        }
+        for ppp in [1.0f32, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0] {
+            let f = egui::epaint::text::Fonts::new(ppp, 8192, defs.clone());
+            for base in 8..=40 {
+                for size in std::iter::once(base as f32).chain((1..=6).map(|l| view::heading_size(base as f32, l))) {
+                    let mut job = egui::text::LayoutJob::default();
+                    job.wrap.max_width = f32::INFINITY;
+                    for fam in [text.clone(), bold.clone()] {
+                        job.append("HＨEＥ国", 0.0, egui::TextFormat { font_id: egui::FontId::new(size, fam), line_height: Some(size * 1.45), ..Default::default() });
+                    }
+                    let g = f.layout_job(job);
+                    let gl = &g.rows[0].glyphs;
+                    let px = |v: f32| (v * ppp).round() as i32;
+                    let ends = |i: usize| (px(gl[i].pos.y + gl[i].uv_rect.offset.y), px(gl[i].pos.y + gl[i].uv_rect.offset.y + gl[i].uv_rect.size.y));
+                    for (i, x) in gl.iter().enumerate() {
+                        assert_eq!(px(x.pos.y), px(gl[0].pos.y), "基準線: ppp {ppp} size {size} {i} 文字目");
+                    }
+                    for i in [0, 1, 2, 3, 5, 6, 7, 8] {
+                        let (top, bottom) = ends(i);
+                        assert_eq!(bottom, ends(0).1, "下端: ppp {ppp} size {size} {i} 文字目");
+                        // 上端は、書体ごとの字形の大きさの丸めで、1 画素までの差が残りうる
+                        assert!((top - ends(0).0).abs() <= 1, "上端: ppp {ppp} size {size} {i} 文字目");
+                    }
+                }
+            }
         }
     }
 

@@ -1150,7 +1150,7 @@ pub(super) fn rich_job(
             if let Some((text, color)) = label {
                 // 脚注の番号は小さく、上に寄せる (Ctrl+クリックで脚注へ)
                 let (lsize, raise, url) = match &note {
-                    Some(l) => (base.size * 0.7, base.size * 0.35, Some(Arc::<str>::from(footnote_url(l)))),
+                    Some(l) => (whole_size(base.size * 0.7), base.size * 0.35, Some(Arc::<str>::from(footnote_url(l)))),
                     None => (base.size, 0.0, None),
                 };
                 let plain = FontId::new(lsize, th.family.clone());
@@ -3097,7 +3097,7 @@ fn link_window(ctx: &egui::Context, id: egui::Id, p: &mut LinkPopup) -> Option<O
 fn base_for(cx: &Cx, level: Option<u8>) -> Base {
     let size = cx.th.size;
     match level {
-        Some(l) => Base { size: size * heading_scale(l), color: if l >= 6 { cx.th.weak } else { cx.th.strong }, bold: true },
+        Some(l) => Base { size: heading_size(size, l), color: if l >= 6 { cx.th.weak } else { cx.th.strong }, bold: true },
         None => Base { size, color: cx.th.text, bold: false },
     }
 }
