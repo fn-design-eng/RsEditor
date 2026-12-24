@@ -1789,18 +1789,23 @@ fn md_change_marker(above: &str, cur: &MdLine, old: &str, typed: &str, below: &s
 /// 印の長さが変わると、子に要る字下げの幅が変わる。前後の文書を解析して、項目の中身を比べる。
 /// 項目が空のままのときと、文字を打った後の両方で見る
 fn md_children_change(above: &str, cur: &MdLine, old: &str, new: &str, below: &str) -> bool {
-    // すぐ下が、同じか浅い階層の項目なら、子は無い (よくある形なので、解析しないで済ませる)
+    // すぐ下が、同じか浅い階層の項目なら、子は無い (よくある形なので、解析しないで済ませる)。
+    // タブがあると `indent` は桁の位置と違うことがあるので、解析で決める
     let next = md_parse_line(below.lines().next().unwrap_or(""));
+    let tab = [&cur.quotes, &cur.ws, &next.quotes, &next.ws].iter().any(|s| s.contains('\t'));
     if old.len() == new.len()
-        || below.trim().is_empty()
-        || (next.marker.is_some() && next.depth() == cur.depth() && next.indent() <= cur.indent())
+        || below.bytes().all(|b| b.is_ascii_whitespace())
+        || (!tab && next.marker.is_some() && next.depth() == cur.depth() && next.indent() <= cur.indent())
     {
         return false;
     }
     let head = format!("{above}{}{}", cur.quotes, cur.ws);
     let children = |mark: &str, fill: &str| {
         let line = format!("{head}{mark}{fill}\n");
-        markdown::parse::item_children(&format!("{line}{below}"), head.len(), line.len())
+        let doc = format!("{line}{below}");
+        // リンクの定義はイベントに出ないので、別に比べる
+        let defs = if below.contains("]:") { markdown::parse::ref_defs(&doc) } else { Vec::new() };
+        (markdown::parse::item_children(&doc, head.len(), line.len()), defs)
     };
     ["", "x"].iter().any(|fill| children(old, fill) != children(new, fill))
 }
@@ -18111,6 +18116,13 @@ mod undo_tests {
             ("- 100.", "\n \t- b\n", None),
             ("- 1.", "\n\t- b\n", Some("1. ")),
             ("> - 1.", "\n> \t- b\n", None),
+            ("- 親\n\n   \t- 1.", "\n      - 子\n", None),
+            ("- 親\n\n   \t- 1.", "\n   \t- 子\n", Some("- 親\n\n   \t1. ")),
+            // リンクの定義が項目の外に出て、定義でなくなる
+            ("- 100.", "\n     # 見出し\n\n    [ref]: https://example.com\n\n[参照][ref]\n", None),
+            ("- 1.", "\n     # 見出し\n\n    [ref]: https://example.com\n\n[参照][ref]\n", Some("1. ")),
+            // 全角の空白だけの行は、本文の文字として数える
+            ("- 1.", "\n      \u{3000}\n", None),
             // 引用の `>` を省いた続きの行の後ろの子
             ("> - 1.", "\n>    文\n続き\n>   - c\n", None),
             // 項目が終わった後のリストは関係しない
