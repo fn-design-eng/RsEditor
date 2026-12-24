@@ -220,9 +220,12 @@ pub(crate) fn soft_empty_item(text: &str, start: usize) -> bool {
     MdSource::new(text, options()).only_here(start)
 }
 
-/// `start` に印がある行が、リストの項目として読まれるか
+/// `start` に印がある行が、リストの項目として読まれるか (項目の範囲は、印の前の余分な字下げから始まることがある)
 pub(crate) fn is_item_at(text: &str, start: usize) -> bool {
-    MdSource::new(text, options()).events().any(|(event, range)| matches!(event, Event::Start(Tag::Item)) && range.start == start)
+    MdSource::new(text, options()).events().any(|(event, range)| {
+        matches!(event, Event::Start(Tag::Item))
+            && text.get(range.start..start).is_some_and(|s| s.bytes().all(|b| matches!(b, b' ' | b'\t')))
+    })
 }
 
 /// 置換候補は、検証するまで元の段落や表と同じ構造とは限らない。

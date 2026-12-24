@@ -229,6 +229,8 @@ struct Theme {
     /// 行内の等幅の文字 (コード・HTML) を本文の文字のベースラインに合わせるための、下への移動量
     /// (本文の文字の大きさに対する割合。`mono_baseline_k`)
     mono_k: f32,
+    /// 1 あたりの画素の数 (`whole_size` に使う)
+    ppp: f32,
 }
 
 /// 行内の要素を並べるときの基準
@@ -837,14 +839,16 @@ fn footnote_back_url(label: &str) -> String {
 }
 
 /// プレビューの文字の大きさ (整数にそろえる)。egui は、画素に丸めた大きさが同じ字形を使い回す。
-/// ごく近い大きさ (24.7 と 25 など) が混ざると、先に使ったほうの基準線が使われて、半角と全角が 1 画素ずれるため
-pub(crate) fn whole_size(size: f32) -> f32 {
-    size.round().max(1.0)
+/// ごく近い大きさ (24.7 と 25 など) が混ざると、先に使ったほうの基準線が使われて、半角と全角が 1 画素ずれるため。
+/// 縮小して 1 が 1 画素より小さいとき (`ppp` が 1 未満) は、画素の数を整数にする
+pub(crate) fn whole_size(size: f32, ppp: f32) -> f32 {
+    let k = ppp.min(1.0);
+    (size * k).round().max(1.0) / k
 }
 
 /// 見出しの文字の大きさ
-pub(crate) fn heading_size(size: f32, level: u8) -> f32 {
-    whole_size(size * heading_scale(level))
+pub(crate) fn heading_size(size: f32, level: u8, ppp: f32) -> f32 {
+    whole_size(size * heading_scale(level), ppp)
 }
 
 /// 見出しの倍率
@@ -1102,7 +1106,7 @@ fn build_job_math(
             Inline::FootnoteRef(label) => {
                 // 小さい番号を上に寄せて (Ctrl+クリックで脚注へ)
                 let fmt = TextFormat {
-                    font_id: FontId::new(whole_size(base.size * 0.7), th.family.clone()),
+                    font_id: FontId::new(whole_size(base.size * 0.7, th.ppp), th.family.clone()),
                     color: th.link,
                     line_height: line_h,
                     valign: egui::Align::TOP,
@@ -1169,7 +1173,7 @@ pub fn show_edit(ui: &mut egui::Ui, doc: &MdDoc, opts: &ViewOpts, edit: &EditIn,
     let th = Theme {
         bold_font,
         family,
-        size: whole_size(opts.font_size),
+        size: whole_size(opts.font_size, ui.ctx().pixels_per_point()),
         text: v.text_color(),
         strong: v.strong_text_color(),
         weak: v.weak_text_color(),
@@ -1177,6 +1181,7 @@ pub fn show_edit(ui: &mut egui::Ui, doc: &MdDoc, opts: &ViewOpts, edit: &EditIn,
         code_bg: v.code_bg_color,
         err: v.error_fg_color,
         mono_k,
+        ppp: ui.ctx().pixels_per_point(),
     };
     // 数式のキャッシュは、フレームをまたいで持つ。フレームの初めの処理 (別スレッドの結果の受け取りなど) は
     // 同じフレームで 1 回だけ行う
@@ -1812,7 +1817,7 @@ fn render_footnotes(cx: &mut Cx, ui: &mut egui::Ui, blocks: &[Block], id: egui::
         // 行頭の [^番号]: と空の脚注も含め、定義全体を表示位置に対応させる
         cx.out.footnote_pos.push((b.src.clone(), top_y - cx.content_top, fr.response.rect.bottom() - cx.content_top));
         let left = fr.response.rect.left();
-        let font = FontId::new(whole_size(size * 0.85), cx.th.family.clone());
+        let font = FontId::new(whole_size(size * 0.85, cx.th.ppp), cx.th.family.clone());
         let num = ui.fonts(|f| f.layout_no_wrap(format!("{}.", footnote_number(label)), font.clone(), cx.th.weak));
         let num_w = num.size().x;
         ui.painter().galley(egui::pos2(left, top_y + size * 0.15), num, cx.th.weak);
@@ -1867,7 +1872,7 @@ fn render_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, id: egui::Id) {
         BlockKind::Heading { level, inlines } => {
             let color = if *level >= 6 { cx.th.weak } else { cx.th.strong };
             let top = ui.cursor().top();
-            let rect = render_inlines(cx, ui, inlines, Base { size: heading_size(size, *level), color, bold: true });
+            let rect = render_inlines(cx, ui, inlines, Base { size: heading_size(size, *level, cx.th.ppp), color, bold: true });
             check_dblclick(cx, ui, rect, b.src.start);
             // `#名前` のリンクの行き先
             let slug = cx.slugger.next(&plain_text(inlines));
@@ -1965,7 +1970,7 @@ fn render_block(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, id: egui::Id) {
         BlockKind::Footnote { label, blocks } => {
             // 入れ物の中に書いた脚注の本文 (最上位のものは文書の最後にまとめて描く): その場所に描く
             let num = footnote_number(label);
-            ui.label(egui::RichText::new(format!("{num}.")).font(FontId::new(whole_size(size * 0.85), cx.th.family.clone())).color(cx.th.weak));
+            ui.label(egui::RichText::new(format!("{num}.")).font(FontId::new(whole_size(size * 0.85, cx.th.ppp), cx.th.family.clone())).color(cx.th.weak));
             egui::Frame::none().inner_margin(egui::Margin { left: size * 1.5, ..Default::default() }).show(ui, |ui| {
                 render_blocks(cx, ui, blocks, id, false);
             });
@@ -2530,6 +2535,7 @@ mod tests {
             code_bg: Color32::BLACK,
             err: Color32::RED,
             mono_k: 0.0,
+            ppp: 1.0,
         };
         let base = Base { size: 14.0, color: Color32::WHITE, bold: false };
         let (j, _, _) = build_job(&[t("こんにちは"), Inline::SoftBreak, t("世界")], base, &th);
@@ -2552,6 +2558,7 @@ mod tests {
             code_bg: Color32::BLACK,
             err: Color32::RED,
             mono_k: 0.0,
+            ppp: 1.0,
         }
     }
 

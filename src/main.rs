@@ -1776,16 +1776,52 @@ fn md_change_marker(above: &str, cur: &MdLine, typed: &str, below: &str) -> Opti
     if same {
         return None;
     }
-    let old_len = cur.prefix_len - cur.quotes.len() - cur.ws.len();
-    let new = format!("{mark}{}{}", m.after, m.task.as_deref().unwrap_or(""));
-    // 印が長くなると、この項目の子が字下げの足りない行になる。そのときは置き換えない
-    if new.len() > old_len {
-        let next = below.lines().map(md_parse_line).find(|l| l.marker.is_some() || !l.ws.is_empty() || l.quotes.is_empty());
-        if next.is_some_and(|l| l.depth() == cur.depth() && l.indent() > cur.indent()) {
-            return None;
-        }
+    let task = m.task.as_deref().unwrap_or("");
+    let old_mark = cur.prefix_len - cur.quotes.len() - cur.ws.len() - m.after.len() - task.len();
+    // 印の長さが変わって、この項目の子が外へ出るときは置き換えない
+    if md_children_fall_out(cur, below, old_mark, mark.len(), m.after.len()) {
+        return None;
     }
-    Some(format!("{}{}{new}", cur.quotes, cur.ws))
+    Some(format!("{}{}{mark}{}{task}", cur.quotes, cur.ws, m.after))
+}
+
+/// 項目 `cur` の印の長さを `old` から `new` に変えると、下の行 (`below`) にある子の読まれ方が変わるか。
+/// 子は、印と後ろの空白 (`after` 文字) の分だけ字下げが要る (四角は本文なので数えない)。
+/// 字下げは、`cur` と同じ深さの引用の `>` を除いた所から数える (子が引用でもよいように)
+fn md_children_fall_out(cur: &MdLine, below: &str, old: usize, new: usize, after: usize) -> bool {
+    let (old_need, new_need) = (cur.indent() + old + 1, cur.indent() + new + after);
+    let mut first = true;
+    // 前の行が段落の文字かもしれない (字下げの無い行も、その続きになりうる)
+    let mut lazy = false;
+    for line in below.lines() {
+        let mut rest = line;
+        for _ in 0..cur.depth() {
+            let Some(r) = rest.trim_start_matches([' ', '\t']).strip_prefix('>') else {
+                return false;
+            };
+            rest = r.strip_prefix(' ').unwrap_or(r);
+        }
+        let body = rest.trim_start_matches([' ', '\t']);
+        if body.is_empty() {
+            lazy = false;
+            continue;
+        }
+        let indent: usize = rest[..rest.len() - body.len()].chars().map(|c| if c == '\t' { 4 } else { 1 }).sum();
+        if indent < old_need {
+            // 項目の外の行。段落の続きの行なら、その後ろにまだ子がありうる
+            if !lazy || md_parse_line(body).marker.is_some() {
+                return false;
+            }
+            continue;
+        }
+        // 字下げが足りなくなる。印が短くなって、最初の子が字下げのコードになる
+        if indent < new_need || (first && new < old && indent < old_need + 4 && indent >= cur.indent() + new + 1 + 4) {
+            return true;
+        }
+        first = false;
+        lazy = true;
+    }
+    false
 }
 
 /// Markdown の文書で、Space を押したときの書き換え。空の項目に別の印だけを打った後なら、印を置き換える
@@ -2136,12 +2172,21 @@ fn marker_change_split(events: &[egui::Event], text: &str, sel: (usize, usize)) 
     for (n, e) in events.iter().enumerate() {
         match e {
             _ if is_space_input(e) => {
+                if typed.is_empty() {
+                    return None;
+                }
                 let caret = search::char_to_byte(text, sel.0);
                 let after = format!("{}{typed}{}", &text[..caret], &text[caret..]);
-                return (!typed.is_empty() && md_space_edit(&after, caret + typed.len()).is_some()).then_some(at.unwrap_or(n));
+                return md_space_edit(&after, caret + typed.len()).map(|_| at.unwrap_or(n));
             }
-            egui::Event::Text(t) if typed.len() + t.len() <= 10 && t.chars().all(|c| "-*+.)".contains(c) || c.is_ascii_digit()) => typed.push_str(t),
-            egui::Event::Key { key: Key::Space, pressed: true, .. } => at = Some(n),
+            // 空白の確定 (全角空白など) に付いて届く通知。確定と一緒に持ち越す
+            egui::Event::Ime(egui::ImeEvent::Enabled) => at = at.or(Some(n)),
+            egui::Event::Ime(egui::ImeEvent::Preedit(t)) if t.is_empty() => at = at.or(Some(n)),
+            egui::Event::Text(t) if typed.len() + t.len() <= 10 && t.chars().all(|c| "-*+.)".contains(c) || c.is_ascii_digit()) => {
+                typed.push_str(t);
+                at = None;
+            }
+            egui::Event::Key { key: Key::Space, pressed: true, .. } => at = at.or(Some(n)),
             egui::Event::Key { pressed: true, modifiers, .. }
                 if mutates_text(e) || modifiers.ctrl || modifiers.alt || modifiers.command =>
             {
@@ -18035,6 +18080,12 @@ mod undo_tests {
             ("* aaa\n  * 2.", "* aaa\n  1. "),
             ("> - a\n>   - 10)", "> - a\n>   1) "),
             ("文\n- 2.", "文\n1. "),
+            // 印の前に余分な字下げがある
+            ("  * 2.", "  2. "),
+            ("   - 10)", "   10) "),
+            (">   * 2.", ">   2. "),
+            ("- a\n   * 2.", "- a\n   1. "),
+            ("- a\n\n   * 2.", "- a\n\n   2. "),
         ] {
             assert_eq!(sp(t, "").as_deref(), Some(want), "{t:?}");
             assert_eq!(sp(t, "\n- z\n").as_deref(), Some(want), "{t:?}");
@@ -18049,6 +18100,36 @@ mod undo_tests {
         assert_eq!(sp("1. 10)", "\n   - b\n"), None);
         assert_eq!(sp("1. 2)", "\n   - b\n").as_deref(), Some("2) "));
         assert_eq!(sp("- *", "\n  - b\n").as_deref(), Some("* "));
+        for (t, below, want) in [
+            ("- 1.", "\n   - b\n", Some("1. ")),
+            ("- 1.", "\n    - b\n", Some("1. ")),
+            ("- 10.", "\n   - b\n", None),
+            ("- 10.", "\n    - b\n", Some("10. ")),
+            // 四角の幅は数えない
+            ("- [ ] 1.", "\n   - b\n", Some("1. [ ] ")),
+            ("- [ ] 1.", "\n  - b\n", None),
+            // 子が引用・コード・続きの文
+            ("- 1.", "\n  > 引用\n", None),
+            ("- 1.", "\n   > 引用\n", Some("1. ")),
+            ("- 1.", "\n  > - b\n", None),
+            ("- 1.", "\n  ```\n  x\n  ```\n", None),
+            ("> - 1.", "\n>   > 引用\n", None),
+            ("> - 1.", "\n>    > 引用\n", Some("> 1. ")),
+            // 2 つ目以降の子・段落の続きの行の後ろの子
+            ("- 1.", "\n    - b\n  - c\n", None),
+            ("- 1.", "\n   文\n続き\n  - c\n", None),
+            // 項目の外の行は関係しない
+            ("- 1.", "\n- b\n  - c\n", Some("1. ")),
+            ("- 1.", "\n\n文\n\n  - c\n", Some("1. ")),
+            ("- 1.", "\n> 引用\n  - c\n", Some("1. ")),
+            ("- 1.", "\r\n  日本語\r\n", None),
+            ("- 1.", "\r\n   日本語\r\n", Some("1. ")),
+            // 印が短くなって、最初の子が字下げのコードになる
+            ("10. -", "\n      - b\n", None),
+            ("10. -", "\n    - b\n", Some("- ")),
+        ] {
+            assert_eq!(sp(t, below).as_deref(), want, "{t:?} {below:?}");
+        }
         assert_eq!(sp("1. -", "\n   - b\n").as_deref(), Some("- "));
         assert_eq!(sp("> - 1.", "\n>\n>   b\n"), None);
     }
@@ -18088,6 +18169,19 @@ mod undo_tests {
         assert_eq!(split(&[text("*"), text("b"), text(" ")]), None);
         assert_eq!(split(&[text("-"), text(" ")]), None, "同じ印");
         assert_eq!(split(&[text("*"), key(Key::ArrowLeft), text(" ")]), None);
+        // 全角空白の確定は、付いて届く通知ごと持ち越す。変換中の文字があれば切らない
+        let ime = egui::Event::Ime;
+        use egui::ImeEvent as I;
+        let commit = || vec![ime(I::Enabled), ime(I::Preedit(String::new())), ime(I::Commit("\u{3000}".into())), ime(I::Disabled)];
+        let mut ev = vec![text("*")];
+        ev.extend(commit());
+        assert_eq!(split(&ev), Some(1));
+        assert_eq!(split(&[text("*"), ime(I::Preedit("あ".into())), ime(I::Commit("\u{3000}".into()))]), None);
+        let mut h = start();
+        h.frame(0.05, vec![text("*")]);
+        h.frame(0.05, commit());
+        h.frame(0.05, vec![]);
+        assert_eq!(h.text, "- a\n  * ");
         assert_eq!(split(&[text("*")]), None);
     }
 
@@ -18536,10 +18630,10 @@ mod app_tests {
         for n in ["md_latin", "md_jp", "md_latin_bold", "jp_bold"] {
             assert_ne!(defs.font_data[n].tweak.baseline_offset_factor, 0.0, "{n}");
         }
-        for ppp in [1.0f32, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0] {
+        for ppp in [0.4f32, 0.5, 0.7, 0.8, 0.9, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0] {
             let f = egui::epaint::text::Fonts::new(ppp, 8192, defs.clone());
             for base in 8..=40 {
-                for size in std::iter::once(base as f32).chain((1..=6).map(|l| view::heading_size(base as f32, l))) {
+                for size in std::iter::once(view::whole_size(base as f32, ppp)).chain((1..=6).map(|l| view::heading_size(base as f32, l, ppp))) {
                     let mut job = egui::text::LayoutJob::default();
                     job.wrap.max_width = f32::INFINITY;
                     for fam in [text.clone(), bold.clone()] {
