@@ -1754,7 +1754,33 @@ fn md_backspace_edit(text: &str, caret: usize) -> Option<MdEdit> {
     Some(MdEdit::ReplaceLine(line_start..line_start + line_full.len(), with))
 }
 
-/// Markdown の文書で、Space を押したときの書き換え。空の項目 (行頭の要素だけの行) の行末で押したら、
+/// 空の項目に、別の種類の印だけを打った行 (`  - *`) を、印を置き換えた行 (`  * `) にしたもの。
+/// 階層・引用・タスクの四角は変えない。同じ種類の印なら `None`。`below` は次の行から後ろ
+fn md_change_marker(cur: &MdLine, typed: &str, below: &str) -> Option<String> {
+    let m = cur.marker.as_ref()?;
+    let (bullet, num) = match typed {
+        "-" | "*" | "+" => (typed.chars().next(), None),
+        "1." => (None, Some((1, '.'))),
+        "1)" => (None, Some((1, ')'))),
+        _ => return None,
+    };
+    if m.bullet == bullet && m.num.map(|(_, d)| d) == num.map(|(_, d)| d) {
+        return None;
+    }
+    let mut new = cur.clone();
+    new.marker = Some(MdMarker { bullet, num, ..m.clone() });
+    // 印が長くなると、この項目の子が字下げの足りない行になる。そのときは置き換えない
+    if new.marker_text().len() > cur.marker_text().len() {
+        let next = below.lines().map(md_parse_line).find(|l| l.marker.is_some() || !l.ws.is_empty() || l.quotes.is_empty());
+        if next.is_some_and(|l| l.depth() == cur.depth() && l.indent() > cur.indent()) {
+            return None;
+        }
+    }
+    Some(format!("{}{}{}", new.quotes, new.ws, new.marker_text()))
+}
+
+/// Markdown の文書で、Space を押したときの書き換え。空の項目に別の印だけを打った後なら、印を置き換える
+/// (`md_change_marker`)。空の項目 (行頭の要素だけの行) の行末で押したら、
 /// すぐ上の同じ階層の項目の子にする (`md_backspace_edit` の逆)。上に同じ階層の項目が無ければ `None`
 /// (ふつうに空白を入れる)
 fn md_space_edit(text: &str, caret: usize) -> Option<MdEdit> {
@@ -1763,11 +1789,20 @@ fn md_space_edit(text: &str, caret: usize) -> Option<MdEdit> {
     let line_end = text[caret..].find('\n').map_or(text.len(), |p| caret + p);
     let line_full = text[line_start..line_end].trim_end_matches('\r');
     let cur = md_parse_line(line_full);
-    if cur.marker.is_none() || caret != line_start + line_full.len() || cur.prefix_len < line_full.len() {
+    if cur.marker.is_none() || caret != line_start + line_full.len() {
         return None;
     }
+    let typed = &line_full[cur.prefix_len..];
+    let with = if typed.is_empty() {
+        None
+    } else {
+        Some(md_change_marker(&cur, typed, text.get(line_end + 1..).unwrap_or(""))?)
+    };
     if markdown::parse::code_context(text, line_start).is_some() {
         return None;
+    }
+    if let Some(with) = with {
+        return Some(MdEdit::ReplaceLine(line_start..line_start + line_full.len(), with));
     }
     // 上の行から、同じ引用の深さで、同じ階層の項目 (新しい親) を探す。途中にある、いちばん浅い項目が
     // その子 (同じ浅さなら、最後のもの)。コードの中の行は、リストに見えても数えない
@@ -2077,11 +2112,49 @@ fn space_commit_split(events: &[egui::Event]) -> Option<usize> {
         .map(|k| n + 1 + k)
 }
 
+/// 項目の印 (`*`・`1.` など) と、続く Space が同じフレームに届いたときに切る位置 (Space の手前)。
+/// 印の置き換え (`md_change_marker`) は、印が入った後の本文で決めるため、Space を次のフレームへ持ち越す
+fn marker_change_split(events: &[egui::Event], text: &str, sel: (usize, usize)) -> Option<usize> {
+    if sel.0 != sel.1 {
+        return None;
+    }
+    let mut typed = String::new();
+    let mut at = None;
+    for (n, e) in events.iter().enumerate() {
+        match e {
+            _ if is_space_input(e) => {
+                let caret = search::char_to_byte(text, sel.0);
+                let after = format!("{}{typed}{}", &text[..caret], &text[caret..]);
+                return (!typed.is_empty() && md_space_edit(&after, caret + typed.len()).is_some()).then_some(at.unwrap_or(n));
+            }
+            egui::Event::Text(t) if typed.len() + t.len() <= 2 && t.chars().all(|c| "-*+1.)".contains(c)) => typed.push_str(t),
+            egui::Event::Key { key: Key::Space, pressed: true, .. } => at = Some(n),
+            egui::Event::Key { pressed: true, modifiers, .. }
+                if mutates_text(e) || modifiers.ctrl || modifiers.alt || modifiers.command =>
+            {
+                return None;
+            }
+            egui::Event::Key {
+                key: Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End | Key::PageUp | Key::PageDown | Key::Escape,
+                pressed: true,
+                ..
+            } => return None,
+            egui::Event::Key { .. } | egui::Event::PointerMoved(_) => {}
+            _ if mutates_text(e) || moves_caret(e, false) => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
 /// 空の項目の階層を変える Space・BackSpace (`apply_auto_indent` が行を置き換えるもの) で切る位置。
 /// 後ろに本文・キャレットにかかわる入力やショートカットがあれば、それらを次のフレームへ持ち越す
 /// (Ctrl+S などが、階層の変更より先に処理されないように)。`None` なら切らない。
 /// `text` と `sel` は、フレームの最初の本文と選択範囲
 fn level_change_split(events: &[egui::Event], dragging: bool, text: &str, sel: (usize, usize)) -> Option<usize> {
+    if let Some(n) = marker_change_split(events, text, sel) {
+        return Some(n);
+    }
     let affects = |e: &egui::Event| !goes_with_space(e) && (mutates_text(e) || moves_caret(e, dragging));
     let n = events.iter().position(affects)?;
     let bs = matches!(&events[n], egui::Event::Key { key: Key::Backspace, pressed: true, modifiers, .. } if modifiers.is_none());
@@ -17872,6 +17945,81 @@ mod undo_tests {
                 assert!(hl.spans.iter().any(|s| s.kind == Kind::Marker && s.range.contains(&mark)), "{n:?}");
             }
         }
+    }
+
+    /// 空の項目に別の印を打って Space: 階層はそのままで、印だけを置き換える
+    #[test]
+    fn md_space_changes_the_marker() {
+        let sp = |t: &str, below: &str| match md_space_edit(&format!("{t}{below}"), t.len()) {
+            Some(MdEdit::ReplaceLine(r, with)) => Some(format!("{}{}", &t[..r.start], with)),
+            Some(e) => panic!("{e:?}"),
+            None => None,
+        };
+        for (t, want) in [
+            ("* aaa\n  - *", "* aaa\n  * "),
+            ("- a\n  - +", "- a\n  + "),
+            ("- a\n  - 1.", "- a\n  1. "),
+            ("- a\n  - 1)", "- a\n  1) "),
+            ("1. a\n   1. -", "1. a\n   - "),
+            ("1. a\n2. 1)", "1. a\n1) "),
+            ("- *", "* "),
+            ("> - a\n>   - *", "> - a\n>   * "),
+            (">- *", ">* "),
+            ("- [ ] *", "* [ ] "),
+            ("- [x] a\n  - [ ] 1.", "- [x] a\n  1. [ ] "),
+            ("- a\r\n  - *", "- a\r\n  * "),
+            ("-   *", "*   "),
+        ] {
+            assert_eq!(sp(t, "").as_deref(), Some(want), "{t:?}");
+            assert_eq!(sp(t, "\n- z\n").as_deref(), Some(want), "{t:?}");
+        }
+        // 同じ種類の印・ほかの文字・コードの中・水平線は、ふつうの空白
+        for t in ["- -", "1. 1.", "2. 1.", "- 2.", "- **", "- *a", "- a *", "-  * *", "a *", "> *", "```\n- *", "- - -", "- 1"] {
+            assert_eq!(sp(t, ""), None, "{t:?}");
+        }
+        assert_eq!(md_space_edit("- *b", 3), None, "行末だけ");
+        // 印が長くなって、子の字下げが足りなくなるとき
+        assert_eq!(sp("- 1.", "\n  - b\n"), None);
+        assert_eq!(sp("- *", "\n  - b\n").as_deref(), Some("* "));
+        assert_eq!(sp("1. -", "\n   - b\n").as_deref(), Some("- "));
+        assert_eq!(sp("> - 1.", "\n>\n>   b\n"), None);
+    }
+
+    #[test]
+    fn md_space_changes_the_marker_in_editor() {
+        let text = |s: &str| egui::Event::Text(s.into());
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let start = || {
+            let mut h = Harness::with_indent("- a");
+            h.markdown = true;
+            h.select(3, 3);
+            for e in [enter(), text(" ")] {
+                h.frame(0.05, vec![e]);
+                h.frame(0.05, vec![]);
+            }
+            assert_eq!(h.text, "- a\n  - ");
+            h
+        };
+        for (typed, sp, want) in [("*", " ", "- a\n  * "), ("1.", " ", "- a\n  1. "), ("+", "\u{3000}", "- a\n  + ")] {
+            let mut h = start();
+            for c in typed.chars() {
+                h.frame(0.05, vec![text(&c.to_string())]);
+            }
+            h.frame(0.05, vec![key(Key::Space), text(sp)]);
+            h.frame(0.05, vec![]);
+            assert_eq!(h.text, want);
+            let end = want.chars().count();
+            assert_eq!(editor_sel(&h.ctx, ed()), Some((end, end)));
+        }
+        // 印と Space が同じ描画に届いたときは、Space を次の描画へ持ち越す
+        let t = "- a\n  - ";
+        let split = |ev: &[egui::Event]| level_change_split(ev, false, t, (8, 8));
+        assert_eq!(split(&[text("*"), text(" ")]), Some(1));
+        assert_eq!(split(&[key(Key::Num1), text("1"), key(Key::Period), text("."), key(Key::Space), text(" "), text("b")]), Some(4));
+        assert_eq!(split(&[text("*"), text("b"), text(" ")]), None);
+        assert_eq!(split(&[text("-"), text(" ")]), None, "同じ印");
+        assert_eq!(split(&[text("*"), key(Key::ArrowLeft), text(" ")]), None);
+        assert_eq!(split(&[text("*")]), None);
     }
 
     #[test]
@@ -35164,6 +35312,9 @@ x");
             ([space(), save()].concat(), "- a\n  - "),
             ([space(), back(), save()].concat(), "- a\n- "),
             ([space(), back(), space(), save()].concat(), "- a\n  - "),
+            // 印と、置き換える Space
+            ([vec![egui::Event::Text("*".into())], space(), save()].concat(), "- a\n* "),
+            ([vec![egui::Event::Text("1.".into())], space(), space(), save()].concat(), "- a\n  1. "),
         ]
         .into_iter()
         .enumerate()
@@ -35210,6 +35361,27 @@ x");
             assert_eq!(go(&mut app, vec![ctrl_key(Key::Z)]), s("- a\n  - ", 8));
             assert_eq!(go(&mut app, vec![egui::Event::Text("c".into())]), s("- a\n  - c", 9));
         }
+    }
+
+    /// 印を置き換えた後に取り消すと、印を打ったところへ戻り、やり直すと置き換えた後に戻る
+    #[test]
+    fn lines_editor_marker_change_undo() {
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = lines_app_named(&t, "m.md", "- a\n  - ", 8);
+        let mut go = |app: &mut TestApp, ev: Vec<egui::Event>| {
+            frame_hooked(&ctx, app, &mut clock, ev);
+            frame_hooked(&ctx, app, &mut clock, vec![]);
+            (app[0].text.clone(), sel_of(&ctx, app))
+        };
+        let s = |t: &str, c: usize| (t.to_string(), Some((c, c)));
+        let text = |s: &str| vec![egui::Event::Text(s.into())];
+        assert_eq!(go(&mut app, text("*")), s("- a\n  - *", 9));
+        assert_eq!(go(&mut app, text(" ")), s("- a\n  * ", 8));
+        assert_eq!(go(&mut app, text("b")), s("- a\n  * b", 9));
+        assert_eq!(go(&mut app, vec![ctrl_key(Key::Z)]), s("- a\n  * ", 8));
+        assert_eq!(go(&mut app, vec![ctrl_key(Key::Z)]), s("- a\n  - *", 9));
+        assert_eq!(go(&mut app, vec![ctrl_key(Key::Y)]), s("- a\n  * ", 8));
+        assert_eq!(go(&mut app, vec![key_ev(Key::Backspace, Modifiers::NONE)]), s("- a\n- ", 6));
     }
 
     /// Shift+Tab → 取り消し → やり直しで、キャレットは字下げを戻した後の位置 (行頭ではない)
