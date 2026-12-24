@@ -220,6 +220,11 @@ pub(crate) fn soft_empty_item(text: &str, start: usize) -> bool {
     MdSource::new(text, options()).only_here(start)
 }
 
+/// `start` に印がある行が、リストの項目として読まれるか
+pub(crate) fn is_item_at(text: &str, start: usize) -> bool {
+    MdSource::new(text, options()).events().any(|(event, range)| matches!(event, Event::Start(Tag::Item)) && range.start == start)
+}
+
 /// 置換候補は、検証するまで元の段落や表と同じ構造とは限らない。
 /// パーサの最初の走査で作る木と、その後に増える行内要素をそれぞれ作る前に見積もる。
 pub(crate) fn parse_for_replace(text: &str) -> Option<MdDoc> {

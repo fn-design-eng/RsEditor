@@ -1755,28 +1755,37 @@ fn md_backspace_edit(text: &str, caret: usize) -> Option<MdEdit> {
 }
 
 /// 空の項目に、別の種類の印だけを打った行 (`  - *`) を、印を置き換えた行 (`  * `) にしたもの。
-/// 階層・引用・タスクの四角は変えない。同じ種類の印なら `None`。`below` は次の行から後ろ
-fn md_change_marker(cur: &MdLine, typed: &str, below: &str) -> Option<String> {
+/// 階層・引用・タスクの四角は変えない。同じ種類の印なら `None`。番号は打ったままにするが、その番号では
+/// 上の文の続きになる所 (1 以外の番号は段落に割り込めない) では 1 にそろえる。
+/// `above` は前の行まで、`below` は次の行から後ろ
+fn md_change_marker(above: &str, cur: &MdLine, typed: &str, below: &str) -> Option<String> {
     let m = cur.marker.as_ref()?;
-    let (bullet, num) = match typed {
-        "-" | "*" | "+" => (typed.chars().next(), None),
-        "1." => (None, Some((1, '.'))),
-        "1)" => (None, Some((1, ')'))),
+    let mut mark = typed.to_string();
+    let same = match typed.strip_suffix(['.', ')']) {
+        Some(n) if (1..=9).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()) => {
+            let delim = &typed[n.len()..];
+            let head = format!("{above}{}{}", cur.quotes, cur.ws);
+            if n != "1" && !markdown::parse::is_item_at(&format!("{head}{typed} x"), head.len()) {
+                mark = format!("1{delim}");
+            }
+            m.num.is_some_and(|(_, d)| delim.starts_with(d))
+        }
+        None if matches!(typed, "-" | "*" | "+") => m.bullet.is_some_and(|c| typed.starts_with(c)),
         _ => return None,
     };
-    if m.bullet == bullet && m.num.map(|(_, d)| d) == num.map(|(_, d)| d) {
+    if same {
         return None;
     }
-    let mut new = cur.clone();
-    new.marker = Some(MdMarker { bullet, num, ..m.clone() });
+    let old_len = cur.prefix_len - cur.quotes.len() - cur.ws.len();
+    let new = format!("{mark}{}{}", m.after, m.task.as_deref().unwrap_or(""));
     // 印が長くなると、この項目の子が字下げの足りない行になる。そのときは置き換えない
-    if new.marker_text().len() > cur.marker_text().len() {
+    if new.len() > old_len {
         let next = below.lines().map(md_parse_line).find(|l| l.marker.is_some() || !l.ws.is_empty() || l.quotes.is_empty());
         if next.is_some_and(|l| l.depth() == cur.depth() && l.indent() > cur.indent()) {
             return None;
         }
     }
-    Some(format!("{}{}{}", new.quotes, new.ws, new.marker_text()))
+    Some(format!("{}{}{new}", cur.quotes, cur.ws))
 }
 
 /// Markdown の文書で、Space を押したときの書き換え。空の項目に別の印だけを打った後なら、印を置き換える
@@ -1800,7 +1809,7 @@ fn md_space_edit(text: &str, caret: usize) -> Option<MdEdit> {
     let with = if typed.is_empty() {
         None
     } else {
-        Some(md_change_marker(&cur, typed, text.get(line_end + 1..).unwrap_or(""))?)
+        Some(md_change_marker(&text[..line_start], &cur, typed, text.get(line_end + 1..).unwrap_or(""))?)
     };
     if markdown::parse::code_context(text, line_start).is_some() {
         return None;
@@ -2131,7 +2140,7 @@ fn marker_change_split(events: &[egui::Event], text: &str, sel: (usize, usize)) 
                 let after = format!("{}{typed}{}", &text[..caret], &text[caret..]);
                 return (!typed.is_empty() && md_space_edit(&after, caret + typed.len()).is_some()).then_some(at.unwrap_or(n));
             }
-            egui::Event::Text(t) if typed.len() + t.len() <= 2 && t.chars().all(|c| "-*+1.)".contains(c)) => typed.push_str(t),
+            egui::Event::Text(t) if typed.len() + t.len() <= 10 && t.chars().all(|c| "-*+.)".contains(c) || c.is_ascii_digit()) => typed.push_str(t),
             egui::Event::Key { key: Key::Space, pressed: true, .. } => at = Some(n),
             egui::Event::Key { pressed: true, modifiers, .. }
                 if mutates_text(e) || modifiers.ctrl || modifiers.alt || modifiers.command =>
@@ -17978,17 +17987,33 @@ mod undo_tests {
             ("- [x] a\n  - [ ] 1.", "- [x] a\n  1. [ ] "),
             ("- a\r\n  - *", "- a\r\n  * "),
             ("-   *", "*   "),
+            // 番号は打ったまま
+            ("* aaa\n* 2.", "* aaa\n2. "),
+            ("* aaa\n* 10)", "* aaa\n10) "),
+            ("1. x\n* aaa\n* 02.", "1. x\n* aaa\n02. "),
+            ("- a\n- 123456789.", "- a\n123456789. "),
+            ("> * a\n> * 2.", "> * a\n> 2. "),
+            ("- a\r\n- [ ] 3.", "- a\r\n3. [ ] "),
+            ("- a\n  - b\n  - 2.", "- a\n  - b\n  2. "),
+            ("- a\n\n  - 2.", "- a\n\n  2. "),
+            ("- 2.", "2. "),
+            // 1 以外では上の文の続きになる所は、1 にそろえる
+            ("* aaa\n  * 2.", "* aaa\n  1. "),
+            ("> - a\n>   - 10)", "> - a\n>   1) "),
+            ("文\n- 2.", "文\n1. "),
         ] {
             assert_eq!(sp(t, "").as_deref(), Some(want), "{t:?}");
             assert_eq!(sp(t, "\n- z\n").as_deref(), Some(want), "{t:?}");
         }
         // 同じ種類の印・ほかの文字・コードの中・水平線は、ふつうの空白
-        for t in ["- -", "1. 1.", "2. 1.", "- 2.", "- **", "- *a", "- a *", "-  * *", "a *", "> *", "```\n- *", "- - -", "- 1"] {
+        for t in ["- -", "1. 1.", "2. 1.", "1. 5.", "- 2", "- .", "- 1.2.", "- a2.", "- ２.", "- 1234567890.", "- **", "- *a", "- a *", "-  * *", "a *", "> *", "```\n- *", "- - -", "- 1"] {
             assert_eq!(sp(t, ""), None, "{t:?}");
         }
         assert_eq!(md_space_edit("- *b", 3), None, "行末だけ");
         // 印が長くなって、子の字下げが足りなくなるとき
         assert_eq!(sp("- 1.", "\n  - b\n"), None);
+        assert_eq!(sp("1. 10)", "\n   - b\n"), None);
+        assert_eq!(sp("1. 2)", "\n   - b\n").as_deref(), Some("2) "));
         assert_eq!(sp("- *", "\n  - b\n").as_deref(), Some("* "));
         assert_eq!(sp("1. -", "\n   - b\n").as_deref(), Some("- "));
         assert_eq!(sp("> - 1.", "\n>\n>   b\n"), None);
@@ -18009,7 +18034,7 @@ mod undo_tests {
             assert_eq!(h.text, "- a\n  - ");
             h
         };
-        for (typed, sp, want) in [("*", " ", "- a\n  * "), ("1.", " ", "- a\n  1. "), ("+", "\u{3000}", "- a\n  + ")] {
+        for (typed, sp, want) in [("*", " ", "- a\n  * "), ("1.", " ", "- a\n  1. "), ("2.", " ", "- a\n  1. "), ("+", "\u{3000}", "- a\n  + ")] {
             let mut h = start();
             for c in typed.chars() {
                 h.frame(0.05, vec![text(&c.to_string())]);
@@ -18025,6 +18050,7 @@ mod undo_tests {
         let split = |ev: &[egui::Event]| level_change_split(ev, false, t, (8, 8));
         assert_eq!(split(&[text("*"), text(" ")]), Some(1));
         assert_eq!(split(&[key(Key::Num1), text("1"), key(Key::Period), text("."), key(Key::Space), text(" "), text("b")]), Some(4));
+        assert_eq!(split(&[text("1"), text("2"), text(")"), text(" ")]), Some(3));
         assert_eq!(split(&[text("*"), text("b"), text(" ")]), None);
         assert_eq!(split(&[text("-"), text(" ")]), None, "同じ印");
         assert_eq!(split(&[text("*"), key(Key::ArrowLeft), text(" ")]), None);
