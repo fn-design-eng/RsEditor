@@ -228,6 +228,46 @@ pub(crate) fn is_item_at(text: &str, start: usize) -> bool {
     })
 }
 
+/// `start` に印がある項目の中身のうち、`from` (次の行の先頭) から後ろの読まれ方: (種類と中身, `from` からの位置)。
+/// 印の長さが変わっても子が同じに読まれるかを比べるためのもの。項目の間が空いているか (段落の有無) は含めない
+pub(crate) fn item_children(text: &str, start: usize, from: usize) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    for (event, range) in MdSource::new(text, options()).events() {
+        if depth == 0 {
+            if range.start > start {
+                break;
+            }
+            let blank = |s: &str| s.bytes().all(|b| matches!(b, b' ' | b'\t'));
+            if matches!(event, Event::Start(Tag::Item)) && text.get(range.start..start).is_some_and(blank) {
+                depth = 1;
+            }
+            continue;
+        }
+        match &event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            break;
+        }
+        // 前の行から続く段落が、次の行の文字を取り込むこともあるので、終わりの位置で見る
+        if range.end <= from || matches!(event, Event::Start(Tag::Paragraph) | Event::End(TagEnd::Paragraph)) {
+            continue;
+        }
+        // 入れ物 (リストの項目など) の始まりは、余分な字下げ (タブなら、その桁数) の分だけ前へずれるので比べない。中身の位置で分かる
+        if matches!(event, Event::Start(_) | Event::End(_)) {
+            out.push((format!("{event:?}"), 0));
+            continue;
+        }
+        // 範囲の始まりには、余分な字下げが含まれることがある
+        let at = text.get(range.start..).map_or(range.start, |s| text.len() - s.trim_start_matches([' ', '\t']).len());
+        out.push((format!("{event:?}"), at.saturating_sub(from)));
+    }
+    out
+}
+
 /// 置換候補は、検証するまで元の段落や表と同じ構造とは限らない。
 /// パーサの最初の走査で作る木と、その後に増える行内要素をそれぞれ作る前に見積もる。
 pub(crate) fn parse_for_replace(text: &str) -> Option<MdDoc> {

@@ -1757,8 +1757,8 @@ fn md_backspace_edit(text: &str, caret: usize) -> Option<MdEdit> {
 /// 空の項目に、別の種類の印だけを打った行 (`  - *`) を、印を置き換えた行 (`  * `) にしたもの。
 /// 階層・引用・タスクの四角は変えない。同じ種類の印なら `None`。番号は打ったままにするが、その番号では
 /// 上の文の続きになる所 (1 以外の番号は段落に割り込めない) では 1 にそろえる。
-/// `above` は前の行まで、`below` は次の行から後ろ
-fn md_change_marker(above: &str, cur: &MdLine, typed: &str, below: &str) -> Option<String> {
+/// `old` は今の印 (四角まで)。`above` は前の行まで、`below` は次の行から後ろ
+fn md_change_marker(above: &str, cur: &MdLine, old: &str, typed: &str, below: &str) -> Option<String> {
     let m = cur.marker.as_ref()?;
     let mut mark = typed.to_string();
     let same = match typed.strip_suffix(['.', ')']) {
@@ -1777,51 +1777,32 @@ fn md_change_marker(above: &str, cur: &MdLine, typed: &str, below: &str) -> Opti
         return None;
     }
     let task = m.task.as_deref().unwrap_or("");
-    let old_mark = cur.prefix_len - cur.quotes.len() - cur.ws.len() - m.after.len() - task.len();
-    // 印の長さが変わって、この項目の子が外へ出るときは置き換えない
-    if md_children_fall_out(cur, below, old_mark, mark.len(), m.after.len()) {
+    let new = format!("{mark}{}{task}", m.after);
+    // 印の長さが変わって、この項目の子が外へ出るときなどは置き換えない
+    if md_children_change(above, cur, old, &new, below) {
         return None;
     }
-    Some(format!("{}{}{mark}{}{task}", cur.quotes, cur.ws, m.after))
+    Some(format!("{}{}{new}", cur.quotes, cur.ws))
 }
 
-/// 項目 `cur` の印の長さを `old` から `new` に変えると、下の行 (`below`) にある子の読まれ方が変わるか。
-/// 子は、印と後ろの空白 (`after` 文字) の分だけ字下げが要る (四角は本文なので数えない)。
-/// 字下げは、`cur` と同じ深さの引用の `>` を除いた所から数える (子が引用でもよいように)
-fn md_children_fall_out(cur: &MdLine, below: &str, old: usize, new: usize, after: usize) -> bool {
-    let (old_need, new_need) = (cur.indent() + old + 1, cur.indent() + new + after);
-    let mut first = true;
-    // 前の行が段落の文字かもしれない (字下げの無い行も、その続きになりうる)
-    let mut lazy = false;
-    for line in below.lines() {
-        let mut rest = line;
-        for _ in 0..cur.depth() {
-            let Some(r) = rest.trim_start_matches([' ', '\t']).strip_prefix('>') else {
-                return false;
-            };
-            rest = r.strip_prefix(' ').unwrap_or(r);
-        }
-        let body = rest.trim_start_matches([' ', '\t']);
-        if body.is_empty() {
-            lazy = false;
-            continue;
-        }
-        let indent: usize = rest[..rest.len() - body.len()].chars().map(|c| if c == '\t' { 4 } else { 1 }).sum();
-        if indent < old_need {
-            // 項目の外の行。段落の続きの行なら、その後ろにまだ子がありうる
-            if !lazy || md_parse_line(body).marker.is_some() {
-                return false;
-            }
-            continue;
-        }
-        // 字下げが足りなくなる。印が短くなって、最初の子が字下げのコードになる
-        if indent < new_need || (first && new < old && indent < old_need + 4 && indent >= cur.indent() + new + 1 + 4) {
-            return true;
-        }
-        first = false;
-        lazy = true;
+/// 項目 `cur` の印を `old` から `new` に変えると、下の行 (`below`) にある子の読まれ方が変わるか。
+/// 印の長さが変わると、子に要る字下げの幅が変わる。前後の文書を解析して、項目の中身を比べる。
+/// 項目が空のままのときと、文字を打った後の両方で見る
+fn md_children_change(above: &str, cur: &MdLine, old: &str, new: &str, below: &str) -> bool {
+    // すぐ下が、同じか浅い階層の項目なら、子は無い (よくある形なので、解析しないで済ませる)
+    let next = md_parse_line(below.lines().next().unwrap_or(""));
+    if old.len() == new.len()
+        || below.trim().is_empty()
+        || (next.marker.is_some() && next.depth() == cur.depth() && next.indent() <= cur.indent())
+    {
+        return false;
     }
-    false
+    let head = format!("{above}{}{}", cur.quotes, cur.ws);
+    let children = |mark: &str, fill: &str| {
+        let line = format!("{head}{mark}{fill}\n");
+        markdown::parse::item_children(&format!("{line}{below}"), head.len(), line.len())
+    };
+    ["", "x"].iter().any(|fill| children(old, fill) != children(new, fill))
 }
 
 /// Markdown の文書で、Space を押したときの書き換え。空の項目に別の印だけを打った後なら、印を置き換える
@@ -1845,7 +1826,7 @@ fn md_space_edit(text: &str, caret: usize) -> Option<MdEdit> {
     let with = if typed.is_empty() {
         None
     } else {
-        Some(md_change_marker(&text[..line_start], &cur, typed, text.get(line_end + 1..).unwrap_or(""))?)
+        Some(md_change_marker(&text[..line_start], &cur, &line_full[cur.quotes.len() + cur.ws.len()..cur.prefix_len], typed, text.get(line_end + 1..).unwrap_or(""))?)
     };
     if markdown::parse::code_context(text, line_start).is_some() {
         return None;
@@ -18124,6 +18105,19 @@ mod undo_tests {
             ("- 1.", "\n> 引用\n  - c\n", Some("1. ")),
             ("- 1.", "\r\n  日本語\r\n", None),
             ("- 1.", "\r\n   日本語\r\n", Some("1. ")),
+            // 字下げのコードが、コードでなくなる
+            ("- 1.", "\n      # 例\n", None),
+            // タブは次の 4 桁の境目まで
+            ("- 100.", "\n \t- b\n", None),
+            ("- 1.", "\n\t- b\n", Some("1. ")),
+            ("> - 1.", "\n> \t- b\n", None),
+            // 引用の `>` を省いた続きの行の後ろの子
+            ("> - 1.", "\n>    文\n続き\n>   - c\n", None),
+            // 項目が終わった後のリストは関係しない
+            ("- 1.", "\n   文\n# 見出し\n  - c\n", Some("1. ")),
+            ("- 1.", "\n   文\n\n---\n  - c\n", Some("1. ")),
+            // 印が短くなって、外の項目が子になる
+            ("10. -", "\n  - b\n", None),
             // 印が短くなって、最初の子が字下げのコードになる
             ("10. -", "\n      - b\n", None),
             ("10. -", "\n    - b\n", Some("- ")),
