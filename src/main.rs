@@ -1781,8 +1781,8 @@ fn md_change_marker(cur: &MdLine, typed: &str, below: &str) -> Option<String> {
 
 /// Markdown の文書で、Space を押したときの書き換え。空の項目に別の印だけを打った後なら、印を置き換える
 /// (`md_change_marker`)。空の項目 (行頭の要素だけの行) の行末で押したら、
-/// すぐ上の同じ階層の項目の子にする (`md_backspace_edit` の逆)。上に同じ階層の項目が無ければ `None`
-/// (ふつうに空白を入れる)
+/// すぐ上の同じ階層の項目の子にする (`md_backspace_edit` の逆)。上に同じ階層の項目が無いときと、
+/// タスクの四角の直後 (`- [ ]`) では `None` (ふつうに空白を入れる)
 fn md_space_edit(text: &str, caret: usize) -> Option<MdEdit> {
     let caret = caret.min(text.len());
     let line_start = text[..caret].rfind('\n').map_or(0, |p| p + 1);
@@ -1790,6 +1790,10 @@ fn md_space_edit(text: &str, caret: usize) -> Option<MdEdit> {
     let line_full = text[line_start..line_end].trim_end_matches('\r');
     let cur = md_parse_line(line_full);
     if cur.marker.is_none() || caret != line_start + line_full.len() {
+        return None;
+    }
+    // 四角の `]` を打った直後 (`- [ ]`) は、まだ `- [ ] ` を打っている途中
+    if cur.marker.as_ref().and_then(|m| m.task.as_ref()).is_some_and(|t| t.ends_with(']')) {
         return None;
     }
     let typed = &line_full[cur.prefix_len..];
@@ -17917,6 +17921,11 @@ mod undo_tests {
             assert_eq!(sp(t), None, "{t:?}");
         }
         assert_eq!(md_space_edit("- a\n- ", 5), None, "行末だけ");
+        // タスクの四角を打った直後の Space は、ふつうの空白。その後の Space で下がる
+        for t in ["- a\n- [ ]", "- a\n- [x]", "- [ ] a\n- [X]", "1. a\n2. [ ]", "> - a\n> - [ ]", "* a\n- [ ]", "- a\r\n- [ ]"] {
+            assert_eq!(sp(t), None, "{t:?}");
+        }
+        ok("- a\n- [ ] ", "- a\n  - [ ] ");
         // Backspace で元へ戻る
         for t in ["- a\n- ", "1. a\n2. ", "- a\n  - b\n  - ", "> - a\n> - ", "- [x] a\n- [ ] "] {
             let n = sp(t).unwrap();
@@ -18020,6 +18029,31 @@ mod undo_tests {
         assert_eq!(split(&[text("-"), text(" ")]), None, "同じ印");
         assert_eq!(split(&[text("*"), key(Key::ArrowLeft), text(" ")]), None);
         assert_eq!(split(&[text("*")]), None);
+    }
+
+    /// タスクの項目を打ち込んでも、上の項目の子にならない
+    #[test]
+    fn md_typing_a_task_item_does_not_nest() {
+        let text = |s: &str| egui::Event::Text(s.into());
+        for typed in ["- [ ] ", "- [x] ", "* [ ] "] {
+            // 1 文字ずつと、同じ描画にまとめて届いたとき
+            for step in [1, typed.len()] {
+                let mut h = Harness::with_indent("- a\n");
+                h.markdown = true;
+                h.select(4, 4);
+                let ev: Vec<_> = typed.chars().map(|c| text(&c.to_string())).collect();
+                for f in ev.chunks(step) {
+                    h.frame(0.05, f.to_vec());
+                    h.frame(0.05, vec![]);
+                }
+                assert_eq!(h.text, format!("- a\n{typed}"), "{step}");
+                if step == 1 && typed.contains("[ ]") {
+                    h.frame(0.05, vec![text(" ")]);
+                    h.frame(0.05, vec![]);
+                    assert_eq!(h.text, format!("- a\n  {typed}"), "もう一度 Space で下がる");
+                }
+            }
+        }
     }
 
     #[test]
