@@ -8,6 +8,8 @@
 
 use std::ops::Range;
 
+use eframe::egui;
+
 /// 文節の状態
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -217,6 +219,105 @@ pub fn complete(hwnd: isize) -> bool {
 #[cfg(not(windows))]
 pub fn complete(_hwnd: isize) -> bool {
     false
+}
+
+/// キーボードのフォーカスがあるウィンドウ (このスレッドのもの。無ければ 0)
+#[cfg(windows)]
+pub fn focused() -> isize {
+    // SAFETY: 引数なし。値を読むだけ
+    unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() }
+}
+
+#[cfg(not(windows))]
+pub fn focused() -> isize {
+    0
+}
+
+/// egui の入力欄の「元に戻す」の履歴に、変換中の文字を区切りとして残さないための時計。
+///
+/// egui の履歴は、欄の中身が 1 秒変わらないとき (または変わり続けて 30 秒たったとき) に区切りを作る。変換中の文字も
+/// 中身なので、候補を眺めている間に区切りができ、変換 1 回の取り消しが何段にも分かれる。履歴が見るのは時刻の差だけ
+/// なので、変換している間は、差が条件を満たさない時刻を渡す。変換の始まりのフレームでは逆に、変換の前の中身を
+/// 必ず区切りにする時刻を渡す
+#[derive(Debug, Default)]
+pub struct UndoClock {
+    /// 変換中なら、始まったときの時刻
+    since: Option<f64>,
+    /// 前のフレームで変換が終わった
+    ended: bool,
+    /// 最後に変換の通知が来た時刻 (カーソルの点滅の起点)
+    last: f64,
+}
+
+impl UndoClock {
+    /// 時刻をずらす幅 (秒)。1 回の変換より十分長く、カーソルの点滅の周期 (1 秒) の倍数 (確定の後の点滅が、
+    /// 確定したときから始まるように)
+    const SHIFT: f64 = 1.0e6;
+
+    /// フレームごとに 1 回呼ぶ。`composing`: このフレームの入力の後で変換中か。入力欄に渡す時刻を返す (`None`: そのまま)
+    fn step(&mut self, composing: bool, now: f64) -> Option<f64> {
+        self.ended = self.since.is_some() && !composing;
+        match (self.since, composing) {
+            (None, false) => None,
+            (None, true) => {
+                self.since = Some(now);
+                Some(now + Self::SHIFT)
+            }
+            (Some(t), true) => Some(t - Self::SHIFT),
+            // 確定・取り消しのフレーム: 入力の前は、まだ変換中の文字がある
+            (Some(_), false) => {
+                self.since = None;
+                Some(now - 2.0 * Self::SHIFT)
+            }
+        }
+    }
+
+    /// 前のフレームで変換が終わったか。履歴は、確定した中身をこのフレームで区切りにする。egui の入力欄は、それより先に
+    /// 押下でカーソルを動かすので (カーソルの位置も履歴の一部で、違う中身とみなされる)、押下は次のフレームで処理する
+    pub fn settling(&self) -> bool {
+        self.ended
+    }
+
+    /// `step` をして、このフレームの入力欄 ([`undo_whole`]) に知らせる。`events`: このフレームで処理する入力
+    pub fn tick(&mut self, ctx: &egui::Context, composing: bool, now: f64, events: &[egui::Event]) {
+        if events.iter().any(|e| matches!(e, egui::Event::Ime(_))) {
+            self.last = now;
+        }
+        let t = self.step(composing, now).map(|t| (t, composing.then_some(now - self.last)));
+        ctx.data_mut(|d| d.insert_temp::<Hold>(undo_clock_id(), t));
+    }
+}
+
+/// 入力欄に渡す時刻と、変換中なら最後の通知からの経過 (秒)
+type Hold = Option<(f64, Option<f64>)>;
+
+fn undo_clock_id() -> egui::Id {
+    egui::Id::new("ime_undo_clock")
+}
+
+/// egui の入力欄を描く。変換 1 回の取り消しが 1 段になるよう、[`UndoClock`] の時刻で描く
+pub fn undo_whole<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let Some((t, idle)) = ui.data(|d| d.get_temp::<Hold>(undo_clock_id())).flatten() else {
+        return add(ui);
+    };
+    // 変換中は時刻が進まないので、カーソルの点滅は自分でする
+    let cursor = ui.visuals().text_cursor.clone();
+    if let Some(idle) = idle.filter(|_| cursor.blink) {
+        let (on, total) = (cursor.on_duration as f64, (cursor.on_duration + cursor.off_duration) as f64);
+        let at = idle % total;
+        if at >= on {
+            ui.visuals_mut().text_cursor.stroke.color = egui::Color32::TRANSPARENT;
+        }
+        let wait = if at < on { on - at } else { total - at };
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait.max(0.01)));
+    }
+    let now = ui.input_mut(|i| std::mem::replace(&mut i.time, t));
+    let r = add(ui);
+    ui.input_mut(|i| i.time = now);
+    if idle.is_some() {
+        ui.visuals_mut().text_cursor = cursor;
+    }
+    r
 }
 
 #[cfg(test)]

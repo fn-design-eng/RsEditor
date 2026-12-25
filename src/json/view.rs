@@ -1632,13 +1632,12 @@ impl JsonView {
             .max_height(max_h)
             .min_scrolled_height(0.0)
             .show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut ed.buf)
-                        .id(ed.id)
-                        .font(egui::TextStyle::Monospace)
-                        .desired_rows(1)
-                        .desired_width(ui.available_width()),
-                );
+                let te = egui::TextEdit::multiline(&mut ed.buf)
+                    .id(ed.id)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_rows(1)
+                    .desired_width(ui.available_width());
+                crate::ime::undo_whole(ui, |ui| ui.add(te));
             });
         let mut discard = false;
         ui.horizontal(|ui| {
@@ -2531,7 +2530,7 @@ fn draw_editor(
             .font(font.clone())
             .margin(egui::Margin::symmetric(2.0, 0.0))
             .desired_width(te_rect.width());
-        let r = ui.put(te_rect, te);
+        let r = crate::ime::undo_whole(ui, |ui| ui.put(te_rect, te));
         return editor_result(ui, ed, &r, font);
     }
     // 値: 複数行の欄。Enter で確定、Shift+Enter で改行、Tab でタブ (フォーカスは移さない)。
@@ -2559,7 +2558,7 @@ fn draw_editor(
         .lock_focus(true)
         .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter));
     let layer = egui::LayerId::new(egui::Order::Foreground, id);
-    let r = ui.with_layer_id(layer, |ui| ui.put(te_rect, te)).inner;
+    let r = ui.with_layer_id(layer, |ui| crate::ime::undo_whole(ui, |ui| ui.put(te_rect, te))).inner;
     if let Some(tail) = tail {
         // 確定する。フォーカスはすぐ外す (直後の Ctrl+Z がツリーの取り消しになるように)。
         // 確定できなければ、次に描くときに欄へ戻す

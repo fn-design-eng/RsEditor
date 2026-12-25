@@ -1166,6 +1166,8 @@ pub struct HelpState {
     focus_search: bool,
     /// 検索の欄で IME の変換中か (変換中の Esc は変換の取り消しなので、検索の解除に使わない)
     ime_composing: bool,
+    /// 検索の欄の、変換の入力の整理
+    field_ime: crate::FieldIme,
     /// 一覧のスクロール位置を先頭へ戻す要求 (検索の語が変わった直後の 1 回だけ)
     reset_hits_scroll: bool,
     /// 一致への移動を出し直した回数 (新しく移動を頼むたびに 0 に戻す。上限を超えたら出し直さない)
@@ -1197,6 +1199,7 @@ impl Default for HelpState {
             scroll_to: None,
             focus_search: false,
             ime_composing: false,
+            field_ime: Default::default(),
             reset_hits_scroll: false,
             rearm_frames: 0,
             hit_heights: Vec::new(),
@@ -1332,7 +1335,14 @@ pub fn frame(ctx: &egui::Context, state: &std::sync::Mutex<HelpState>) {
         // 閉じるフレームもふつうに描く (空のフレームでちらつかないように)。変換中の印は、このフレームの
         // IME のイベントを処理し終えた後で消す。変換中のまま閉じても、開き直したときに残らないように
         st.ime_composing = false;
+        st.field_ime = Default::default();
     }
+}
+
+/// ヘルプのウィンドウの入力を、描く前に整える (`Core` は触らない)
+pub fn raw_input_hook(ctx: &egui::Context, state: &std::sync::Mutex<HelpState>, raw_input: &mut egui::RawInput) {
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    st.field_ime.hook(ctx, viewport_id(), raw_input);
 }
 
 /// ヘルプのウィンドウの既定の大きさと最小の大きさ (内側。点)
@@ -1398,11 +1408,14 @@ fn refresh_search(st: &mut HelpState) {
 
 /// 左の欄: 検索の欄と、目次 (欄が空のとき) または見つかった所の一覧
 fn show_side(ui: &mut egui::Ui, st: &mut HelpState) {
-    let edit = ui.add(
-        egui::TextEdit::singleline(&mut st.search)
-            .hint_text("ヘルプを検索")
-            .desired_width(f32::INFINITY),
-    );
+    let edit = crate::ime::undo_whole(ui, |ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut st.search)
+                .id(egui::Id::new("help_search"))
+                .hint_text("ヘルプを検索")
+                .desired_width(f32::INFINITY),
+        )
+    });
     if st.focus_search {
         st.focus_search = false;
         edit.request_focus();
@@ -2662,6 +2675,58 @@ mod tests {
         let (h, _) = search_in(search_index(), "検索", MAX_HITS);
         assert!(!h.is_empty());
         assert!(h.iter().all(|x| x.page < PAGES.len()));
+    }
+
+    /// 検索の欄: 時間をかけた変換も、取り消しは変換 1 回が 1 段
+    #[test]
+    fn slow_ime_conversion_undoes_whole() {
+        use egui::ImeEvent::*;
+        let ime = egui::Event::Ime;
+        let ctx = egui::Context::default();
+        let state = std::sync::Mutex::new(HelpState { focus_search: true, ..Default::default() });
+        let mut time = 0.0;
+        let mut run = |dt: f64, events: Vec<egui::Event>| {
+            time += dt;
+            let mut raw = egui::RawInput { time: Some(time), events, ..Default::default() };
+            raw_input_hook(&ctx, &state, &mut raw);
+            let _ = ctx.run(raw, |ctx| frame(ctx, &state));
+            state.lock().unwrap().search.clone()
+        };
+        run(0.1, vec![]);
+        run(0.1, vec![]);
+        run(0.1, vec![ime(Enabled), ime(Preedit("か".into()))]);
+        run(0.7, vec![]);
+        run(0.7, vec![]);
+        run(0.1, vec![ime(Preedit("感じ".into()))]);
+        run(1.2, vec![]);
+        // 確定と次の変換の始まりが、同じ入力に届く
+        run(0.1, vec![ime(Disabled), ime(Commit("感じ".into())), ime(Disabled), ime(Enabled), ime(Preedit("か".into()))]);
+        run(1.2, vec![ime(Preedit("感じ".into()))]);
+        run(0.1, vec![]);
+        // 変換中に欄の先頭を押す: 元の所で 1 回だけ確定する
+        let r = ctx.read_response(egui::Id::new("help_search")).expect("検索の欄").rect;
+        let press = |down| egui::Event::PointerButton {
+            pos: egui::pos2(r.left() + 2.0, r.center().y),
+            button: egui::PointerButton::Primary,
+            pressed: down,
+            modifiers: Default::default(),
+        };
+        run(0.1, vec![egui::Event::PointerMoved(egui::pos2(r.left() + 2.0, r.center().y)), press(true), press(false)]);
+        run(0.01, vec![ime(Disabled), ime(Commit("感じ".into())), ime(Disabled)]);
+        for _ in 0..4 {
+            run(0.1, vec![]);
+        }
+        assert_eq!(run(0.1, vec![egui::Event::Text("x".into())]), "x感じ感じ");
+        let undo = || egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers { ctrl: true, command: true, ..Default::default() },
+        };
+        assert_eq!(run(0.1, vec![undo()]), "感じ感じ");
+        assert_eq!(run(0.1, vec![undo()]), "感じ");
+        assert_eq!(run(0.1, vec![undo()]), "");
     }
 
     #[test]

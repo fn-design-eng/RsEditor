@@ -972,7 +972,7 @@ fn img_window(ctx: &egui::Context, id: egui::Id, p: &mut ImgPopup) -> Option<Opt
             let mut enter = false;
             egui::Grid::new(id.with("md_img_grid")).num_columns(2).show(ui, |ui| {
                 ui.label("代替テキスト");
-                let r = ui.add(egui::TextEdit::singleline(&mut p.alt).desired_width(320.0));
+                let r = crate::ime::undo_whole(ui, |ui| ui.add(egui::TextEdit::singleline(&mut p.alt).desired_width(320.0)));
                 if p.first {
                     r.request_focus();
                     p.first = false;
@@ -980,7 +980,7 @@ fn img_window(ctx: &egui::Context, id: egui::Id, p: &mut ImgPopup) -> Option<Opt
                 enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.end_row();
                 ui.label("パス");
-                let r = ui.add(egui::TextEdit::singleline(&mut p.url).desired_width(320.0));
+                let r = crate::ime::undo_whole(ui, |ui| ui.add(egui::TextEdit::singleline(&mut p.url).desired_width(320.0)));
                 enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.end_row();
             });
@@ -3067,7 +3067,7 @@ fn link_window(ctx: &egui::Context, id: egui::Id, p: &mut LinkPopup) -> Option<O
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
             ui.label("リンク先 (空にするとリンクを外します)");
-            let r = ui.add(egui::TextEdit::singleline(&mut p.url).desired_width(320.0));
+            let r = crate::ime::undo_whole(ui, |ui| ui.add(egui::TextEdit::singleline(&mut p.url).desired_width(320.0)));
             if p.first {
                 r.request_focus();
                 p.first = false;
@@ -4921,13 +4921,12 @@ fn active_code(cx: &mut Cx, ui: &mut egui::Ui, b: &Block, li: usize, id: egui::I
         // 言語の欄 (右上)
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
             if let Some(c) = st.code.as_mut() {
-                ui.add(
-                    egui::TextEdit::singleline(&mut c.lang)
-                        .id(lang_id)
-                        .desired_width(size * 7.0)
-                        .hint_text("言語")
-                        .font(FontId::proportional(size * 0.75)),
-                );
+                let te = egui::TextEdit::singleline(&mut c.lang)
+                    .id(lang_id)
+                    .desired_width(size * 7.0)
+                    .hint_text("言語")
+                    .font(FontId::proportional(size * 0.75));
+                crate::ime::undo_whole(ui, |ui| ui.add(te));
             }
         });
         let lang_word = st.code.as_ref().and_then(|c| c.lang.split_whitespace().next().map(str::to_string)).unwrap_or_default();
