@@ -185,6 +185,40 @@ pub fn os_composing(_hwnd: isize) -> Option<bool> {
     None
 }
 
+/// OS の IME の変換を、今の文字のまま確定させて終える。変換中だったものを終えられたら true
+/// (終わりの通知が、この後の入力として届く)。文字は呼び出し側が本文に確定してあるので、確定できなければ
+/// 取り消して終える (変換が続くと、続きの文字がもう一度入る)
+#[cfg(windows)]
+pub fn complete(hwnd: isize) -> bool {
+    use windows_sys::Win32::UI::Input::Ime::{
+        ImmGetContext, ImmNotifyIME, ImmReleaseContext, CPS_CANCEL, CPS_COMPLETE, NI_COMPOSITIONSTR,
+    };
+
+    if os_composing(hwnd) != Some(true) {
+        return false;
+    }
+    // SAFETY: hwnd は eframe が所有する自ウィンドウのハンドル。取得した IMC は必ず解放する。
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc == 0 {
+            return false;
+        }
+        for how in [CPS_COMPLETE, CPS_CANCEL] {
+            ImmNotifyIME(himc, NI_COMPOSITIONSTR, how, 0);
+            if os_composing(hwnd) == Some(false) {
+                break;
+            }
+        }
+        ImmReleaseContext(hwnd, himc);
+    }
+    os_composing(hwnd) == Some(false)
+}
+
+#[cfg(not(windows))]
+pub fn complete(_hwnd: isize) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

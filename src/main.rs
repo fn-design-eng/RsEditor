@@ -3320,6 +3320,13 @@ struct ImeGuard {
     /// 属する遅れた IME の通知 (Preedit / Commit / Disabled) は、次の変換の開始 (Enabled) まで捨てる
     /// (切り替え先の文書の本文や選択を変えないため)
     stale: bool,
+    /// こちらで確定した変換の、遅れて届く通知 (空の Preedit / Commit / Disabled) を捨てる間の印
+    /// (確定した時刻, その後に `filter` を呼んだ回数)。次の変換が始まるか、`Commit` を 1 つ捨てたら終わる。
+    /// 本当に固まっていて何も届かなかったときに、後の確定を捨てないよう、次の `filter` の後は猶予で切る
+    late: Option<(f64, u32)>,
+    /// 変換中のまま固まったように見える Enter が来た時刻。本物の確定が少し遅れて届くことがあるので、
+    /// すぐには解除せず、`LATE` の間だけ待つ (届いたら、ふつうの確定として扱う)
+    stuck_wait: Option<f64>,
 }
 
 /// 変換が動いている知らせか (固まっていない)
@@ -3339,6 +3346,9 @@ impl ImeGuard {
     /// IME はもう終わっている (アプリだけが変換中と思っている) とみなして解除する。
     /// 候補を選びながら考えている間も、Enter が来た時点で OS の IME が変換中なら解除しない
     const STUCK_SECS: f64 = 3.0;
+
+    /// 終わった変換の通知が、遅れて届くのを待つ時間 (秒)
+    const LATE: f64 = 0.3;
 
     fn flush_source(&mut self, ctx: &egui::Context, d: &Doc) {
         if srcedit::flush_ime(ctx, editor_id(d.id), d.rev) && self.doc == Some(d.id) {
@@ -3378,17 +3388,49 @@ impl ImeGuard {
     /// 空の Preedit を挿入し、egui に未確定文字列を消させる。後から本物の Commit が来ても、
     /// egui は消した位置 (カーソルが元の位置と同じ) へ確定文字列を挿入するので影響しない。
     /// この挿入した空の Preedit は、上の偽の確定の判定には数えない。
-    /// 変換中のまま固まった状態を解除する。未確定文字列は本文に残る (消さない)。
-    /// egui の IME の状態は Disabled で戻す
-    fn release_stuck(&mut self, out: &mut Vec<egui::Event>, key: &'static str) {
+    /// 変換中のまま固まった状態を解除する。未確定文字列は、そのまま確定したものとして本文に残る
+    fn release_stuck(&mut self, time: f64, out: &mut Vec<egui::Event>, key: &'static str) {
         self.released_by = key;
+        self.released = true;
+        self.commit_here(out);
+        self.late = Some((time, 0));
+    }
+
+    /// 今の変換を、見えている未確定文字列のまま、ここで確定する。
+    /// 未確定文字列は欄の中で選ばれた状態にあるので、`Commit` が同じ文字で置き換える (二重にならない)。
+    /// この変換の本来の確定が後から届いたら捨てる (呼び出し側が `late` か `stale` を立てる)
+    fn commit_here(&mut self, out: &mut Vec<egui::Event>) {
         self.composing = false;
-        self.preedit.clear();
         self.segs.clear();
         self.ends_since_preedit = None;
         self.dropped_enter_in_composition = false;
-        self.released = true;
+        self.stuck_wait = None;
+        out.push(egui::Event::Ime(egui::ImeEvent::Commit(std::mem::take(&mut self.preedit))));
         out.push(egui::Event::Ime(egui::ImeEvent::Disabled));
+    }
+
+    /// 変換の途中か、変換の通知と同じフレームに届いた、マウスのボタンの押下の位置。呼び出し側は、その押下から
+    /// 後ろを次のフレームへ持ち越し、残りを整理した後にまだ変換中なら `commit_for_press` で元の所に確定する。
+    /// 同じフレームに残すと、egui の入力欄は入力の順序によらず押下を先に処理するので、キャレットや選択が
+    /// 動いた後の所に確定の文字が入る。`seen`: `events` より前に、変換の通知がこのフレームにある
+    fn press_split(&self, events: &[egui::Event], mut seen: bool) -> Option<usize> {
+        seen |= self.composing;
+        events.iter().position(|e| {
+            seen |= matches!(e, egui::Event::Ime(_));
+            seen && matches!(e, egui::Event::PointerButton { pressed: true, .. })
+        })
+    }
+
+    /// 変換の途中でボタンが押されたので、押した所へキャレットが移る前に、元の所で確定する。
+    /// `os_ended`: OS の IME の変換を今終わらせた (終わりの通知がこの後に必ず届く)
+    fn commit_for_press(&mut self, time: f64, os_ended: bool, out: &mut Vec<egui::Event>) {
+        self.commit_here(out);
+        if os_ended {
+            self.stale = true;
+        } else {
+            // もう終わっていたか、終わらせられなかった。次の変換の文字が来たら、捨てずに受け取る
+            self.late = Some((time, 0));
+        }
     }
 
     fn filter(&mut self, time: f64, events: &mut Vec<egui::Event>) {
@@ -3397,10 +3439,35 @@ impl ImeGuard {
         // それぞれの入力の後ろに、変換の通知がまだあるか。あれば IME は動いている
         // (固まっていない)。候補を長く考えた後の [Tab, Commit] を、固まりの解除と取り違えないため
         let mut ime_after = vec![false; input.len()];
-        let mut seen = false;
+        // 後ろにある最初の変換の通知が、今の変換の終わり (次の変換の始まりではない) か
+        let mut end_after = vec![false; input.len()];
+        let (mut seen, mut end) = (false, false);
         for (k, e) in input.iter().enumerate().rev() {
             ime_after[k] = seen;
+            end_after[k] = end;
             seen |= ime_alive(e);
+            if let egui::Event::Ime(i) = e {
+                end = match i {
+                    egui::ImeEvent::Preedit(t) => t.is_empty(),
+                    egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled => true,
+                    egui::ImeEvent::Enabled => false,
+                };
+            }
+        }
+        if let Some((t, n)) = &mut self.late {
+            if *n >= 1 && time - *t > Self::LATE {
+                self.late = None;
+            } else {
+                *n += 1;
+            }
+        }
+        if let Some(t) = self.stuck_wait {
+            // 固まったように見えた Enter の後、変換の通知が来ないまま時間が過ぎた: 解除する
+            if !self.composing {
+                self.stuck_wait = None;
+            } else if time - t >= Self::LATE && !input.iter().any(ime_alive) {
+                self.release_stuck(time, &mut out, "Enter");
+            }
         }
         for (k, e) in input.into_iter().enumerate() {
             if matches!(e, egui::Event::Ime(_)) {
@@ -3415,6 +3482,38 @@ impl ImeGuard {
                 )
             {
                 continue;
+            }
+            if self.stuck_wait.is_some() && self.composing {
+                match &e {
+                    // 前の変換の終わりの通知: 固まっていなかった。ふつうの確定・取り消しとして扱う
+                    egui::Event::Ime(egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled) => self.stuck_wait = None,
+                    egui::Event::Ime(egui::ImeEvent::Preedit(t)) if t.is_empty() => self.stuck_wait = None,
+                    // 次の変換や次の入力が先に来た: 選ばれたままの未確定文字列を置き換えないように、その前に解除する
+                    egui::Event::Ime(_)
+                    | egui::Event::Text(_)
+                    | egui::Event::Paste(_)
+                    | egui::Event::Copy
+                    | egui::Event::Cut => self.release_stuck(time, &mut out, "Enter"),
+                    // 押し続けの Enter は、確定のつもりの押下の続き。離してから押し直した Enter は次の入力
+                    egui::Event::Key { key, pressed: true, .. }
+                        if *key != Key::Enter || self.enter_held_since.is_none() =>
+                    {
+                        self.release_stuck(time, &mut out, "Enter")
+                    }
+                    _ => {}
+                }
+            }
+            if self.late.is_some() {
+                match &e {
+                    egui::Event::Ime(egui::ImeEvent::Commit(_)) => {
+                        self.late = None;
+                        continue;
+                    }
+                    egui::Event::Ime(egui::ImeEvent::Preedit(t)) if t.is_empty() => continue,
+                    egui::Event::Ime(egui::ImeEvent::Disabled) => continue,
+                    egui::Event::Ime(_) => self.late = None,
+                    _ => {}
+                }
             }
             match &e {
                 // 新しい変換の開始: 前の変換の数え上げを持ち越さない
@@ -3497,7 +3596,7 @@ impl ImeGuard {
                             // OS の状態が分からないときは通さない (候補を選ぶ Shift+Tab が字下げを消さないように。
                             // 固まりは Enter で解ける)。
                             // 同じ入力の後ろに変換の通知があれば、IME は動いているので候補を選んだ Tab として捨てる
-                            self.release_stuck(&mut out, "Tab");
+                            self.release_stuck(time, &mut out, "Tab");
                             out.push(e);
                         }
                         continue;
@@ -3532,17 +3631,17 @@ impl ImeGuard {
                 } => {
                     if self.composing {
                         let idle = self.last_ime_at.is_some_and(|t| time - t >= Self::STUCK_SECS);
-                        if idle && self.os_composing != Some(true) {
-                            // 変換中のまま固まっている: 変換を終える。この Enter は確定のつもりで押されたものなので、
-                            // 改行としては通さない (押し続けの繰り返しも同じ押下の続きとして捨てる)
-                            self.release_stuck(&mut out, "Enter");
-                            self.enter_held_since = Some(time);
-                            continue;
-                        } else {
-                            self.dropped_enter_in_composition = true;
-                            self.enter_held_since = Some(time);
-                            continue;
+                        if idle && self.os_composing != Some(true) && !end_after[k] {
+                            // 変換中のまま固まっているらしい: 確定の通知を少しだけ待ち、来なければ解除する。
+                            // (候補を長く見てから確定したときも、OS の変換はもう終わっている。そのときは同じ入力の
+                            // 後ろか次の入力に確定の通知があるので、ふつうの確定として扱う。)
+                            self.stuck_wait.get_or_insert(time);
                         }
+                        // この Enter は確定のつもりで押されたものなので、改行としては通さない
+                        // (押し続けの繰り返しも同じ押下の続きとして捨てる)
+                        self.dropped_enter_in_composition = true;
+                        self.enter_held_since = Some(time);
+                        continue;
                     }
                     // 取り除いた押下がまだ離されていない間 (猶予の間) の Enter は、同じ押下の続き
                     if let Some(t) = self.enter_held_since {
@@ -3819,6 +3918,8 @@ struct WinUi {
     /// 次のフレームで、ウィンドウの閉じるボタンと同じ扱いにする
     close_asked: bool,
     ime_guard: ImeGuard,
+    /// 変換の確定のために次のフレームへ持ち越した押下の、押した時点の修飾キー
+    press_mods: Option<Modifiers>,
     /// 変換中の IME まわりの異常の記録 (状態が変わったときだけ書くため、前回の状態を覚える)
     ime_diag: ImeDiag,
     focus_editor: bool,
@@ -4127,6 +4228,7 @@ impl WinUi {
             closing: false,
             close_asked: false,
             ime_guard: ImeGuard::default(),
+            press_mods: None,
             ime_diag: ImeDiag::default(),
             focus_editor: true,
             save_as_md: false,
@@ -11624,7 +11726,7 @@ impl Ctl<'_> {
                     let mut auto = self.sh.update.auto();
                     if ui
                         .checkbox(&mut auto, "更新を自動で確認する")
-                        .on_hover_text("1 日に 1 回まで、GitHub に新しい版があるか確認する\n(文書や設定などは送らない。インストールは「更新する」を押したときだけ)")
+                        .on_hover_text("1 日に 1 回、新しい版を確認し、見つかったら画面の下に表示します")
                         .changed()
                     {
                         self.sh.update.set_auto(auto);
@@ -14304,9 +14406,19 @@ impl Ctl<'_> {
         let space_at = (self.sh.auto_indent && self.docs.get(self.w.active).is_some_and(|d| d.is_md()))
             .then(|| space_commit_split(&raw_input.events))
             .flatten();
-        let tab_at = tab_at.into_iter().chain(space_at).min();
         let total = raw_input.events.len();
         let raw_start = total - raw_tail.min(total);
+        // 変換の途中のボタンの押下 (未整理の分だけを見る)。元の所で確定してから、次のフレームで押す
+        let (done, raw) = raw_input.events.split_at(raw_start);
+        let seen = done.iter().any(|e| matches!(e, egui::Event::Ime(_)));
+        let press_at = self.w.ime_guard.press_split(raw, seen).map(|n| raw_start + n);
+        let tab_at = tab_at.into_iter().chain(space_at).chain(press_at).min();
+        let press_first = press_at.is_some() && press_at == tab_at;
+        if press_first {
+            if let Some(egui::Event::PointerButton { modifiers, .. }) = press_at.map(|n| &raw_input.events[n]) {
+                self.w.press_mods = Some(*modifiers);
+            }
+        }
         let mut tab_tail: Vec<egui::Event> = Vec::new();
         let mut tab_tail_raw = 0;
         if let Some(t) = tab_at {
@@ -14332,6 +14444,14 @@ impl Ctl<'_> {
                 .then(|| ime::os_composing(self.w.hwnd))
                 .flatten();
             self.w.ime_guard.filter(time, &mut raw_part);
+            if press_first && self.w.ime_guard.composing {
+                let ended = ime::complete(self.w.hwnd);
+                self.w.ime_guard.commit_for_press(time, ended, &mut raw_part);
+            }
+            if self.w.ime_guard.stuck_wait.is_some() {
+                let wait = std::time::Duration::from_secs_f64(ImeGuard::LATE + 0.01);
+                ctx.request_repaint_after_for(wait, self.w.viewport);
+            }
             if std::mem::take(&mut self.w.ime_guard.released) {
                 self.sh.trace(&format!(
                     "window {}: IME 変換中のまま {} 秒以上 Ime イベントが無いときに {} が来たので、変換中の状態を解除した (OS の IME: {:?})",
@@ -14404,6 +14524,13 @@ impl Ctl<'_> {
             }
             if self.w.deferred_events.is_some() {
                 self.w.md_deferred_clips = clips;
+            }
+        }
+        // 持ち越した押下を処理するフレーム: 押した時点の修飾キーに戻す (egui の入力欄は、Shift を押しながらの
+        // クリックかどうかを、押下の通知ではなくフレームの修飾キーで決める。持ち越す間に離しているかもしれない)
+        if raw_input.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. })) {
+            if let Some(m) = self.w.press_mods.take() {
+                raw_input.modifiers = m;
             }
         }
         // 戻した入力・これから処理する入力は、このフレームの描画 (`update_ui`) が終わるまで宙に浮く。
@@ -16061,6 +16188,40 @@ mod undo_tests {
         }
         fn type_text(&mut self, s: &str) {
             self.frame(0.05, vec![egui::Event::Text(s.into())]);
+        }
+    }
+
+    /// 検索などの 1 行の欄: 候補を長く見てからの Enter でも、確定の文字は 1 回だけ入る
+    #[test]
+    fn ime_commit_is_not_doubled_in_text_field() {
+        use egui::ImeEvent::*;
+        let ime = |e: egui::ImeEvent| egui::Event::Ime(e);
+        let end = || vec![ime(Disabled), ime(Commit("感じ".into())), ime(Disabled)];
+        let start = |os| {
+            let mut h = Harness::new("");
+            let mut g = ImeGuard { os_composing: os, ..Default::default() };
+            h.field = "abc".into();
+            h.focus(field());
+            set_editor_sel(&h.ctx, field(), 0, 0);
+            h.frame(0.05, vec![]);
+            h.guarded(&mut g, 0.05, vec![ime(Enabled), ime(Preedit("感じ".into()))]);
+            assert_eq!(h.field, "感じabc");
+            (h, g)
+        };
+        for wait in [1.0, 3.5] {
+            for split in [false, true] {
+                let (mut h, mut g) = start(Some(false));
+                if split {
+                    h.guarded(&mut g, wait, vec![enter()]);
+                    h.guarded(&mut g, 0.02, end());
+                } else {
+                    h.guarded(&mut g, wait, [vec![enter()], end()].concat());
+                }
+                assert_eq!(h.field, "感じabc", "wait={wait} split={split}");
+                // 確定した文字は選ばれたままにならない (次の入力で消えない)
+                h.guarded(&mut g, 0.1, vec![egui::Event::Text("x".into())]);
+                assert_eq!(h.field, "感じxabc", "wait={wait} split={split}");
+            }
         }
     }
 
@@ -22797,11 +22958,16 @@ body
         assert!(g.composing);
         let mut ev = vec![enter_ev()];
         g.filter(4.5, &mut ev);
+        assert!(ev.is_empty() && g.composing && !g.released, "確定の通知が遅れて来るかもしれないので、少し待つ");
+        g.filter(4.6, &mut ev);
+        assert!(ev.is_empty() && g.composing && !g.released);
+        g.filter(4.9, &mut ev);
         assert!(!g.composing, "解除される");
         assert!(g.released);
         assert!(!ev.iter().any(is_enter), "確定のつもりの Enter で改行しない");
         assert!(ev.contains(&egui::Event::Ime(egui::ImeEvent::Disabled)));
         assert!(!ev.contains(&preedit("")), "未確定文字列は消さない");
+        assert!(ev.contains(&egui::Event::Ime(egui::ImeEvent::Commit("ながい".into()))), "見えている文字で確定する");
         // 変換中の Tab (予測変換の候補を選ぶ) は本文に入れない。Ctrl+Tab と、変換中でない Tab は通す
         let tab = |m: Modifiers| egui::Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: m };
         let mut g = ImeGuard::default();
@@ -22856,7 +23022,12 @@ body
             assert!(!g.composing && g.released && g.released_by == "Tab", "{os:?}");
             assert_eq!(
                 ev,
-                vec![egui::Event::Ime(egui::ImeEvent::Disabled), tab(Modifiers::SHIFT), egui::Event::Text("x".into())],
+                vec![
+                    egui::Event::Ime(egui::ImeEvent::Commit("よそく".into())),
+                    egui::Event::Ime(egui::ImeEvent::Disabled),
+                    tab(Modifiers::SHIFT),
+                    egui::Event::Text("x".into())
+                ],
                 "{os:?}"
             );
             // 同じ入力の後ろに確定が続く: IME は動いているので、候補を選んだ Tab として捨てる
@@ -22917,7 +23088,12 @@ body
             g.os_composing = os;
             let mut ev = vec![enter_ev()];
             g.filter(10.0, &mut ev);
+            // 待っている間に次の入力が来たら、その前に解除する
+            ev.push(egui::Event::Text("x".into()));
+            g.filter(10.02, &mut ev);
             assert!(!g.composing && g.released && !ev.iter().any(is_enter), "{os:?}");
+            let commit = egui::Event::Ime(egui::ImeEvent::Commit("ながい".into()));
+            assert_eq!(ev, vec![commit, egui::Event::Ime(egui::ImeEvent::Disabled), egui::Event::Text("x".into())]);
             assert_eq!(g.released_by, "Enter");
         }
         // 解除の後、押し直した本物の Enter は通る
@@ -22933,6 +23109,99 @@ body
         let mut ev = vec![enter_ev()];
         g.filter(100.0, &mut ev);
         assert!(!g.released && ev.iter().any(is_enter));
+    }
+
+    /// 固まったように見えた Enter の後に本物の確定が遅れて届いたら、見えていた文字ではなく、その文字で確定する
+    #[test]
+    fn ime_guard_prefers_the_real_commit_after_idle_enter() {
+        let ime = egui::Event::Ime;
+        let commit = || ime(egui::ImeEvent::Commit("漢字".into()));
+        let mut g = ImeGuard { os_composing: Some(false), ..Default::default() };
+        g.filter(1.0, &mut vec![ime(egui::ImeEvent::Preedit("かんじ".into()))]);
+        g.filter(5.0, &mut vec![enter_ev()]);
+        // 間に空のフレームが挟まっても待つ
+        g.filter(5.016, &mut vec![]);
+        let mut ev = vec![ime(egui::ImeEvent::Disabled), commit(), ime(egui::ImeEvent::Disabled)];
+        g.filter(5.08, &mut ev);
+        let n = ev.iter().filter(|e| matches!(e, egui::Event::Ime(egui::ImeEvent::Commit(_)))).count();
+        assert!(ev.contains(&commit()) && n == 1 && !g.released, "{ev:?}");
+        // 時間が過ぎても、解除しない
+        let mut ev = vec![];
+        g.filter(9.0, &mut ev);
+        assert!(ev.is_empty() && !g.released);
+    }
+
+    /// 固まりの解除を待つ間に次の入力や次の変換が来たら、その前に確定する (同じフレームでも、別のフレームでも)
+    #[test]
+    fn ime_guard_releases_before_the_next_input() {
+        let ime = egui::Event::Ime;
+        let pre = |t: &str| ime(egui::ImeEvent::Preedit(t.into()));
+        let up = egui::Event::Key { key: Key::Enter, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE };
+        let done = vec![ime(egui::ImeEvent::Commit("感じ".into())), ime(egui::ImeEvent::Disabled)];
+        for next in [vec![egui::Event::Text("x".into())], vec![enter_ev()], vec![ime(egui::ImeEvent::Enabled), pre("か")], vec![pre("か")]] {
+            for same in [true, false] {
+                let mut g = ImeGuard { os_composing: Some(false), ..Default::default() };
+                g.filter(1.0, &mut vec![pre("感じ")]);
+                let mut ev = vec![enter_ev(), up.clone()];
+                if same {
+                    ev.extend(next.clone());
+                    g.filter(5.0, &mut ev);
+                } else {
+                    g.filter(5.0, &mut ev);
+                    let mut b = next.clone();
+                    g.filter(5.02, &mut b);
+                    ev.extend(b);
+                }
+                assert_eq!(ev, [vec![up.clone()], done.clone(), next.clone()].concat(), "same={same}");
+                assert_eq!(g.composing, next.contains(&pre("か")));
+            }
+        }
+    }
+
+    /// 押したときにこちらで確定した変換の、遅れた確定だけを捨てる。次の変換や、間が空いた後の確定は捨てない
+    #[test]
+    fn ime_guard_drops_only_the_late_commit_after_press() {
+        let ime = egui::Event::Ime;
+        let on = || ime(egui::ImeEvent::Enabled);
+        let pre = |t: &str| ime(egui::ImeEvent::Preedit(t.into()));
+        let commit = |t: &str| ime(egui::ImeEvent::Commit(t.into()));
+        let off = || ime(egui::ImeEvent::Disabled);
+        let pressed = |ended: bool| {
+            let mut g = ImeGuard::default();
+            g.filter(1.0, &mut vec![on(), pre("感じ")]);
+            let mut out = vec![];
+            g.commit_for_press(2.0, ended, &mut out);
+            assert_eq!(out, vec![commit("感じ"), off()]);
+            g
+        };
+        for ended in [true, false] {
+            // 次の入力がどれだけ遅れて来ても、直後に届いた確定は捨てる。空のフレームが挟まっても同じ
+            for times in [vec![2.01], vec![4.0], vec![2.01, 2.08]] {
+                let mut g = pressed(ended);
+                for t in &times[..times.len() - 1] {
+                    g.filter(*t, &mut vec![]);
+                }
+                let t = times[times.len() - 1];
+                let mut ev = vec![off(), commit("感じ"), off()];
+                g.filter(t, &mut ev);
+                assert!(!ev.contains(&commit("感じ")), "{ended} {t}");
+                // 続けて同じ語を確定しても捨てない
+                let mut ev = vec![on(), pre("感じ"), off(), commit("感じ"), off()];
+                g.filter(t + 0.01, &mut ev);
+                assert!(ev.contains(&commit("感じ")), "{ended} {t}");
+            }
+        }
+        // OS の変換を終わらせられなかった: Enabled の無いまま続く変換も、捨てずに受け取る
+        let mut g = pressed(false);
+        let mut ev = vec![pre("漢字"), off(), commit("漢字"), off()];
+        g.filter(2.01, &mut ev);
+        assert!(ev.contains(&pre("漢字")) && ev.contains(&commit("漢字")));
+        // 何も届かなかった: 間が空いた後の確定は捨てない
+        let mut g = pressed(false);
+        g.filter(2.05, &mut vec![]);
+        let mut ev = vec![commit("。")];
+        g.filter(3.0, &mut ev);
+        assert_eq!(ev, vec![commit("。")]);
     }
 
     /// 変換中の異常の記録は、状態が変わったときだけ 1 行書く
@@ -34873,6 +35142,135 @@ x");
         assert_eq!(app[0].text, "\ntwo");
         frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
         assert_eq!(app[0].text, "one\ntwo");
+    }
+
+    fn press_at(pos: egui::Pos2, pressed: bool, shift: bool) -> egui::Event {
+        let modifiers = if shift { Modifiers::SHIFT } else { Modifiers::NONE };
+        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers }
+    }
+
+    /// 変換中の「感じ」のまま `pos` を押して放し、OS の終わりの通知を届ける
+    /// (`order` 0: 押した次の入力・1: 同じ入力の押した後ろ・2: 同じ入力の押した前)。Shift は、押した次の入力では離してある
+    fn press_while_composing(ctx: &egui::Context, app: &mut TestApp, clock: &mut f64, pos: egui::Pos2, shift: bool, order: u8) {
+        use egui::ImeEvent::*;
+        let ime = egui::Event::Ime;
+        let end = || vec![ime(Disabled), ime(Commit("感じ".into())), ime(Disabled)];
+        let mut go = |events: Vec<egui::Event>| {
+            *clock += 0.05;
+            let shift = shift && events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. }));
+            let mut raw = egui::RawInput {
+                time: Some(*clock),
+                events,
+                modifiers: if shift { Modifiers::SHIFT } else { Modifiers::NONE },
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                ..Default::default()
+            };
+            app.hook(ctx, &mut raw);
+            let _ = ctx.run(raw, |ctx| app.update_ui(ctx, 0));
+        };
+        go(vec![egui::Event::PointerMoved(pos)]);
+        go(vec![ime(Enabled), ime(Preedit("感じ".into()))]);
+        let press = vec![egui::Event::PointerMoved(pos), press_at(pos, true, shift)];
+        match order {
+            0 => {
+                go(press);
+                go(end());
+            }
+            1 => go([press, end()].concat()),
+            _ => go([end(), press].concat()),
+        }
+        go(vec![press_at(pos, false, shift)]);
+        for _ in 0..3 {
+            go(vec![]);
+        }
+    }
+
+    /// 変換の途中でソースの別の所を押すと、元の所で 1 回だけ確定して、キャレットが移る
+    #[test]
+    fn ime_press_elsewhere_in_source_commits_once_in_place() {
+        for order in 0..3 {
+            // 選んであった文字を置き換える変換でも、取り消しは 1 回で戻る
+            for (a, b, want) in [(0, 0, "感じabc"), (0, 2, "感じc")] {
+                let t = Tmp::new();
+                let (ctx, mut app, mut clock) = lines_app(&t, "abc", 0);
+                set_editor_sel(&ctx, editor_id(app[0].id), a, b);
+                press_while_composing(&ctx, &mut app, &mut clock, egui::pos2(400.0, 300.0), false, order);
+                assert_eq!(app[0].text, want, "order={order}");
+                let n = want.chars().count();
+                assert_eq!(sel_of(&ctx, &app), Some((n, n)), "order={order}");
+                let ime = egui::Event::Ime;
+                frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Enabled), ime(egui::ImeEvent::Preedit("か".into()))]);
+                frame_hooked(&ctx, &mut app, &mut clock, vec![ime(egui::ImeEvent::Disabled), ime(egui::ImeEvent::Commit("か".into())), ime(egui::ImeEvent::Disabled)]);
+                assert_eq!(app[0].text, format!("{want}か"), "押した所で次の変換ができる");
+                frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+                assert_eq!(app[0].text, want);
+                frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+                assert_eq!(app[0].text, "abc");
+            }
+        }
+    }
+
+    /// 検索欄: 変換中の文字の先頭・末尾・Shift を押しながらでも、文字は増えも減りもしない
+    #[test]
+    fn ime_press_in_find_field_commits_once() {
+        for order in 0..3 {
+            for (start, shift) in [(true, false), (false, false), (false, true)] {
+                let t = Tmp::new();
+                let (ctx, mut app, mut clock) = lines_app(&t, "x", 0);
+                frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::F)]);
+                app.find.query = "abc".into();
+                let id = find_query_id(app.wid);
+                for _ in 0..3 {
+                    frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+                }
+                assert!(ctx.memory(|m| m.has_focus(id)));
+                set_editor_sel(&ctx, id, 0, 0);
+                let r = ctx.read_response(id).expect("検索欄").rect;
+                let pos = egui::pos2(if start { r.left() + 4.0 } else { r.right() - 4.0 }, r.center().y);
+                press_while_composing(&ctx, &mut app, &mut clock, pos, shift, order);
+                let sel = editor_sel(&ctx, id).unwrap();
+                let want = if start { (0, 0) } else if shift { (2, 5) } else { (5, 5) };
+                assert_eq!((app.find.query.as_str(), (sel.0.min(sel.1), sel.0.max(sel.1))), ("感じabc", want), "order={order} start={start} shift={shift}");
+            }
+        }
+    }
+
+    /// Markdown のプレビューの段落とコード: 変換の途中で同じ段落の先頭を押しても、1 回だけ確定する
+    #[test]
+    fn ime_press_in_preview_commits_once() {
+        for (body, want, top) in [("abc\n", "感じabc\n", 90), ("```\nabc\n```\n", "```\n感じabc\n```\n", 126)] {
+            for order in 0..3 {
+                for shift in [false, true] {
+                    let t = Tmp::new();
+                    let (ctx, mut app, mut clock) = lines_app_named(&t, "a.md", body, 0);
+                    // プレビューの最初のブロックを押して、編集に入る
+                    let mut at = None;
+                    for y in (top..180).step_by(6) {
+                        let pos = egui::pos2(424.0, y as f32);
+                        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(pos)]);
+                        frame_hooked(&ctx, &mut app, &mut clock, vec![press_at(pos, true, false)]);
+                        frame_hooked(&ctx, &mut app, &mut clock, vec![press_at(pos, false, false)]);
+                        for _ in 0..3 {
+                            frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+                        }
+                        if app.md_edit_info.is_some() {
+                            at = Some(pos);
+                            break;
+                        }
+                    }
+                    let at = at.expect("編集に入れた");
+                    frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Key {
+                        key: Key::Home, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+                    }]);
+                    // Shift のときは右の端 (後ろの文字まで選ぶ)
+                    let pos = if shift { egui::pos2(700.0, at.y) } else { egui::pos2(418.0, at.y) };
+                    press_while_composing(&ctx, &mut app, &mut clock, pos, shift, order);
+                    clock += 1.0;
+                    frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+                    assert_eq!(app[0].text, want, "order={order} shift={shift}");
+                }
+            }
+        }
     }
 
     #[test]

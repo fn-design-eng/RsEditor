@@ -3054,6 +3054,38 @@ mod tests {
         assert_eq!(h.text, "abc");
     }
 
+    /// 候補を長く見てからの Enter でも、確定の文字は 1 回だけ入る (確定の通知が次の描画に遅れても同じ)
+    #[test]
+    fn ime_commit_after_long_wait_is_not_doubled() {
+        use ImeEvent::*;
+        let ent = || Event::Key { key: Key::Enter, physical_key: Some(Key::Enter), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let end = || vec![ime(Disabled), ime(Commit("感じ".into())), ime(Disabled)];
+        for wait in [1.0, 3.5] {
+            for split in [false, true] {
+                let mut g = crate::ImeGuard::default();
+                let mut h = Hn::new("abc");
+                h.set_sel(3, 3);
+                h.frame(vec![], None);
+                h.feed(&mut g, vec![ime(Enabled), ime(Preedit("感じ".into()))]);
+                h.t += wait;
+                g.os_composing = Some(false);
+                if split {
+                    h.feed(&mut g, vec![ent()]);
+                    h.feed(&mut g, end());
+                } else {
+                    h.feed(&mut g, [vec![ent()], end()].concat());
+                }
+                assert_eq!(h.text, "abc感じ", "wait={wait} split={split}");
+                assert_eq!(h.sel(), (5, 5));
+                assert_eq!(h.undo_redo_len(), (1, 0));
+                // 続けて同じ語を打っても、捨てない
+                h.feed(&mut g, vec![ime(Enabled), ime(Preedit("感じ".into()))]);
+                h.feed(&mut g, end());
+                assert_eq!(h.text, "abc感じ感じ", "wait={wait} split={split}");
+            }
+        }
+    }
+
     /// 検索などで選択が外から動いたら、続けて打った文字を前の入力にまとめない
     #[test]
     fn typing_is_not_merged_after_selection_moved() {
