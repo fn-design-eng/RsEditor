@@ -1202,7 +1202,7 @@ fn singleline_with_preedit(
     if let Some(id) = id {
         te = te.id(id);
     }
-    let out = te.show(ui);
+    let out = ime::undo_whole(ui, |ui| te.show(ui));
     ui.visuals_mut().selection.bg_fill = old;
     // egui 0.29 の TextEdit 既定の余白 Margin::symmetric(4.0, 2.0) を戻した外側の矩形
     let frame_rect = {
@@ -1504,7 +1504,7 @@ impl TabReorder {
 /// `Event::Key { key: Enter }` を発行してしまう。そのため確定の Enter が
 /// `Event::Ime(Commit)` と別に TextEdit へ届き、改行が入る。
 /// 対策: 変換中、および確定直後の Enter の押下イベントを入力から取り除く。
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct ImeGuard {
     /// 変換中 (未確定文字列がある) か
     composing: bool,
@@ -1541,6 +1541,161 @@ struct ImeGuard {
     late: Option<(f64, u32)>,
     /// 届いた変換の通知を、整える前に次のフレームへ持ち越した。その間は `late` の期限を切らない
     late_deferred: bool,
+}
+
+/// 欄の中身を変える入力か (変換の通知を除く。変換のキーも `Key` として届くので、キーは編集のものと、
+/// Ctrl 付きのもの (Ctrl+K・Ctrl+U の削除、Ctrl+Z など) だけ)
+fn is_edit(e: &egui::Event) -> bool {
+    match e {
+        egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Cut => true,
+        egui::Event::Key { key, pressed: true, modifiers, .. } => {
+            modifiers.ctrl || modifiers.command || matches!(key, Key::Backspace | Key::Delete | Key::Enter | Key::Tab)
+        }
+        _ => false,
+    }
+}
+
+/// 変換 1 回の始まり・終わりと、その前後の編集が 1 つのフレームに重ならないように、入力を分ける位置 (「元に戻す」の
+/// 履歴で、変換 1 回ずつを分けるため)。`composing`: 入力の前に変換中か。`edited`: このフレームに、`events` より前の
+/// 編集があるか。分ける所は次のとおり
+/// - 編集や確定の後の、変換の始まり
+/// - この入力の中で始まった変換の、終わりと押下 (押下は変換を終わらせる)
+/// - 確定の後の、編集やキー。Enter と Tab は、確定に使ったキーが遅れて届いたものかもしれず、`ImeGuard` が時間の
+///   猶予で見分けるので、分けない
+fn composition_split(mut composing: bool, mut edited: bool, events: &[egui::Event]) -> Option<usize> {
+    let (mut started, mut committed) = (false, false);
+    events.iter().position(|e| {
+        let i = match e {
+            egui::Event::Ime(i) => i,
+            egui::Event::PointerButton { pressed: true, .. } => return started,
+            egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Cut if committed => return true,
+            egui::Event::Key { key, pressed: true, .. } if committed && !matches!(key, Key::Enter | Key::Tab) => return true,
+            _ => {
+                // 変換中のキーは IME のもの
+                edited |= !composing && is_edit(e);
+                return false;
+            }
+        };
+        match i {
+            egui::ImeEvent::Enabled => return committed || edited,
+            egui::ImeEvent::Preedit(t) if !t.is_empty() => {
+                if committed || (edited && !composing) {
+                    return true;
+                }
+                started |= !composing;
+                composing = true;
+            }
+            _ => {
+                if started {
+                    return true;
+                }
+                composing = false;
+                committed |= matches!(i, egui::ImeEvent::Commit(_));
+            }
+        }
+        false
+    })
+}
+
+fn is_move(e: &egui::Event) -> bool {
+    matches!(e, egui::Event::PointerMoved(_))
+}
+
+fn is_button(e: &egui::Event, down: bool) -> bool {
+    matches!(e, egui::Event::PointerButton { pressed, .. } if *pressed == down)
+}
+
+/// 持ち越した押下の後の移動は、さらに次のフレームへ持ち越す (egui の入力欄は、フレームの最後の位置を
+/// 押した位置とみなすので、同じフレームに残すと、選択の始まりが押した所からずれる)。その後の最初の移動と、
+/// ボタンを離す通知も分ける (同じフレームに残すと、離した後とみなされて、選択が移動先まで伸びない)。
+/// `stage`: 押下を次のフレームへ持ち越した (1)・その押下を処理して、最初の移動を待っている (2)・どちらでもない (0)
+fn drag_split(stage: u8, events: &[egui::Event]) -> Option<usize> {
+    let after = |at: Option<usize>, f: &dyn Fn(&egui::Event) -> bool| {
+        at.and_then(|at| events[at + 1..].iter().position(f).map(|n| at + 1 + n))
+    };
+    match stage {
+        1 => after(events.iter().position(|e| is_button(e, true)), &is_move),
+        2 => after(events.iter().position(is_move), &|e| is_button(e, false)),
+        _ => None,
+    }
+}
+
+/// 次のフレームの `stage`。`at`: このフレームの入力を分けた位置。`press_first`: それが変換の途中の押下
+fn next_drag_stage(stage: u8, events: &[egui::Event], at: Option<usize>, press_first: bool) -> u8 {
+    // このフレームで処理する分
+    let kept = &events[..at.unwrap_or(events.len())];
+    let down = kept.iter().position(|e| is_button(e, true));
+    match (stage, down) {
+        _ if press_first => 1,
+        (1, Some(n)) if !kept[n..].iter().any(|e| is_button(e, false)) => 2,
+        // ほかの区切りが先にあって、押下はまだ後ろにある
+        (1, None) if at.is_some() => 1,
+        (2, None) if !kept.iter().any(|e| is_move(e) || is_button(e, false)) => 2,
+        _ => 0,
+    }
+}
+
+/// 持ち越した入力を処理するフレーム: 修飾キーを、押した時点のものに戻す (egui の入力欄は、Shift を押しながらの
+/// クリックかどうかを、押下の通知ではなくフレームの修飾キーで決める。持ち越す間に離しているかもしれない)
+fn restore_press_modifiers(raw_input: &mut egui::RawInput) {
+    if let Some(m) = raw_input.events.iter().find_map(|e| match e {
+        egui::Event::PointerButton { pressed: true, modifiers, .. } => Some(*modifiers),
+        _ => None,
+    }) {
+        raw_input.modifiers = m;
+    }
+}
+
+/// エディタの外の入力欄 (ヘルプの検索の欄) の、変換の入力の整理。エディタのウィンドウの `raw_input_hook` のうち、
+/// 変換に関わる分だけを行う
+#[derive(Debug, Default)]
+struct FieldIme {
+    guard: ImeGuard,
+    /// 次のフレームへ持ち越した入力 (未整理)
+    deferred: Vec<egui::Event>,
+    /// `drag_split` の段階
+    stage: u8,
+    clock: ime::UndoClock,
+    /// 変換を始めたときにフォーカスがあったウィンドウ (このウィンドウ)
+    hwnd: isize,
+}
+
+impl FieldIme {
+    fn hook(&mut self, ctx: &egui::Context, viewport: egui::ViewportId, raw_input: &mut egui::RawInput) {
+        let time = raw_input.time.unwrap_or(0.0);
+        let was_composing = self.guard.composing;
+        // OS の変換を調べる・終わらせるのは、変換を始めたウィンドウにまだフォーカスがあるときだけ
+        // (フォーカスが移っていたら、ほかのウィンドウの変換に触らない)
+        let focus = if raw_input.focused { ime::focused() } else { 0 };
+        let hwnd = if focus == self.hwnd { focus } else { 0 };
+        let replayed = !self.deferred.is_empty();
+        raw_input.events.splice(0..0, self.deferred.drain(..));
+        let ev = &raw_input.events;
+        let press_at = self.guard.press_split(ev, self.clock.settling());
+        let next_at = composition_split(self.guard.composing, false, ev);
+        let at = press_at.into_iter().chain(next_at).chain(drag_split(self.stage, ev)).min();
+        // この入力の中で始まった変換は、次のフレームで確定する
+        let press_first = press_at.is_some() && press_at == at && press_at != next_at;
+        self.stage = next_drag_stage(self.stage, ev, at, press_first);
+        let tail = at.map(|at| raw_input.events.split_off(at)).unwrap_or_default();
+        self.guard.filter(time, &mut raw_input.events);
+        if press_first && self.guard.composing {
+            let ended = ImeGuard::end_queued(&tail) || ime::complete(hwnd);
+            self.guard.commit_for_press(time, ended, &mut raw_input.events);
+        }
+        self.guard.late_deferred = tail.iter().any(|e| matches!(e, egui::Event::Ime(_)));
+        if !tail.is_empty() {
+            self.deferred = tail;
+            ctx.request_repaint_of(viewport);
+        }
+        if replayed {
+            restore_press_modifiers(raw_input);
+        }
+        if self.guard.composing && !was_composing {
+            self.hwnd = focus;
+        }
+        self.clock.tick(ctx, self.guard.composing, time, &raw_input.events);
+    }
 }
 
 impl ImeGuard {
@@ -2012,8 +2167,10 @@ struct WinUi {
     /// 次のフレームで、ウィンドウの閉じるボタンと同じ扱いにする
     close_asked: bool,
     ime_guard: ImeGuard,
-    /// 変換の確定のために、押下 (1)・その後の移動 (2) を次のフレームへ持ち越した (0: 持ち越していない)
+    /// 変換の途中の押下とドラッグの段階 (`drag_split`)
     press_stage: u8,
+    /// egui の入力欄の「元に戻す」の時計
+    undo_clock: ime::UndoClock,
     focus_editor: bool,
     last_title: String,
     find: FindState,
@@ -2295,6 +2452,7 @@ impl WinUi {
             close_asked: false,
             ime_guard: ImeGuard::default(),
             press_stage: 0,
+            undo_clock: Default::default(),
             focus_editor: true,
             last_title: String::new(),
             find: FindState::default(),
@@ -7071,6 +7229,8 @@ struct Ctl<'a> {
 /// 1 つも無くなったら ROOT を閉じてアプリを終える
 struct Host {
     core: Arc<Mutex<Core>>,
+    /// ヘルプのウィンドウの状態 (`Core` のロックを取らずに使う)
+    help: Arc<Mutex<help::HelpState>>,
 }
 
 /// ロックの取得 (別の処理が panic していても使い続ける。release は panic = abort)
@@ -7489,6 +7649,10 @@ impl eframe::App for Host {
     /// ROOT と、すべての deferred viewport で呼ばれる (`raw_input.viewport_id` で区別する)。
     /// ウィンドウごとに、IME の入力の整理と、持ち越した入力の復元を行う
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if raw_input.viewport_id == help::viewport_id() {
+            help::raw_input_hook(ctx, &self.help, raw_input);
+            return;
+        }
         core_raw_input_hook(&self.core, ctx, raw_input);
     }
 
@@ -10217,7 +10381,7 @@ impl Ctl<'_> {
                     };
                     let old_fill = hide_selection_fill(ui, composing);
                     let fill_slot = reserve_preedit_slot(ui);
-                    let out = egui::TextEdit::multiline(&mut *text)
+                    let te = egui::TextEdit::multiline(&mut *text)
                         .id(id)
                         .frame(false)
                         .lock_focus(true)
@@ -10227,8 +10391,8 @@ impl Ctl<'_> {
                             f32::INFINITY
                         })
                         .min_size(ui.available_size())
-                        .layouter(&mut layouter)
-                        .show(ui);
+                        .layouter(&mut layouter);
+                    let out = ime::undo_whole(ui, |ui| te.show(ui));
                     ui.visuals_mut().selection.bg_fill = old_fill;
                     paint_preedit_for(ui, &out, composing, &segs, old_fill, fill_slot);
                     let changed = out.response.changed();
@@ -10601,32 +10765,14 @@ impl Ctl<'_> {
         // 変換の途中のボタンの押下 (未整理の分だけを見る)。元の所で確定してから、次のフレームで押す
         let (done, raw) = raw_input.events.split_at(raw_start);
         let seen = done.iter().any(|e| matches!(e, egui::Event::Ime(_)));
-        let press_at = self.w.ime_guard.press_split(raw, seen).map(|n| raw_start + n);
-        // 持ち越した押下の後の移動は、さらに次のフレームへ持ち越す (egui の入力欄は、フレームの最後の位置を
-        // 押した位置とみなすので、同じフレームに残すと、選択の始まりが押した所からずれる)。その移動の後の、
-        // ボタンを離す通知も同じ (同じフレームに残すと、離した後とみなされて、選択が移動先まで伸びない)
-        let stage = std::mem::take(&mut self.w.press_stage);
-        let move_at = {
-            let ev = &raw_input.events;
-            let is_move = |e: &egui::Event| matches!(e, egui::Event::PointerMoved(_));
-            let is_button = |e: &egui::Event, down: bool| matches!(e, egui::Event::PointerButton { pressed, .. } if *pressed == down);
-            let after = |at: Option<usize>, f: &dyn Fn(&egui::Event) -> bool| {
-                at.and_then(|at| ev[at + 1..].iter().position(f).map(|n| at + 1 + n))
-            };
-            match stage {
-                1 => after(ev.iter().position(|e| is_button(e, true)), &is_move),
-                2 => after(ev.iter().position(is_move), &|e| is_button(e, false)),
-                _ => None,
-            }
-            .filter(|n| *n >= raw_start)
-        };
-        let tab_at = tab_at.into_iter().chain(press_at).chain(move_at).min();
-        let press_first = press_at.is_some() && press_at == tab_at;
-        if press_first {
-            self.w.press_stage = 1;
-        } else if stage == 1 && move_at.is_some() && move_at == tab_at {
-            self.w.press_stage = 2;
-        }
+        let press_at = self.w.ime_guard.press_split(raw, seen || self.w.undo_clock.settling()).map(|n| raw_start + n);
+        let next_at = composition_split(self.w.ime_guard.composing, done.iter().any(is_edit), raw).map(|n| raw_start + n);
+        let stage = self.w.press_stage;
+        let move_at = drag_split(stage, &raw_input.events).filter(|n| *n >= raw_start);
+        let tab_at = tab_at.into_iter().chain(next_at).chain(press_at).chain(move_at).min();
+        // この入力の中で始まった変換は、次のフレームで確定する
+        let press_first = press_at.is_some() && press_at == tab_at && press_at != next_at;
+        self.w.press_stage = next_drag_stage(stage, &raw_input.events, tab_at, press_first);
         let mut tab_tail: Vec<egui::Event> = Vec::new();
         let mut tab_tail_raw = 0;
         if let Some(t) = tab_at {
@@ -10700,16 +10846,10 @@ impl Ctl<'_> {
             self.w.ime_guard.late_deferred = late_deferred;
             ctx.request_repaint_of(self.w.viewport);
         }
-        // 持ち越した入力を処理するフレーム: 修飾キーを、押した時点のものに戻す (egui の入力欄は、Shift を押しながらの
-        // クリックかどうかを、押下の通知ではなくフレームの修飾キーで決める。持ち越す間に離しているかもしれない)
         if replayed {
-            if let Some(m) = raw_input.events.iter().find_map(|e| match e {
-                egui::Event::PointerButton { pressed: true, modifiers, .. } => Some(*modifiers),
-                _ => None,
-            }) {
-                raw_input.modifiers = m;
-            }
+            restore_press_modifiers(raw_input);
         }
+        self.w.undo_clock.tick(ctx, self.w.ime_guard.composing, raw_input.time.unwrap_or(0.0), &raw_input.events);
         // 戻した入力・これから処理する入力は、このフレームの描画 (`update_ui`) が終わるまで宙に浮く。
         // その間に、フレームの前の `pump` がタブを動かすと、入力が別の文書へ届く。
         // ポインタの移動だけなら、タブを動かしても入力は失われないので数えない
@@ -11762,6 +11902,7 @@ fn main() -> eframe::Result<()> {
                 }
             });
             Ok(Box::new(Host {
+                help: core.sh.help.clone(),
                 core: Arc::new(Mutex::new(core)),
             }))
         }),
@@ -16453,7 +16594,10 @@ x");
             true,
             &mut tm,
         );
-        prod_frame(&ctx, &shared, w1, vec![], n, true, &mut tm);
+        // 前の文字・変換の始まり・確定・その後の文字は、1 フレームずつ処理する
+        for _ in 0..3 {
+            prod_frame(&ctx, &shared, w1, vec![], n, true, &mut tm);
+        }
         let g = shared.lock().unwrap();
         assert_eq!(g.docs[&a].text, "p漢q", "先頭 (整理済み) → 末尾 (未整理) → 新着の順");
         assert!(!win(&g, w1).ui.ime_guard.composing);
@@ -16765,6 +16909,9 @@ x");
                 assert_eq!(app[0].text, format!("{want}か"), "押した所で次の変換ができる");
                 frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
                 assert_eq!(app[0].text, want);
+                // egui の履歴は、押してカーソルだけが動いたことも 1 段に数える
+                frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+                assert_eq!(app[0].text, want);
                 frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
                 assert_eq!(app[0].text, "abc");
             }
@@ -16854,6 +17001,238 @@ x");
         assert_eq!(app[0].text, "感じabcか");
     }
 
+    /// 変換中の文字が止まったまま 1 秒以上たっても (候補を選んでいる間など)、変換 1 回の取り消しは 1 段
+    fn slow_compose(ctx: &egui::Context, app: &mut TestApp, clock: &mut f64) {
+        use egui::ImeEvent::*;
+        let ime = egui::Event::Ime;
+        for pre in ["か", "かんじ", "感じ"] {
+            let mut ev = vec![ime(Preedit(pre.into()))];
+            if pre == "か" {
+                ev.insert(0, ime(Enabled));
+            }
+            frame_hooked(ctx, app, clock, ev);
+            for _ in 0..3 {
+                *clock += 0.6;
+                frame_hooked(ctx, app, clock, vec![]);
+            }
+        }
+        frame_hooked(ctx, app, clock, vec![ime(Disabled), ime(Commit("感じ".into())), ime(Disabled)]);
+    }
+
+    /// 検索欄: 時間をかけた変換も、取り消し・やり直しは変換 1 回が 1 段
+    #[test]
+    fn ime_slow_conversion_in_find_field_undoes_whole() {
+        // 確定の直後と、間を空けてからの取り消し
+        for wait in [0.0, 2.0] {
+            let t = Tmp::new();
+            let (ctx, mut app, mut clock) = lines_app(&t, "x", 0);
+            frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::F)]);
+            for _ in 0..3 {
+                frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+            }
+            frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text("abc".into())]);
+            for _ in 0..3 {
+                clock += 0.6;
+                frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+            }
+            slow_compose(&ctx, &mut app, &mut clock);
+            clock += wait;
+            frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+            slow_compose(&ctx, &mut app, &mut clock);
+            clock += wait;
+            for (key, want) in [
+                (Key::Z, "abc感じ"),
+                (Key::Z, "abc"),
+                (Key::Y, "abc感じ"),
+                (Key::Y, "abc感じ感じ"),
+                (Key::Z, "abc感じ"),
+                (Key::Z, "abc"),
+            ] {
+                frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(key)]);
+                assert_eq!(app.find.query, want, "wait={wait}");
+            }
+        }
+    }
+
+    /// 本文: 時間をかけた変換も、取り消し・やり直しは変換 1 回が 1 段。確定と次の変換の始まりが同じ入力に届いても同じ
+    #[test]
+    fn ime_slow_conversion_in_text_undoes_whole() {
+        use egui::ImeEvent::*;
+        let ime = egui::Event::Ime;
+        for chained in [false, true] {
+            let t = Tmp::new();
+            let (ctx, mut app, mut clock) = lines_app(&t, "abc", 0);
+            if chained {
+                frame_hooked(&ctx, &mut app, &mut clock, vec![ime(Enabled), ime(Preedit("感じ".into()))]);
+                clock += 1.2;
+                frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+                // 候補を出したまま次の文字を打った: 確定と次の変換の始まりが続けて届く
+                frame_hooked(&ctx, &mut app, &mut clock, vec![ime(Disabled), ime(Commit("感じ".into())), ime(Disabled), ime(Enabled), ime(Preedit("か".into()))]);
+                frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+                assert_eq!(app[0].text, "感じかabc");
+                clock += 1.2;
+                frame_hooked(&ctx, &mut app, &mut clock, vec![ime(Preedit("感じ".into()))]);
+                frame_hooked(&ctx, &mut app, &mut clock, vec![ime(Disabled), ime(Commit("感じ".into())), ime(Disabled)]);
+            } else {
+                slow_compose(&ctx, &mut app, &mut clock);
+                slow_compose(&ctx, &mut app, &mut clock);
+            }
+            assert_eq!(app[0].text, "感じ感じabc");
+            for (key, want) in [(Key::Z, "感じabc"), (Key::Z, "abc"), (Key::Y, "感じabc"), (Key::Y, "感じ感じabc")] {
+                frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(key)]);
+                assert_eq!(app[0].text, want, "chained={chained}");
+            }
+        }
+    }
+
+    /// 検索欄: 変換 1 回の取り消しは、クリックで確定した直後に打っても・始まりから確定までが 1 つの入力に届いても 1 段
+    #[test]
+    fn ime_undo_steps_with_press_and_single_frame() {
+        use egui::ImeEvent::*;
+        let ime = egui::Event::Ime;
+        let start = |t: &Tmp| {
+            let (ctx, mut app, mut clock) = lines_app(t, "x", 0);
+            frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::F)]);
+            for _ in 0..3 {
+                frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+            }
+            frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text("abc".into())]);
+            (ctx, app, clock)
+        };
+        let end = || vec![ime(Disabled), ime(Commit("感じ".into())), ime(Disabled)];
+        // 押下が、変換中・確定と同じ入力・確定の次の入力に届く
+        for case in 0..3 {
+            let t = Tmp::new();
+            let (ctx, mut app, mut clock) = start(&t);
+            let id = find_query_id(app.wid);
+            clock += 2.0;
+            frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+            set_editor_sel(&ctx, id, 0, 0);
+            frame_hooked(&ctx, &mut app, &mut clock, vec![ime(Enabled), ime(Preedit("感じ".into()))]);
+            let r = ctx.read_response(id).expect("検索欄").rect;
+            let pos = egui::pos2(r.right() - 4.0, r.center().y);
+            let press = vec![egui::Event::PointerMoved(pos), press_at(pos, true, false), press_at(pos, false, false)];
+            match case {
+                0 => {
+                    frame_hooked(&ctx, &mut app, &mut clock, press);
+                    frame_hooked(&ctx, &mut app, &mut clock, end());
+                }
+                1 => {
+                    frame_hooked(&ctx, &mut app, &mut clock, [end(), press].concat());
+                }
+                _ => {
+                    frame_hooked(&ctx, &mut app, &mut clock, end());
+                    frame_hooked(&ctx, &mut app, &mut clock, press);
+                }
+            }
+            for _ in 0..4 {
+                frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+            }
+            frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Text("x".into())]);
+            assert_eq!(app.find.query, "感じabcx", "case={case}");
+            for want in ["感じabc", "abc"] {
+                frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+                assert_eq!(app.find.query, want, "case={case}");
+            }
+        }
+        // 確定と同じ入力の後ろに、文字・貼り付け・編集のキーが続く
+        for (next, all) in [
+            (egui::Event::Text("x".into()), "abc感じx"),
+            (egui::Event::Paste("x".into()), "abc感じx"),
+            (egui::Event::Key { key: Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }, "abc感"),
+        ] {
+            let t = Tmp::new();
+            let (ctx, mut app, mut clock) = start(&t);
+            frame_hooked(&ctx, &mut app, &mut clock, vec![ime(Enabled), ime(Preedit("感じ".into()))]);
+            frame_hooked(&ctx, &mut app, &mut clock, [end(), vec![next]].concat());
+            for _ in 0..3 {
+                frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+            }
+            assert_eq!(app.find.query, all);
+            for want in ["abc感じ", "abc"] {
+                frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+                assert_eq!(app.find.query, want, "{all}");
+            }
+        }
+        // 変換の始まりの前に、貼り付けが同じ入力に届く・確定の後の貼り付けの持ち越し先で次の変換が始まる
+        for after_commit in [false, true] {
+            let t = Tmp::new();
+            let (ctx, mut app, mut clock) = start(&t);
+            let next = || vec![ime(Enabled), ime(Preedit("感じ".into()))];
+            let paste = vec![egui::Event::Paste("x".into())];
+            let mut wants = vec!["abcx感じ", "abcx"];
+            if after_commit {
+                frame_hooked(&ctx, &mut app, &mut clock, next());
+                frame_hooked(&ctx, &mut app, &mut clock, [end(), paste].concat());
+                frame_hooked(&ctx, &mut app, &mut clock, next());
+                wants = vec!["abc感じx感じ", "abc感じx", "abc感じ", "abc"];
+            } else {
+                frame_hooked(&ctx, &mut app, &mut clock, [paste, next()].concat());
+            }
+            frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+            frame_hooked(&ctx, &mut app, &mut clock, end());
+            for _ in 0..4 {
+                frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+            }
+            for (n, want) in wants.into_iter().enumerate() {
+                if n > 0 {
+                    frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+                }
+                assert_eq!(app.find.query, want);
+            }
+        }
+        // 変換の始まりの前に、Ctrl+U の削除が同じ入力に届く
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = start(&t);
+        clock += 2.0;
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::Key { key: Key::U, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers { ctrl: true, command: true, ..Default::default() } }, ime(Enabled), ime(Preedit("感じ".into()))]);
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        frame_hooked(&ctx, &mut app, &mut clock, end());
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        assert_eq!(app.find.query, "感じ");
+        for want in ["", "abc"] {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+            assert_eq!(app.find.query, want);
+        }
+        // 変換の始まりと押下が、同じ入力に届く (終わりの通知は、同じ入力・次の入力)
+        for same in [true, false] {
+            let t = Tmp::new();
+            let (ctx, mut app, mut clock) = start(&t);
+            let r = ctx.read_response(find_query_id(app.wid)).expect("検索欄").rect;
+            let pos = egui::pos2(r.left() + 4.0, r.center().y);
+            let mut first = vec![egui::Event::PointerMoved(pos), ime(Enabled), ime(Preedit("感じ".into())), press_at(pos, true, false), press_at(pos, false, false)];
+            let mut rest = end();
+            if same {
+                first.append(&mut rest);
+            }
+            frame_hooked(&ctx, &mut app, &mut clock, first);
+            frame_hooked(&ctx, &mut app, &mut clock, rest);
+            for _ in 0..5 {
+                frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+            }
+            assert_eq!((app.find.query.as_str(), editor_sel(&ctx, find_query_id(app.wid))), ("abc感じ", Some((0, 0))), "same={same}");
+            frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+            if app.find.query == "abc感じ" {
+                // カーソルの移動の 1 段
+                frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+            }
+            assert_eq!(app.find.query, "abc", "same={same}");
+        }
+        let t = Tmp::new();
+        let (ctx, mut app, mut clock) = start(&t);
+        let once = [vec![ime(Enabled), ime(Preedit("感じ".into()))], end()].concat();
+        frame_hooked(&ctx, &mut app, &mut clock, [once.clone(), once].concat());
+        for _ in 0..6 {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+        }
+        assert_eq!(app.find.query, "abc感じ感じ");
+        for want in ["abc感じ", "abc"] {
+            frame_hooked(&ctx, &mut app, &mut clock, vec![ctrl_key(Key::Z)]);
+            assert_eq!(app.find.query, want);
+        }
+    }
+
     /// 検索欄: 変換中に押してそのままドラッグしても、押した所から選ばれる。続けて別の所を押しても、
     /// 持ち越した押下の Shift は失われない
     #[test]
@@ -16877,12 +17256,13 @@ x");
         let sel = |ctx: &egui::Context, id| editor_sel(ctx, id).map(|(a, b)| (a.min(b), a.max(b)));
         // 押した直後の移動が、押下と同じ入力に届く場合と、持ち越した次の入力に届く場合。
         // 離すのが、間を空けて届く場合・移動の次の入力に届く場合・移動と同じ入力に届く場合
-        for (same, up) in [(true, 0), (false, 0), (true, 1), (false, 1), (true, 2), (false, 2)] {
+        // 離すのが移動と同じ入力で、その前に間を空ける (移動が、押下を処理したフレームより後に届く) 場合もある
+        for (same, up) in [(true, 0), (false, 0), (true, 1), (false, 1), (true, 2), (false, 2), (false, 3)] {
             let t = Tmp::new();
             let (ctx, mut app, mut clock, id, left, right) = start(&t);
             frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(left), ime(Enabled), ime(Preedit("感じ".into()))]);
             let mut moved = vec![egui::Event::PointerMoved(right)];
-            if up == 2 {
+            if up >= 2 {
                 moved.push(press_at(right, false, false));
             }
             if same {
@@ -16890,14 +17270,22 @@ x");
                 frame_hooked(&ctx, &mut app, &mut clock, end());
             } else {
                 frame_hooked(&ctx, &mut app, &mut clock, vec![press_at(left, true, false)]);
-                frame_hooked(&ctx, &mut app, &mut clock, [end(), moved].concat());
+                if up == 3 {
+                    frame_hooked(&ctx, &mut app, &mut clock, end());
+                    for _ in 0..3 {
+                        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
+                    }
+                    frame_hooked(&ctx, &mut app, &mut clock, moved);
+                } else {
+                    frame_hooked(&ctx, &mut app, &mut clock, [end(), moved].concat());
+                }
             }
             if up == 0 {
                 for _ in 0..3 {
                     frame_hooked(&ctx, &mut app, &mut clock, vec![]);
                 }
             }
-            if up != 2 {
+            if up < 2 {
                 frame_hooked(&ctx, &mut app, &mut clock, vec![press_at(right, false, false)]);
             }
             for _ in 0..3 {
@@ -16910,6 +17298,8 @@ x");
         frame_hooked(&ctx, &mut app, &mut clock, vec![egui::Event::PointerMoved(right), ime(Enabled), ime(Preedit("感じ".into()))]);
         frame_hooked(&ctx, &mut app, &mut clock, vec![press_at(right, true, true), press_at(right, false, true)]);
         frame_hooked(&ctx, &mut app, &mut clock, [end(), vec![egui::Event::PointerMoved(left), press_at(left, true, false)]].concat());
+        // 確定した中身を履歴の区切りにするフレームの後で、押下を処理する
+        frame_hooked(&ctx, &mut app, &mut clock, vec![]);
         assert_eq!(sel(&ctx, id), Some((2, 5)), "1 つ目は Shift を押しながらのクリック");
         for _ in 0..3 {
             frame_hooked(&ctx, &mut app, &mut clock, vec![]);
